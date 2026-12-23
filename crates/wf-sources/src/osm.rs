@@ -36,6 +36,18 @@ enum OverpassElement {
     },
 }
 
+fn pick_display_name(tags: &HashMap<String, String>) -> Option<String> {
+    for key in ["name:en", "int_name", "name:latin", "name"] {
+        if let Some(v) = tags.get(key) {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
 pub fn parse_overpass_json(raw: &str, proj: &LocalProjector) -> Result<TileVectors> {
     let parsed: OverpassResponse = serde_json::from_str(raw)?;
     let mut nodes: HashMap<u64, (f64, f64)> = HashMap::new();
@@ -45,8 +57,8 @@ pub fn parse_overpass_json(raw: &str, proj: &LocalProjector) -> Result<TileVecto
             let (x, y) = proj.project(*lat, *lon);
             nodes.insert(*id, (x, y));
             if let Some(place) = tags.get("place")
-                && matches!(place.as_str(), "city" | "town" | "village")
-                && let Some(name) = tags.get("name").filter(|n| !n.trim().is_empty())
+                && matches!(place.as_str(), "city" | "town" | "village" | "suburb")
+                && let Some(name) = pick_display_name(tags)
             {
                 vectors.economy_admin.push(EconomyAdminFeature {
                     id: *id,
@@ -174,10 +186,13 @@ pub fn read_osm_pbf(path: &Path, proj: &LocalProjector) -> Result<TileVectors> {
             let mut place_kind = None;
             let mut place_name = None;
             for (k, v) in n.tags() {
-                if k == "place" && matches!(v, "city" | "town" | "village") {
+                if k == "place" && matches!(v, "city" | "town" | "village" | "suburb") {
                     place_kind = Some(v.to_string());
-                } else if k == "name" && !v.trim().is_empty() {
-                    place_name = Some(v.to_string());
+                } else if (k == "name:en"
+                    || ((k == "int_name" || k == "name") && place_name.is_none()))
+                    && !v.trim().is_empty()
+                {
+                    place_name = Some(v.trim().to_string());
                 }
             }
             if let (Some(kind), Some(name)) = (place_kind, place_name) {
@@ -198,10 +213,13 @@ pub fn read_osm_pbf(path: &Path, proj: &LocalProjector) -> Result<TileVectors> {
             let mut place_kind = None;
             let mut place_name = None;
             for (k, v) in n.tags() {
-                if k == "place" && matches!(v, "city" | "town" | "village") {
+                if k == "place" && matches!(v, "city" | "town" | "village" | "suburb") {
                     place_kind = Some(v.to_string());
-                } else if k == "name" && !v.trim().is_empty() {
-                    place_name = Some(v.to_string());
+                } else if (k == "name:en"
+                    || ((k == "int_name" || k == "name") && place_name.is_none()))
+                    && !v.trim().is_empty()
+                {
+                    place_name = Some(v.trim().to_string());
                 }
             }
             if let (Some(kind), Some(name)) = (place_kind, place_name) {
@@ -401,7 +419,7 @@ pub async fn fetch_osm_bbox(
         )
     } else {
         format!(
-            "[out:json][timeout:35];(way[\"highway\"~\"motorway|motorway_link|trunk|trunk_link|primary|primary_link|secondary|secondary_link|tertiary|tertiary_link|residential|unclassified|living_street\"]({south},{west},{north},{east});way[\"building\"]({south},{west},{north},{east});way[\"waterway\"]({south},{west},{north},{east});way[\"natural\"=\"water\"]({south},{west},{north},{east});node[\"place\"~\"city|town|village\"]({south},{west},{north},{east}););(._;>;);out body;"
+            "[out:json][timeout:35];(way[\"highway\"~\"motorway|motorway_link|trunk|trunk_link|primary|primary_link|secondary|secondary_link|tertiary|tertiary_link|residential|unclassified|living_street\"]({south},{west},{north},{east});way[\"building\"]({south},{west},{north},{east});way[\"waterway\"]({south},{west},{north},{east});way[\"natural\"=\"water\"]({south},{west},{north},{east});node[\"place\"~\"city|town|village|suburb\"]({south},{west},{north},{east}););(._;>;);out body;"
         )
     };
     let client = reqwest::Client::builder()

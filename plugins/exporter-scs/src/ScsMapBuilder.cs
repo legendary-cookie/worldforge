@@ -198,7 +198,8 @@ public static class ScsMapBuilder
                     {
                         "city" => 0,
                         "town" => 1,
-                        _ => 2,
+                        "village" => 2,
+                        _ => 3,
                     };
                     var tok = MakeCityToken(ea.Name, ea.Id, usedCityTokens);
                     var cy = tile.Elevation?.Sample((float)ea.X, (float)ea.Y, 4000f) ?? 0f;
@@ -508,7 +509,7 @@ public static class ScsMapBuilder
             if (sb.Length >= 10) break;
         }
         var baseTok = sb.ToString().TrimEnd('_');
-        if (baseTok.Length <= 3) baseTok = "wf_city";
+        if (baseTok.Length <= 3) baseTok = $"wf_c{id % 999999:x6}";
         var candidate = baseTok;
         if (used.Contains(candidate))
         {

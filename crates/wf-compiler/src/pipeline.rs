@@ -1,4 +1,4 @@
-use crate::buildings::clear_and_align_buildings;
+use crate::buildings::{clear_and_align_buildings, synthesize_sparse_buildings};
 use crate::junctions::cluster_junctions;
 use crate::scale::apply_scale_and_prune;
 use crate::smoothing::{carve_roadbeds_into_dem, smooth_and_clamp_roads};
@@ -47,6 +47,14 @@ pub fn compile_tiles_parallel(
                 manifest.tile_size_m,
             );
             input.vectors.junctions = cluster_junctions(&input.vectors.roads, 18.0);
+            synthesize_sparse_buildings(
+                &input.vectors.roads,
+                &mut input.vectors.buildings,
+                &input.rasters.landcover,
+                input.rasters.width,
+                input.rasters.height,
+                manifest.tile_size_m,
+            );
             clear_and_align_buildings(&input.vectors.roads, &mut input.vectors.buildings, 2.0);
             if !input.rasters.elevation_m.is_empty()
                 && input.rasters.width > 0

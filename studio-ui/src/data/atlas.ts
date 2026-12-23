@@ -44,6 +44,9 @@ export const ATLAS_PLACES: AtlasPlace[] = [
   { id: "ad", name: "Andorra", parent: "Europe", scope: "country", countryCode: "AD", areaKm2: 468, recommendedScale: "OneToFive", bbox: [42.428, 1.413, 42.656, 1.786], center: [42.542, 1.598] },
   { id: "mc", name: "Monaco", parent: "Europe", scope: "country", countryCode: "MC", areaKm2: 2, recommendedScale: "OneToOne", bbox: [43.724, 7.409, 43.752, 7.440], center: [43.738, 7.424] },
   { id: "jp", name: "Japan", parent: "Asia", scope: "country", countryCode: "JP", areaKm2: 377975, recommendedScale: "OneToTen", bbox: [30.2, 129.5, 45.52, 145.82], center: [36.2, 138.25] },
+  { id: "kr", name: "South Korea", parent: "Asia", scope: "country", countryCode: "KR", areaKm2: 100210, recommendedScale: "OneToFive", bbox: [33.1, 125.0, 38.61, 130.9], center: [36.5, 127.8] },
+  { id: "kp", name: "North Korea", parent: "Asia", scope: "country", countryCode: "KP", areaKm2: 120540, recommendedScale: "OneToFive", bbox: [37.67, 124.2, 43.01, 130.67], center: [40.0, 127.0] },
+  { id: "cn", name: "China", parent: "Asia", scope: "country", countryCode: "CN", areaKm2: 9596961, recommendedScale: "OneToNineteen", bbox: [18.16, 73.5, 53.56, 134.77], center: [35.86, 104.19] },
   { id: "us", name: "United States", parent: "North America", scope: "country", countryCode: "US", areaKm2: 9833517, recommendedScale: "OneToNineteen", bbox: [24.52, -124.73, 49.38, -66.95], center: [39.83, -98.58] },
   { id: "ca", name: "Canada", parent: "North America", scope: "country", countryCode: "CA", areaKm2: 9984670, recommendedScale: "OneToNineteen", bbox: [41.68, -141.0, 70.0, -52.62], center: [56.13, -106.35] },
   { id: "au", name: "Australia", parent: "Oceania", scope: "country", countryCode: "AU", areaKm2: 7692024, recommendedScale: "OneToNineteen", bbox: [-43.63, 113.34, -10.67, 153.64], center: [-25.27, 133.78] },
@@ -58,6 +61,7 @@ export const ATLAS_PLACES: AtlasPlace[] = [
   { id: "hokkaido", name: "Hokkaido", parent: "Japan", scope: "region", areaKm2: 83424, recommendedScale: "OneToFive", bbox: [41.35, 139.33, 45.52, 145.82], center: [43.22, 142.86] },
   { id: "california_coast", name: "California Coast", parent: "United States", scope: "region", areaKm2: 45000, recommendedScale: "OneToFive", bbox: [34.4, -123.0, 38.5, -120.5], center: [36.6, -121.8] },
   { id: "ile_de_france", name: "Île-de-France", parent: "France", scope: "region", areaKm2: 12012, recommendedScale: "OneToOne", bbox: [48.12, 1.45, 49.24, 3.56], center: [48.85, 2.35] },
+  { id: "jeju", name: "Jeju Island", parent: "South Korea", scope: "region", areaKm2: 1849, recommendedScale: "OneToFive", bbox: [33.19, 126.14, 33.57, 126.97], center: [33.38, 126.55] },
 
   // Cities
   { id: "berlin", name: "Berlin", parent: "Germany", scope: "city", areaKm2: 891, recommendedScale: "OneToOne", bbox: [52.34, 13.09, 52.68, 13.76], center: [52.52, 13.405] },
@@ -66,6 +70,12 @@ export const ATLAS_PLACES: AtlasPlace[] = [
   { id: "san_francisco", name: "San Francisco", parent: "United States", scope: "city", areaKm2: 121, recommendedScale: "OneToOne", bbox: [37.70, -122.52, 37.82, -122.35], center: [37.7749, -122.4194] },
   { id: "london", name: "London", parent: "United Kingdom", scope: "city", areaKm2: 1572, recommendedScale: "OneToOne", bbox: [51.35, -0.35, 51.67, 0.22], center: [51.5074, -0.1278] },
   { id: "paris", name: "Paris", parent: "France", scope: "city", areaKm2: 105, recommendedScale: "OneToOne", bbox: [48.81, 2.22, 48.91, 2.47], center: [48.8566, 2.3522] },
+  { id: "seoul", name: "Seoul", parent: "South Korea", scope: "city", areaKm2: 605, recommendedScale: "OneToOne", bbox: [37.54, 126.95, 37.59, 127.01], center: [37.5665, 126.9780] },
+  { id: "busan", name: "Busan", parent: "South Korea", scope: "city", areaKm2: 770, recommendedScale: "OneToOne", bbox: [35.08, 129.01, 35.16, 129.10], center: [35.1796, 129.0756] },
+  { id: "pyongyang", name: "Pyongyang", parent: "North Korea", scope: "city", areaKm2: 3194, recommendedScale: "OneToOne", bbox: [39.01, 125.73, 39.06, 125.79], center: [39.0392, 125.7625] },
+  { id: "beijing", name: "Beijing", parent: "China", scope: "city", areaKm2: 16410, recommendedScale: "OneToOne", bbox: [39.88, 116.36, 39.94, 116.43], center: [39.9042, 116.4074] },
+  { id: "shanghai", name: "Shanghai", parent: "China", scope: "city", areaKm2: 6340, recommendedScale: "OneToOne", bbox: [31.21, 121.45, 31.26, 121.51], center: [31.2304, 121.4737] },
+  { id: "hong_kong", name: "Hong Kong", parent: "China", scope: "city", areaKm2: 1114, recommendedScale: "OneToOne", bbox: [22.26, 114.13, 22.34, 114.21], center: [22.3193, 114.1694] },
 ];
 
 export function scaleDivisor(scale: ScaleMode): number {
