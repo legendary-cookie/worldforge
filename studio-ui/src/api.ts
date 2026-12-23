@@ -1,0 +1,79 @@
+export type ScaleMode = "OneToOne" | "OneToFive" | "OneToTen" | "OneToNineteen";
+export type DataPreset = "Fast" | "Balanced" | "Ultra";
+
+export interface PluginManifest {
+  id: string;
+  name: string;
+  executable: string;
+}
+
+export interface PluginEvent {
+  status: string;
+  message: string;
+  data?: Record<string, unknown>;
+}
+
+export interface AttributionEntry {
+  dataset: string;
+  license: string;
+  non_commercial: boolean;
+}
+
+export interface BuildProjectResponse {
+  project_id: string;
+  tiles: string[];
+  attribution: AttributionEntry[];
+  has_non_commercial: boolean;
+}
+
+export async function listPlugins(): Promise<PluginManifest[]> {
+  const res = await fetch("/api/plugins");
+  if (!res.ok) throw new Error(`Failed to list plugins: ${res.status}`);
+  return res.json();
+}
+
+export async function probePlugin(id: string): Promise<PluginEvent> {
+  const res = await fetch(`/api/plugins/${encodeURIComponent(id)}/probe`, {
+    method: "POST",
+  });
+  if (!res.ok) throw new Error(`Probe failed: ${res.status}`);
+  return res.json();
+}
+
+export async function buildProject(
+  projectId: string,
+  payload: {
+    origin_lat: number;
+    origin_lon: number;
+    scale: ScaleMode;
+    preset: DataPreset;
+    include_non_commercial: boolean;
+    offline_demo: boolean;
+  }
+): Promise<BuildProjectResponse> {
+  const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/build`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) throw new Error(`Build failed: ${res.status}`);
+  return res.json();
+}
+
+export async function exportProject(
+  projectId: string,
+  payload: {
+    plugin_id: string;
+    tile_id: string;
+    dlc_mode: string;
+    perf_tier: string;
+  }
+): Promise<PluginEvent> {
+  const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/export`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) throw new Error(`Export failed: ${res.status}`);
+  return res.json();
+}
