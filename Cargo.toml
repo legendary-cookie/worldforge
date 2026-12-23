@@ -29,7 +29,7 @@ hex = "0.4"
 rstar = "0.12"
 rayon = "1.10"
 earcutr = "0.4"
-gltf-json = "1.4"
+gltf-json = { version = "1.4", features = ["names"] }
 axum = { version = "0.8", features = ["ws"] }
 clap = { version = "4.5", features = ["derive"] }
 tower-http = { version = "0.6", features = ["cors"] }
