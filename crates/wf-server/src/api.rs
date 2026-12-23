@@ -132,6 +132,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/projects/{id}/build", post(build_project))
         .route("/api/projects/{id}/export", post(export_project))
         .route("/api/projects/{id}/open-export", post(open_export_folder))
+        .route("/api/projects/{id}/install-ets2", post(install_ets2_mod))
         .route(
             "/api/projects/{id}/tiles/{tile_id}/preview.glb",
             get(preview_glb),
@@ -634,6 +635,39 @@ async fn open_export_folder(
     Ok(Json(PluginEvent {
         status: "ok".to_string(),
         message: format!("Opened {}", canon_export.display()),
+        data: None,
+    }))
+}
+
+async fn install_ets2_mod(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<PluginEvent>, StatusCode> {
+    if !is_safe_segment(&id) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let src_scs = state
+        .workspace_root
+        .join("projects")
+        .join(&id)
+        .join("export")
+        .join(format!("{id}.scs"));
+    if !src_scs.exists() {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    let user_profile = std::env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
+    let mod_dir = user_profile
+        .join("Documents")
+        .join("Euro Truck Simulator 2")
+        .join("mod");
+    std::fs::create_dir_all(&mod_dir).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let dst_scs = mod_dir.join(format!("{id}.scs"));
+    std::fs::copy(&src_scs, &dst_scs).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(PluginEvent {
+        status: "ok".to_string(),
+        message: format!("Installed to {}", dst_scs.display()),
         data: None,
     }))
 }

@@ -26,6 +26,16 @@ public static class ModVerifier
             return new VerifyResult(false, "Archive missing required manifest.sii, ATTRIBUTION.txt, .mbd, or .base sector", entries);
         }
 
+        var stagingMbd = Path.Combine(outDir, $"{modName}_staging", "map", $"{modName}.mbd");
+        if (File.Exists(stagingMbd))
+        {
+            var reopened = TruckLib.ScsMap.Map.Open(stagingMbd);
+            if (reopened.Sectors.Count == 0)
+            {
+                return new VerifyResult(false, "Round-trip Map.Open succeeded but found 0 sectors", entries);
+            }
+        }
+
         return new VerifyResult(true, $"Verified {modName}.scs ({entries.Count} entries)", entries);
     }
 }

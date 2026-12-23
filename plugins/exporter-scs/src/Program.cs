@@ -35,6 +35,13 @@ public static class Program
                         result));
                     return 0;
                 }
+                case "inspect-assets":
+                {
+                    var gameDir = GetArg(args, "--game-dir");
+                    var info = AssetCatalog.Inspect(gameDir);
+                    Emit(new PluginEvent("ok", $"Found {info.SampleRoadLooks.Count} road looks, {info.SampleModels.Count} models", info));
+                    return 0;
+                }
                 case "export":
                 {
                     var irRoot = GetArg(args, "--ir") ?? throw new ArgumentException("missing --ir");

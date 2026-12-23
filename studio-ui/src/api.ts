@@ -110,3 +110,11 @@ export async function openExportFolder(projectId: string): Promise<PluginEvent> 
   if (!res.ok) throw new Error(`Open export folder failed: ${res.status}`);
   return res.json();
 }
+
+export async function installEts2Mod(projectId: string): Promise<PluginEvent> {
+  const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/install-ets2`, {
+    method: "POST",
+  });
+  if (!res.ok) throw new Error(`Install to ETS2 failed (export .scs first): ${res.status}`);
+  return res.json();
+}

@@ -17,6 +17,7 @@ import {
   ScaleMode,
   buildProject,
   exportProject,
+  installEts2Mod,
   listPlugins,
   openExportFolder,
   probePlugin,
@@ -464,17 +465,30 @@ export default function App() {
             </button>
           </div>
 
-          <button
-            className="btn secondary"
-            onClick={() =>
-              openExportFolder(projectId)
-                .then((ev) => setStatusLine(ev.message))
-                .catch((err) => setStatusLine(`Open folder error: ${String(err)}`))
-            }
-            disabled={busy}
-          >
-            <FolderOpen size={14} /> Open Output Folder
-          </button>
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
+            <button
+              className="btn secondary"
+              onClick={() =>
+                openExportFolder(projectId)
+                  .then((ev) => setStatusLine(ev.message))
+                  .catch((err) => setStatusLine(`Open folder error: ${String(err)}`))
+              }
+              disabled={busy}
+            >
+              <FolderOpen size={14} /> Output Folder
+            </button>
+            <button
+              className="btn secondary"
+              onClick={() =>
+                installEts2Mod(projectId)
+                  .then((ev) => setStatusLine(ev.message))
+                  .catch((err) => setStatusLine(`Install error: ${String(err)}`))
+              }
+              disabled={busy || selectedPlugin !== "scs"}
+            >
+              Copy to ETS2
+            </button>
+          </div>
 
           {attribution.length > 0 && (
             <div style={{ fontSize: 11, color: "#8f9d96" }}>

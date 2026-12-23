@@ -40,6 +40,11 @@ public static class ScsMapBuilder
             CityScale = 1,
         };
 
+        var assets = AssetCatalog.Inspect(null);
+        var motorwayLook = assets.RoadMotorway ?? "un22_2m";
+        var primaryLook = assets.RoadPrimary ?? "look0";
+        var buildingModel = assets.BuildingModel ?? "blkw_2t004";
+
         var roadCount = 0;
         var buildingCount = 0;
         var cutPlaneCount = 0;
@@ -58,9 +63,8 @@ public static class ScsMapBuilder
                 }
                 var roadLook = road.Class switch
                 {
-                    "motorway" or "motorway_link" => "ger_r1",
-                    "trunk" or "primary" => "road1",
-                    _ => "road1",
+                    "motorway" or "motorway_link" => motorwayLook,
+                    _ => primaryLook,
                 };
                 for (var i = 0; i < road.PointsXyz.Count - 1; i++)
                 {
@@ -68,12 +72,19 @@ public static class ScsMapBuilder
                     var b = road.PointsXyz[i + 1];
                     var p0 = new Vector3((float)a[0] + offX, (float)a[1], (float)a[2] + offZ);
                     var p1 = new Vector3((float)b[0] + offX, (float)b[1], (float)b[2] + offZ);
-                    if (Vector3.Distance(p0, p1) < 1.0f)
+                    var dist = Vector3.Distance(p0, p1);
+                    if (dist < 1.0f)
                     {
                         continue;
                     }
-                    Road.Add(map, p0, p1, roadLook);
-                    roadCount++;
+                    var steps = Math.Max(1, (int)Math.Ceiling(dist / 400.0f));
+                    for (var s = 0; s < steps; s++)
+                    {
+                        var sp0 = Vector3.Lerp(p0, p1, (float)s / steps);
+                        var sp1 = Vector3.Lerp(p0, p1, (float)(s + 1) / steps);
+                        Road.Add(map, sp0, sp1, roadLook);
+                        roadCount++;
+                    }
                 }
             }
 
@@ -85,7 +96,7 @@ public static class ScsMapBuilder
                 }
                 var cx = (float)b.FootprintXy.Average(p => p[0]) + offX;
                 var cz = (float)b.FootprintXy.Average(p => p[1]) + offZ;
-                _ = Model.Add(map, new Vector3(cx, 0f, cz), "01", "default", "default");
+                _ = Model.Add(map, new Vector3(cx, 0f, cz), buildingModel, "default", "default");
                 buildingCount++;
             }
 
@@ -99,13 +110,6 @@ public static class ScsMapBuilder
         var mapDir = Path.Combine(stagingDir, "map");
         Directory.CreateDirectory(mapDir);
         map.Save(mapDir, modName);
-
-        var defDir = Path.Combine(stagingDir, "def");
-        Directory.CreateDirectory(defDir);
-        File.WriteAllText(
-            Path.Combine(defDir, "map_data.sii"),
-            $"SiiNunit\n{{\nmap_data : .map.data\n{{\n\tname: \"{modName}\"\n}}\n}}\n",
-            Encoding.UTF8);
 
         File.WriteAllText(
             Path.Combine(stagingDir, "manifest.sii"),
