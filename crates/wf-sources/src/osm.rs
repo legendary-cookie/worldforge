@@ -216,10 +216,20 @@ pub async fn fetch_osm_bbox(
         let raw = String::from_utf8(cached)?;
         return parse_overpass_json(&raw, proj);
     }
-    let query = format!(
-        "[out:json][timeout:60];(way[\"highway\"]({south},{west},{north},{east});way[\"building\"]({south},{west},{north},{east});way[\"railway\"]({south},{west},{north},{east});way[\"waterway\"]({south},{west},{north},{east}););(._;>;);out body;"
-    );
-    let client = reqwest::Client::new();
+    let span = (north - south).abs().max((east - west).abs());
+    let query = if span > 0.15 {
+        format!(
+            "[out:json][timeout:30];(way[\"highway\"~\"motorway|motorway_link|trunk|trunk_link|primary|primary_link\"]({south},{west},{north},{east}););(._;>;);out body;"
+        )
+    } else {
+        format!(
+            "[out:json][timeout:30];(way[\"highway\"]({south},{west},{north},{east});way[\"building\"]({south},{west},{north},{east});way[\"railway\"]({south},{west},{north},{east});way[\"waterway\"]({south},{west},{north},{east}););(._;>;);out body;"
+        )
+    };
+    let client = reqwest::Client::builder()
+        .user_agent("WorldForge/0.1 (+https://github.com/worldforge)")
+        .timeout(std::time::Duration::from_secs(30))
+        .build()?;
     let resp = client
         .post("https://overpass-api.de/api/interpreter")
         .body(query)

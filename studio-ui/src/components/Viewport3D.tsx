@@ -5,11 +5,21 @@ import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 
 interface Viewport3DProps {
   glbUrl: string | null;
+  tiles: string[];
+  activeTile: string;
+  onSelectTile: (tileId: string) => void;
 }
 
-export default function Viewport3D({ glbUrl }: Viewport3DProps) {
+export default function Viewport3D({
+  glbUrl,
+  tiles,
+  activeTile,
+  onSelectTile,
+}: Viewport3DProps) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const [status, setStatus] = useState<string>("");
+  const [wireframe, setWireframe] = useState(false);
+  const sceneRef = useRef<THREE.Scene | null>(null);
 
   useEffect(() => {
     const host = hostRef.current;
@@ -27,7 +37,8 @@ export default function Viewport3D({ glbUrl }: Viewport3DProps) {
     const height = Math.max(host.clientHeight, 1);
 
     const scene = new THREE.Scene();
-    scene.background = new THREE.Color("#0b0f17");
+    scene.background = new THREE.Color("#0e1211");
+    sceneRef.current = scene;
 
     const camera = new THREE.PerspectiveCamera(50, width / height, 1, 50000);
     camera.position.set(1600, 1200, 2400);
@@ -40,12 +51,12 @@ export default function Viewport3D({ glbUrl }: Viewport3DProps) {
     controls.target.set(1000, 0, 1000);
     controls.update();
 
-    scene.add(new THREE.AmbientLight(0xffffff, 0.8));
-    const dir = new THREE.DirectionalLight(0xffffff, 1.2);
-    dir.position.set(2000, 3500, 1500);
+    scene.add(new THREE.AmbientLight(0xffffff, 0.85));
+    const dir = new THREE.DirectionalLight(0xfff5e4, 1.25);
+    dir.position.set(2200, 3600, 1400);
     scene.add(dir);
 
-    const grid = new THREE.GridHelper(4000, 20, 0x334155, 0x1e293b);
+    const grid = new THREE.GridHelper(4000, 20, 0x28332f, 0x1c2421);
     grid.position.set(2000, 0, 2000);
     scene.add(grid);
 
@@ -62,6 +73,7 @@ export default function Viewport3D({ glbUrl }: Viewport3DProps) {
               }
               if (obj.material instanceof THREE.MeshStandardMaterial) {
                 obj.material.side = THREE.DoubleSide;
+                obj.material.wireframe = wireframe;
               }
             }
           });
@@ -70,7 +82,7 @@ export default function Viewport3D({ glbUrl }: Viewport3DProps) {
           const box = new THREE.Box3().setFromObject(gltf.scene);
           const center = box.getCenter(new THREE.Vector3());
           const size = box.getSize(new THREE.Vector3());
-          const maxDim = Math.max(size.x, size.y, size.z, 200);
+          const maxDim = Math.max(size.x, size.y, size.z, 250);
           controls.target.copy(center);
           camera.position.set(
             center.x + maxDim * 0.65,
@@ -112,11 +124,42 @@ export default function Viewport3D({ glbUrl }: Viewport3DProps) {
       window.removeEventListener("resize", onResize);
       controls.dispose();
       renderer.dispose();
+      sceneRef.current = null;
     };
   }, [glbUrl]);
 
+  useEffect(() => {
+    if (!sceneRef.current) return;
+    sceneRef.current.traverse((obj) => {
+      if (obj instanceof THREE.Mesh && obj.material instanceof THREE.MeshStandardMaterial) {
+        obj.material.wireframe = wireframe;
+      }
+    });
+  }, [wireframe]);
+
   return (
     <div className="viewport">
+      <div className="viewport-controls">
+        {tiles.length > 1 && (
+          <select
+            value={activeTile}
+            onChange={(e) => onSelectTile(e.target.value)}
+            style={{ fontSize: 12, padding: "4px 8px" }}
+          >
+            {tiles.map((t) => (
+              <option key={t} value={t}>
+                Sector {t}
+              </option>
+            ))}
+          </select>
+        )}
+        <button
+          className={`tab-btn ${wireframe ? "active" : ""}`}
+          onClick={() => setWireframe((w) => !w)}
+        >
+          Wireframe
+        </button>
+      </div>
       <div ref={hostRef} style={{ width: "100%", height: "100%" }} />
       {(!glbUrl || status) && (
         <div
@@ -127,11 +170,11 @@ export default function Viewport3D({ glbUrl }: Viewport3DProps) {
             alignItems: "center",
             justifyContent: "center",
             pointerEvents: "none",
-            color: "#94a3b8",
+            color: "#8f9d96",
             fontSize: 14,
           }}
         >
-          {status || 'Click "Build World IR" to generate and preview a 3D tile'}
+          {status || 'Select any continent, country, region, or city and click "Build World"'}
         </div>
       )}
     </div>

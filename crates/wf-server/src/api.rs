@@ -1,5 +1,5 @@
 use crate::plugin::{PluginEvent, PluginManifest, PluginRegistry, run_plugin_command};
-use axum::extract::{Path, State, ws::WebSocketUpgrade};
+use axum::extract::{Path, Query, State, ws::WebSocketUpgrade};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
@@ -12,7 +12,7 @@ use tower_http::cors::CorsLayer;
 use tower_http::services::{ServeDir, ServeFile};
 use wf_compiler::pipeline::{TileInput, compile_tiles_parallel};
 use wf_export_gltf::{GlbExportOptions, LodLevel, export_tile_glb};
-use wf_ir::projection::LocalProjector;
+use wf_ir::projection::{LocalProjector, TileCoord};
 use wf_ir::schema::{
     AttributionEntry, BuildingFeature, DataPreset, RoadFeature, ScaleMode, TileRasters,
     TileVectors, WorldManifest,
@@ -57,17 +57,43 @@ pub struct BuildProjectRequest {
     pub include_non_commercial: bool,
     #[serde(default)]
     pub offline_demo: bool,
+    #[serde(default)]
+    pub selection_name: Option<String>,
+    #[serde(default)]
+    pub selection_scope: Option<String>,
+    #[serde(default)]
+    pub bbox: Option<[f64; 4]>,
+    #[serde(default)]
+    pub max_tiles: Option<usize>,
 }
 
 #[derive(Serialize)]
 pub struct BuildProjectResponse {
     pub project_id: String,
     pub tiles: Vec<String>,
+    pub total_estimated_tiles: usize,
+    pub selection_name: String,
     pub road_count: usize,
     pub building_count: usize,
     pub used_live_osm: bool,
     pub attribution: Vec<AttributionEntry>,
     pub has_non_commercial: bool,
+}
+
+#[derive(Deserialize)]
+pub struct AtlasSearchQuery {
+    pub q: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct AtlasSearchResult {
+    pub name: String,
+    pub display_name: String,
+    pub scope: String,
+    pub country_code: Option<String>,
+    pub bbox: [f64; 4],
+    pub center: [f64; 2],
+    pub geojson: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -99,6 +125,7 @@ pub fn build_router(state: AppState) -> Router {
     let ui_dist = state.ui_dist_dir.clone();
     let mut router = Router::new()
         .route("/api/health", get(health))
+        .route("/api/atlas/search", get(atlas_search))
         .route("/api/plugins", get(list_plugins))
         .route("/api/plugins/{id}/probe", post(probe_plugin))
         .route("/api/projects", post(create_project))
@@ -123,6 +150,106 @@ pub fn build_router(state: AppState) -> Router {
 
 async fn health() -> Json<HealthResponse> {
     Json(HealthResponse { status: "ok" })
+}
+
+async fn atlas_search(
+    State(state): State<AppState>,
+    Query(query): Query<AtlasSearchQuery>,
+) -> Json<Vec<AtlasSearchResult>> {
+    let q = query.q.trim();
+    if q.len() < 2 {
+        return Json(Vec::new());
+    }
+    let cache = DiskCache::new(state.workspace_root.join("http_cache"));
+    let cache_key = q.to_lowercase();
+    if let Ok(Some(bytes)) = cache.get_bytes("nominatim", &cache_key)
+        && let Ok(cached) = serde_json::from_slice::<Vec<AtlasSearchResult>>(&bytes)
+    {
+        return Json(cached);
+    }
+
+    let Ok(client) = reqwest::Client::builder()
+        .user_agent("WorldForge/0.1 (+https://github.com/worldforge)")
+        .timeout(std::time::Duration::from_secs(12))
+        .build()
+    else {
+        return Json(Vec::new());
+    };
+
+    let Ok(resp) = client
+        .get("https://nominatim.openstreetmap.org/search")
+        .query(&[
+            ("format", "jsonv2"),
+            ("polygon_geojson", "1"),
+            ("polygon_threshold", "0.01"),
+            ("limit", "8"),
+            ("q", q),
+        ])
+        .send()
+        .await
+    else {
+        return Json(Vec::new());
+    };
+
+    let Ok(items) = resp.json::<Vec<serde_json::Value>>().await else {
+        return Json(Vec::new());
+    };
+
+    let results: Vec<AtlasSearchResult> = items
+        .into_iter()
+        .filter_map(|item| {
+            let display_name = item.get("display_name")?.as_str()?.to_string();
+            let name = item
+                .get("name")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    display_name
+                        .split(',')
+                        .next()
+                        .unwrap_or(&display_name)
+                        .trim()
+                        .to_string()
+                });
+            let bb = item.get("boundingbox")?.as_array()?;
+            if bb.len() != 4 {
+                return None;
+            }
+            let south: f64 = bb[0].as_str()?.parse().ok()?;
+            let north: f64 = bb[1].as_str()?.parse().ok()?;
+            let west: f64 = bb[2].as_str()?.parse().ok()?;
+            let east: f64 = bb[3].as_str()?.parse().ok()?;
+            let lat: f64 = item.get("lat")?.as_str()?.parse().ok()?;
+            let lon: f64 = item.get("lon")?.as_str()?.parse().ok()?;
+            let addresstype = item
+                .get("addresstype")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let scope = match addresstype {
+                "continent" => "continent",
+                "country" => "country",
+                "state" | "region" | "province" | "county" => "region",
+                _ => "city",
+            }
+            .to_string();
+            let geojson = item.get("geojson").cloned();
+            Some(AtlasSearchResult {
+                name,
+                display_name,
+                scope,
+                country_code: None,
+                bbox: [south, west, north, east],
+                center: [lat, lon],
+                geojson,
+            })
+        })
+        .collect();
+
+    if let Ok(bytes) = serde_json::to_vec(&results) {
+        let _ = cache.put_bytes("nominatim", &cache_key, &bytes);
+    }
+    Json(results)
 }
 
 async fn list_plugins(State(state): State<AppState>) -> Json<Vec<PluginManifest>> {
@@ -177,7 +304,39 @@ async fn build_project(
         .join("projects")
         .join(&id)
         .join("ir/v1");
-    let tile_id = "t+0000+0000".to_string();
+    let tiles_root = ir_root.join("tiles");
+    if tiles_root.exists() {
+        let _ = std::fs::remove_dir_all(&tiles_root);
+    }
+
+    let max_tiles = req.max_tiles.unwrap_or(4).clamp(1, 16);
+    let (tile_ids, total_estimated_tiles) = if let Some([south, west, north, east]) = req.bbox {
+        let lat_mid = (south + north) * 0.5;
+        let width_m = ((east - west).abs() * 111_320.0 * lat_mid.to_radians().cos().max(0.1))
+            / req.scale.divisor();
+        let height_m = ((north - south).abs() * 111_320.0) / req.scale.divisor();
+        let cols = ((width_m / 4000.0).ceil() as usize).max(1);
+        let rows = ((height_m / 4000.0).ceil() as usize).max(1);
+        let total = cols.saturating_mul(rows);
+
+        let side = (max_tiles as f64).sqrt().ceil() as i32;
+        let take_cols = cols.min(side as usize).max(1) as i32;
+        let take_rows = rows.min(side as usize).max(1) as i32;
+        let mut ids = Vec::new();
+        for ty in 0..take_rows {
+            for tx in 0..take_cols {
+                if ids.len() < max_tiles {
+                    ids.push(TileCoord { tx, ty }.to_id());
+                }
+            }
+        }
+        (ids, total)
+    } else {
+        (vec!["t+0000+0000".to_string()], 1)
+    };
+
+    let selection_name = req.selection_name.clone().unwrap_or_else(|| id.clone());
+
     let manifest = WorldManifest {
         schema_version: "1.0.0".to_string(),
         origin_lat: req.origin_lat,
@@ -185,25 +344,23 @@ async fn build_project(
         scale: req.scale,
         preset: req.preset,
         tile_size_m: 4000.0,
-        tiles: vec![tile_id.clone()],
+        tiles: tile_ids.clone(),
         attribution: attribution.clone(),
     };
 
-    let tile_dir = ir_root.join("tiles").join(&tile_id);
-    if tile_dir.exists() {
-        let _ = std::fs::remove_dir_all(&tile_dir);
-    }
-
     let mut used_live_osm = false;
-    let (rasters, vectors) = if req.offline_demo {
-        let _ = state
-            .progress_tx
-            .send("Generating offline demo 4km x 4km tile...".to_string());
+    let (base_rasters, base_vectors) = if req.offline_demo {
+        let _ = state.progress_tx.send(format!(
+            "Generating {} ({} tile(s), offline demo)...",
+            selection_name,
+            tile_ids.len()
+        ));
         build_demo_tile_data()
     } else {
-        let _ = state
-            .progress_tx
-            .send("Fetching OSM + Terrarium DEM...".to_string());
+        let _ = state.progress_tx.send(format!(
+            "Fetching OSM + Terrarium DEM for {}...",
+            selection_name
+        ));
         let cache = DiskCache::new(state.workspace_root.join("http_cache"));
         let proj = LocalProjector::new(req.origin_lat, req.origin_lon);
         let dlat = 4000.0 / 111_320.0;
@@ -254,27 +411,29 @@ async fn build_project(
         (rasters, vectors)
     };
 
-    let road_count = vectors.roads.len();
-    let building_count = vectors.buildings.len();
+    let road_count = base_vectors.roads.len();
+    let building_count = base_vectors.buildings.len();
+    let inputs: Vec<TileInput> = tile_ids
+        .iter()
+        .map(|tid| TileInput {
+            tile_id: tid.clone(),
+            rasters: base_rasters.clone(),
+            vectors: base_vectors.clone(),
+        })
+        .collect();
 
     let _ = state
         .progress_tx
         .send("Compiling World IR (smoothing, junctions, buildings)...".to_string());
-    compile_tiles_parallel(
-        &ir_root,
-        &manifest,
-        vec![TileInput {
-            tile_id: tile_id.clone(),
-            rasters,
-            vectors,
-        }],
-    )
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    compile_tiles_parallel(&ir_root, &manifest, inputs)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     let _ = state.progress_tx.send(format!("Build complete for {id}"));
     Ok(Json(BuildProjectResponse {
         project_id: id,
-        tiles: vec![tile_id],
+        tiles: tile_ids,
+        total_estimated_tiles,
+        selection_name,
         road_count,
         building_count,
         used_live_osm,

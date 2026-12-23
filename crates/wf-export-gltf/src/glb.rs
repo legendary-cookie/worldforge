@@ -20,6 +20,13 @@ pub struct GlbExportOptions {
     pub lod: LodLevel,
 }
 
+struct LayerMesh {
+    positions: Vec<[f32; 3]>,
+    indices: Vec<u32>,
+    base_color: [f32; 4],
+    roughness: f32,
+}
+
 pub fn export_tile_glb(
     ir_root: &Path,
     tile_id: &str,
@@ -35,117 +42,149 @@ pub fn export_tile_glb(
     let (r_pos, r_idx) = build_road_and_water_meshes(&vectors.roads);
     let (b_pos, b_idx) = build_building_meshes(&vectors.buildings, &rasters, manifest.tile_size_m);
 
-    let mut positions = t_pos;
-    let mut indices = t_idx;
-    let r_off = positions.len() as u32;
-    positions.extend(r_pos);
-    indices.extend(r_idx.into_iter().map(|i| i + r_off));
-    let b_off = positions.len() as u32;
-    positions.extend(b_pos);
-    indices.extend(b_idx.into_iter().map(|i| i + b_off));
+    let layers = [
+        LayerMesh {
+            positions: t_pos,
+            indices: t_idx,
+            base_color: [0.29, 0.42, 0.28, 1.0], // Sage-olive terrain
+            roughness: 0.92,
+        },
+        LayerMesh {
+            positions: r_pos,
+            indices: r_idx,
+            base_color: [0.15, 0.17, 0.19, 1.0], // Asphalt roads
+            roughness: 0.78,
+        },
+        LayerMesh {
+            positions: b_pos,
+            indices: b_idx,
+            base_color: [0.80, 0.73, 0.66, 1.0], // Warm architectural stone
+            roughness: 0.70,
+        },
+    ];
 
     let mut bin = Vec::new();
-    let pos_byte_offset = 0usize;
-    for p in &positions {
-        for f in p {
-            bin.extend_from_slice(&f.to_le_bytes());
+    let mut root = json::Root::default();
+    let mut primitives = Vec::new();
+
+    // Reserve buffer index 0
+    let buffer_idx = json::Index::<json::Buffer>::new(0);
+
+    for layer in &layers {
+        if layer.positions.is_empty() || layer.indices.is_empty() {
+            continue;
         }
+        let pos_offset = bin.len();
+        let mut min = [f32::INFINITY; 3];
+        let mut max = [f32::NEG_INFINITY; 3];
+        for p in &layer.positions {
+            for k in 0..3 {
+                min[k] = min[k].min(p[k]);
+                max[k] = max[k].max(p[k]);
+                bin.extend_from_slice(&p[k].to_le_bytes());
+            }
+        }
+        let pos_len = bin.len() - pos_offset;
+
+        let idx_offset = bin.len();
+        for &i in &layer.indices {
+            bin.extend_from_slice(&i.to_le_bytes());
+        }
+        let idx_len = bin.len() - idx_offset;
+
+        let bv_pos = root.push(json::buffer::View {
+            buffer: buffer_idx,
+            byte_length: json::validation::USize64::from(pos_len),
+            byte_offset: Some(json::validation::USize64::from(pos_offset)),
+            byte_stride: None,
+            extensions: Default::default(),
+            extras: Default::default(),
+            name: None,
+            target: Some(Valid(json::buffer::Target::ArrayBuffer)),
+        });
+        let bv_idx = root.push(json::buffer::View {
+            buffer: buffer_idx,
+            byte_length: json::validation::USize64::from(idx_len),
+            byte_offset: Some(json::validation::USize64::from(idx_offset)),
+            byte_stride: None,
+            extensions: Default::default(),
+            extras: Default::default(),
+            name: None,
+            target: Some(Valid(json::buffer::Target::ElementArrayBuffer)),
+        });
+        let acc_pos = root.push(json::Accessor {
+            buffer_view: Some(bv_pos),
+            byte_offset: Some(json::validation::USize64(0)),
+            count: json::validation::USize64::from(layer.positions.len()),
+            component_type: Valid(json::accessor::GenericComponentType(
+                json::accessor::ComponentType::F32,
+            )),
+            extensions: Default::default(),
+            extras: Default::default(),
+            type_: Valid(json::accessor::Type::Vec3),
+            min: Some(json::Value::from(min.to_vec())),
+            max: Some(json::Value::from(max.to_vec())),
+            name: None,
+            normalized: false,
+            sparse: None,
+        });
+        let acc_idx = root.push(json::Accessor {
+            buffer_view: Some(bv_idx),
+            byte_offset: Some(json::validation::USize64(0)),
+            count: json::validation::USize64::from(layer.indices.len()),
+            component_type: Valid(json::accessor::GenericComponentType(
+                json::accessor::ComponentType::U32,
+            )),
+            extensions: Default::default(),
+            extras: Default::default(),
+            type_: Valid(json::accessor::Type::Scalar),
+            min: None,
+            max: None,
+            name: None,
+            normalized: false,
+            sparse: None,
+        });
+
+        let mat = root.push(json::Material {
+            pbr_metallic_roughness: json::material::PbrMetallicRoughness {
+                base_color_factor: json::material::PbrBaseColorFactor(layer.base_color),
+                metallic_factor: json::material::StrengthFactor(0.05),
+                roughness_factor: json::material::StrengthFactor(layer.roughness),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+
+        let mut attributes = std::collections::BTreeMap::new();
+        attributes.insert(Valid(json::mesh::Semantic::Positions), acc_pos);
+        primitives.push(json::mesh::Primitive {
+            attributes,
+            extensions: Default::default(),
+            extras: Default::default(),
+            indices: Some(acc_idx),
+            material: Some(mat),
+            mode: Valid(json::mesh::Mode::Triangles),
+            targets: None,
+        });
     }
-    let pos_byte_len = bin.len() - pos_byte_offset;
-    let idx_byte_offset = bin.len();
-    for i in &indices {
-        bin.extend_from_slice(&i.to_le_bytes());
-    }
-    let idx_byte_len = bin.len() - idx_byte_offset;
+
     while bin.len() % 4 != 0 {
         bin.push(0);
     }
 
-    let mut min = [f32::INFINITY; 3];
-    let mut max = [f32::NEG_INFINITY; 3];
-    for p in &positions {
-        for k in 0..3 {
-            min[k] = min[k].min(p[k]);
-            max[k] = max[k].max(p[k]);
-        }
-    }
-
-    let mut root = json::Root::default();
-    let buffer = root.push(json::Buffer {
+    root.push(json::Buffer {
         byte_length: json::validation::USize64::from(bin.len()),
         extensions: Default::default(),
         extras: Default::default(),
         name: None,
         uri: None,
     });
-    let bv_pos = root.push(json::buffer::View {
-        buffer,
-        byte_length: json::validation::USize64::from(pos_byte_len),
-        byte_offset: Some(json::validation::USize64::from(pos_byte_offset)),
-        byte_stride: None,
-        extensions: Default::default(),
-        extras: Default::default(),
-        name: None,
-        target: Some(Valid(json::buffer::Target::ArrayBuffer)),
-    });
-    let bv_idx = root.push(json::buffer::View {
-        buffer,
-        byte_length: json::validation::USize64::from(idx_byte_len),
-        byte_offset: Some(json::validation::USize64::from(idx_byte_offset)),
-        byte_stride: None,
-        extensions: Default::default(),
-        extras: Default::default(),
-        name: None,
-        target: Some(Valid(json::buffer::Target::ElementArrayBuffer)),
-    });
-    let acc_pos = root.push(json::Accessor {
-        buffer_view: Some(bv_pos),
-        byte_offset: Some(json::validation::USize64(0)),
-        count: json::validation::USize64::from(positions.len()),
-        component_type: Valid(json::accessor::GenericComponentType(
-            json::accessor::ComponentType::F32,
-        )),
-        extensions: Default::default(),
-        extras: Default::default(),
-        type_: Valid(json::accessor::Type::Vec3),
-        min: Some(json::Value::from(min.to_vec())),
-        max: Some(json::Value::from(max.to_vec())),
-        name: None,
-        normalized: false,
-        sparse: None,
-    });
-    let acc_idx = root.push(json::Accessor {
-        buffer_view: Some(bv_idx),
-        byte_offset: Some(json::validation::USize64(0)),
-        count: json::validation::USize64::from(indices.len()),
-        component_type: Valid(json::accessor::GenericComponentType(
-            json::accessor::ComponentType::U32,
-        )),
-        extensions: Default::default(),
-        extras: Default::default(),
-        type_: Valid(json::accessor::Type::Scalar),
-        min: None,
-        max: None,
-        name: None,
-        normalized: false,
-        sparse: None,
-    });
 
-    let mut attributes = std::collections::BTreeMap::new();
-    attributes.insert(Valid(json::mesh::Semantic::Positions), acc_pos);
     let mesh = root.push(json::Mesh {
         extensions: Default::default(),
         extras: Default::default(),
         name: Some(tile_id.to_string()),
-        primitives: vec![json::mesh::Primitive {
-            attributes,
-            extensions: Default::default(),
-            extras: Default::default(),
-            indices: Some(acc_idx),
-            material: None,
-            mode: Valid(json::mesh::Mode::Triangles),
-            targets: None,
-        }],
+        primitives,
         weights: None,
     });
     let node = root.push(json::Node {

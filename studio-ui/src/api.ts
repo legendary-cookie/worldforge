@@ -19,14 +19,32 @@ export interface AttributionEntry {
   non_commercial: boolean;
 }
 
+export interface AtlasSearchResult {
+  name: string;
+  display_name: string;
+  scope: "continent" | "country" | "region" | "city";
+  country_code?: string;
+  bbox: [number, number, number, number];
+  center: [number, number];
+  geojson?: unknown;
+}
+
 export interface BuildProjectResponse {
   project_id: string;
   tiles: string[];
+  total_estimated_tiles: number;
+  selection_name: string;
   road_count: number;
   building_count: number;
   used_live_osm: boolean;
   attribution: AttributionEntry[];
   has_non_commercial: boolean;
+}
+
+export async function searchAtlas(query: string): Promise<AtlasSearchResult[]> {
+  const res = await fetch(`/api/atlas/search?q=${encodeURIComponent(query)}`);
+  if (!res.ok) return [];
+  return res.json();
 }
 
 export async function listPlugins(): Promise<PluginManifest[]> {
@@ -52,6 +70,10 @@ export async function buildProject(
     preset: DataPreset;
     include_non_commercial: boolean;
     offline_demo: boolean;
+    selection_name?: string;
+    selection_scope?: string;
+    bbox?: [number, number, number, number];
+    max_tiles?: number;
   }
 ): Promise<BuildProjectResponse> {
   const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/build`, {

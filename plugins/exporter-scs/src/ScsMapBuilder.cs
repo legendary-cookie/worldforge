@@ -46,6 +46,10 @@ public static class ScsMapBuilder
 
         foreach (var tile in ir.Tiles)
         {
+            var (tx, ty) = ParseTileOffset(tile.TileId);
+            var offX = tx * 4000f;
+            var offZ = ty * 4000f;
+
             foreach (var road in tile.Roads)
             {
                 if (road.PointsXyz.Count < 2)
@@ -62,8 +66,8 @@ public static class ScsMapBuilder
                 {
                     var a = road.PointsXyz[i];
                     var b = road.PointsXyz[i + 1];
-                    var p0 = new Vector3((float)a[0], (float)a[1], (float)a[2]);
-                    var p1 = new Vector3((float)b[0], (float)b[1], (float)b[2]);
+                    var p0 = new Vector3((float)a[0] + offX, (float)a[1], (float)a[2] + offZ);
+                    var p1 = new Vector3((float)b[0] + offX, (float)b[1], (float)b[2] + offZ);
                     if (Vector3.Distance(p0, p1) < 1.0f)
                     {
                         continue;
@@ -79,15 +83,15 @@ public static class ScsMapBuilder
                 {
                     continue;
                 }
-                var cx = (float)b.FootprintXy.Average(p => p[0]);
-                var cz = (float)b.FootprintXy.Average(p => p[1]);
+                var cx = (float)b.FootprintXy.Average(p => p[0]) + offX;
+                var cz = (float)b.FootprintXy.Average(p => p[1]) + offZ;
                 _ = Model.Add(map, new Vector3(cx, 0f, cz), "01", "default", "default");
                 buildingCount++;
             }
 
             if (tile.Buildings.Count >= 4)
             {
-                CutPlane.Add(map, [new Vector3(2000f, 0f, 2000f), new Vector3(2000f, 0f, 2100f)], false);
+                CutPlane.Add(map, [new Vector3(2000f + offX, 0f, 2000f + offZ), new Vector3(2000f + offX, 0f, 2100f + offZ)], false);
                 cutPlaneCount++;
             }
         }
@@ -135,5 +139,19 @@ public static class ScsMapBuilder
         ZipFile.CreateFromDirectory(stagingDir, scsPath, CompressionLevel.NoCompression, includeBaseDirectory: false);
 
         return new ExportResult(scsPath, stagingDir, roadCount, buildingCount, cutPlaneCount);
+    }
+
+    private static (int tx, int ty) ParseTileOffset(string tileId)
+    {
+        // Format: t+0000+0000 or t-0001+0002
+        if (tileId.Length >= 11 && tileId[0] == 't')
+        {
+            if (int.TryParse(tileId.AsSpan(1, 5), out var tx) &&
+                int.TryParse(tileId.AsSpan(6, 5), out var ty))
+            {
+                return (tx, ty);
+            }
+        }
+        return (0, 0);
     }
 }
