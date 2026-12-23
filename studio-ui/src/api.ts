@@ -118,3 +118,11 @@ export async function installEts2Mod(projectId: string): Promise<PluginEvent> {
   if (!res.ok) throw new Error(`Install to ETS2 failed (export .scs first): ${res.status}`);
   return res.json();
 }
+
+export async function launchEts2Editor(projectId: string): Promise<PluginEvent> {
+  const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/launch-ets2-editor`, {
+    method: "POST",
+  });
+  if (!res.ok) throw new Error(`Launch ETS2 Editor failed (export .scs first): ${res.status}`);
+  return res.json();
+}

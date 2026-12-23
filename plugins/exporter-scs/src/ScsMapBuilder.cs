@@ -82,7 +82,9 @@ public static class ScsMapBuilder
                     {
                         var sp0 = Vector3.Lerp(p0, p1, (float)s / steps);
                         var sp1 = Vector3.Lerp(p0, p1, (float)(s + 1) / steps);
-                        Road.Add(map, sp0, sp1, roadLook);
+                        var rItem = Road.Add(map, sp0, sp1, roadLook);
+                        rItem.Left.Terrain.Size = 40;
+                        rItem.Right.Terrain.Size = 40;
                         roadCount++;
                     }
                 }
@@ -110,6 +112,19 @@ public static class ScsMapBuilder
         var mapDir = Path.Combine(stagingDir, "map");
         Directory.CreateDirectory(mapDir);
         map.Save(mapDir, modName);
+
+        var defCityDir = Path.Combine(stagingDir, "def", "city");
+        Directory.CreateDirectory(defCityDir);
+        var cityToken = $"wf_{modName}";
+        if (cityToken.Length > 12) cityToken = cityToken[..12];
+        File.WriteAllText(
+            Path.Combine(stagingDir, "def", $"city.{cityToken}.sii"),
+            $"SiiNunit\n{{\n@include \"city/{cityToken}.sui\"\n}}\n",
+            Encoding.UTF8);
+        File.WriteAllText(
+            Path.Combine(defCityDir, $"{cityToken}.sui"),
+            $"city_data: city.{cityToken}\n{{\n\tcity_name: \"{modName}\"\n\tcity_name_localized: \"{modName}\"\n\tcountry: germany\n\tmap_x_offsets[]: 0\n\tmap_x_offsets[]: 0\n\tmap_x_offsets[]: 0\n\tmap_x_offsets[]: 0\n\tmap_y_offsets[]: 0\n\tmap_y_offsets[]: 0\n\tmap_y_offsets[]: 0\n\tmap_y_offsets[]: 0\n}}\n",
+            Encoding.UTF8);
 
         File.WriteAllText(
             Path.Combine(stagingDir, "manifest.sii"),
@@ -140,7 +155,15 @@ public static class ScsMapBuilder
         {
             File.Delete(scsPath);
         }
-        ZipFile.CreateFromDirectory(stagingDir, scsPath, CompressionLevel.NoCompression, includeBaseDirectory: false);
+        using (var zipStream = new FileStream(scsPath, FileMode.Create))
+        using (var archive = new ZipArchive(zipStream, ZipArchiveMode.Create))
+        {
+            foreach (var filePath in Directory.GetFiles(stagingDir, "*", SearchOption.AllDirectories))
+            {
+                var relPath = Path.GetRelativePath(stagingDir, filePath).Replace('\\', '/');
+                archive.CreateEntryFromFile(filePath, relPath, CompressionLevel.NoCompression);
+            }
+        }
 
         return new ExportResult(scsPath, stagingDir, roadCount, buildingCount, cutPlaneCount);
     }

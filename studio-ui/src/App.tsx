@@ -18,6 +18,7 @@ import {
   buildProject,
   exportProject,
   installEts2Mod,
+  launchEts2Editor,
   listPlugins,
   openExportFolder,
   probePlugin,
@@ -489,6 +490,18 @@ export default function App() {
               Copy to ETS2
             </button>
           </div>
+
+          <button
+            className="btn secondary"
+            onClick={() =>
+              launchEts2Editor(projectId)
+                .then((ev) => setStatusLine(ev.message))
+                .catch((err) => setStatusLine(`Launch ETS2 error: ${String(err)}`))
+            }
+            disabled={busy || selectedPlugin !== "scs"}
+          >
+            Launch ETS2 Editor
+          </button>
 
           {attribution.length > 0 && (
             <div style={{ fontSize: 11, color: "#8f9d96" }}>

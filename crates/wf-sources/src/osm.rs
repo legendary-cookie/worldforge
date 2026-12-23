@@ -230,14 +230,36 @@ pub async fn fetch_osm_bbox(
         .user_agent("WorldForge/0.1 (+https://github.com/worldforge)")
         .timeout(std::time::Duration::from_secs(30))
         .build()?;
-    let resp = client
-        .post("https://overpass-api.de/api/interpreter")
-        .body(query)
-        .send()
-        .await?
-        .error_for_status()?
-        .text()
-        .await?;
+    let endpoints = [
+        "https://overpass-api.de/api/interpreter",
+        "https://overpass.kumi.systems/api/interpreter",
+    ];
+    let mut last_err = None;
+    let mut resp_text = None;
+    for ep in endpoints {
+        match client.post(ep).body(query.clone()).send().await {
+            Ok(r) if r.status().is_success() => {
+                if let Ok(t) = r.text().await {
+                    resp_text = Some(t);
+                    break;
+                }
+            }
+            Ok(r) => {
+                last_err = Some(anyhow::anyhow!("Overpass {} returned {}", ep, r.status()));
+            }
+            Err(e) => {
+                last_err = Some(e.into());
+            }
+        }
+    }
+    let resp = match resp_text {
+        Some(t) => t,
+        None => {
+            return Err(
+                last_err.unwrap_or_else(|| anyhow::anyhow!("All Overpass endpoints failed"))
+            );
+        }
+    };
     cache.put_bytes("overpass", &key, resp.as_bytes())?;
     parse_overpass_json(&resp, proj)
 }
