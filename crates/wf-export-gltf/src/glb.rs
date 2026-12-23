@@ -33,7 +33,7 @@ pub fn export_tile_glb(
 
     let (t_pos, t_idx) = build_terrain_mesh(&rasters, manifest.tile_size_m, options.lod);
     let (r_pos, r_idx) = build_road_and_water_meshes(&vectors.roads);
-    let (b_pos, b_idx) = build_building_meshes(&vectors.buildings);
+    let (b_pos, b_idx) = build_building_meshes(&vectors.buildings, &rasters, manifest.tile_size_m);
 
     let mut positions = t_pos;
     let mut indices = t_idx;

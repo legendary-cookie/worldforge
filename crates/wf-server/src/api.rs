@@ -63,6 +63,9 @@ pub struct BuildProjectRequest {
 pub struct BuildProjectResponse {
     pub project_id: String,
     pub tiles: Vec<String>,
+    pub road_count: usize,
+    pub building_count: usize,
+    pub used_live_osm: bool,
     pub attribution: Vec<AttributionEntry>,
     pub has_non_commercial: bool,
 }
@@ -186,6 +189,12 @@ async fn build_project(
         attribution: attribution.clone(),
     };
 
+    let tile_dir = ir_root.join("tiles").join(&tile_id);
+    if tile_dir.exists() {
+        let _ = std::fs::remove_dir_all(&tile_dir);
+    }
+
+    let mut used_live_osm = false;
     let (rasters, vectors) = if req.offline_demo {
         let _ = state
             .progress_tx
@@ -199,7 +208,7 @@ async fn build_project(
         let proj = LocalProjector::new(req.origin_lat, req.origin_lon);
         let dlat = 4000.0 / 111_320.0;
         let dlon = dlat / req.origin_lat.to_radians().cos().max(0.1);
-        let vectors = fetch_osm_bbox(
+        let mut vectors = match fetch_osm_bbox(
             req.origin_lat,
             req.origin_lon,
             req.origin_lat + dlat,
@@ -208,7 +217,13 @@ async fn build_project(
             &proj,
         )
         .await
-        .unwrap_or_else(|_| build_demo_tile_data().1);
+        {
+            Ok(v) => {
+                used_live_osm = true;
+                v
+            }
+            Err(_) => build_demo_tile_data().1,
+        };
 
         let origin_lat = req.origin_lat;
         let origin_lon = req.origin_lon;
@@ -222,6 +237,12 @@ async fn build_project(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
+        for road in &mut vectors.roads {
+            for pt in &mut road.points_xyz {
+                pt[1] = sample_grid_elev(&elevation_m, 32, 32, 4000.0, pt[0], pt[2]);
+            }
+        }
+
         let rasters = TileRasters {
             width: 32,
             height: 32,
@@ -232,6 +253,9 @@ async fn build_project(
         };
         (rasters, vectors)
     };
+
+    let road_count = vectors.roads.len();
+    let building_count = vectors.buildings.len();
 
     let _ = state
         .progress_tx
@@ -251,9 +275,21 @@ async fn build_project(
     Ok(Json(BuildProjectResponse {
         project_id: id,
         tiles: vec![tile_id],
+        road_count,
+        building_count,
+        used_live_osm,
         attribution,
         has_non_commercial,
     }))
+}
+
+fn sample_grid_elev(elev: &[f32], w: u32, h: u32, tile_size_m: f64, x: f64, z: f64) -> f64 {
+    if elev.is_empty() || w == 0 || h == 0 {
+        return 0.0;
+    }
+    let px = ((x / tile_size_m) * f64::from(w - 1)).clamp(0.0, f64::from(w - 1)) as usize;
+    let py = ((z / tile_size_m) * f64::from(h - 1)).clamp(0.0, f64::from(h - 1)) as usize;
+    f64::from(elev[py * (w as usize) + px])
 }
 
 fn build_demo_tile_data() -> (TileRasters, TileVectors) {

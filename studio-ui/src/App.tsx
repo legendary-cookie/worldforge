@@ -81,7 +81,9 @@ export default function App() {
       setHasNc(res.has_non_commercial);
       setGlbUrl(`/api/projects/${encodeURIComponent(projectName)}/tiles/${firstTile}/preview.glb?t=${Date.now()}`);
       setViewMode("3d");
-      appendLog(`Built ${res.tiles.length} tile(s) for ${res.project_id}`);
+      appendLog(
+        `Built ${res.tiles.length} tile(s) for ${res.project_id} (${res.road_count} roads, ${res.building_count} buildings, ${res.used_live_osm ? "live OSM" : "offline demo"})`
+      );
     } catch (err) {
       appendLog(`Build error: ${String(err)}`);
     } finally {

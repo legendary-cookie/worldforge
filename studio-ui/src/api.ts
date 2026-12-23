@@ -22,6 +22,9 @@ export interface AttributionEntry {
 export interface BuildProjectResponse {
   project_id: string;
   tiles: string[];
+  road_count: number;
+  building_count: number;
+  used_live_osm: boolean;
   attribution: AttributionEntry[];
   has_non_commercial: boolean;
 }

@@ -50,10 +50,10 @@ fn main() {
                 progress_tx,
             };
 
-            let std_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-            std_listener.set_nonblocking(true)?;
-            let port = std_listener.local_addr()?.port();
-            let tokio_listener = tokio::net::TcpListener::from_std(std_listener)?;
+            let tokio_listener = tauri::async_runtime::block_on(async {
+                tokio::net::TcpListener::bind("127.0.0.1:0").await
+            })?;
+            let port = tokio_listener.local_addr()?.port();
 
             tauri::async_runtime::spawn(async move {
                 let _ = axum::serve(tokio_listener, build_router(state)).await;
