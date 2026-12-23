@@ -75,6 +75,7 @@ export async function buildProject(
     selection_scope?: string;
     bbox?: [number, number, number, number];
     max_tiles?: number;
+    pbf_path?: string;
   }
 ): Promise<BuildProjectResponse> {
   const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/build`, {

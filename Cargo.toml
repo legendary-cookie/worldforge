@@ -5,6 +5,7 @@ members = [
     "crates/wf-sources",
     "crates/wf-compiler",
     "crates/wf-export-gltf",
+    "crates/wf-exporters",
     "crates/wf-server",
     "crates/wf-desktop",
 ]

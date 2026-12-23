@@ -1,0 +1,251 @@
+use anyhow::{Context, Result};
+use std::io::{Cursor, Write};
+use std::path::Path;
+use wf_export_gltf::{GlbExportOptions, LodLevel, export_tile_glb};
+use wf_ir::io::{read_manifest, read_tile_rasters, read_tile_vectors};
+use wf_ir::schema::TileRasters;
+use zip::ZipWriter;
+use zip::write::SimpleFileOptions;
+
+pub mod beamng;
+pub mod fs25;
+pub mod minecraft;
+
+pub use beamng::{BeamNgSummary, export_beamng_zip};
+pub use fs25::{Fs25Summary, export_fs25_zip};
+pub use minecraft::{MinecraftSummary, export_minecraft_zip};
+
+pub(crate) fn encode_16bit_gray_png(
+    rasters: &TileRasters,
+    out_w: u32,
+    out_h: u32,
+) -> Result<Vec<u8>> {
+    let min_e = rasters
+        .elevation_m
+        .iter()
+        .copied()
+        .fold(f32::INFINITY, f32::min);
+    let max_e = rasters
+        .elevation_m
+        .iter()
+        .copied()
+        .fold(f32::NEG_INFINITY, f32::max);
+    let min_e = if min_e.is_finite() { min_e } else { 0.0 };
+    let span = (max_e - min_e).max(1.0);
+
+    let mut raw = Vec::with_capacity((out_w as usize) * (out_h as usize) * 2);
+    for y in 0..out_h {
+        let v = if out_h > 1 {
+            f64::from(y) / f64::from(out_h - 1)
+        } else {
+            0.0
+        };
+        for x in 0..out_w {
+            let u = if out_w > 1 {
+                f64::from(x) / f64::from(out_w - 1)
+            } else {
+                0.0
+            };
+            let elev = sample_bilinear(rasters, u, v);
+            let norm = ((elev - min_e) / span).clamp(0.0, 1.0);
+            let val = (norm * 65535.0).round() as u16;
+            raw.extend_from_slice(&val.to_be_bytes());
+        }
+    }
+
+    let mut buf = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(Cursor::new(&mut buf), out_w, out_h);
+        encoder.set_color(png::ColorType::Grayscale);
+        encoder.set_depth(png::BitDepth::Sixteen);
+        let mut writer = encoder.write_header()?;
+        writer.write_image_data(&raw)?;
+    }
+    Ok(buf)
+}
+
+pub(crate) fn sample_bilinear(rasters: &TileRasters, u: f64, v: f64) -> f32 {
+    if rasters.elevation_m.is_empty() || rasters.width == 0 || rasters.height == 0 {
+        return 0.0;
+    }
+    let fx = u.clamp(0.0, 1.0) * f64::from(rasters.width.saturating_sub(1));
+    let fy = v.clamp(0.0, 1.0) * f64::from(rasters.height.saturating_sub(1));
+    let x0 = fx.floor() as usize;
+    let y0 = fy.floor() as usize;
+    let x1 = (x0 + 1).min(rasters.width as usize - 1);
+    let y1 = (y0 + 1).min(rasters.height as usize - 1);
+    let tx = (fx - x0 as f64) as f32;
+    let ty = (fy - y0 as f64) as f32;
+    let w = rasters.width as usize;
+    let e00 = rasters.elevation_m[y0 * w + x0];
+    let e10 = rasters.elevation_m[y0 * w + x1];
+    let e01 = rasters.elevation_m[y1 * w + x0];
+    let e11 = rasters.elevation_m[y1 * w + x1];
+    let e0 = e00 + (e10 - e00) * tx;
+    let e1 = e01 + (e11 - e01) * tx;
+    e0 + (e1 - e0) * ty
+}
+
+pub(crate) fn build_attribution_txt(ir_root: &Path) -> Result<String> {
+    let manifest = read_manifest(ir_root)?;
+    let mut out = String::from("WorldForge Generated Mod — Dataset Attribution\n");
+    out.push_str("==============================================\n");
+    if manifest.attribution.iter().any(|a| a.non_commercial) {
+        out.push_str("WARNING: NON-COMMERCIAL datasets enabled. Do not distribute commercially.\n");
+    }
+    for a in &manifest.attribution {
+        out.push_str(&format!("- {} ({})\n", a.dataset, a.license));
+    }
+    Ok(out)
+}
+
+pub(crate) fn write_zip_entry(
+    zip: &mut ZipWriter<std::fs::File>,
+    path: &str,
+    bytes: &[u8],
+) -> Result<()> {
+    let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    zip.start_file(path, opts)?;
+    zip.write_all(bytes)?;
+    Ok(())
+}
+
+pub(crate) fn load_first_tile(
+    ir_root: &Path,
+) -> Result<(String, TileRasters, wf_ir::schema::TileVectors)> {
+    let manifest = read_manifest(ir_root)?;
+    let tile_id = manifest
+        .tiles
+        .first()
+        .cloned()
+        .context("manifest has no tiles")?;
+    let tile_dir = ir_root.join("tiles").join(&tile_id);
+    let rasters = read_tile_rasters(&tile_dir)?;
+    let vectors = read_tile_vectors(&tile_dir)?;
+    Ok((tile_id, rasters, vectors))
+}
+
+pub(crate) fn export_glb_bytes(ir_root: &Path, tile_id: &str) -> Result<Vec<u8>> {
+    let tmp = std::env::temp_dir().join(format!("wf_{tile_id}_tmp.glb"));
+    export_tile_glb(
+        ir_root,
+        tile_id,
+        &tmp,
+        GlbExportOptions {
+            lod: LodLevel::Lod0,
+        },
+    )?;
+    let bytes = std::fs::read(&tmp)?;
+    let _ = std::fs::remove_file(&tmp);
+    Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+    use tempfile::tempdir;
+    use wf_ir::io::{write_manifest, write_tile_rasters, write_tile_vectors};
+    use wf_ir::schema::{
+        AttributionEntry, BuildingFeature, DataPreset, RoadFeature, ScaleMode, TileVectors,
+        WorldManifest,
+    };
+
+    fn make_test_ir(dir: &Path) -> std::path::PathBuf {
+        let ir_root = dir.join("ir/v1");
+        let manifest = WorldManifest {
+            schema_version: "1.0.0".to_string(),
+            origin_lat: 47.16,
+            origin_lon: 9.555,
+            scale: ScaleMode::OneToOne,
+            preset: DataPreset::Balanced,
+            tile_size_m: 4000.0,
+            tiles: vec!["t+0000+0000".to_string()],
+            attribution: vec![AttributionEntry {
+                dataset: "OpenStreetMap".to_string(),
+                license: "ODbL".to_string(),
+                non_commercial: false,
+            }],
+        };
+        write_manifest(&ir_root, &manifest).unwrap();
+        let tile_dir = ir_root.join("tiles/t+0000+0000");
+        let rasters = TileRasters {
+            width: 8,
+            height: 8,
+            elevation_m: (0..64).map(|i| (i as f32) * 1.5).collect(),
+            landcover: vec![1; 64],
+            canopy_m: vec![4; 64],
+            environment_rgba: vec![128; 64 * 4],
+        };
+        write_tile_rasters(&tile_dir, &rasters).unwrap();
+        write_tile_vectors(
+            &tile_dir,
+            &TileVectors {
+                roads: vec![RoadFeature {
+                    id: 1,
+                    class: "primary".to_string(),
+                    lanes: 2,
+                    width_m: 7.0,
+                    surface: "asphalt".to_string(),
+                    speed_kph: 60,
+                    z_layer: 0,
+                    oneway: false,
+                    points_xyz: vec![[100.0, 5.0, 100.0], [900.0, 15.0, 900.0]],
+                }],
+                buildings: vec![BuildingFeature {
+                    id: 2,
+                    height_m: 12.0,
+                    ground_y: 8.0,
+                    floors: 3,
+                    roof_shape: "flat".to_string(),
+                    roof_color: "#666666".to_string(),
+                    material: "brick".to_string(),
+                    use_kind: "residential".to_string(),
+                    landmark: false,
+                    footprint_xy: vec![
+                        [200.0, 200.0],
+                        [240.0, 200.0],
+                        [240.0, 240.0],
+                        [200.0, 240.0],
+                    ],
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        ir_root
+    }
+
+    #[test]
+    fn exports_valid_beamng_fs25_and_minecraft_zips() {
+        let dir = tempdir().unwrap();
+        let ir_root = make_test_ir(dir.path());
+
+        let beamng_zip = dir.path().join("beamng.zip");
+        let b_res = export_beamng_zip(&ir_root, &beamng_zip, "demo").unwrap();
+        assert_eq!(b_res.road_count, 1);
+        let mut z1 = zip::ZipArchive::new(std::fs::File::open(&beamng_zip).unwrap()).unwrap();
+        assert!(z1.by_name("levels/demo/info.json").is_ok());
+        assert!(z1.by_name("levels/demo/demo.ter.png").is_ok());
+        assert!(z1.by_name("levels/demo/main/items.level.json").is_ok());
+
+        let fs25_zip = dir.path().join("fs25.zip");
+        let f_res = export_fs25_zip(&ir_root, &fs25_zip, "demo").unwrap();
+        assert_eq!(f_res.dem_size, 513);
+        let mut z2 = zip::ZipArchive::new(std::fs::File::open(&fs25_zip).unwrap()).unwrap();
+        assert!(z2.by_name("modDesc.xml").is_ok());
+        assert!(z2.by_name("maps/map_dem.png").is_ok());
+        assert!(z2.by_name("maps/map.i3d").is_ok());
+
+        let mc_zip = dir.path().join("minecraft.zip");
+        let m_res = export_minecraft_zip(&ir_root, &mc_zip, "demo").unwrap();
+        assert_eq!(m_res.chunk_count, 256);
+        let mut z3 = zip::ZipArchive::new(std::fs::File::open(&mc_zip).unwrap()).unwrap();
+        assert!(z3.by_name("demo/level.dat").is_ok());
+        let mut mca = z3.by_name("demo/region/r.0.0.mca").unwrap();
+        let mut mca_bytes = Vec::new();
+        mca.read_to_end(&mut mca_bytes).unwrap();
+        assert!(mca_bytes.len() >= 8192);
+        assert_eq!(mca_bytes.len() % 4096, 0);
+    }
+}

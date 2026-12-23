@@ -39,6 +39,33 @@ impl PluginRegistry {
                 dir: PathBuf::new(),
             },
         );
+        plugins.insert(
+            "beamng".to_string(),
+            PluginManifest {
+                id: "beamng".to_string(),
+                name: "BeamNG.drive (.zip)".to_string(),
+                executable: "builtin".to_string(),
+                dir: PathBuf::new(),
+            },
+        );
+        plugins.insert(
+            "fs25".to_string(),
+            PluginManifest {
+                id: "fs25".to_string(),
+                name: "Farming Simulator 22/25 (.zip)".to_string(),
+                executable: "builtin".to_string(),
+                dir: PathBuf::new(),
+            },
+        );
+        plugins.insert(
+            "minecraft".to_string(),
+            PluginManifest {
+                id: "minecraft".to_string(),
+                name: "Minecraft Java (.zip)".to_string(),
+                executable: "builtin".to_string(),
+                dir: PathBuf::new(),
+            },
+        );
         if plugins_root.exists() {
             for entry in fs::read_dir(plugins_root)? {
                 let entry = entry?;

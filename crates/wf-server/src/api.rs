@@ -12,6 +12,7 @@ use tower_http::cors::CorsLayer;
 use tower_http::services::{ServeDir, ServeFile};
 use wf_compiler::pipeline::{TileInput, compile_tiles_parallel};
 use wf_export_gltf::{GlbExportOptions, LodLevel, export_tile_glb};
+use wf_exporters::{export_beamng_zip, export_fs25_zip, export_minecraft_zip};
 use wf_ir::projection::{LocalProjector, TileCoord};
 use wf_ir::schema::{
     AttributionEntry, BuildingFeature, DataPreset, RoadFeature, ScaleMode, TileRasters,
@@ -22,7 +23,7 @@ use wf_sources::elevation::{
     ElevationCascade, FlatZeroProvider, TerrariumHttpProvider, sample_elevation_grid,
 };
 use wf_sources::enrichers::AttributionCollector;
-use wf_sources::osm::fetch_osm_bbox;
+use wf_sources::osm::{fetch_osm_bbox, rasterize_landcover_from_vectors, read_osm_pbf};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -65,6 +66,8 @@ pub struct BuildProjectRequest {
     pub bbox: Option<[f64; 4]>,
     #[serde(default)]
     pub max_tiles: Option<usize>,
+    #[serde(default)]
+    pub pbf_path: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -416,7 +419,31 @@ async fn build_project(
 
         let proj = LocalProjector::new(south, west);
         let span_deg = (north - south).abs().max((east - west).abs());
-        let raw_vectors = if span_deg > 0.35 {
+        let raw_vectors = if let Some(pbf_str) =
+            req.pbf_path.as_deref().filter(|s| !s.trim().is_empty())
+            && PathBuf::from(pbf_str).exists()
+        {
+            let pbf_file = PathBuf::from(pbf_str);
+            let proj_copy = proj;
+            let _ = state
+                .progress_tx
+                .send(format!("Reading local .osm.pbf for {selection_name}..."));
+            match tokio::task::spawn_blocking(move || read_osm_pbf(&pbf_file, &proj_copy))
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            {
+                Ok(v) => {
+                    used_live_osm = true;
+                    v
+                }
+                Err(e) => {
+                    let msg = format!("PBF read failed: {e}");
+                    let _ = state.progress_tx.send(msg.clone());
+                    fallback_reason = Some(msg);
+                    build_demo_tile_data().1
+                }
+            }
+        } else if span_deg > 0.35 {
             let mut merged = TileVectors::default();
             let dlat_tile = tile_span_m / 111_320.0;
             let dlon_tile = dlat_tile / south.to_radians().cos().max(0.1);
@@ -619,11 +646,12 @@ async fn build_project(
                 tv.water.push(wf);
             }
 
+            let landcover = rasterize_landcover_from_vectors(&tv, &elev, 96, 96, tile_span_m);
             let rasters = TileRasters {
                 width: 96,
                 height: 96,
                 elevation_m: elev,
-                landcover: vec![1; 96 * 96],
+                landcover,
                 canopy_m: vec![6; 96 * 96],
                 environment_rgba: vec![128; 96 * 96 * 4],
             };
@@ -776,21 +804,55 @@ async fn export_project(
         .join("export");
 
     if plugin.executable == "builtin" {
-        let out_glb = export_dir.join(format!("{}.glb", req.tile_id));
-        export_tile_glb(
-            &ir_root,
-            &req.tile_id,
-            &out_glb,
-            GlbExportOptions {
-                lod: LodLevel::Lod0,
-            },
-        )
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        return Ok(Json(PluginEvent {
-            status: "ok".to_string(),
-            message: format!("exported {}", req.tile_id),
-            data: Some(serde_json::json!({ "path": out_glb })),
-        }));
+        match plugin.id.as_str() {
+            "beamng" => {
+                let out_zip = export_dir.join(format!("{id}_beamng.zip"));
+                let summary = export_beamng_zip(&ir_root, &out_zip, &id)
+                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                return Ok(Json(PluginEvent {
+                    status: "ok".to_string(),
+                    message: format!("Exported {}", out_zip.display()),
+                    data: Some(serde_json::to_value(summary).unwrap_or_default()),
+                }));
+            }
+            "fs25" => {
+                let out_zip = export_dir.join(format!("{id}_fs25.zip"));
+                let summary = export_fs25_zip(&ir_root, &out_zip, &id)
+                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                return Ok(Json(PluginEvent {
+                    status: "ok".to_string(),
+                    message: format!("Exported {}", out_zip.display()),
+                    data: Some(serde_json::to_value(summary).unwrap_or_default()),
+                }));
+            }
+            "minecraft" => {
+                let out_zip = export_dir.join(format!("{id}_minecraft.zip"));
+                let summary = export_minecraft_zip(&ir_root, &out_zip, &id)
+                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                return Ok(Json(PluginEvent {
+                    status: "ok".to_string(),
+                    message: format!("Exported {}", out_zip.display()),
+                    data: Some(serde_json::to_value(summary).unwrap_or_default()),
+                }));
+            }
+            _ => {
+                let out_glb = export_dir.join(format!("{}.glb", req.tile_id));
+                export_tile_glb(
+                    &ir_root,
+                    &req.tile_id,
+                    &out_glb,
+                    GlbExportOptions {
+                        lod: LodLevel::Lod0,
+                    },
+                )
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                return Ok(Json(PluginEvent {
+                    status: "ok".to_string(),
+                    message: format!("exported {}", req.tile_id),
+                    data: Some(serde_json::json!({ "path": out_glb })),
+                }));
+            }
+        }
     }
 
     let ir_str = ir_root.to_string_lossy().to_string();

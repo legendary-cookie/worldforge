@@ -55,6 +55,9 @@ public static class ScsMapBuilder
         var waterMat = assets.TerrainWater ?? "wtr_tran_15";
         var forestVeg = assets.VegetationForest;
         var guardrailTok = assets.RailingGuardrail;
+        var bridgeRailTok = assets.RailingBridge;
+        var bridgeLook = assets.RoadBridge ?? primaryLook;
+        var ets2Country = ResolveEts2Country(ir.Manifest.OriginLat, ir.Manifest.OriginLon);
 
         var buildingCapPerTile = perfTier switch
         {
@@ -101,12 +104,14 @@ public static class ScsMapBuilder
                 if (tileRoadSegs >= roadSegCapPerTile) break;
                 if (road.PointsXyz.Count < 2) continue;
 
-                var roadLook = road.Class switch
-                {
-                    "motorway" or "motorway_link" or "trunk" or "trunk_link" => motorwayLook,
-                    "primary" or "primary_link" or "secondary" or "secondary_link" => primaryLook,
-                    _ => urbanLook,
-                };
+                var roadLook = road.ZLayer > 0
+                    ? bridgeLook
+                    : road.Class switch
+                    {
+                        "motorway" or "motorway_link" or "trunk" or "trunk_link" => motorwayLook,
+                        "primary" or "primary_link" or "secondary" or "secondary_link" => primaryLook,
+                        _ => urbanLook,
+                    };
 
                 var pts = SubdividePolyline(road.PointsXyz, offX, offZ, 250f, 3.0f);
                 if (pts.Count < 2 || PolylineLength(pts) < 20f) continue;
@@ -124,7 +129,7 @@ public static class ScsMapBuilder
                 }
 
                 var seg = Road.Add(map, pts[0], pts[1], roadLook);
-                ConfigureRoadSegment(seg, road.Class, grassMat, forestVeg, guardrailTok, tileRoadSegs);
+                ConfigureRoadSegment(seg, road.Class, road.ZLayer > 0, grassMat, forestVeg, guardrailTok, bridgeRailTok, tileRoadSegs);
                 roadCount++;
                 tileRoadSegs++;
 
@@ -132,7 +137,7 @@ public static class ScsMapBuilder
                 {
                     if (tileRoadSegs >= roadSegCapPerTile) break;
                     seg = seg.Append(pts[i]);
-                    ConfigureRoadSegment(seg, road.Class, grassMat, forestVeg, guardrailTok, tileRoadSegs);
+                    ConfigureRoadSegment(seg, road.Class, road.ZLayer > 0, grassMat, forestVeg, guardrailTok, bridgeRailTok, tileRoadSegs);
                     roadCount++;
                     tileRoadSegs++;
                 }
@@ -167,7 +172,7 @@ public static class ScsMapBuilder
             if (tile.Elevation is not null)
             {
                 BuildTerrainPatches(
-                    map, tile.Elevation, offX, offZ,
+                    map, tile.Elevation, tile.Landcover, offX, offZ,
                     roadSegments2D, buildingCenters2D,
                     grassMat, meadowMat, farmlandMat, rockMat, urbanMat, forestVeg);
             }
@@ -249,7 +254,7 @@ public static class ScsMapBuilder
                 Encoding.UTF8);
             File.WriteAllText(
                 Path.Combine(defCityDir, $"{city.Token}.sui"),
-                $"city_data: city.{city.Token}\n{{\n\tcity_name: \"{safeName}\"\n\tcity_name_localized: \"{safeName}\"\n\tcountry: germany\n\tmap_x_offsets[]: 0\n\tmap_x_offsets[]: 0\n\tmap_x_offsets[]: 0\n\tmap_x_offsets[]: 0\n\tmap_y_offsets[]: 0\n\tmap_y_offsets[]: 0\n\tmap_y_offsets[]: 0\n\tmap_y_offsets[]: 0\n}}\n",
+                $"city_data: city.{city.Token}\n{{\n\tcity_name: \"{safeName}\"\n\tcity_name_localized: \"{safeName}\"\n\tcountry: {ets2Country}\n\tmap_x_offsets[]: 0\n\tmap_x_offsets[]: 0\n\tmap_x_offsets[]: 0\n\tmap_x_offsets[]: 0\n\tmap_y_offsets[]: 0\n\tmap_y_offsets[]: 0\n\tmap_y_offsets[]: 0\n\tmap_y_offsets[]: 0\n}}\n",
                 Encoding.UTF8);
         }
 
@@ -298,6 +303,7 @@ public static class ScsMapBuilder
     private static void BuildTerrainPatches(
         Map map,
         ElevationGridDto elev,
+        LandcoverGridDto? landcover,
         float offX,
         float offZ,
         List<(Vector2 A, Vector2 B)> roadSegments2D,
@@ -350,9 +356,10 @@ public static class ScsMapBuilder
                     b.Y >= offZ + localMinZ && b.Y <= offZ + localMinZ + patchSize);
 
                 var slopeSpan = maxY - minY;
-                var biomeMat = slopeSpan > 45f ? rockMat
-                    : hasBuildings ? urbanMat
-                    : slopeSpan < 8f && minY < 40f ? farmlandMat
+                var lcCode = landcover?.Sample(localMinX + patchSize * 0.5f, localMinZ + patchSize * 0.5f, 4000f) ?? 1;
+                var biomeMat = slopeSpan > 45f || lcCode == 6 ? rockMat
+                    : hasBuildings || lcCode == 4 ? urbanMat
+                    : lcCode == 3 || (slopeSpan < 8f && minY < 40f) ? farmlandMat
                     : ((gx + gz) % 2 == 0 ? grassMat : meadowMat);
 
                 if (patch.QuadData.BrushMaterials.Count > 0)
@@ -531,12 +538,34 @@ public static class ScsMapBuilder
         return len;
     }
 
+    private static string ResolveEts2Country(double lat, double lon)
+    {
+        if (lat is >= 45.8 and <= 47.9 && lon is >= 5.9 and <= 10.6) return "switzerland";
+        if (lat is >= 49.4 and <= 50.2 && lon is >= 5.7 and <= 6.6) return "luxembourg";
+        if (lat is >= 46.3 and <= 49.1 && lon is >= 9.5 and <= 17.2) return "austria";
+        if (lat is >= 41.3 and <= 51.1 && lon is >= -5.2 and <= 8.3) return "france";
+        if (lat is >= 36.6 and <= 47.1 && lon is >= 6.6 and <= 18.6) return "italy";
+        if (lat is >= 49.9 and <= 60.9 && lon is >= -8.2 and <= 1.8) return "uk";
+        if (lat is >= 36.0 and <= 43.8 && lon is >= -9.4 and <= 3.4) return "spain";
+        if (lat is >= 50.7 and <= 53.6 && lon is >= 3.3 and <= 7.3) return "netherlands";
+        if (lat is >= 49.4 and <= 51.6 && lon is >= 2.5 and <= 6.5) return "belgium";
+        if (lat is >= 49.0 and <= 54.9 && lon is >= 14.1 and <= 24.2) return "poland";
+        if (lat is >= 48.5 and <= 51.1 && lon is >= 12.0 and <= 18.9) return "czech";
+        if (lat is >= 57.9 and <= 71.2 && lon is >= 4.5 and <= 31.2) return "norway";
+        if (lat is >= 55.3 and <= 69.1 && lon is >= 11.1 and <= 24.2) return "sweden";
+        if (lat is >= 59.8 and <= 70.1 && lon is >= 20.5 and <= 31.6) return "finland";
+        if (lat is >= 54.5 and <= 57.8 && lon is >= 8.0 and <= 15.2) return "denmark";
+        return "germany";
+    }
+
     private static void ConfigureRoadSegment(
         Road seg,
         string roadClass,
+        bool isBridge,
         string? grassMat,
         string? forestVeg,
         string? guardrailTok,
+        string? bridgeRailTok,
         int segIdx)
     {
         seg.ShowInUiMap = true;
@@ -554,6 +583,19 @@ public static class ScsMapBuilder
                 seg.Left.Terrain.QuadData.BrushMaterials[0] = mat;
             if (seg.Right.Terrain.QuadData.BrushMaterials.Count > 0)
                 seg.Right.Terrain.QuadData.BrushMaterials[0] = mat;
+        }
+
+        var rail = isBridge ? bridgeRailTok : (isHighway ? guardrailTok : null);
+        if (!string.IsNullOrWhiteSpace(rail))
+        {
+            var rTok = new Token(rail);
+            if (seg.Left.Railings.Models.Length > 0) seg.Left.Railings.Models[0].Model = rTok;
+            if (seg.Right.Railings.Models.Length > 0) seg.Right.Railings.Models[0].Model = rTok;
+        }
+        else
+        {
+            if (seg.Left.Railings.Models.Length > 0) seg.Left.Railings.Models[0].Model = default;
+            if (seg.Right.Railings.Models.Length > 0) seg.Right.Railings.Models[0].Model = default;
         }
 
         if (!string.IsNullOrWhiteSpace(forestVeg) && isMajor && segIdx % 3 == 0)

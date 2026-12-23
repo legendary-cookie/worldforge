@@ -24,7 +24,8 @@ public sealed record RoadDto(
     [property: JsonPropertyName("class")] string Class,
     [property: JsonPropertyName("lanes")] byte Lanes,
     [property: JsonPropertyName("width_m")] float WidthM,
-    [property: JsonPropertyName("points_xyz")] List<double[]> PointsXyz);
+    [property: JsonPropertyName("points_xyz")] List<double[]> PointsXyz,
+    [property: JsonPropertyName("z_layer")] sbyte ZLayer = 0);
 
 public sealed record BuildingDto(
     [property: JsonPropertyName("id")] ulong Id,
@@ -84,6 +85,17 @@ public sealed record WaterDto(
     [property: JsonPropertyName("width_m")] float WidthM,
     [property: JsonPropertyName("points_xy")] List<double[]> PointsXy);
 
+public sealed record LandcoverGridDto(int Width, int Height, byte[] Values)
+{
+    public byte Sample(float x, float z, float tileSizeM)
+    {
+        if (Values.Length == 0 || Width <= 0 || Height <= 0) return 1;
+        var px = Math.Clamp((int)Math.Round((x / tileSizeM) * (Width - 1)), 0, Width - 1);
+        var pz = Math.Clamp((int)Math.Round((z / tileSizeM) * (Height - 1)), 0, Height - 1);
+        return Values[pz * Width + px];
+    }
+}
+
 public sealed record TileVectorsDto(
     string TileId,
     List<RoadDto> Roads,
@@ -92,7 +104,8 @@ public sealed record TileVectorsDto(
     List<EconomyAdminDto>? EconomyAdmin = null,
     ElevationGridDto? Elevation = null,
     List<JunctionDto>? Junctions = null,
-    List<WaterDto>? Water = null);
+    List<WaterDto>? Water = null,
+    LandcoverGridDto? Landcover = null);
 
 public sealed record IrDataset(ManifestDto Manifest, List<TileVectorsDto> Tiles);
 
@@ -116,9 +129,23 @@ public static class IrReader
             var junctions = await ReadJsonParquetAsync<JunctionDto>(Path.Combine(tileDir, "junctions.parquet"));
             var water = await ReadJsonParquetAsync<WaterDto>(Path.Combine(tileDir, "water.parquet"));
             var elevation = ReadElevationBin(Path.Combine(tileDir, "elevation.f32"));
-            tiles.Add(new TileVectorsDto(tileId, roads, buildings, props, economyAdmin, elevation, junctions, water));
+            var landcover = ReadLandcoverBin(Path.Combine(tileDir, "landcover.u8"));
+            tiles.Add(new TileVectorsDto(tileId, roads, buildings, props, economyAdmin, elevation, junctions, water, landcover));
         }
         return new IrDataset(manifest, tiles);
+    }
+
+    private static LandcoverGridDto? ReadLandcoverBin(string path)
+    {
+        if (!File.Exists(path)) return null;
+        var bytes = File.ReadAllBytes(path);
+        if (bytes.Length < 8) return null;
+        var w = BitConverter.ToInt32(bytes, 0);
+        var h = BitConverter.ToInt32(bytes, 4);
+        if (w <= 0 || h <= 0 || bytes.Length < 8 + w * h) return null;
+        var vals = new byte[w * h];
+        Buffer.BlockCopy(bytes, 8, vals, 0, w * h);
+        return new LandcoverGridDto(w, h, vals);
     }
 
     private static ElevationGridDto? ReadElevationBin(string path)

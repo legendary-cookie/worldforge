@@ -63,6 +63,11 @@ pub fn write_tile_rasters(tile_dir: &Path, rasters: &TileRasters) -> Result<()> 
         elev_bin.extend_from_slice(&v.to_le_bytes());
     }
     fs::write(tile_dir.join("elevation.f32"), elev_bin)?;
+    let mut lc_bin = Vec::with_capacity(8 + rasters.landcover.len());
+    lc_bin.extend_from_slice(&rasters.width.to_le_bytes());
+    lc_bin.extend_from_slice(&rasters.height.to_le_bytes());
+    lc_bin.extend_from_slice(&rasters.landcover);
+    fs::write(tile_dir.join("landcover.u8"), lc_bin)?;
     Ok(())
 }
 

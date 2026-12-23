@@ -71,6 +71,7 @@ export default function App() {
   const [preset, setPreset] = useState<DataPreset>("Balanced");
   const [includeNc, setIncludeNc] = useState(false);
   const [offlineDemo, setOfflineDemo] = useState(false);
+  const [pbfPath, setPbfPath] = useState("");
 
   const [plugins, setPlugins] = useState<PluginManifest[]>([]);
   const [selectedPlugin, setSelectedPlugin] = useState("gltf");
@@ -199,6 +200,7 @@ export default function App() {
         selection_scope: selectedPlace.scope,
         bbox: selectedPlace.bbox,
         max_tiles: 4,
+        pbf_path: pbfPath.trim() || undefined,
       });
       setBuiltTiles(res.tiles);
       setActiveTile(res.tiles[0] ?? "t+0000+0000");
@@ -413,6 +415,16 @@ export default function App() {
               onChange={(e) => setOfflineDemo(e.target.checked)}
             />
             Offline Demo Mode (instant synthetic)
+          </label>
+
+          <label className="field">
+            Local .osm.pbf (Optional)
+            <input
+              type="text"
+              placeholder="C:\maps\liechtenstein-latest.osm.pbf"
+              value={pbfPath}
+              onChange={(e) => setPbfPath(e.target.value)}
+            />
           </label>
 
           {hasNc && (

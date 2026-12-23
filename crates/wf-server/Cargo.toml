@@ -9,6 +9,7 @@ wf-ir = { path = "../wf-ir" }
 wf-sources = { path = "../wf-sources" }
 wf-compiler = { path = "../wf-compiler" }
 wf-export-gltf = { path = "../wf-export-gltf" }
+wf-exporters = { path = "../wf-exporters" }
 anyhow.workspace = true
 axum.workspace = true
 clap.workspace = true
