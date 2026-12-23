@@ -1,0 +1,61 @@
+use crate::buildings::clear_and_align_buildings;
+use crate::junctions::cluster_junctions;
+use crate::scale::apply_scale_and_prune;
+use crate::smoothing::{carve_roadbeds_into_dem, smooth_and_clamp_roads};
+use anyhow::Result;
+use rayon::prelude::*;
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use wf_ir::io::{write_manifest, write_tile_rasters, write_tile_vectors};
+use wf_ir::schema::{TileRasters, TileVectors, WorldManifest};
+
+#[derive(Clone)]
+pub struct TileInput {
+    pub tile_id: String,
+    pub rasters: TileRasters,
+    pub vectors: TileVectors,
+}
+
+#[derive(Debug, Default)]
+pub struct CompileSummary {
+    pub compiled_count: usize,
+    pub skipped_count: usize,
+}
+
+pub fn compile_tiles_parallel(
+    ir_root: &Path,
+    manifest: &WorldManifest,
+    inputs: Vec<TileInput>,
+) -> Result<CompileSummary> {
+    write_manifest(ir_root, manifest)?;
+    let compiled = AtomicUsize::new(0);
+    let skipped = AtomicUsize::new(0);
+
+    inputs
+        .into_par_iter()
+        .try_for_each(|mut input| -> Result<()> {
+            let tile_dir = ir_root.join("tiles").join(&input.tile_id);
+            if tile_dir.join("elevation.tif").exists() && tile_dir.join("roads.parquet").exists() {
+                skipped.fetch_add(1, Ordering::Relaxed);
+                return Ok(());
+            }
+            apply_scale_and_prune(&mut input.vectors, manifest.scale);
+            smooth_and_clamp_roads(&mut input.vectors.roads, 0.08);
+            carve_roadbeds_into_dem(
+                &mut input.rasters,
+                &input.vectors.roads,
+                manifest.tile_size_m,
+            );
+            input.vectors.junctions = cluster_junctions(&input.vectors.roads, 18.0);
+            clear_and_align_buildings(&input.vectors.roads, &mut input.vectors.buildings, 2.0);
+            write_tile_rasters(&tile_dir, &input.rasters)?;
+            write_tile_vectors(&tile_dir, &input.vectors)?;
+            compiled.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        })?;
+
+    Ok(CompileSummary {
+        compiled_count: compiled.load(Ordering::Relaxed),
+        skipped_count: skipped.load(Ordering::Relaxed),
+    })
+}
