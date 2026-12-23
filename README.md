@@ -1,0 +1,45 @@
+# WorldForge
+
+**Open-source, local-first, \$0-cost real-world-to-game-mod studio** (replicating and extending MapToPlay).
+
+Convert any real-world city, region, country, or continent into playable, lightweight, visually detailed game mods using 100% free open geospatial datasets—running locally on your PC with zero cloud fees or project limits.
+
+---
+
+## Architecture
+
+- **`crates/wf-ir`**: Local Transverse Mercator projection, `ir/v1` Universal World IR schema, and Parquet + GeoTIFF I/O.
+- **`crates/wf-sources`**: Free data fetchers (OpenStreetMap Overpass/PBF, AWS Mapzen Terrarium DEM cascade, disk cache, and automatic `ATTRIBUTION.txt` + non-commercial license guard).
+- **`crates/wf-compiler`**: Parallel `rayon` tile compiler with 4 deterministic normalization passes (road grade clamping & bridge elevation, `rstar` junction clustering, building-to-road clearance, and scale pruning for `1:1`–`1:19`).
+- **`crates/wf-export-gltf`**: Built-in Rust GLB 2.0 exporter with terrain LODs, road ribbons, `earcutr`-triangulated 3D buildings, and `ATTRIBUTION.txt`.
+- **`crates/wf-server`**: Axum HTTP/WebSocket server, `wf` CLI, and language-agnostic plugin orchestrator (`plugins/*/plugin.json`).
+- **`plugins/exporter-scs`**: C# / `.NET` plugin wrapping `sk-zk/TruckLib` to probe local ETS2/ATS installs, export `ir/v1` into `.mbd` + sectors + `def/` + `manifest.sii` + Store-mode `.scs` archives, and verify output.
+- **`studio-ui`**: React + TypeScript + MapLibre GL JS (2D region picker) + Three.js (live `.glb` 3D tile preview).
+
+---
+
+## Quick Start
+
+### 1. Build `studio-ui`
+```bash
+pnpm --dir studio-ui install
+pnpm --dir studio-ui build
+```
+
+### 2. Build `plugins/exporter-scs` (Requires .NET 9 SDK)
+```bash
+dotnet publish plugins/exporter-scs/src/WorldForge.ExporterScs.csproj -c Release -o plugins/exporter-scs/dist
+```
+
+### 3. Launch WorldForge Studio
+```bash
+cargo run -p wf-server -- serve --addr 127.0.0.1:4173
+```
+Open `http://127.0.0.1:4173` in your browser.
+
+### 4. Finalizing ETS2 Maps
+Programmatically generated `.mbd` maps require a one-time recompute pass in the ETS2 Map Editor before driving:
+```bash
+eurotrucks2.exe -edit <project_id>
+# In editor console: edit_build -> edit_save
+```

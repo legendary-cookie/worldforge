@@ -1,0 +1,91 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
+
+namespace WorldForge.ExporterScs;
+
+public sealed record PluginEvent(
+    [property: JsonPropertyName("status")] string Status,
+    [property: JsonPropertyName("message")] string Message,
+    [property: JsonPropertyName("data")] object? Data = null);
+
+public static class Program
+{
+    public static async Task<int> Main(string[] args)
+    {
+        try
+        {
+            if (args.Length == 0)
+            {
+                Emit(new PluginEvent("error", "missing subcommand: expected probe, export, or verify"));
+                return 1;
+            }
+
+            var subcmd = args[0].ToLowerInvariant();
+            switch (subcmd)
+            {
+                case "probe":
+                {
+                    var gameDir = GetArg(args, "--game-dir");
+                    var result = GameProbe.Probe(gameDir);
+                    Emit(new PluginEvent(
+                        result.Found ? "ok" : "warn",
+                        result.Found
+                            ? $"Detected {result.GameName} with {result.Dlcs.Count} DLCs"
+                            : "No local ETS2/ATS installation detected",
+                        result));
+                    return 0;
+                }
+                case "export":
+                {
+                    var irRoot = GetArg(args, "--ir") ?? throw new ArgumentException("missing --ir");
+                    var outDir = GetArg(args, "--out") ?? throw new ArgumentException("missing --out");
+                    var modName = GetArg(args, "--name") ?? "worldforge_region";
+                    var dlcMode = GetArg(args, "--dlc-mode") ?? "base";
+                    var perfTier = GetArg(args, "--perf") ?? "balanced";
+
+                    var irData = await IrReader.ReadAllAsync(irRoot);
+                    var exportResult = ScsMapBuilder.Export(irData, outDir, modName, dlcMode, perfTier);
+                    Emit(new PluginEvent("ok", $"Exported {exportResult.ScsArchivePath}", exportResult));
+                    return 0;
+                }
+                case "verify":
+                {
+                    var outDir = GetArg(args, "--out") ?? throw new ArgumentException("missing --out");
+                    var modName = GetArg(args, "--name") ?? "worldforge_region";
+                    var verifyResult = ModVerifier.Verify(outDir, modName);
+                    Emit(new PluginEvent(
+                        verifyResult.Valid ? "ok" : "error",
+                        verifyResult.Message,
+                        verifyResult));
+                    return verifyResult.Valid ? 0 : 1;
+                }
+                default:
+                    Emit(new PluginEvent("error", $"unknown subcommand: {subcmd}"));
+                    return 1;
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine(ex.ToString());
+            Emit(new PluginEvent("error", ex.Message));
+            return 1;
+        }
+    }
+
+    private static string? GetArg(string[] args, string flag)
+    {
+        for (var i = 0; i < args.Length - 1; i++)
+        {
+            if (args[i] == flag)
+            {
+                return args[i + 1];
+            }
+        }
+        return null;
+    }
+
+    private static void Emit(PluginEvent ev)
+    {
+        Console.WriteLine(JsonSerializer.Serialize(ev));
+    }
+}

@@ -1,0 +1,5 @@
+{
+  "id": "scs",
+  "name": "ETS2 / ATS Exporter (TruckLib)",
+  "executable": "dist/WorldForge.ExporterScs.exe"
+}

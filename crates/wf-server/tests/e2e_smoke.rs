@@ -120,4 +120,36 @@ async fn live_server_serves_compiled_tile_glb_and_attribution() {
         .await
         .unwrap();
     assert_eq!(bad.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // Live build + gltf export via HTTP API
+    let build_resp = client
+        .post(format!("http://{addr}/api/projects/demo_http/build"))
+        .json(&serde_json::json!({
+            "origin_lat": 52.52,
+            "origin_lon": 13.405,
+            "scale": "OneToOne",
+            "preset": "Balanced",
+            "include_non_commercial": false,
+            "offline_demo": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(build_resp.status().is_success());
+
+    let export_resp = client
+        .post(format!("http://{addr}/api/projects/demo_http/export"))
+        .json(&serde_json::json!({
+            "plugin_id": "gltf",
+            "tile_id": "t+0000+0000"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(export_resp.status().is_success());
+    assert!(
+        ws_root
+            .join("projects/demo_http/export/t+0000+0000.glb")
+            .exists()
+    );
 }
