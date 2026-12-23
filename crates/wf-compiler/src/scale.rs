@@ -5,11 +5,36 @@ pub fn apply_scale_and_prune(vectors: &mut TileVectors, scale: ScaleMode) {
         return;
     }
     let div = scale.divisor();
-    vectors.roads.retain(|r| {
-        matches!(
+    vectors.roads.retain(|r| match scale {
+        ScaleMode::OneToFive => matches!(
+            r.class.as_str(),
+            "motorway"
+                | "motorway_link"
+                | "trunk"
+                | "trunk_link"
+                | "primary"
+                | "primary_link"
+                | "secondary"
+                | "secondary_link"
+                | "tertiary"
+                | "tertiary_link"
+        ),
+        ScaleMode::OneToTen => matches!(
+            r.class.as_str(),
+            "motorway"
+                | "motorway_link"
+                | "trunk"
+                | "trunk_link"
+                | "primary"
+                | "primary_link"
+                | "secondary"
+                | "secondary_link"
+        ),
+        ScaleMode::OneToNineteen => matches!(
             r.class.as_str(),
             "motorway" | "motorway_link" | "trunk" | "trunk_link" | "primary" | "primary_link"
-        )
+        ),
+        ScaleMode::OneToOne => true,
     });
     for r in &mut vectors.roads {
         for pt in &mut r.points_xyz {
@@ -19,6 +44,16 @@ pub fn apply_scale_and_prune(vectors: &mut TileVectors, scale: ScaleMode) {
     }
     for b in &mut vectors.buildings {
         for pt in &mut b.footprint_xy {
+            pt[0] /= div;
+            pt[1] /= div;
+        }
+    }
+    for ea in &mut vectors.economy_admin {
+        ea.x /= div;
+        ea.y /= div;
+    }
+    for w in &mut vectors.water {
+        for pt in &mut w.points_xy {
             pt[0] /= div;
             pt[1] /= div;
         }

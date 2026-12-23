@@ -1,6 +1,8 @@
 use crate::cache::DiskCache;
+use std::collections::HashMap;
 use std::f64::consts::PI;
 use std::io::Cursor;
+use std::sync::Mutex;
 
 pub fn decode_terrarium_rgb(r: u8, g: u8, b: u8) -> f32 {
     (f32::from(r) * 256.0 + f32::from(g) + f32::from(b) / 256.0) - 32768.0
@@ -22,14 +24,21 @@ impl ElevationProvider for FlatZeroProvider {
     }
 }
 
+type DecodedTileCache = Mutex<HashMap<(u32, u32), (u32, u32, usize, Vec<u8>)>>;
+
 pub struct TerrariumHttpProvider {
     cache: DiskCache,
     zoom: u32,
+    decoded_cache: DecodedTileCache,
 }
 
 impl TerrariumHttpProvider {
     pub fn new(cache: DiskCache, zoom: u32) -> Self {
-        Self { cache, zoom }
+        Self {
+            cache,
+            zoom,
+            decoded_cache: Mutex::new(HashMap::new()),
+        }
     }
 
     fn fetch_tile_png(&self, x: u32, y: u32) -> Option<Vec<u8>> {
@@ -65,21 +74,35 @@ impl ElevationProvider for TerrariumHttpProvider {
         let y_float = (1.0 - (lat_rad.tan() + 1.0 / lat_rad.cos()).ln() / PI) / 2.0 * n;
         let tx = x_float.floor().max(0.0) as u32;
         let ty = y_float.floor().max(0.0) as u32;
+
+        if let Ok(guard) = self.decoded_cache.lock()
+            && let Some((w, h, bpp, buf)) = guard.get(&(tx, ty))
+        {
+            let px = ((x_float.fract() * f64::from(*w)) as usize).min(*w as usize - 1);
+            let py = ((y_float.fract() * f64::from(*h)) as usize).min(*h as usize - 1);
+            let idx = (py * (*w as usize) + px) * (*bpp);
+            return Some(decode_terrarium_rgb(buf[idx], buf[idx + 1], buf[idx + 2]));
+        }
+
         let bytes = self.fetch_tile_png(tx, ty)?;
         let decoder = png::Decoder::new(Cursor::new(bytes));
         let mut reader = decoder.read_info().ok()?;
         let mut buf = vec![0; reader.output_buffer_size()?];
         let info = reader.next_frame(&mut buf).ok()?;
-        let px = ((x_float.fract() * f64::from(info.width)) as usize).min(info.width as usize - 1);
-        let py =
-            ((y_float.fract() * f64::from(info.height)) as usize).min(info.height as usize - 1);
         let bpp = match info.color_type {
             png::ColorType::Rgb => 3,
             png::ColorType::Rgba => 4,
             _ => return None,
         };
+        let px = ((x_float.fract() * f64::from(info.width)) as usize).min(info.width as usize - 1);
+        let py =
+            ((y_float.fract() * f64::from(info.height)) as usize).min(info.height as usize - 1);
         let idx = (py * info.width as usize + px) * bpp;
-        Some(decode_terrarium_rgb(buf[idx], buf[idx + 1], buf[idx + 2]))
+        let val = decode_terrarium_rgb(buf[idx], buf[idx + 1], buf[idx + 2]);
+        if let Ok(mut guard) = self.decoded_cache.lock() {
+            guard.insert((tx, ty), (info.width, info.height, bpp, buf));
+        }
+        Some(val)
     }
 }
 

@@ -29,7 +29,9 @@ public sealed record RoadDto(
 public sealed record BuildingDto(
     [property: JsonPropertyName("id")] ulong Id,
     [property: JsonPropertyName("height_m")] float HeightM,
-    [property: JsonPropertyName("footprint_xy")] List<double[]> FootprintXy);
+    [property: JsonPropertyName("footprint_xy")] List<double[]> FootprintXy,
+    [property: JsonPropertyName("use_kind")] string? UseKind = null,
+    [property: JsonPropertyName("ground_y")] float GroundY = 0f);
 
 public sealed record PropDto(
     [property: JsonPropertyName("id")] ulong Id,
@@ -38,11 +40,19 @@ public sealed record PropDto(
     [property: JsonPropertyName("y")] double Y,
     [property: JsonPropertyName("z")] double Z);
 
+public sealed record EconomyAdminDto(
+    [property: JsonPropertyName("id")] ulong Id,
+    [property: JsonPropertyName("kind")] string Kind,
+    [property: JsonPropertyName("name")] string Name,
+    [property: JsonPropertyName("x")] double X,
+    [property: JsonPropertyName("y")] double Y);
+
 public sealed record TileVectorsDto(
     string TileId,
     List<RoadDto> Roads,
     List<BuildingDto> Buildings,
-    List<PropDto> Props);
+    List<PropDto> Props,
+    List<EconomyAdminDto>? EconomyAdmin = null);
 
 public sealed record IrDataset(ManifestDto Manifest, List<TileVectorsDto> Tiles);
 
@@ -62,7 +72,8 @@ public static class IrReader
             var roads = await ReadJsonParquetAsync<RoadDto>(Path.Combine(tileDir, "roads.parquet"));
             var buildings = await ReadJsonParquetAsync<BuildingDto>(Path.Combine(tileDir, "buildings.parquet"));
             var props = await ReadJsonParquetAsync<PropDto>(Path.Combine(tileDir, "props.parquet"));
-            tiles.Add(new TileVectorsDto(tileId, roads, buildings, props));
+            var economyAdmin = await ReadJsonParquetAsync<EconomyAdminDto>(Path.Combine(tileDir, "economy_admin.parquet"));
+            tiles.Add(new TileVectorsDto(tileId, roads, buildings, props, economyAdmin));
         }
         return new IrDataset(manifest, tiles);
     }

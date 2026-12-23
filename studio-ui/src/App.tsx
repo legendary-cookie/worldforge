@@ -60,17 +60,17 @@ function formatScale(s: ScaleMode): string {
 
 export default function App() {
   const [viewMode, setViewMode] = useState<"2d" | "3d">("2d");
-  const [scopeTab, setScopeTab] = useState<AtlasScope>("country");
+  const [scopeTab, setScopeTab] = useState<AtlasScope>("city");
   const [searchQuery, setSearchQuery] = useState("");
   const [remoteResults, setRemoteResults] = useState<AtlasPlace[]>([]);
   const [selectedPlace, setSelectedPlace] = useState<AtlasPlace>(
-    ATLAS_PLACES.find((p) => p.id === "ch") ?? ATLAS_PLACES[0]
+    ATLAS_PLACES.find((p) => p.id === "zurich") ?? ATLAS_PLACES[0]
   );
 
   const [scale, setScale] = useState<ScaleMode>(selectedPlace.recommendedScale);
   const [preset, setPreset] = useState<DataPreset>("Balanced");
   const [includeNc, setIncludeNc] = useState(false);
-  const [offlineDemo, setOfflineDemo] = useState(true);
+  const [offlineDemo, setOfflineDemo] = useState(false);
 
   const [plugins, setPlugins] = useState<PluginManifest[]>([]);
   const [selectedPlugin, setSelectedPlugin] = useState("gltf");
@@ -207,7 +207,11 @@ export default function App() {
       setHasNc(res.has_non_commercial);
       setViewMode("3d");
       setStatusLine(
-        `Built ${res.tiles.length} sector(s) for ${res.selection_name} (${res.road_count} roads, ${res.building_count} buildings)`
+        `Built ${res.tiles.length} sector(s) for ${res.selection_name} (${res.road_count} roads, ${res.building_count} buildings) · ${
+          res.used_live_osm
+            ? "Live OSM + Terrarium DEM"
+            : `Offline Demo Fallback${res.fallback_reason ? `: ${res.fallback_reason}` : ""}`
+        }`
       );
     } catch (err) {
       setStatusLine(`Build error: ${String(err)}`);

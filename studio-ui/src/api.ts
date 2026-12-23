@@ -37,6 +37,7 @@ export interface BuildProjectResponse {
   road_count: number;
   building_count: number;
   used_live_osm: boolean;
+  fallback_reason?: string | null;
   attribution: AttributionEntry[];
   has_non_commercial: boolean;
 }

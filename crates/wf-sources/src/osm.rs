@@ -5,7 +5,9 @@ use serde::Deserialize;
 use std::collections::HashMap;
 use std::path::Path;
 use wf_ir::projection::LocalProjector;
-use wf_ir::schema::{BuildingFeature, RailFeature, RoadFeature, TileVectors, WaterFeature};
+use wf_ir::schema::{
+    BuildingFeature, EconomyAdminFeature, RailFeature, RoadFeature, TileVectors, WaterFeature,
+};
 
 #[derive(Deserialize)]
 struct OverpassResponse {
@@ -19,6 +21,8 @@ enum OverpassElement {
         id: u64,
         lat: f64,
         lon: f64,
+        #[serde(default)]
+        tags: HashMap<String, String>,
     },
     Way {
         id: u64,
@@ -35,13 +39,28 @@ enum OverpassElement {
 pub fn parse_overpass_json(raw: &str, proj: &LocalProjector) -> Result<TileVectors> {
     let parsed: OverpassResponse = serde_json::from_str(raw)?;
     let mut nodes: HashMap<u64, (f64, f64)> = HashMap::new();
+    let mut vectors = TileVectors::default();
     for el in &parsed.elements {
-        if let OverpassElement::Node { id, lat, lon } = el {
-            nodes.insert(*id, proj.project(*lat, *lon));
+        if let OverpassElement::Node { id, lat, lon, tags } = el {
+            let (x, y) = proj.project(*lat, *lon);
+            nodes.insert(*id, (x, y));
+            if let Some(place) = tags.get("place")
+                && matches!(place.as_str(), "city" | "town" | "village")
+                && let Some(name) = tags.get("name").filter(|n| !n.trim().is_empty())
+            {
+                vectors.economy_admin.push(EconomyAdminFeature {
+                    id: *id,
+                    kind: place.clone(),
+                    name: name.clone(),
+                    country_code: String::new(),
+                    driving_side: "right".to_string(),
+                    x,
+                    y,
+                });
+            }
         }
     }
 
-    let mut vectors = TileVectors::default();
     for el in parsed.elements {
         if let OverpassElement::Way {
             id,
@@ -97,6 +116,7 @@ pub fn parse_overpass_json(raw: &str, proj: &LocalProjector) -> Result<TileVecto
                 vectors.buildings.push(BuildingFeature {
                     id,
                     height_m,
+                    ground_y: 0.0,
                     floors,
                     roof_shape: tags
                         .get("roof:shape")
@@ -190,6 +210,7 @@ pub fn read_osm_pbf(path: &Path, proj: &LocalProjector) -> Result<TileVectors> {
             vectors.buildings.push(BuildingFeature {
                 id,
                 height_m: 8.0,
+                ground_y: 0.0,
                 floors: 2,
                 roof_shape: "flat".to_string(),
                 roof_color: "#666666".to_string(),
@@ -217,13 +238,13 @@ pub async fn fetch_osm_bbox(
         return parse_overpass_json(&raw, proj);
     }
     let span = (north - south).abs().max((east - west).abs());
-    let query = if span > 0.15 {
+    let query = if span > 0.30 {
         format!(
-            "[out:json][timeout:30];(way[\"highway\"~\"motorway|motorway_link|trunk|trunk_link|primary|primary_link\"]({south},{west},{north},{east}););(._;>;);out body;"
+            "[out:json][timeout:30];(way[\"highway\"~\"motorway|motorway_link|trunk|trunk_link|primary|primary_link|secondary|secondary_link\"]({south},{west},{north},{east});way[\"waterway\"~\"river\"]({south},{west},{north},{east});node[\"place\"~\"city|town\"]({south},{west},{north},{east}););(._;>;);out body;"
         )
     } else {
         format!(
-            "[out:json][timeout:30];(way[\"highway\"]({south},{west},{north},{east});way[\"building\"]({south},{west},{north},{east});way[\"railway\"]({south},{west},{north},{east});way[\"waterway\"]({south},{west},{north},{east}););(._;>;);out body;"
+            "[out:json][timeout:30];(way[\"highway\"~\"motorway|motorway_link|trunk|trunk_link|primary|primary_link|secondary|secondary_link|tertiary|tertiary_link|residential|unclassified|living_street\"]({south},{west},{north},{east});way[\"building\"]({south},{west},{north},{east});way[\"waterway\"]({south},{west},{north},{east});way[\"natural\"=\"water\"]({south},{west},{north},{east});node[\"place\"~\"city|town|village\"]({south},{west},{north},{east}););(._;>;);out body;"
         )
     };
     let client = reqwest::Client::builder()
@@ -231,7 +252,9 @@ pub async fn fetch_osm_bbox(
         .timeout(std::time::Duration::from_secs(30))
         .build()?;
     let endpoints = [
+        "https://overpass.private.coffee/api/interpreter",
         "https://overpass-api.de/api/interpreter",
+        "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
         "https://overpass.kumi.systems/api/interpreter",
     ];
     let mut last_err = None;
@@ -240,8 +263,11 @@ pub async fn fetch_osm_bbox(
         match client.post(ep).body(query.clone()).send().await {
             Ok(r) if r.status().is_success() => {
                 if let Ok(t) = r.text().await {
-                    resp_text = Some(t);
-                    break;
+                    if serde_json::from_str::<OverpassResponse>(&t).is_ok() {
+                        resp_text = Some(t);
+                        break;
+                    }
+                    last_err = Some(anyhow::anyhow!("Overpass {} returned non-JSON body", ep));
                 }
             }
             Ok(r) => {

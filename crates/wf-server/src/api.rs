@@ -76,6 +76,7 @@ pub struct BuildProjectResponse {
     pub road_count: usize,
     pub building_count: usize,
     pub used_live_osm: bool,
+    pub fallback_reason: Option<String>,
     pub attribution: Vec<AttributionEntry>,
     pub has_non_commercial: bool,
 }
@@ -354,78 +355,216 @@ async fn build_project(
     };
 
     let mut used_live_osm = false;
-    let (base_rasters, base_vectors) = if req.offline_demo {
+    let mut fallback_reason: Option<String> = None;
+    let inputs: Vec<TileInput> = if req.offline_demo {
         let _ = state.progress_tx.send(format!(
             "Generating {} ({} tile(s), offline demo)...",
             selection_name,
             tile_ids.len()
         ));
-        build_demo_tile_data()
+        let (base_rasters, base_vectors) = build_demo_tile_data();
+        tile_ids
+            .iter()
+            .map(|tid| TileInput {
+                tile_id: tid.clone(),
+                rasters: base_rasters.clone(),
+                vectors: base_vectors.clone(),
+            })
+            .collect()
     } else {
         let _ = state.progress_tx.send(format!(
             "Fetching OSM + Terrarium DEM for {}...",
             selection_name
         ));
         let cache = DiskCache::new(state.workspace_root.join("http_cache"));
-        let proj = LocalProjector::new(req.origin_lat, req.origin_lon);
-        let dlat = 4000.0 / 111_320.0;
-        let dlon = dlat / req.origin_lat.to_radians().cos().max(0.1);
-        let mut vectors = match fetch_osm_bbox(
-            req.origin_lat,
-            req.origin_lon,
-            req.origin_lat + dlat,
-            req.origin_lon + dlon,
-            &cache,
-            &proj,
-        )
-        .await
+        let tile_span_m = 4000.0 * req.scale.divisor();
+        let side_cols = tile_ids
+            .iter()
+            .filter_map(|t| t.get(1..6).and_then(|s| s.parse::<i32>().ok()))
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let side_rows = tile_ids
+            .iter()
+            .filter_map(|t| t.get(6..11).and_then(|s| s.parse::<i32>().ok()))
+            .max()
+            .unwrap_or(0)
+            + 1;
+
+        let total_span_lat = ((f64::from(side_rows) * tile_span_m) / 111_320.0).min(1.0);
+        let total_span_lon = ((f64::from(side_cols) * tile_span_m)
+            / (111_320.0 * req.origin_lat.to_radians().cos().max(0.1)))
+        .min(1.0);
+        let (south, north, west, east) = if let Some([bs, bw, bn, be]) = req.bbox
+            && (bn - bs).abs() <= total_span_lat * 1.15
+            && (be - bw).abs() <= total_span_lon * 1.15
         {
+            (bs, bs + total_span_lat, bw, bw + total_span_lon)
+        } else {
+            (
+                req.origin_lat - total_span_lat * 0.5,
+                req.origin_lat + total_span_lat * 0.5,
+                req.origin_lon - total_span_lon * 0.5,
+                req.origin_lon + total_span_lon * 0.5,
+            )
+        };
+
+        let proj = LocalProjector::new(south, west);
+        let raw_vectors = match fetch_osm_bbox(south, west, north, east, &cache, &proj).await {
             Ok(v) => {
                 used_live_osm = true;
                 v
             }
-            Err(_) => build_demo_tile_data().1,
+            Err(e) => {
+                let msg = format!("Overpass fetch failed: {e}");
+                let _ = state.progress_tx.send(msg.clone());
+                fallback_reason = Some(msg);
+                build_demo_tile_data().1
+            }
         };
 
-        let origin_lat = req.origin_lat;
-        let origin_lon = req.origin_lon;
-        let elevation_m = tokio::task::spawn_blocking(move || {
-            let cascade = ElevationCascade::new(vec![
-                Box::new(TerrariumHttpProvider::new(cache, 12)),
-                Box::new(FlatZeroProvider),
-            ]);
-            sample_elevation_grid(&cascade, origin_lat, origin_lon, 32, 32, 4000.0)
-        })
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-
-        for road in &mut vectors.roads {
-            for pt in &mut road.points_xyz {
-                pt[1] = sample_grid_elev(&elevation_m, 32, 32, 4000.0, pt[0], pt[2]);
-            }
+        let mut tile_dems: Vec<(String, i32, i32, Vec<f32>)> = Vec::with_capacity(tile_ids.len());
+        let dlat_tile = tile_span_m / 111_320.0;
+        let dlon_tile = dlat_tile / south.to_radians().cos().max(0.1);
+        for tid in &tile_ids {
+            let tx = tid
+                .get(1..6)
+                .and_then(|s| s.parse::<i32>().ok())
+                .unwrap_or(0);
+            let ty = tid
+                .get(6..11)
+                .and_then(|s| s.parse::<i32>().ok())
+                .unwrap_or(0);
+            let tile_south = south + f64::from(ty) * dlat_tile;
+            let tile_west = west + f64::from(tx) * dlon_tile;
+            let cache_clone = cache.clone();
+            let elev = tokio::task::spawn_blocking(move || {
+                let cascade = ElevationCascade::new(vec![
+                    Box::new(TerrariumHttpProvider::new(cache_clone, 12)),
+                    Box::new(FlatZeroProvider),
+                ]);
+                sample_elevation_grid(&cascade, tile_south, tile_west, 48, 48, tile_span_m)
+            })
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            tile_dems.push((tid.clone(), tx, ty, elev));
         }
 
-        let rasters = TileRasters {
-            width: 32,
-            height: 32,
-            elevation_m,
-            landcover: vec![1; 32 * 32],
-            canopy_m: vec![6; 32 * 32],
-            environment_rgba: vec![128; 32 * 32 * 4],
-        };
-        (rasters, vectors)
+        let min_elev = tile_dems
+            .iter()
+            .flat_map(|(_, _, _, e)| e.iter().copied())
+            .fold(f32::INFINITY, f32::min);
+        let base_elev = if min_elev.is_finite() { min_elev } else { 0.0 };
+
+        let mut built_inputs = Vec::with_capacity(tile_dems.len());
+        for (tid, tx, ty, mut elev) in tile_dems {
+            for v in &mut elev {
+                *v -= base_elev;
+            }
+            let grid_w = 48usize;
+            let grid_h = 48usize;
+            for r in 0..(grid_h / 2) {
+                let top = r * grid_w;
+                let bot = (grid_h - 1 - r) * grid_w;
+                for c in 0..grid_w {
+                    elev.swap(top + c, bot + c);
+                }
+            }
+            let min_x = f64::from(tx) * 4000.0 * req.scale.divisor();
+            let min_y = f64::from(ty) * 4000.0 * req.scale.divisor();
+            let mut tv = TileVectors::default();
+
+            for road in &raw_vectors.roads {
+                let Some(first) = road.points_xyz.first() else {
+                    continue;
+                };
+                let r_tx = (first[0] / tile_span_m).floor() as i32;
+                let r_ty = (first[2] / tile_span_m).floor() as i32;
+                if r_tx != tx || r_ty != ty {
+                    continue;
+                }
+                let mut r = road.clone();
+                for pt in &mut r.points_xyz {
+                    let lx = pt[0] - min_x;
+                    let ly_north = pt[2] - min_y;
+                    let lz = 4000.0 * req.scale.divisor() - ly_north;
+                    pt[0] = lx;
+                    pt[2] = lz;
+                    pt[1] = sample_grid_elev(&elev, 48, 48, tile_span_m, lx, lz);
+                }
+                tv.roads.push(r);
+            }
+
+            for b in &raw_vectors.buildings {
+                let Some(first) = b.footprint_xy.first() else {
+                    continue;
+                };
+                let b_tx = (first[0] / tile_span_m).floor() as i32;
+                let b_ty = (first[1] / tile_span_m).floor() as i32;
+                if b_tx != tx || b_ty != ty {
+                    continue;
+                }
+                let mut bf = b.clone();
+                for pt in &mut bf.footprint_xy {
+                    pt[0] -= min_x;
+                    pt[1] = 4000.0 * req.scale.divisor() - (pt[1] - min_y);
+                }
+                let cx = bf.footprint_xy.iter().map(|p| p[0]).sum::<f64>()
+                    / (bf.footprint_xy.len().max(1) as f64);
+                let cz = bf.footprint_xy.iter().map(|p| p[1]).sum::<f64>()
+                    / (bf.footprint_xy.len().max(1) as f64);
+                bf.ground_y = sample_grid_elev(&elev, 48, 48, tile_span_m, cx, cz) as f32;
+                tv.buildings.push(bf);
+            }
+
+            for ea in &raw_vectors.economy_admin {
+                let e_tx = (ea.x / tile_span_m).floor() as i32;
+                let e_ty = (ea.y / tile_span_m).floor() as i32;
+                if e_tx != tx || e_ty != ty {
+                    continue;
+                }
+                let mut e = ea.clone();
+                e.x -= min_x;
+                e.y = 4000.0 * req.scale.divisor() - (e.y - min_y);
+                tv.economy_admin.push(e);
+            }
+
+            for w in &raw_vectors.water {
+                let Some(first) = w.points_xy.first() else {
+                    continue;
+                };
+                let w_tx = (first[0] / tile_span_m).floor() as i32;
+                let w_ty = (first[1] / tile_span_m).floor() as i32;
+                if w_tx != tx || w_ty != ty {
+                    continue;
+                }
+                let mut wf = w.clone();
+                for pt in &mut wf.points_xy {
+                    pt[0] -= min_x;
+                    pt[1] = 4000.0 * req.scale.divisor() - (pt[1] - min_y);
+                }
+                tv.water.push(wf);
+            }
+
+            let rasters = TileRasters {
+                width: 48,
+                height: 48,
+                elevation_m: elev,
+                landcover: vec![1; 48 * 48],
+                canopy_m: vec![6; 48 * 48],
+                environment_rgba: vec![128; 48 * 48 * 4],
+            };
+            built_inputs.push(TileInput {
+                tile_id: tid,
+                rasters,
+                vectors: tv,
+            });
+        }
+        built_inputs
     };
 
-    let road_count = base_vectors.roads.len();
-    let building_count = base_vectors.buildings.len();
-    let inputs: Vec<TileInput> = tile_ids
-        .iter()
-        .map(|tid| TileInput {
-            tile_id: tid.clone(),
-            rasters: base_rasters.clone(),
-            vectors: base_vectors.clone(),
-        })
-        .collect();
+    let road_count: usize = inputs.iter().map(|t| t.vectors.roads.len()).sum();
+    let building_count: usize = inputs.iter().map(|t| t.vectors.buildings.len()).sum();
 
     let _ = state
         .progress_tx
@@ -442,6 +581,7 @@ async fn build_project(
         road_count,
         building_count,
         used_live_osm,
+        fallback_reason,
         attribution,
         has_non_commercial,
     }))
@@ -480,6 +620,7 @@ fn build_demo_tile_data() -> (TileRasters, TileVectors) {
         buildings.push(BuildingFeature {
             id: (i + 100) as u64,
             height_m: 10.0 + (i as f32) * 2.5,
+            ground_y: 0.0,
             floors: 3 + (i as u16 % 4),
             roof_shape: if i % 2 == 0 { "gabled" } else { "flat" }.to_string(),
             roof_color: "#8b4513".to_string(),
@@ -709,8 +850,11 @@ async fn launch_ets2_editor(
     if !ets2_exe.exists() {
         return Err(StatusCode::NOT_FOUND);
     }
-    std::process::Command::new(&ets2_exe)
-        .args(["-noworkshop", "-nointro", "-edit", &id])
+    let mut cmd = std::process::Command::new(&ets2_exe);
+    if let Some(parent) = ets2_exe.parent() {
+        cmd.current_dir(parent);
+    }
+    cmd.args(["-noworkshop", "-nointro", "-edit", &id])
         .spawn()
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
