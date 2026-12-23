@@ -4,6 +4,7 @@ members = [
     "crates/wf-ir",
     "crates/wf-sources",
     "crates/wf-compiler",
+    "crates/wf-export-gltf",
 ]
 
 [workspace.package]
@@ -26,3 +27,5 @@ sha2 = "0.10"
 hex = "0.4"
 rstar = "0.12"
 rayon = "1.10"
+earcutr = "0.4"
+gltf-json = "1.4"

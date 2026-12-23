@@ -1,0 +1,17 @@
+[package]
+name = "wf-export-gltf"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+wf-ir = { path = "../wf-ir" }
+wf-sources = { path = "../wf-sources" }
+anyhow.workspace = true
+earcutr.workspace = true
+gltf-json.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+gltf = "1.4"
+tempfile = "3.15"
