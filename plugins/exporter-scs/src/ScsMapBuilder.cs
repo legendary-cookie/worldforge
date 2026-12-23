@@ -81,17 +81,13 @@ public static class ScsMapBuilder
                 }
                 var cx = (float)b.FootprintXy.Average(p => p[0]);
                 var cz = (float)b.FootprintXy.Average(p => p[1]);
-                var model = Model.Add(map, new Vector3(cx, 0f, cz), "01", "default", "default");
-                if (perfTier == "ultra-light")
-                {
-                    model.ShowInUiMap = false;
-                }
+                _ = Model.Add(map, new Vector3(cx, 0f, cz), "01", "default", "default");
                 buildingCount++;
             }
 
             if (tile.Buildings.Count >= 4)
             {
-                CutPlane.Add(map, new Vector3(2000f, 0f, 2000f), new Vector3(2000f, 0f, 2100f));
+                CutPlane.Add(map, [new Vector3(2000f, 0f, 2000f), new Vector3(2000f, 0f, 2100f)], false);
                 cutPlaneCount++;
             }
         }

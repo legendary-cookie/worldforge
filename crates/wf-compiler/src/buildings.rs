@@ -63,7 +63,12 @@ pub fn clear_and_align_buildings(
         let env = AABB::from_corners([min_x, min_y], [max_x, max_y]);
         for seg in tree.locate_in_envelope_intersecting(&env) {
             let road_y = (seg.p0[1] + seg.p1[1]) * 0.5;
-            let shift = (road_y + seg.half_width) - min_y;
+            let cur_min_y = b
+                .footprint_xy
+                .iter()
+                .map(|p| p[1])
+                .fold(f64::INFINITY, f64::min);
+            let shift = (road_y + seg.half_width) - cur_min_y;
             if shift > 0.0 {
                 for pt in &mut b.footprint_xy {
                     pt[1] += shift;

@@ -3,9 +3,11 @@ use wf_ir::schema::{JunctionFeature, JunctionKind, RoadFeature};
 
 #[derive(Clone)]
 struct Endpoint {
+    idx: usize,
     x: f64,
     y: f64,
     z: f64,
+    z_layer: i8,
     angle: f64,
 }
 
@@ -31,18 +33,22 @@ pub fn cluster_junctions(roads: &[RoadFeature], radius_m: f64) -> Vec<JunctionFe
         let a = road.points_xyz[0];
         let b = road.points_xyz[1];
         endpoints.push(Endpoint {
+            idx: endpoints.len(),
             x: a[0],
             y: a[2],
             z: a[1],
+            z_layer: road.z_layer,
             angle: (b[2] - a[2]).atan2(b[0] - a[0]),
         });
         let n = road.points_xyz.len();
         let c = road.points_xyz[n - 2];
         let d = road.points_xyz[n - 1];
         endpoints.push(Endpoint {
+            idx: endpoints.len(),
             x: d[0],
             y: d[2],
             z: d[1],
+            z_layer: road.z_layer,
             angle: (c[2] - d[2]).atan2(c[0] - d[0]),
         });
     }
@@ -56,7 +62,10 @@ pub fn cluster_junctions(roads: &[RoadFeature], radius_m: f64) -> Vec<JunctionFe
         if visited[idx] {
             continue;
         }
-        let nearby: Vec<&Endpoint> = tree.locate_within_distance([ep.x, ep.y], r2).collect();
+        let nearby: Vec<&Endpoint> = tree
+            .locate_within_distance([ep.x, ep.y], r2)
+            .filter(|item| !visited[item.idx] && item.z_layer == ep.z_layer)
+            .collect();
         if nearby.len() >= 3 {
             let mut sx = 0.0;
             let mut sy = 0.0;
@@ -67,13 +76,9 @@ pub fn cluster_junctions(roads: &[RoadFeature], radius_m: f64) -> Vec<JunctionFe
                 sy += item.y;
                 sz += item.z;
                 angles.push(item.angle);
+                visited[item.idx] = true;
             }
             angles.sort_by(|a, b| a.total_cmp(b));
-            for (j, cand) in endpoints.iter().enumerate() {
-                if cand.distance_2(&[ep.x, ep.y]) <= r2 {
-                    visited[j] = true;
-                }
-            }
             let count = nearby.len() as f64;
             let kind = match nearby.len() {
                 3 => JunctionKind::ThreeWay,

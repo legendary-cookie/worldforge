@@ -21,9 +21,12 @@ public static class GameProbe
     public static GameProbeResult Probe(string? explicitPath)
     {
         string? detected = null;
-        if (!string.IsNullOrWhiteSpace(explicitPath) && Directory.Exists(explicitPath))
+        if (!string.IsNullOrWhiteSpace(explicitPath))
         {
-            detected = explicitPath;
+            if (Directory.Exists(explicitPath))
+            {
+                detected = explicitPath;
+            }
         }
         else
         {
@@ -68,7 +71,8 @@ public static class GameProbe
             try
             {
                 using var reader = HashFsReader.Open(defPath);
-                hashFsReadable = reader.EntryExists("def/world/road_look.sii") || reader.EntryExists("def/city.sii") || true;
+                hashFsReadable = reader.EntryExists("def/world/road_look.sii") != EntryType.NotFound
+                    || reader.EntryExists("def/city.sii") != EntryType.NotFound;
             }
             catch
             {
