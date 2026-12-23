@@ -1,0 +1,18 @@
+# Build & runtime artifacts
+/target/
+/node_modules/
+/studio-ui/dist/
+/plugins/**/bin/
+/plugins/**/obj/
+/.wf-cache/
+
+# Generated geospatial & mod outputs
+*.scs
+*.glb
+*.osm.pbf
+*.tif
+*.parquet
+
+# OS & editor files
+.DS_Store
+Thumbs.db
