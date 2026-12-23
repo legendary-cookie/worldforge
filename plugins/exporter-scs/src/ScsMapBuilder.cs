@@ -2,6 +2,8 @@ using System.IO.Compression;
 using System.Numerics;
 using System.Text;
 using TruckLib;
+using TruckLib.Models;
+using TruckLib.Models.Ppd;
 using TruckLib.ScsMap;
 
 namespace WorldForge.ExporterScs;
@@ -45,8 +47,14 @@ public static class ScsMapBuilder
         var motorwayLook = assets.RoadMotorway ?? "un22_2m";
         var primaryLook = assets.RoadPrimary ?? "un11_2m";
         var urbanLook = assets.RoadUrban ?? primaryLook;
-        var grassMat = assets.TerrainGrass;
+        var grassMat = assets.TerrainGrass ?? "share_5";
+        var meadowMat = assets.TerrainMeadow ?? grassMat;
+        var farmlandMat = assets.TerrainFarmland ?? grassMat;
+        var rockMat = assets.TerrainRock ?? grassMat;
+        var urbanMat = assets.TerrainUrban ?? grassMat;
+        var waterMat = assets.TerrainWater ?? "wtr_tran_15";
         var forestVeg = assets.VegetationForest;
+        var guardrailTok = assets.RailingGuardrail;
 
         var buildingCapPerTile = perfTier switch
         {
@@ -70,10 +78,13 @@ public static class ScsMapBuilder
         var sumZ = 0.0;
         var ptTotal = 0;
 
+        var usedCityTokens = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var discoveredCities = new List<(string Token, string DisplayName, float X, float Y, float Z, int Priority)>();
+        TileVectorsDto? firstTileWithElev = null;
 
         foreach (var tile in ir.Tiles)
         {
+            firstTileWithElev ??= tile;
             var (tx, ty) = ParseTileOffset(tile.TileId);
             var offX = tx * 4000f;
             var offZ = -ty * 4000f;
@@ -88,10 +99,7 @@ public static class ScsMapBuilder
             foreach (var road in orderedRoads)
             {
                 if (tileRoadSegs >= roadSegCapPerTile) break;
-                if (road.PointsXyz.Count < 2)
-                {
-                    continue;
-                }
+                if (road.PointsXyz.Count < 2) continue;
 
                 var roadLook = road.Class switch
                 {
@@ -101,14 +109,7 @@ public static class ScsMapBuilder
                 };
 
                 var pts = SubdividePolyline(road.PointsXyz, offX, offZ, 250f, 3.0f);
-                if (pts.Count < 2)
-                {
-                    continue;
-                }
-                if (PolylineLength(pts) < 20f)
-                {
-                    continue;
-                }
+                if (pts.Count < 2 || PolylineLength(pts) < 20f) continue;
 
                 for (var i = 0; i < pts.Count; i++)
                 {
@@ -123,7 +124,7 @@ public static class ScsMapBuilder
                 }
 
                 var seg = Road.Add(map, pts[0], pts[1], roadLook);
-                ConfigureRoadSegment(seg, road.Class, grassMat, forestVeg, tileRoadSegs);
+                ConfigureRoadSegment(seg, road.Class, grassMat, forestVeg, guardrailTok, tileRoadSegs);
                 roadCount++;
                 tileRoadSegs++;
 
@@ -131,12 +132,13 @@ public static class ScsMapBuilder
                 {
                     if (tileRoadSegs >= roadSegCapPerTile) break;
                     seg = seg.Append(pts[i]);
-                    ConfigureRoadSegment(seg, road.Class, grassMat, forestVeg, tileRoadSegs);
+                    ConfigureRoadSegment(seg, road.Class, grassMat, forestVeg, guardrailTok, tileRoadSegs);
                     roadCount++;
                     tileRoadSegs++;
                 }
             }
 
+            var buildingCenters2D = new List<Vector2>();
             if (assets.Buildings.Count > 0)
             {
                 var tileBuildings = 0;
@@ -149,18 +151,37 @@ public static class ScsMapBuilder
                     var cz = (float)b.FootprintXy.Average(p => p[1]) + offZ;
                     var center2D = new Vector2(cx, cz);
 
-                    if (IsNearAnyRoad(center2D, roadSegments2D, 14.0f))
-                    {
-                        continue;
-                    }
+                    if (IsNearAnyRoad(center2D, roadSegments2D, 14.0f)) continue;
 
                     var yaw = ComputeLongestEdgeYaw(b.FootprintXy);
                     var chosen = PickBuildingModel(assets.Buildings, b);
-                    var model = Model.Add(map, new Vector3(cx, b.GroundY, cz), chosen.Token, chosen.Variant, chosen.Look);
+                    var model = TruckLib.ScsMap.Model.Add(map, new Vector3(cx, b.GroundY, cz), chosen.Token, chosen.Variant, chosen.Look);
                     model.Node.Rotation = Quaternion.CreateFromAxisAngle(Vector3.UnitY, yaw);
+                    buildingCenters2D.Add(center2D);
                     tileBuildings++;
                     buildingCount++;
                 }
+            }
+
+            // Gap-free full-sector 3D sculpted landscape (8x8 BezierPatch grid per 4km tile)
+            if (tile.Elevation is not null)
+            {
+                BuildTerrainPatches(
+                    map, tile.Elevation, offX, offZ,
+                    roadSegments2D, buildingCenters2D,
+                    grassMat, meadowMat, farmlandMat, rockMat, urbanMat, forestVeg);
+            }
+
+            // Real water polygons (BezierPatch water surface + blue GPS MapArea)
+            if (tile.Water is not null)
+            {
+                BuildWaterFeatures(map, tile.Water, tile.Elevation, offX, offZ, waterMat);
+            }
+
+            // Real junction prefabs (roundabouts & major intersections)
+            if (tile.Junctions is not null)
+            {
+                PlaceJunctionPrefabs(map, assets, tile.Junctions, tile.Elevation, offX, offZ);
             }
 
             if (tile.EconomyAdmin is not null)
@@ -174,11 +195,9 @@ public static class ScsMapBuilder
                         "town" => 1,
                         _ => 2,
                     };
-                    var tok = MakeCityToken(ea.Name);
-                    if (!discoveredCities.Any(c => c.Token == tok))
-                    {
-                        discoveredCities.Add((tok, ea.Name, (float)ea.X + offX, 0f, (float)ea.Y + offZ, prio));
-                    }
+                    var tok = MakeCityToken(ea.Name, ea.Id, usedCityTokens);
+                    var cy = tile.Elevation?.Sample((float)ea.X, (float)ea.Y, 4000f) ?? 0f;
+                    discoveredCities.Add((tok, ea.Name, (float)ea.X + offX, cy, (float)ea.Y + offZ, prio));
                 }
             }
 
@@ -200,7 +219,7 @@ public static class ScsMapBuilder
 
         if (citiesToPlace.Count == 0)
         {
-            var fallbackTok = MakeCityToken(modName);
+            var fallbackTok = MakeCityToken(modName, 1, usedCityTokens);
             citiesToPlace.Add((fallbackTok, modName, avgX, avgY, avgZ, 0));
         }
 
@@ -211,6 +230,9 @@ public static class ScsMapBuilder
         {
             CityArea.Add(map, new Vector3(city.X, city.Y, city.Z), city.Token, 350f, 350f);
         }
+
+        // Playable Starter Hub (Crossroad + Garage + Service) at the primary city
+        PlaceStarterHub(map, assets, firstCity.Token, new Vector3(firstCity.X, firstCity.Y, firstCity.Z), primaryLook);
 
         var mapDir = Path.Combine(stagingDir, "map");
         Directory.CreateDirectory(mapDir);
@@ -238,7 +260,7 @@ public static class ScsMapBuilder
 
         File.WriteAllText(
             Path.Combine(stagingDir, "description.txt"),
-            $"Generated by WorldForge (DLC mode: {dlcMode}, Perf tier: {perfTier}).\nRun 'eurotrucks2.exe -edit {modName}' -> 'edit_build' -> 'edit_save' before driving.\n",
+            $"Generated by WorldForge (DLC mode: {dlcMode}, Perf tier: {perfTier}).\nIncludes sculpted terrain, prefabs, starter garage/service, and real-world roads.\n",
             Encoding.UTF8);
 
         var attr = new StringBuilder();
@@ -273,6 +295,222 @@ public static class ScsMapBuilder
         return new ExportResult(scsPath, stagingDir, roadCount, buildingCount, cutPlaneCount);
     }
 
+    private static void BuildTerrainPatches(
+        Map map,
+        ElevationGridDto elev,
+        float offX,
+        float offZ,
+        List<(Vector2 A, Vector2 B)> roadSegments2D,
+        List<Vector2> buildingCenters2D,
+        string grassMat,
+        string meadowMat,
+        string farmlandMat,
+        string rockMat,
+        string urbanMat,
+        string? forestVeg)
+    {
+        const int gridN = 8;
+        const float patchSize = 4000f / gridN; // 500m
+
+        for (var gz = 0; gz < gridN; gz++)
+        {
+            for (var gx = 0; gx < gridN; gx++)
+            {
+                var localMinX = gx * patchSize;
+                var localMinZ = gz * patchSize;
+                var pcx = offX + localMinX + patchSize * 0.5f;
+                var pcz = offZ + localMinZ + patchSize * 0.5f;
+
+                var cps = new Vector3[4, 4];
+                var minY = float.MaxValue;
+                var maxY = float.MinValue;
+
+                for (var r = 0; r < 4; r++)
+                {
+                    var lz = localMinZ + (r / 3f) * patchSize;
+                    var dz = lz - (localMinZ + patchSize * 0.5f);
+                    for (var c = 0; c < 4; c++)
+                    {
+                        var lx = localMinX + (c / 3f) * patchSize;
+                        var dx = lx - (localMinX + patchSize * 0.5f);
+                        var y = elev.Sample(lx, lz, 4000f);
+                        if (IsNearAnyRoad(new Vector2(offX + lx, offZ + lz), roadSegments2D, 28f))
+                        {
+                            y -= 1.5f;
+                        }
+                        minY = Math.Min(minY, y);
+                        maxY = Math.Max(maxY, y);
+                        cps[r, c] = new Vector3(dx, y, dz);
+                    }
+                }
+
+                var patch = BezierPatch.Add(map, new Vector3(pcx, 0f, pcz), cps);
+                var hasBuildings = buildingCenters2D.Any(b =>
+                    b.X >= offX + localMinX && b.X <= offX + localMinX + patchSize &&
+                    b.Y >= offZ + localMinZ && b.Y <= offZ + localMinZ + patchSize);
+
+                var slopeSpan = maxY - minY;
+                var biomeMat = slopeSpan > 45f ? rockMat
+                    : hasBuildings ? urbanMat
+                    : slopeSpan < 8f && minY < 40f ? farmlandMat
+                    : ((gx + gz) % 2 == 0 ? grassMat : meadowMat);
+
+                if (patch.QuadData.BrushMaterials.Count > 0)
+                {
+                    patch.QuadData.BrushMaterials[0] = new Material(biomeMat);
+                }
+
+                if (!string.IsNullOrWhiteSpace(forestVeg) && !hasBuildings && slopeSpan is >= 10f and <= 65f && (gx + gz) % 2 == 0)
+                {
+                    patch.Vegetation[0].Name = new Token(forestVeg);
+                    patch.Vegetation[0].Density = 45;
+                }
+            }
+        }
+    }
+
+    private static void BuildWaterFeatures(
+        Map map,
+        List<WaterDto> waterList,
+        ElevationGridDto? elev,
+        float offX,
+        float offZ,
+        string waterMat)
+    {
+        var placed = 0;
+        foreach (var w in waterList)
+        {
+            if (placed >= 30) break;
+            if (!w.IsPolygon || w.PointsXy.Count < 3) continue;
+
+            var minX = (float)w.PointsXy.Min(p => p[0]);
+            var maxX = (float)w.PointsXy.Max(p => p[0]);
+            var minZ = (float)w.PointsXy.Min(p => p[1]);
+            var maxZ = (float)w.PointsXy.Max(p => p[1]);
+            var width = maxX - minX;
+            var height = maxZ - minZ;
+            if (width * height < 400f) continue;
+
+            var cx = offX + (minX + maxX) * 0.5f;
+            var cz = offZ + (minZ + maxZ) * 0.5f;
+            var wy = (elev?.Sample((minX + maxX) * 0.5f, (minZ + maxZ) * 0.5f, 4000f) ?? 0f) - 0.3f;
+
+            var patch = BezierPatch.Add(map, new Vector3(cx, wy, cz), Math.Clamp(width, 20f, 800f), Math.Clamp(height, 20f, 800f));
+            if (patch.QuadData.BrushMaterials.Count > 0)
+            {
+                patch.QuadData.BrushMaterials[0] = new Material(waterMat);
+            }
+
+            var areaPts = w.PointsXy
+                .Where((_, idx) => idx % Math.Max(1, w.PointsXy.Count / 8) == 0)
+                .Take(8)
+                .Select(p => new Vector3((float)p[0] + offX, wy, (float)p[1] + offZ))
+                .ToList();
+            if (areaPts.Count >= 3)
+            {
+                var ma = MapArea.Add(map, areaPts, MapAreaType.Visual);
+                ma.Color = 0xFFCC7722;
+            }
+            placed++;
+        }
+    }
+
+    private static void PlaceStarterHub(
+        Map map,
+        AssetCatalogInfo assets,
+        string cityToken,
+        Vector3 center,
+        string roadLook)
+    {
+        if (assets.PrefabCross4 is null || assets.PrefabGarage is null || assets.PrefabService is null) return;
+        if (!AssetCatalog.TryLoadPrefabFiles(null, assets.PrefabCross4, out var crossPpd, out var crossPmd) || crossPpd is null || crossPmd is null) return;
+        if (!AssetCatalog.TryLoadPrefabFiles(null, assets.PrefabGarage, out var garPpd, out var garPmd) || garPpd is null || garPmd is null) return;
+        if (!AssetCatalog.TryLoadPrefabFiles(null, assets.PrefabService, out var srvPpd, out var srvPmd) || srvPpd is null || srvPmd is null) return;
+
+        var cross = Prefab.Add(map, center, assets.PrefabCross4.Token, crossPpd, crossPmd, null);
+        if (cross.Nodes.Count > 0)
+        {
+            cross.AppendRoad(0, center + new Vector3(0f, 0f, -60f), roadLook, 10f, 10f);
+        }
+
+        var garPos = center + new Vector3(95f, 0f, 0f);
+        var garPrefab = Prefab.Add(map, garPos, assets.PrefabGarage.Token, garPpd, garPmd, null);
+        var garage = Garage.Add(map, garPrefab, garPos);
+        garage.CityName = cityToken;
+
+        var srvPos = center + new Vector3(-95f, 0f, 0f);
+        var srvPrefab = Prefab.Add(map, srvPos, assets.PrefabService.Token, srvPpd, srvPmd, null);
+        _ = Service.Add(map, srvPrefab, srvPos);
+    }
+
+    private static void PlaceJunctionPrefabs(
+        Map map,
+        AssetCatalogInfo assets,
+        List<JunctionDto> junctions,
+        ElevationGridDto? elev,
+        float offX,
+        float offZ)
+    {
+        var placedPts = new List<Vector2>();
+        var count = 0;
+        foreach (var j in junctions)
+        {
+            if (count >= 12) break;
+            var pt2D = new Vector2((float)j.X + offX, (float)j.Z + offZ);
+            if (placedPts.Any(p => Vector2.DistanceSquared(p, pt2D) < 120f * 120f)) continue;
+
+            var asset = j.Kind switch
+            {
+                "Roundabout" => assets.PrefabRound4,
+                "ThreeWay" => assets.PrefabRound3,
+                _ => assets.PrefabCross4,
+            };
+            if (asset is null) continue;
+            if (!AssetCatalog.TryLoadPrefabFiles(null, asset, out var ppd, out var pmd) || ppd is null || pmd is null) continue;
+
+            var jy = elev?.Sample((float)j.X, (float)j.Z, 4000f) ?? (float)j.Y;
+            var yaw = j.EdgeAnglesRad.Count > 0 ? (float)j.EdgeAnglesRad[0] : 0f;
+            _ = Prefab.Add(map, new Vector3(pt2D.X, jy, pt2D.Y), asset.Token, ppd, pmd, Quaternion.CreateFromAxisAngle(Vector3.UnitY, yaw));
+            placedPts.Add(pt2D);
+            count++;
+        }
+    }
+
+    private static string SanitizeSiiString(string raw)
+    {
+        var sb = new StringBuilder(raw.Length);
+        foreach (var ch in raw)
+        {
+            if (ch >= ' ' && ch != '"' && ch != '\\')
+            {
+                sb.Append(ch);
+            }
+        }
+        return sb.Length > 0 ? sb.ToString() : "WorldForgeCity";
+    }
+
+    private static string MakeCityToken(string name, ulong id, HashSet<string> used)
+    {
+        var sb = new StringBuilder("wf_");
+        foreach (var ch in name.ToLowerInvariant())
+        {
+            if ((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9'))
+                sb.Append(ch);
+            else if (sb.Length > 3 && sb[^1] != '_')
+                sb.Append('_');
+            if (sb.Length >= 10) break;
+        }
+        var baseTok = sb.ToString().TrimEnd('_');
+        if (baseTok.Length <= 3) baseTok = "wf_city";
+        var candidate = baseTok;
+        if (used.Contains(candidate))
+        {
+            candidate = $"{baseTok[..Math.Min(9, baseTok.Length)]}_{id % 99:D2}";
+        }
+        used.Add(candidate);
+        return candidate;
+    }
+
     private static int RoadPriority(string roadClass) => roadClass switch
     {
         "motorway" or "motorway_link" or "trunk" or "trunk_link" => 0,
@@ -293,39 +531,17 @@ public static class ScsMapBuilder
         return len;
     }
 
-    private static string SanitizeSiiString(string raw)
-    {
-        var sb = new StringBuilder(raw.Length);
-        foreach (var ch in raw)
-        {
-            if (ch >= ' ' && ch != '"' && ch != '\\')
-            {
-                sb.Append(ch);
-            }
-        }
-        return sb.Length > 0 ? sb.ToString() : "WorldForgeCity";
-    }
-
-    private static string MakeCityToken(string name)
-    {
-        var sb = new StringBuilder("wf_");
-        foreach (var ch in name.ToLowerInvariant())
-        {
-            if ((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9'))
-                sb.Append(ch);
-            else if (sb.Length > 3 && sb[^1] != '_')
-                sb.Append('_');
-            if (sb.Length >= 12) break;
-        }
-        var tok = sb.ToString().TrimEnd('_');
-        return tok.Length <= 3 ? "wf_city" : tok;
-    }
-
-    private static void ConfigureRoadSegment(Road seg, string roadClass, string? grassMat, string? forestVeg, int segIdx)
+    private static void ConfigureRoadSegment(
+        Road seg,
+        string roadClass,
+        string? grassMat,
+        string? forestVeg,
+        string? guardrailTok,
+        int segIdx)
     {
         seg.ShowInUiMap = true;
-        var isMajor = roadClass is "motorway" or "motorway_link" or "trunk" or "trunk_link"
-            or "primary" or "primary_link" or "secondary" or "secondary_link";
+        var isHighway = roadClass is "motorway" or "motorway_link" or "trunk" or "trunk_link";
+        var isMajor = isHighway || roadClass is "primary" or "primary_link" or "secondary" or "secondary_link";
         var terrainSize = isMajor ? 40 : 10;
         seg.Left.Terrain.Size = terrainSize;
         seg.Right.Terrain.Size = terrainSize;
@@ -378,10 +594,7 @@ public static class ScsMapBuilder
             var next = new Vector3((float)raw[i][0] + offX, (float)raw[i][1], (float)raw[i][2] + offZ);
             var prev = result[^1];
             var dist = Vector3.Distance(prev, next);
-            if (dist < minSegLen)
-            {
-                continue;
-            }
+            if (dist < minSegLen) continue;
             if (dist > maxSegLen)
             {
                 var steps = (int)Math.Ceiling(dist / maxSegLen);
@@ -408,10 +621,7 @@ public static class ScsMapBuilder
             if (lenSq < 1e-4f) continue;
             var t = Math.Clamp(Vector2.Dot(pt - a, ab) / lenSq, 0f, 1f);
             var proj = a + ab * t;
-            if (Vector2.DistanceSquared(pt, proj) < minDistSq)
-            {
-                return true;
-            }
+            if (Vector2.DistanceSquared(pt, proj) < minDistSq) return true;
         }
         return false;
     }

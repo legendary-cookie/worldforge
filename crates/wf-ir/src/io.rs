@@ -56,6 +56,13 @@ pub fn write_tile_rasters(tile_dir: &Path, rasters: &TileRasters) -> Result<()> 
         rasters.height,
         &rasters.environment_rgba,
     )?;
+    let mut elev_bin = Vec::with_capacity(8 + rasters.elevation_m.len() * 4);
+    elev_bin.extend_from_slice(&rasters.width.to_le_bytes());
+    elev_bin.extend_from_slice(&rasters.height.to_le_bytes());
+    for &v in &rasters.elevation_m {
+        elev_bin.extend_from_slice(&v.to_le_bytes());
+    }
+    fs::write(tile_dir.join("elevation.f32"), elev_bin)?;
     Ok(())
 }
 

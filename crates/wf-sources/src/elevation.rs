@@ -137,10 +137,10 @@ pub fn sample_elevation_grid(
     let meters_per_deg_lat = 111_320.0;
     let meters_per_deg_lon = 111_320.0 * (origin_lat * PI / 180.0).cos().max(0.1);
     for py in 0..height {
-        let dy = (f64::from(py) / f64::from(height.max(1))) * tile_size_m;
+        let dy = (f64::from(py) / f64::from((height.saturating_sub(1)).max(1))) * tile_size_m;
         let lat = origin_lat + dy / meters_per_deg_lat;
         for px in 0..width {
-            let dx = (f64::from(px) / f64::from(width.max(1))) * tile_size_m;
+            let dx = (f64::from(px) / f64::from((width.saturating_sub(1)).max(1))) * tile_size_m;
             let lon = origin_lon + dx / meters_per_deg_lon;
             out.push(cascade.sample(lat, lon));
         }

@@ -2,6 +2,7 @@ using System.Text;
 using System.Text.RegularExpressions;
 using TruckLib.HashFs;
 using TruckLib.Models;
+using TruckLib.Models.Ppd;
 
 namespace WorldForge.ExporterScs;
 
@@ -12,6 +13,14 @@ public sealed record VerifiedModelAsset(
     string Look,
     string Category);
 
+public sealed record VerifiedPrefabAsset(
+    string Token,
+    string PpdPath,
+    string PmdPath,
+    string Variant,
+    string Look,
+    int NodeCount);
+
 public sealed record AssetCatalogInfo(
     string? RoadMotorway,
     string? RoadPrimary,
@@ -21,7 +30,19 @@ public sealed record AssetCatalogInfo(
     string? BuildingModel,
     List<VerifiedModelAsset> Buildings,
     List<string> SampleRoadLooks,
-    List<string> SampleModels);
+    List<string> SampleModels,
+    string? TerrainMeadow = null,
+    string? TerrainFarmland = null,
+    string? TerrainRock = null,
+    string? TerrainUrban = null,
+    string? TerrainWater = null,
+    string? RailingGuardrail = null,
+    string? RailingBridge = null,
+    VerifiedPrefabAsset? PrefabGarage = null,
+    VerifiedPrefabAsset? PrefabService = null,
+    VerifiedPrefabAsset? PrefabCross4 = null,
+    VerifiedPrefabAsset? PrefabRound4 = null,
+    VerifiedPrefabAsset? PrefabRound3 = null);
 
 public static class AssetCatalog
 {
@@ -198,12 +219,52 @@ public static class AssetCatalog
             motorway,
             primary,
             urban,
-            terrainGrass,
-            vegetationForest,
+            terrainGrass ?? "share_5",
+            vegetationForest ?? "nm_35",
             verifiedBuildings.FirstOrDefault()?.Token,
             verifiedBuildings,
             roadLooks.Take(20).ToList(),
-            verifiedBuildings.Select(b => b.Token).Take(20).ToList());
+            verifiedBuildings.Select(b => b.Token).Take(20).ToList(),
+            TerrainMeadow: "share_716",
+            TerrainFarmland: "share_744",
+            TerrainRock: "share_16",
+            TerrainUrban: "share_28",
+            TerrainWater: "wtr_tran_15",
+            RailingGuardrail: "3",
+            RailingBridge: "13",
+            PrefabGarage: new VerifiedPrefabAsset("43002", "/prefab/garage_player/garage_small_01.ppd", "/prefab/garage_player/garage_small_01.pmd", "default", "default", 2),
+            PrefabService: new VerifiedPrefabAsset("39", "/prefab/service/service.ppd", "/prefab/service/service.pmd", "default", "grass_green", 2),
+            PrefabCross4: new VerifiedPrefabAsset("un_14004", "/prefab2/cross_temp/un/un_cross_1-1_x_1-1.ppd", "/prefab2/cross_temp/un/un_cross_1-1_x_1-1.pmd", "default", "asph_new_01", 4),
+            PrefabRound4: new VerifiedPrefabAsset("un_14001", "/prefab2/round_temp/un/un_round_1-1_x_1-1_40m.ppd", "/prefab2/round_temp/un/un_round_1-1_x_1-1_40m.pmd", "default", "asph_new_01", 4),
+            PrefabRound3: new VerifiedPrefabAsset("un_14002", "/prefab2/round_temp/un/un_round_1-1_t_1-1_40m.ppd", "/prefab2/round_temp/un/un_round_1-1_t_1-1_40m.pmd", "default", "asph_new_01", 3));
+    }
+
+    public static bool TryLoadPrefabFiles(
+        string? gameDir,
+        VerifiedPrefabAsset asset,
+        out PrefabDescriptor? ppd,
+        out Model? pmd)
+    {
+        ppd = null;
+        pmd = null;
+        var probe = GameProbe.Probe(gameDir);
+        if (!probe.Found || probe.InstallPath is null) return false;
+
+        var relPpd = asset.PpdPath.TrimStart('/');
+        var relPmd = asset.PmdPath.TrimStart('/');
+        foreach (var archiveName in new[] { "base_share.scs", "base.scs" })
+        {
+            var ap = Path.Combine(probe.InstallPath, archiveName);
+            if (!File.Exists(ap)) continue;
+            using var reader = HashFsReader.Open(ap);
+            if (ppd is null && reader.EntryExists(relPpd) == EntryType.File)
+                ppd = PrefabDescriptor.Load(reader.Extract(relPpd)[0]);
+            if (pmd is null && reader.EntryExists(relPmd) == EntryType.File)
+                pmd = Model.Load(reader.Extract(relPmd)[0], Array.Empty<byte>());
+            if (ppd is not null && pmd is not null)
+                return true;
+        }
+        return false;
     }
 
     private static bool IsBuildingPath(string desc)

@@ -48,6 +48,27 @@ pub fn compile_tiles_parallel(
             );
             input.vectors.junctions = cluster_junctions(&input.vectors.roads, 18.0);
             clear_and_align_buildings(&input.vectors.roads, &mut input.vectors.buildings, 2.0);
+            if !input.rasters.elevation_m.is_empty()
+                && input.rasters.width > 0
+                && input.rasters.height > 0
+            {
+                let w = input.rasters.width;
+                let h = input.rasters.height;
+                for b in &mut input.vectors.buildings {
+                    if b.footprint_xy.is_empty() {
+                        continue;
+                    }
+                    let cx = b.footprint_xy.iter().map(|p| p[0]).sum::<f64>()
+                        / (b.footprint_xy.len() as f64);
+                    let cz = b.footprint_xy.iter().map(|p| p[1]).sum::<f64>()
+                        / (b.footprint_xy.len() as f64);
+                    let px = ((cx / manifest.tile_size_m) * f64::from(w - 1))
+                        .clamp(0.0, f64::from(w - 1)) as usize;
+                    let py = ((cz / manifest.tile_size_m) * f64::from(h - 1))
+                        .clamp(0.0, f64::from(h - 1)) as usize;
+                    b.ground_y = input.rasters.elevation_m[py * (w as usize) + px];
+                }
+            }
             write_tile_rasters(&tile_dir, &input.rasters)?;
             write_tile_vectors(&tile_dir, &input.vectors)?;
             compiled.fetch_add(1, Ordering::Relaxed);

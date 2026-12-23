@@ -47,12 +47,52 @@ public sealed record EconomyAdminDto(
     [property: JsonPropertyName("x")] double X,
     [property: JsonPropertyName("y")] double Y);
 
+public sealed record ElevationGridDto(int Width, int Height, float[] Elevations)
+{
+    public float Sample(float x, float z, float tileSizeM)
+    {
+        if (Elevations.Length == 0 || Width <= 0 || Height <= 0) return 0f;
+        var u = Math.Clamp(x / tileSizeM, 0f, 1f) * (Width - 1);
+        var v = Math.Clamp(z / tileSizeM, 0f, 1f) * (Height - 1);
+        var x0 = (int)Math.Floor(u);
+        var y0 = (int)Math.Floor(v);
+        var x1 = Math.Min(x0 + 1, Width - 1);
+        var y1 = Math.Min(y0 + 1, Height - 1);
+        var tx = u - x0;
+        var ty = v - y0;
+        var e00 = Elevations[y0 * Width + x0];
+        var e10 = Elevations[y0 * Width + x1];
+        var e01 = Elevations[y1 * Width + x0];
+        var e11 = Elevations[y1 * Width + x1];
+        var e0 = e00 + (e10 - e00) * tx;
+        var e1 = e01 + (e11 - e01) * tx;
+        return e0 + (e1 - e0) * ty;
+    }
+}
+
+public sealed record JunctionDto(
+    [property: JsonPropertyName("id")] ulong Id,
+    [property: JsonPropertyName("kind")] string Kind,
+    [property: JsonPropertyName("x")] double X,
+    [property: JsonPropertyName("y")] double Y,
+    [property: JsonPropertyName("z")] double Z,
+    [property: JsonPropertyName("edge_angles_rad")] List<double> EdgeAnglesRad);
+
+public sealed record WaterDto(
+    [property: JsonPropertyName("id")] ulong Id,
+    [property: JsonPropertyName("is_polygon")] bool IsPolygon,
+    [property: JsonPropertyName("width_m")] float WidthM,
+    [property: JsonPropertyName("points_xy")] List<double[]> PointsXy);
+
 public sealed record TileVectorsDto(
     string TileId,
     List<RoadDto> Roads,
     List<BuildingDto> Buildings,
     List<PropDto> Props,
-    List<EconomyAdminDto>? EconomyAdmin = null);
+    List<EconomyAdminDto>? EconomyAdmin = null,
+    ElevationGridDto? Elevation = null,
+    List<JunctionDto>? Junctions = null,
+    List<WaterDto>? Water = null);
 
 public sealed record IrDataset(ManifestDto Manifest, List<TileVectorsDto> Tiles);
 
@@ -73,9 +113,25 @@ public static class IrReader
             var buildings = await ReadJsonParquetAsync<BuildingDto>(Path.Combine(tileDir, "buildings.parquet"));
             var props = await ReadJsonParquetAsync<PropDto>(Path.Combine(tileDir, "props.parquet"));
             var economyAdmin = await ReadJsonParquetAsync<EconomyAdminDto>(Path.Combine(tileDir, "economy_admin.parquet"));
-            tiles.Add(new TileVectorsDto(tileId, roads, buildings, props, economyAdmin));
+            var junctions = await ReadJsonParquetAsync<JunctionDto>(Path.Combine(tileDir, "junctions.parquet"));
+            var water = await ReadJsonParquetAsync<WaterDto>(Path.Combine(tileDir, "water.parquet"));
+            var elevation = ReadElevationBin(Path.Combine(tileDir, "elevation.f32"));
+            tiles.Add(new TileVectorsDto(tileId, roads, buildings, props, economyAdmin, elevation, junctions, water));
         }
         return new IrDataset(manifest, tiles);
+    }
+
+    private static ElevationGridDto? ReadElevationBin(string path)
+    {
+        if (!File.Exists(path)) return null;
+        var bytes = File.ReadAllBytes(path);
+        if (bytes.Length < 8) return null;
+        var w = BitConverter.ToInt32(bytes, 0);
+        var h = BitConverter.ToInt32(bytes, 4);
+        if (w <= 0 || h <= 0 || bytes.Length < 8 + w * h * 4) return null;
+        var elev = new float[w * h];
+        Buffer.BlockCopy(bytes, 8, elev, 0, w * h * 4);
+        return new ElevationGridDto(w, h, elev);
     }
 
     private static async Task<List<T>> ReadJsonParquetAsync<T>(string path)
