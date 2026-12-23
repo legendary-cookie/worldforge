@@ -42,6 +42,7 @@ async fn main() -> Result<()> {
             let (progress_tx, _) = broadcast::channel(64);
             let state = AppState {
                 workspace_root: PathBuf::from(".wf-cache"),
+                ui_dist_dir: PathBuf::from("studio-ui/dist"),
                 registry,
                 progress_tx,
             };

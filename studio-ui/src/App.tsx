@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Box, Globe, Hammer, Layers, Play, Search } from "lucide-react";
+import { Box, FolderOpen, Globe, Hammer, Layers, Play, Search } from "lucide-react";
 import {
   AttributionEntry,
   DataPreset,
@@ -9,6 +9,7 @@ import {
   buildProject,
   exportProject,
   listPlugins,
+  openExportFolder,
   probePlugin,
 } from "./api";
 import MapPicker from "./components/MapPicker";
@@ -285,6 +286,18 @@ export default function App() {
               <Play size={14} /> Export Mod
             </button>
           </div>
+          <button
+            className="btn secondary"
+            style={{ marginTop: 8 }}
+            onClick={() =>
+              openExportFolder(projectName)
+                .then((ev) => appendLog(ev.message))
+                .catch((err) => appendLog(`Open folder error: ${String(err)}`))
+            }
+            disabled={busy}
+          >
+            <FolderOpen size={14} /> Open Output Folder
+          </button>
           {probeInfo && (
             <p style={{ fontSize: 12, color: "#94a3b8", marginTop: 8, marginBottom: 0 }}>
               {probeInfo.message}

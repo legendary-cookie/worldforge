@@ -27,6 +27,7 @@ use wf_sources::osm::fetch_osm_bbox;
 #[derive(Clone)]
 pub struct AppState {
     pub workspace_root: PathBuf,
+    pub ui_dist_dir: PathBuf,
     pub registry: Arc<PluginRegistry>,
     pub progress_tx: broadcast::Sender<String>,
 }
@@ -92,6 +93,7 @@ fn is_safe_segment(s: &str) -> bool {
 }
 
 pub fn build_router(state: AppState) -> Router {
+    let ui_dist = state.ui_dist_dir.clone();
     let mut router = Router::new()
         .route("/api/health", get(health))
         .route("/api/plugins", get(list_plugins))
@@ -99,6 +101,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/projects", post(create_project))
         .route("/api/projects/{id}/build", post(build_project))
         .route("/api/projects/{id}/export", post(export_project))
+        .route("/api/projects/{id}/open-export", post(open_export_folder))
         .route(
             "/api/projects/{id}/tiles/{tile_id}/preview.glb",
             get(preview_glb),
@@ -107,7 +110,6 @@ pub fn build_router(state: AppState) -> Router {
         .layer(CorsLayer::permissive())
         .with_state(state);
 
-    let ui_dist = PathBuf::from("studio-ui/dist");
     if ui_dist.exists() {
         let index = ui_dist.join("index.html");
         router = router
@@ -399,6 +401,46 @@ async fn export_project(
     let _ = run_plugin_command(plugin, "verify", &["--out", &out_str, "--name", &id])
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(Json(ev))
+}
+
+async fn open_export_folder(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<PluginEvent>, StatusCode> {
+    if !is_safe_segment(&id) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let projects_root = state.workspace_root.join("projects");
+    std::fs::create_dir_all(&projects_root).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let export_dir = projects_root.join(&id).join("export");
+    std::fs::create_dir_all(&export_dir).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let canon_root =
+        std::fs::canonicalize(&projects_root).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let canon_export =
+        std::fs::canonicalize(&export_dir).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if !canon_export.starts_with(&canon_root) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+
+    #[cfg(target_os = "windows")]
+    let _ = std::process::Command::new("explorer.exe")
+        .arg(&canon_export)
+        .spawn();
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open")
+        .arg(&canon_export)
+        .spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let _ = std::process::Command::new("xdg-open")
+        .arg(&canon_export)
+        .spawn();
+
+    Ok(Json(PluginEvent {
+        status: "ok".to_string(),
+        message: format!("Opened {}", canon_export.display()),
+        data: None,
+    }))
 }
 
 async fn preview_glb(

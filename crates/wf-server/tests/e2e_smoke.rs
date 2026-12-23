@@ -59,6 +59,7 @@ async fn live_server_serves_compiled_tile_glb_and_attribution() {
     let (progress_tx, _) = broadcast::channel(16);
     let state = AppState {
         workspace_root: ws_root.clone(),
+        ui_dist_dir: ws_root.join("studio-ui/dist"),
         registry: Arc::new(PluginRegistry::discover(&ws_root.join("plugins")).unwrap()),
         progress_tx,
     };

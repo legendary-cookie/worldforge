@@ -77,3 +77,11 @@ export async function exportProject(
   if (!res.ok) throw new Error(`Export failed: ${res.status}`);
   return res.json();
 }
+
+export async function openExportFolder(projectId: string): Promise<PluginEvent> {
+  const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/open-export`, {
+    method: "POST",
+  });
+  if (!res.ok) throw new Error(`Open export folder failed: ${res.status}`);
+  return res.json();
+}

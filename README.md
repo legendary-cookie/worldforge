@@ -31,7 +31,14 @@ pnpm --dir studio-ui build
 dotnet publish plugins/exporter-scs/src/WorldForge.ExporterScs.csproj -c Release -o plugins/exporter-scs/dist
 ```
 
-### 3. Launch WorldForge Studio
+### 3. Launch WorldForge Studio (Native Desktop App)
+```bash
+cargo run --release -p wf-desktop
+# Or run the compiled native executable directly:
+.\target\release\worldforge-studio.exe
+```
+
+### 4. Or Launch as Local Web Server
 ```bash
 cargo run -p wf-server -- serve --addr 127.0.0.1:4173
 ```

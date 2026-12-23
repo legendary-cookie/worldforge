@@ -6,6 +6,7 @@ members = [
     "crates/wf-compiler",
     "crates/wf-export-gltf",
     "crates/wf-server",
+    "crates/wf-desktop",
 ]
 
 [workspace.package]
