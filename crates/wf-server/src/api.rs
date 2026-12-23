@@ -9,7 +9,20 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::broadcast;
 use tower_http::cors::CorsLayer;
+use tower_http::services::{ServeDir, ServeFile};
+use wf_compiler::pipeline::{TileInput, compile_tiles_parallel};
 use wf_export_gltf::{GlbExportOptions, LodLevel, export_tile_glb};
+use wf_ir::projection::LocalProjector;
+use wf_ir::schema::{
+    AttributionEntry, BuildingFeature, DataPreset, RoadFeature, ScaleMode, TileRasters,
+    TileVectors, WorldManifest,
+};
+use wf_sources::cache::DiskCache;
+use wf_sources::elevation::{
+    ElevationCascade, FlatZeroProvider, TerrariumHttpProvider, sample_elevation_grid,
+};
+use wf_sources::enrichers::AttributionCollector;
+use wf_sources::osm::fetch_osm_bbox;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -34,9 +47,41 @@ pub struct CreateProjectResponse {
 }
 
 #[derive(Deserialize)]
+pub struct BuildProjectRequest {
+    pub origin_lat: f64,
+    pub origin_lon: f64,
+    pub scale: ScaleMode,
+    pub preset: DataPreset,
+    #[serde(default)]
+    pub include_non_commercial: bool,
+    #[serde(default)]
+    pub offline_demo: bool,
+}
+
+#[derive(Serialize)]
+pub struct BuildProjectResponse {
+    pub project_id: String,
+    pub tiles: Vec<String>,
+    pub attribution: Vec<AttributionEntry>,
+    pub has_non_commercial: bool,
+}
+
+#[derive(Deserialize)]
 pub struct ExportRequest {
     pub plugin_id: String,
     pub tile_id: String,
+    #[serde(default = "default_dlc_mode")]
+    pub dlc_mode: String,
+    #[serde(default = "default_perf_tier")]
+    pub perf_tier: String,
+}
+
+fn default_dlc_mode() -> String {
+    "base".to_string()
+}
+
+fn default_perf_tier() -> String {
+    "balanced".to_string()
 }
 
 fn is_safe_segment(s: &str) -> bool {
@@ -47,11 +92,12 @@ fn is_safe_segment(s: &str) -> bool {
 }
 
 pub fn build_router(state: AppState) -> Router {
-    Router::new()
+    let mut router = Router::new()
         .route("/api/health", get(health))
         .route("/api/plugins", get(list_plugins))
         .route("/api/plugins/{id}/probe", post(probe_plugin))
         .route("/api/projects", post(create_project))
+        .route("/api/projects/{id}/build", post(build_project))
         .route("/api/projects/{id}/export", post(export_project))
         .route(
             "/api/projects/{id}/tiles/{tile_id}/preview.glb",
@@ -59,7 +105,15 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/jobs/{job_id}/ws", get(job_ws))
         .layer(CorsLayer::permissive())
-        .with_state(state)
+        .with_state(state);
+
+    let ui_dist = PathBuf::from("studio-ui/dist");
+    if ui_dist.exists() {
+        let index = ui_dist.join("index.html");
+        router = router
+            .fallback_service(ServeDir::new(ui_dist).not_found_service(ServeFile::new(index)));
+    }
+    router
 }
 
 async fn health() -> Json<HealthResponse> {
@@ -95,30 +149,218 @@ async fn create_project(
     Ok(Json(CreateProjectResponse { id: req.name }))
 }
 
+async fn build_project(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<BuildProjectRequest>,
+) -> Result<Json<BuildProjectResponse>, StatusCode> {
+    if !is_safe_segment(&id) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let _ = state.progress_tx.send(format!("Starting build for {id}"));
+
+    let mut collector = AttributionCollector::for_preset(req.preset);
+    if req.include_non_commercial {
+        collector.add_optional("FABDEM", "CC BY-NC-SA 4.0", true);
+        collector.add_optional("EOX Sentinel-2 Cloudless", "CC BY-NC-SA 4.0", true);
+    }
+    let attribution = collector.entries();
+    let has_non_commercial = attribution.iter().any(|a| a.non_commercial);
+
+    let ir_root = state
+        .workspace_root
+        .join("projects")
+        .join(&id)
+        .join("ir/v1");
+    let tile_id = "t+0000+0000".to_string();
+    let manifest = WorldManifest {
+        schema_version: "1.0.0".to_string(),
+        origin_lat: req.origin_lat,
+        origin_lon: req.origin_lon,
+        scale: req.scale,
+        preset: req.preset,
+        tile_size_m: 4000.0,
+        tiles: vec![tile_id.clone()],
+        attribution: attribution.clone(),
+    };
+
+    let (rasters, vectors) = if req.offline_demo {
+        let _ = state
+            .progress_tx
+            .send("Generating offline demo 4km x 4km tile...".to_string());
+        build_demo_tile_data()
+    } else {
+        let _ = state
+            .progress_tx
+            .send("Fetching OSM + Terrarium DEM...".to_string());
+        let cache = DiskCache::new(state.workspace_root.join("http_cache"));
+        let proj = LocalProjector::new(req.origin_lat, req.origin_lon);
+        let dlat = 4000.0 / 111_320.0;
+        let dlon = dlat / req.origin_lat.to_radians().cos().max(0.1);
+        let vectors = fetch_osm_bbox(
+            req.origin_lat,
+            req.origin_lon,
+            req.origin_lat + dlat,
+            req.origin_lon + dlon,
+            &cache,
+            &proj,
+        )
+        .await
+        .unwrap_or_else(|_| build_demo_tile_data().1);
+
+        let origin_lat = req.origin_lat;
+        let origin_lon = req.origin_lon;
+        let elevation_m = tokio::task::spawn_blocking(move || {
+            let cascade = ElevationCascade::new(vec![
+                Box::new(TerrariumHttpProvider::new(cache, 12)),
+                Box::new(FlatZeroProvider),
+            ]);
+            sample_elevation_grid(&cascade, origin_lat, origin_lon, 32, 32, 4000.0)
+        })
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+        let rasters = TileRasters {
+            width: 32,
+            height: 32,
+            elevation_m,
+            landcover: vec![1; 32 * 32],
+            canopy_m: vec![6; 32 * 32],
+            environment_rgba: vec![128; 32 * 32 * 4],
+        };
+        (rasters, vectors)
+    };
+
+    let _ = state
+        .progress_tx
+        .send("Compiling World IR (smoothing, junctions, buildings)...".to_string());
+    compile_tiles_parallel(
+        &ir_root,
+        &manifest,
+        vec![TileInput {
+            tile_id: tile_id.clone(),
+            rasters,
+            vectors,
+        }],
+    )
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let _ = state.progress_tx.send(format!("Build complete for {id}"));
+    Ok(Json(BuildProjectResponse {
+        project_id: id,
+        tiles: vec![tile_id],
+        attribution,
+        has_non_commercial,
+    }))
+}
+
+fn build_demo_tile_data() -> (TileRasters, TileVectors) {
+    let w = 16u32;
+    let h = 16u32;
+    let mut elevation_m = Vec::with_capacity((w * h) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            elevation_m.push((x as f32 * 0.8) + (y as f32 * 0.4));
+        }
+    }
+    let rasters = TileRasters {
+        width: w,
+        height: h,
+        elevation_m,
+        landcover: vec![1; (w * h) as usize],
+        canopy_m: vec![8; (w * h) as usize],
+        environment_rgba: vec![128; (w * h * 4) as usize],
+    };
+    let mut buildings = Vec::new();
+    for i in 0..8 {
+        let bx = 300.0 + (i as f64) * 180.0;
+        let by = 450.0 + ((i % 2) as f64) * 140.0;
+        buildings.push(BuildingFeature {
+            id: (i + 100) as u64,
+            height_m: 10.0 + (i as f32) * 2.5,
+            floors: 3 + (i as u16 % 4),
+            roof_shape: if i % 2 == 0 { "gabled" } else { "flat" }.to_string(),
+            roof_color: "#8b4513".to_string(),
+            material: "brick".to_string(),
+            use_kind: "residential".to_string(),
+            landmark: i == 0,
+            footprint_xy: vec![
+                [bx, by],
+                [bx + 45.0, by],
+                [bx + 45.0, by + 35.0],
+                [bx, by + 35.0],
+            ],
+        });
+    }
+    let vectors = TileVectors {
+        roads: vec![
+            RoadFeature {
+                id: 1,
+                class: "motorway".to_string(),
+                lanes: 2,
+                width_m: 9.0,
+                surface: "asphalt".to_string(),
+                speed_kph: 120,
+                z_layer: 0,
+                oneway: true,
+                points_xyz: vec![
+                    [100.0, 5.0, 200.0],
+                    [1800.0, 12.0, 200.0],
+                    [3600.0, 15.0, 200.0],
+                ],
+            },
+            RoadFeature {
+                id: 2,
+                class: "primary".to_string(),
+                lanes: 2,
+                width_m: 7.0,
+                surface: "asphalt".to_string(),
+                speed_kph: 70,
+                z_layer: 1,
+                oneway: false,
+                points_xyz: vec![
+                    [1800.0, 12.0, 50.0],
+                    [1800.0, 12.0, 200.0],
+                    [1800.0, 14.0, 2400.0],
+                ],
+            },
+        ],
+        buildings,
+        ..Default::default()
+    };
+    (rasters, vectors)
+}
+
 async fn export_project(
     State(state): State<AppState>,
     Path(id): Path<String>,
     Json(req): Json<ExportRequest>,
 ) -> Result<Json<PluginEvent>, StatusCode> {
-    if !is_safe_segment(&id) || !is_safe_segment(&req.plugin_id) || !is_safe_segment(&req.tile_id) {
+    if !is_safe_segment(&id)
+        || !is_safe_segment(&req.plugin_id)
+        || !is_safe_segment(&req.tile_id)
+        || !is_safe_segment(&req.dlc_mode)
+        || !is_safe_segment(&req.perf_tier)
+    {
         return Err(StatusCode::BAD_REQUEST);
     }
     let plugin = state
         .registry
         .get(&req.plugin_id)
         .ok_or(StatusCode::NOT_FOUND)?;
+    let ir_root = state
+        .workspace_root
+        .join("projects")
+        .join(&id)
+        .join("ir/v1");
+    let export_dir = state
+        .workspace_root
+        .join("projects")
+        .join(&id)
+        .join("export");
+
     if plugin.executable == "builtin" {
-        let ir_root = state
-            .workspace_root
-            .join("projects")
-            .join(&id)
-            .join("ir/v1");
-        let out_glb = state
-            .workspace_root
-            .join("projects")
-            .join(&id)
-            .join("export")
-            .join(format!("{}.glb", req.tile_id));
+        let out_glb = export_dir.join(format!("{}.glb", req.tile_id));
         export_tile_glb(
             &ir_root,
             &req.tile_id,
@@ -131,10 +373,31 @@ async fn export_project(
         return Ok(Json(PluginEvent {
             status: "ok".to_string(),
             message: format!("exported {}", req.tile_id),
+            data: Some(serde_json::json!({ "path": out_glb })),
         }));
     }
-    let ev =
-        run_plugin_command(plugin, "export", &[]).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let ir_str = ir_root.to_string_lossy().to_string();
+    let out_str = export_dir.to_string_lossy().to_string();
+    let ev = run_plugin_command(
+        plugin,
+        "export",
+        &[
+            "--ir",
+            &ir_str,
+            "--out",
+            &out_str,
+            "--name",
+            &id,
+            "--dlc-mode",
+            &req.dlc_mode,
+            "--perf",
+            &req.perf_tier,
+        ],
+    )
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let _ = run_plugin_command(plugin, "verify", &["--out", &out_str, "--name", &id])
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(Json(ev))
 }
 

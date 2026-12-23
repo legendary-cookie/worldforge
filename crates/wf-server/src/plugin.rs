@@ -18,6 +18,8 @@ pub struct PluginManifest {
 pub struct PluginEvent {
     pub status: String,
     pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -70,6 +72,7 @@ pub fn run_plugin_command(
         return Ok(PluginEvent {
             status: "ok".to_string(),
             message: format!("builtin gltf {subcmd} ready"),
+            data: None,
         });
     }
     let exe = plugin.dir.join(&plugin.executable);

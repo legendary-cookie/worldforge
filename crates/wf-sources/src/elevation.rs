@@ -1,4 +1,6 @@
+use crate::cache::DiskCache;
 use std::f64::consts::PI;
+use std::io::Cursor;
 
 pub fn decode_terrarium_rgb(r: u8, g: u8, b: u8) -> f32 {
     (f32::from(r) * 256.0 + f32::from(g) + f32::from(b) / 256.0) - 32768.0
@@ -17,6 +19,67 @@ impl ElevationProvider for FlatZeroProvider {
     }
     fn sample(&self, _lat: f64, _lon: f64) -> Option<f32> {
         Some(0.0)
+    }
+}
+
+pub struct TerrariumHttpProvider {
+    cache: DiskCache,
+    zoom: u32,
+}
+
+impl TerrariumHttpProvider {
+    pub fn new(cache: DiskCache, zoom: u32) -> Self {
+        Self { cache, zoom }
+    }
+
+    fn fetch_tile_png(&self, x: u32, y: u32) -> Option<Vec<u8>> {
+        let key = format!("{}/{}/{}", self.zoom, x, y);
+        if let Ok(Some(bytes)) = self.cache.get_bytes("terrarium", &key) {
+            return Some(bytes);
+        }
+        let url = format!(
+            "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{}/{}/{}.png",
+            self.zoom, x, y
+        );
+        let bytes = reqwest::blocking::get(&url)
+            .ok()?
+            .error_for_status()
+            .ok()?
+            .bytes()
+            .ok()?
+            .to_vec();
+        let _ = self.cache.put_bytes("terrarium", &key, &bytes);
+        Some(bytes)
+    }
+}
+
+impl ElevationProvider for TerrariumHttpProvider {
+    fn name(&self) -> &'static str {
+        "AWS-Mapzen-Terrarium"
+    }
+
+    fn sample(&self, lat: f64, lon: f64) -> Option<f32> {
+        let n = 2f64.powi(self.zoom as i32);
+        let x_float = (lon + 180.0) / 360.0 * n;
+        let lat_rad = lat.to_radians();
+        let y_float = (1.0 - (lat_rad.tan() + 1.0 / lat_rad.cos()).ln() / PI) / 2.0 * n;
+        let tx = x_float.floor().max(0.0) as u32;
+        let ty = y_float.floor().max(0.0) as u32;
+        let bytes = self.fetch_tile_png(tx, ty)?;
+        let decoder = png::Decoder::new(Cursor::new(bytes));
+        let mut reader = decoder.read_info().ok()?;
+        let mut buf = vec![0; reader.output_buffer_size()?];
+        let info = reader.next_frame(&mut buf).ok()?;
+        let px = ((x_float.fract() * f64::from(info.width)) as usize).min(info.width as usize - 1);
+        let py =
+            ((y_float.fract() * f64::from(info.height)) as usize).min(info.height as usize - 1);
+        let bpp = match info.color_type {
+            png::ColorType::Rgb => 3,
+            png::ColorType::Rgba => 4,
+            _ => return None,
+        };
+        let idx = (py * info.width as usize + px) * bpp;
+        Some(decode_terrarium_rgb(buf[idx], buf[idx + 1], buf[idx + 2]))
     }
 }
 
