@@ -1,9 +1,10 @@
 # Build & runtime artifacts
 /target/
-/node_modules/
+node_modules/
 /studio-ui/dist/
-/plugins/**/bin/
-/plugins/**/obj/
+bin/
+obj/
+/plugins/exporter-scs/dist/
 /.wf-cache/
 
 # Generated geospatial & mod outputs

@@ -1,0 +1,14 @@
+[package]
+name = "wf-compiler"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+wf-ir = { path = "../wf-ir" }
+anyhow.workspace = true
+rstar.workspace = true
+rayon.workspace = true
+
+[dev-dependencies]
+tempfile = "3.15"

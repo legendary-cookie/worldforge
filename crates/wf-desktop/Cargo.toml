@@ -1,0 +1,20 @@
+[package]
+name = "wf-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "worldforge-studio"
+path = "src/main.rs"
+
+[dependencies]
+wf-server = { path = "../wf-server" }
+anyhow.workspace = true
+axum.workspace = true
+tokio.workspace = true
+tauri = { version = "2", features = [] }
+url = "2"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }

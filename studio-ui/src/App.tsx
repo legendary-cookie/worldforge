@@ -1,0 +1,579 @@
+import { useEffect, useMemo, useState } from "react";
+import {
+  Compass,
+  Cube,
+  FolderOpen,
+  GlobeHemisphereWest,
+  Hammer,
+  MagnifyingGlass,
+  MapTrifold,
+  Play,
+} from "@phosphor-icons/react";
+import {
+  AttributionEntry,
+  DataPreset,
+  PluginEvent,
+  PluginManifest,
+  ScaleMode,
+  buildProject,
+  downloadGeofabrikPbf,
+  exportProject,
+  installEts2Mod,
+  launchEts2Editor,
+  listPlugins,
+  openExportFolder,
+  pickPbfFile,
+  probePlugin,
+  searchAtlas,
+} from "./api";
+import { ATLAS_PLACES, AtlasPlace, AtlasScope, computeSectorGrid } from "./data/atlas";
+import MapPicker from "./components/MapPicker";
+import Viewport3D from "./components/Viewport3D";
+
+const SCOPE_TABS: { id: AtlasScope; label: string }[] = [
+  { id: "continent", label: "Continents" },
+  { id: "country", label: "Countries" },
+  { id: "region", label: "Regions" },
+  { id: "city", label: "Cities" },
+];
+
+function slugify(name: string): string {
+  return (
+    name
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "_")
+      .replace(/^_+|_+$/g, "")
+      .slice(0, 32) || "worldforge_region"
+  );
+}
+
+function formatScale(s: ScaleMode): string {
+  switch (s) {
+    case "OneToOne":
+      return "1:1";
+    case "OneToFive":
+      return "1:5";
+    case "OneToTen":
+      return "1:10";
+    case "OneToNineteen":
+      return "1:19";
+  }
+}
+
+export default function App() {
+  const [viewMode, setViewMode] = useState<"2d" | "3d">("2d");
+  const [scopeTab, setScopeTab] = useState<AtlasScope>("city");
+  const [searchQuery, setSearchQuery] = useState("");
+  const [remoteResults, setRemoteResults] = useState<AtlasPlace[]>([]);
+  const [selectedPlace, setSelectedPlace] = useState<AtlasPlace>(
+    ATLAS_PLACES.find((p) => p.id === "zurich") ?? ATLAS_PLACES[0]
+  );
+
+  const [scale, setScale] = useState<ScaleMode>(selectedPlace.recommendedScale);
+  const [preset, setPreset] = useState<DataPreset>("Balanced");
+  const [includeNc, setIncludeNc] = useState(false);
+  const [offlineDemo, setOfflineDemo] = useState(false);
+  const [pbfPath, setPbfPath] = useState("");
+
+  const [plugins, setPlugins] = useState<PluginManifest[]>([]);
+  const [selectedPlugin, setSelectedPlugin] = useState("gltf");
+  const [dlcMode, setDlcMode] = useState("base");
+  const [perfTier, setPerfTier] = useState("balanced");
+
+  const [busy, setBusy] = useState(false);
+  const [builtTiles, setBuiltTiles] = useState<string[]>([]);
+  const [activeTile, setActiveTile] = useState("t+0000+0000");
+  const [glbVersion, setGlbVersion] = useState(0);
+  const [attribution, setAttribution] = useState<AttributionEntry[]>([]);
+  const [hasNc, setHasNc] = useState(false);
+  const [probeInfo, setProbeInfo] = useState<PluginEvent | null>(null);
+  const [statusLine, setStatusLine] = useState("WorldForge Studio ready.");
+
+  const projectId = useMemo(() => slugify(selectedPlace.name), [selectedPlace.name]);
+  const gridStats = useMemo(
+    () => computeSectorGrid(selectedPlace.bbox, scale),
+    [selectedPlace.bbox, scale]
+  );
+
+  useEffect(() => {
+    listPlugins()
+      .then((list) => {
+        setPlugins(list);
+        if (list.some((p) => p.id === "scs")) {
+          setSelectedPlugin("scs");
+        }
+      })
+      .catch((err) => setStatusLine(`Plugin discovery failed: ${String(err)}`));
+
+    const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+    const ws = new WebSocket(`${proto}//${window.location.host}/api/jobs/default/ws`);
+    ws.onmessage = (ev) => {
+      if (ev.data !== "connected") {
+        setStatusLine(String(ev.data));
+      }
+    };
+    return () => ws.close();
+  }, []);
+
+  useEffect(() => {
+    const q = searchQuery.trim();
+    if (q.length < 2) {
+      setRemoteResults([]);
+      return;
+    }
+    const timer = setTimeout(() => {
+      searchAtlas(q).then((items) => {
+        setRemoteResults(
+          items.map((item, idx) => ({
+            id: `nom_${idx}_${slugify(item.name)}`,
+            name: item.name,
+            parent: item.display_name,
+            scope: item.scope,
+            countryCode: item.country_code,
+            areaKm2: 0,
+            recommendedScale:
+              item.scope === "continent"
+                ? "OneToNineteen"
+                : item.scope === "country"
+                  ? "OneToTen"
+                  : item.scope === "region"
+                    ? "OneToFive"
+                    : "OneToOne",
+            bbox: item.bbox,
+            center: item.center,
+            geojson: item.geojson,
+          }))
+        );
+      });
+    }, 350);
+    return () => clearTimeout(timer);
+  }, [searchQuery]);
+
+  const visiblePlaces = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (q.length >= 2) {
+      const localMatches = ATLAS_PLACES.filter((p) =>
+        p.name.toLowerCase().includes(q)
+      );
+      const seen = new Set(localMatches.map((p) => p.name.toLowerCase()));
+      const merged = [...localMatches];
+      for (const r of remoteResults) {
+        if (!seen.has(r.name.toLowerCase())) {
+          merged.push(r);
+        }
+      }
+      return merged;
+    }
+    return ATLAS_PLACES.filter((p) => p.scope === scopeTab);
+  }, [scopeTab, searchQuery, remoteResults]);
+
+  const selectPlace = (place: AtlasPlace) => {
+    setSelectedPlace(place);
+    setScale(place.recommendedScale);
+    setStatusLine(`Selected ${place.name} (${place.scope}) · ${formatScale(place.recommendedScale)}`);
+  };
+
+  const handleMapClick = (lat: number, lon: number) => {
+    const dLat = 0.036;
+    const dLon = dLat / Math.max(Math.cos((lat * Math.PI) / 180), 0.1);
+    const custom: AtlasPlace = {
+      id: `custom_${lat}_${lon}`,
+      name: `Custom ${lat.toFixed(2)}, ${lon.toFixed(2)}`,
+      scope: "city",
+      areaKm2: 16,
+      recommendedScale: "OneToOne",
+      bbox: [lat - dLat / 2, lon - dLon / 2, lat + dLat / 2, lon + dLon / 2],
+      center: [lat, lon],
+    };
+    selectPlace(custom);
+  };
+
+  const handleBuild = async () => {
+    setBusy(true);
+    try {
+      const res = await buildProject(projectId, {
+        origin_lat: selectedPlace.center[0],
+        origin_lon: selectedPlace.center[1],
+        scale,
+        preset,
+        include_non_commercial: includeNc,
+        offline_demo: offlineDemo,
+        selection_name: selectedPlace.name,
+        selection_scope: selectedPlace.scope,
+        bbox: selectedPlace.bbox,
+        max_tiles: 4,
+        pbf_path: pbfPath.trim() || undefined,
+      });
+      setBuiltTiles(res.tiles);
+      setActiveTile(res.tiles[0] ?? "t+0000+0000");
+      setGlbVersion(Date.now());
+      setAttribution(res.attribution);
+      setHasNc(res.has_non_commercial);
+      setViewMode("3d");
+      setStatusLine(
+        `Built ${res.tiles.length} sector(s) for ${res.selection_name} (${res.road_count} roads, ${res.building_count} buildings) · ${
+          res.used_live_osm
+            ? "Live OSM + Terrarium DEM"
+            : `Offline Demo Fallback${res.fallback_reason ? `: ${res.fallback_reason}` : ""}`
+        }`
+      );
+    } catch (err) {
+      setStatusLine(`Build error: ${String(err)}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleProbe = async () => {
+    setBusy(true);
+    try {
+      const ev = await probePlugin(selectedPlugin);
+      setProbeInfo(ev);
+      setStatusLine(`Probe (${selectedPlugin}): ${ev.message}`);
+    } catch (err) {
+      setStatusLine(`Probe error: ${String(err)}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleExport = async () => {
+    setBusy(true);
+    try {
+      const ev = await exportProject(projectId, {
+        plugin_id: selectedPlugin,
+        tile_id: activeTile,
+        dlc_mode: dlcMode,
+        perf_tier: perfTier,
+      });
+      setStatusLine(`Export (${selectedPlugin}): ${ev.message}`);
+    } catch (err) {
+      setStatusLine(`Export error: ${String(err)}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const glbUrl =
+    glbVersion > 0
+      ? `/api/projects/${encodeURIComponent(projectId)}/tiles/${activeTile}/preview.glb?t=${glbVersion}`
+      : null;
+
+  return (
+    <div className="studio-root">
+      <header className="topbar">
+        <div className="brand">
+          <GlobeHemisphereWest size={20} color="#e89b3c" />
+          <span>WorldForge Studio</span>
+        </div>
+
+        <div className="breadcrumb">
+          <Compass size={15} />
+          <span>{selectedPlace.scope}</span>
+          <span>/</span>
+          <strong>{selectedPlace.name}</strong>
+          <span className="scale-badge">{formatScale(scale)}</span>
+        </div>
+
+        <div className="mode-tabs">
+          <button
+            className={`tab-btn ${viewMode === "2d" ? "active" : ""}`}
+            onClick={() => setViewMode("2d")}
+          >
+            <MapTrifold size={15} /> 2D Atlas
+          </button>
+          <button
+            className={`tab-btn ${viewMode === "3d" ? "active" : ""}`}
+            onClick={() => setViewMode("3d")}
+          >
+            <Cube size={15} /> 3D Preview
+          </button>
+        </div>
+      </header>
+
+      <main className="canvas-layer">
+        {viewMode === "2d" ? (
+          <MapPicker
+            bbox={selectedPlace.bbox}
+            center={selectedPlace.center}
+            scale={scale}
+            geojson={selectedPlace.geojson}
+            onMapClick={handleMapClick}
+          />
+        ) : (
+          <Viewport3D
+            glbUrl={glbUrl}
+            tiles={builtTiles}
+            activeTile={activeTile}
+            onSelectTile={(t) => {
+              setActiveTile(t);
+              setGlbVersion(Date.now());
+            }}
+          />
+        )}
+      </main>
+
+      <aside className="hud-panel hud-left">
+        <div className="hud-scroll">
+          <div className="search-wrap">
+            <MagnifyingGlass size={15} />
+            <input
+              type="text"
+              className="search-input"
+              placeholder="Search continent, country, region, city..."
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+            />
+          </div>
+
+          {searchQuery.trim().length < 2 && (
+            <div className="scope-pills">
+              {SCOPE_TABS.map((tab) => (
+                <button
+                  key={tab.id}
+                  className={`scope-pill ${scopeTab === tab.id ? "active" : ""}`}
+                  onClick={() => setScopeTab(tab.id)}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+          )}
+
+          <div className="place-list">
+            {visiblePlaces.map((place) => (
+              <button
+                key={place.id}
+                className={`place-item ${selectedPlace.id === place.id ? "active" : ""}`}
+                onClick={() => selectPlace(place)}
+              >
+                <div>
+                  <div className="place-name">{place.name}</div>
+                  <div className="place-sub">
+                    {place.areaKm2 > 0
+                      ? `${place.areaKm2.toLocaleString()} km²`
+                      : place.scope}
+                    {place.parent ? ` · ${place.parent}` : ""}
+                  </div>
+                </div>
+                <span className="scale-badge">{formatScale(place.recommendedScale)}</span>
+              </button>
+            ))}
+          </div>
+        </div>
+      </aside>
+
+      <aside className="hud-panel hud-right">
+        <div className="hud-scroll">
+          <div className="summary-box">
+            <div className="summary-row">
+              <span>Selection</span>
+              <strong>{selectedPlace.name}</strong>
+            </div>
+            <div className="summary-row">
+              <span>Scaled Footprint</span>
+              <span className="mono">
+                {gridStats.widthKm.toFixed(0)} × {gridStats.heightKm.toFixed(0)} km
+              </span>
+            </div>
+            <div className="summary-row">
+              <span>ETS2 Sectors (4 km)</span>
+              <span className="mono">{gridStats.totalSectors.toLocaleString()}</span>
+            </div>
+          </div>
+
+          <label className="field">
+            Map Scale
+            <select value={scale} onChange={(e) => setScale(e.target.value as ScaleMode)}>
+              <option value="OneToOne">1:1 (City / Metro)</option>
+              <option value="OneToFive">1:5 (Region)</option>
+              <option value="OneToTen">1:10 (Country)</option>
+              <option value="OneToNineteen">1:19 (Continent / ETS2)</option>
+            </select>
+          </label>
+
+          <label className="field">
+            Free Data Preset
+            <select value={preset} onChange={(e) => setPreset(e.target.value as DataPreset)}>
+              <option value="Fast">Fast (OSM + 30m DEM + WorldCover)</option>
+              <option value="Balanced">Balanced (+ Overture + Canopy + Climate)</option>
+              <option value="Ultra">Ultra (+ National LiDAR + 3D/Signs)</option>
+            </select>
+          </label>
+
+          <label className="checkbox-row">
+            <input
+              type="checkbox"
+              checked={includeNc}
+              onChange={(e) => setIncludeNc(e.target.checked)}
+            />
+            Include Non-Commercial (FABDEM / EOX)
+          </label>
+
+          <label className="checkbox-row">
+            <input
+              type="checkbox"
+              checked={offlineDemo}
+              onChange={(e) => setOfflineDemo(e.target.checked)}
+            />
+            Offline Demo Mode (instant synthetic)
+          </label>
+
+          <label className="field">
+            Local .osm.pbf (Optional)
+            <div style={{ display: "flex", gap: 4 }}>
+              <input
+                type="text"
+                style={{ flex: 1, minWidth: 0 }}
+                placeholder="C:\maps\region-latest.osm.pbf"
+                value={pbfPath}
+                onChange={(e) => setPbfPath(e.target.value)}
+              />
+              <button
+                type="button"
+                className="btn secondary"
+                style={{ padding: "4px 8px", width: "auto" }}
+                disabled={busy}
+                onClick={() =>
+                  pickPbfFile().then((r) => {
+                    if (r.path) setPbfPath(r.path);
+                  })
+                }
+              >
+                Browse
+              </button>
+              {selectedPlace.countryCode && (
+                <button
+                  type="button"
+                  className="btn secondary"
+                  style={{ padding: "4px 8px", width: "auto" }}
+                  disabled={busy}
+                  onClick={() => {
+                    setBusy(true);
+                    downloadGeofabrikPbf(selectedPlace.countryCode!)
+                      .then((r) => {
+                        setPbfPath(r.path);
+                        setStatusLine(
+                          `Geofabrik ${selectedPlace.countryCode} ready (${(r.bytes / 1048576).toFixed(1)} MB)`
+                        );
+                      })
+                      .catch((err) => setStatusLine(`PBF download error: ${String(err)}`))
+                      .finally(() => setBusy(false));
+                  }}
+                >
+                  Get {selectedPlace.countryCode}
+                </button>
+              )}
+            </div>
+          </label>
+
+          {hasNc && (
+            <div className="warn-box">
+              Non-commercial datasets enabled. Do not distribute commercially.
+            </div>
+          )}
+
+          <button className="btn" onClick={handleBuild} disabled={busy}>
+            <Hammer size={15} /> Build World
+          </button>
+
+          <div className="divider" />
+
+          <label className="field">
+            Target Exporter
+            <select
+              value={selectedPlugin}
+              onChange={(e) => setSelectedPlugin(e.target.value)}
+            >
+              {plugins.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name}
+                </option>
+              ))}
+            </select>
+          </label>
+
+          {selectedPlugin === "scs" && (
+            <>
+              <label className="field">
+                Asset Compatibility
+                <select value={dlcMode} onChange={(e) => setDlcMode(e.target.value)}>
+                  <option value="base">Base-Game Only (Zero DLCs)</option>
+                  <option value="owned">Use Owned DLC Regional Assets</option>
+                </select>
+              </label>
+              <label className="field">
+                Performance Tier
+                <select value={perfTier} onChange={(e) => setPerfTier(e.target.value)}>
+                  <option value="ultra-light">Ultra-Light (Max FPS)</option>
+                  <option value="balanced">Balanced (Auto-LOD + Cut Planes)</option>
+                  <option value="high">High Detail</option>
+                </select>
+              </label>
+            </>
+          )}
+
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
+            <button className="btn secondary" onClick={handleProbe} disabled={busy}>
+              Probe
+            </button>
+            <button className="btn" onClick={handleExport} disabled={busy}>
+              <Play size={14} /> Export Mod
+            </button>
+          </div>
+
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
+            <button
+              className="btn secondary"
+              onClick={() =>
+                openExportFolder(projectId)
+                  .then((ev) => setStatusLine(ev.message))
+                  .catch((err) => setStatusLine(`Open folder error: ${String(err)}`))
+              }
+              disabled={busy}
+            >
+              <FolderOpen size={14} /> Output Folder
+            </button>
+            <button
+              className="btn secondary"
+              onClick={() =>
+                installEts2Mod(projectId)
+                  .then((ev) => setStatusLine(ev.message))
+                  .catch((err) => setStatusLine(`Install error: ${String(err)}`))
+              }
+              disabled={busy || selectedPlugin !== "scs"}
+            >
+              Copy to ETS2
+            </button>
+          </div>
+
+          <button
+            className="btn secondary"
+            onClick={() =>
+              launchEts2Editor(projectId)
+                .then((ev) => setStatusLine(ev.message))
+                .catch((err) => setStatusLine(`Launch ETS2 error: ${String(err)}`))
+            }
+            disabled={busy || selectedPlugin !== "scs"}
+          >
+            Launch ETS2 Editor
+          </button>
+
+          {attribution.length > 0 && (
+            <div style={{ fontSize: 11, color: "#8f9d96" }}>
+              Licenses: {attribution.map((a) => a.dataset).join(", ")}
+            </div>
+          )}
+        </div>
+      </aside>
+
+      <footer className="statusbar">
+        <div className="status-pill">
+          <span className="dot-ok" />
+          <span>{probeInfo ? probeInfo.message : "Local Studio Connected"}</span>
+        </div>
+        <div className="mono">{statusLine}</div>
+      </footer>
+    </div>
+  );
+}

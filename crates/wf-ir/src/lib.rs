@@ -1,0 +1,122 @@
+pub mod io;
+pub mod projection;
+pub mod schema;
+
+#[cfg(test)]
+mod tests {
+    use super::io::{
+        read_manifest, read_tile_rasters, read_tile_vectors, write_manifest, write_tile_rasters,
+        write_tile_vectors,
+    };
+    use super::projection::{LocalProjector, tile_id_for_xy};
+    use super::schema::{
+        AttributionEntry, BuildingFeature, DataPreset, JunctionFeature, JunctionKind, RoadFeature,
+        ScaleMode, TileRasters, TileVectors, WorldManifest,
+    };
+    use tempfile::tempdir;
+
+    #[test]
+    fn projector_centers_origin_unprojects_and_maps_tiles() {
+        let proj = LocalProjector::new(52.5200, 13.4050);
+        let (x0, y0) = proj.project(52.5200, 13.4050);
+        assert!(x0.abs() < 1e-6);
+        assert!(y0.abs() < 1e-6);
+
+        let (x1, y1) = proj.project(52.5560, 13.4640);
+        assert!(x1 > 3000.0 && x1 < 5000.0);
+        assert!(y1 > 3000.0 && y1 < 5000.0);
+
+        let (lat, lon) = proj.unproject(x1, y1);
+        assert!((lat - 52.5560).abs() < 1e-6);
+        assert!((lon - 13.4640).abs() < 1e-6);
+
+        assert_eq!(tile_id_for_xy(0.0, 0.0, 4000.0), "t+0000+0000");
+        assert_eq!(tile_id_for_xy(4500.0, -100.0, 4000.0), "t+0001-0001");
+    }
+
+    #[test]
+    fn ir_v1_round_trip_manifest_rasters_and_vectors() {
+        let dir = tempdir().unwrap();
+        let ir_root = dir.path().join("ir/v1");
+        let manifest = WorldManifest {
+            schema_version: "1.0.0".to_string(),
+            origin_lat: 52.52,
+            origin_lon: 13.405,
+            scale: ScaleMode::OneToOne,
+            preset: DataPreset::Balanced,
+            tile_size_m: 4000.0,
+            tiles: vec!["t+0000+0000".to_string()],
+            attribution: vec![AttributionEntry {
+                dataset: "OpenStreetMap".to_string(),
+                license: "ODbL".to_string(),
+                non_commercial: false,
+            }],
+        };
+        write_manifest(&ir_root, &manifest).unwrap();
+        let loaded_manifest = read_manifest(&ir_root).unwrap();
+        assert_eq!(loaded_manifest.tiles, vec!["t+0000+0000"]);
+
+        let tile_dir = ir_root.join("tiles/t+0000+0000");
+        let rasters = TileRasters {
+            width: 4,
+            height: 4,
+            elevation_m: vec![10.0; 16],
+            landcover: vec![1; 16],
+            canopy_m: vec![12; 16],
+            environment_rgba: vec![128; 64],
+        };
+        write_tile_rasters(&tile_dir, &rasters).unwrap();
+        let loaded_rasters = read_tile_rasters(&tile_dir).unwrap();
+        assert_eq!(loaded_rasters.elevation_m, rasters.elevation_m);
+        assert_eq!(loaded_rasters.landcover, rasters.landcover);
+        assert_eq!(loaded_rasters.canopy_m, rasters.canopy_m);
+        assert_eq!(loaded_rasters.environment_rgba, rasters.environment_rgba);
+
+        let vectors = TileVectors {
+            roads: vec![RoadFeature {
+                id: 1,
+                class: "motorway".to_string(),
+                lanes: 2,
+                width_m: 8.5,
+                surface: "asphalt".to_string(),
+                speed_kph: 120,
+                z_layer: 0,
+                oneway: true,
+                points_xyz: vec![[0.0, 10.0, 0.0], [100.0, 10.0, 50.0]],
+            }],
+            junctions: vec![JunctionFeature {
+                id: 10,
+                kind: JunctionKind::FourWay,
+                x: 100.0,
+                y: 10.0,
+                z: 50.0,
+                edge_angles_rad: vec![
+                    0.0,
+                    std::f64::consts::FRAC_PI_2,
+                    std::f64::consts::PI,
+                    3.0 * std::f64::consts::FRAC_PI_2,
+                ],
+            }],
+            rails: vec![],
+            water: vec![],
+            buildings: vec![BuildingFeature {
+                id: 20,
+                height_m: 15.0,
+                ground_y: 0.0,
+                floors: 4,
+                roof_shape: "gabled".to_string(),
+                roof_color: "#8b4513".to_string(),
+                material: "brick".to_string(),
+                use_kind: "residential".to_string(),
+                landmark: false,
+                footprint_xy: vec![[10.0, 10.0], [20.0, 10.0], [20.0, 20.0], [10.0, 20.0]],
+            }],
+            props: vec![],
+            economy_admin: vec![],
+        };
+        write_tile_vectors(&tile_dir, &vectors).unwrap();
+        let loaded_vectors = read_tile_vectors(&tile_dir).unwrap();
+        assert_eq!(loaded_vectors.roads.len(), 1);
+        assert_eq!(loaded_vectors.buildings[0].roof_shape, "gabled");
+    }
+}
