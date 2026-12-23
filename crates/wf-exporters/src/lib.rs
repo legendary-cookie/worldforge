@@ -125,6 +125,115 @@ pub(crate) fn load_first_tile(
     Ok((tile_id, rasters, vectors))
 }
 
+pub(crate) struct StitchedWorld {
+    pub first_tile_id: String,
+    pub rasters: TileRasters,
+    pub vectors: wf_ir::schema::TileVectors,
+    pub world_size_m: f64,
+}
+
+fn parse_tile_xy(tile_id: &str) -> (i32, i32) {
+    if tile_id.len() >= 11 && tile_id.starts_with('t') {
+        let tx = tile_id[1..6].parse::<i32>().unwrap_or(0);
+        let ty = tile_id[6..11].parse::<i32>().unwrap_or(0);
+        return (tx, ty);
+    }
+    (0, 0)
+}
+
+pub(crate) fn load_stitched_world(ir_root: &Path) -> Result<StitchedWorld> {
+    let manifest = read_manifest(ir_root)?;
+    let first_tile_id = manifest
+        .tiles
+        .first()
+        .cloned()
+        .context("manifest has no tiles")?;
+    if manifest.tiles.len() <= 1 {
+        let (_, rasters, vectors) = load_first_tile(ir_root)?;
+        return Ok(StitchedWorld {
+            first_tile_id,
+            rasters,
+            vectors,
+            world_size_m: manifest.tile_size_m,
+        });
+    }
+
+    let mut parsed = Vec::with_capacity(manifest.tiles.len());
+    let mut min_tx = i32::MAX;
+    let mut max_tx = i32::MIN;
+    let mut min_ty = i32::MAX;
+    let mut max_ty = i32::MIN;
+    for tid in &manifest.tiles {
+        let (tx, ty) = parse_tile_xy(tid);
+        min_tx = min_tx.min(tx);
+        max_tx = max_tx.max(tx);
+        min_ty = min_ty.min(ty);
+        max_ty = max_ty.max(ty);
+        let tile_dir = ir_root.join("tiles").join(tid);
+        let r = read_tile_rasters(&tile_dir)?;
+        let v = read_tile_vectors(&tile_dir)?;
+        parsed.push((tx, ty, r, v));
+    }
+
+    let cols = (max_tx - min_tx + 1).max(1) as usize;
+    let rows = (max_ty - min_ty + 1).max(1) as usize;
+    let tw = parsed[0].2.width as usize;
+    let th = parsed[0].2.height as usize;
+    let full_w = cols * tw;
+    let full_h = rows * th;
+    let mut elevation_m = vec![0.0f32; full_w * full_h];
+    let mut landcover = vec![1u8; full_w * full_h];
+    let mut merged = wf_ir::schema::TileVectors::default();
+
+    for (tx, ty, r, v) in parsed {
+        let gx = (tx - min_tx) as usize;
+        let gy = (max_ty - ty) as usize;
+        for row in 0..th.min(r.height as usize) {
+            for col in 0..tw.min(r.width as usize) {
+                let src = row * (r.width as usize) + col;
+                let dst = (gy * th + row) * full_w + (gx * tw + col);
+                if let Some(&e) = r.elevation_m.get(src) {
+                    elevation_m[dst] = e;
+                }
+                if let Some(&lc) = r.landcover.get(src) {
+                    landcover[dst] = lc;
+                }
+            }
+        }
+        let off_x = (gx as f64) * manifest.tile_size_m;
+        let off_z = (gy as f64) * manifest.tile_size_m;
+        for mut road in v.roads {
+            for pt in &mut road.points_xyz {
+                pt[0] += off_x;
+                pt[2] += off_z;
+            }
+            merged.roads.push(road);
+        }
+        for mut b in v.buildings {
+            for pt in &mut b.footprint_xy {
+                pt[0] += off_x;
+                pt[1] += off_z;
+            }
+            merged.buildings.push(b);
+        }
+    }
+
+    let world_size_m = (cols.max(rows) as f64) * manifest.tile_size_m;
+    Ok(StitchedWorld {
+        first_tile_id,
+        rasters: TileRasters {
+            width: full_w as u32,
+            height: full_h as u32,
+            elevation_m,
+            landcover,
+            canopy_m: vec![6; full_w * full_h],
+            environment_rgba: vec![128; full_w * full_h * 4],
+        },
+        vectors: merged,
+        world_size_m,
+    })
+}
+
 pub(crate) fn export_glb_bytes(ir_root: &Path, tile_id: &str) -> Result<Vec<u8>> {
     let tmp = std::env::temp_dir().join(format!("wf_{tile_id}_tmp.glb"));
     export_tile_glb(

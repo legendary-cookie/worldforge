@@ -1,4 +1,4 @@
-use crate::{build_attribution_txt, encode_16bit_gray_png, load_first_tile, write_zip_entry};
+use crate::{build_attribution_txt, encode_16bit_gray_png, load_stitched_world, write_zip_entry};
 use anyhow::Result;
 use serde::Serialize;
 use std::path::Path;
@@ -13,7 +13,10 @@ pub struct Fs25Summary {
 }
 
 pub fn export_fs25_zip(ir_root: &Path, out_zip: &Path, mod_name: &str) -> Result<Fs25Summary> {
-    let (_tile_id, rasters, vectors) = load_first_tile(ir_root)?;
+    let world = load_stitched_world(ir_root)?;
+    let rasters = world.rasters;
+    let vectors = world.vectors;
+    let world_size = world.world_size_m.max(1.0);
     if let Some(parent) = out_zip.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -79,13 +82,51 @@ pub fn export_fs25_zip(ir_root: &Path, out_zip: &Path, mod_name: &str) -> Result
     let empty_items_xml =
         "<?xml version=\"1.0\" encoding=\"utf-8\" standalone=\"no\" ?>\n<items/>\n";
 
-    let mut weight_buf = Vec::new();
+    const WSIZE: usize = 512;
+    let mut asphalt_grid = vec![0u8; WSIZE * WSIZE];
+    let mut grass_grid = vec![255u8; WSIZE * WSIZE];
+    for road in vectors.roads.iter().take(600) {
+        for win in road.points_xyz.windows(2) {
+            let x0 = ((win[0][0] / world_size) * (WSIZE - 1) as f64).clamp(0.0, (WSIZE - 1) as f64);
+            let z0 = ((win[0][2] / world_size) * (WSIZE - 1) as f64).clamp(0.0, (WSIZE - 1) as f64);
+            let x1 = ((win[1][0] / world_size) * (WSIZE - 1) as f64).clamp(0.0, (WSIZE - 1) as f64);
+            let z1 = ((win[1][2] / world_size) * (WSIZE - 1) as f64).clamp(0.0, (WSIZE - 1) as f64);
+            let steps = ((x1 - x0).abs().max((z1 - z0).abs()).ceil() as usize).max(1);
+            for s in 0..=steps {
+                let t = s as f64 / steps as f64;
+                let px = (x0 + (x1 - x0) * t).round() as usize;
+                let pz = (z0 + (z1 - z0) * t).round() as usize;
+                if px < WSIZE && pz < WSIZE {
+                    asphalt_grid[pz * WSIZE + px] = 255;
+                    grass_grid[pz * WSIZE + px] = 0;
+                }
+            }
+        }
+    }
+
+    let mut asphalt_buf = Vec::new();
     {
-        let mut enc = png::Encoder::new(std::io::Cursor::new(&mut weight_buf), 512, 512);
+        let mut enc = png::Encoder::new(
+            std::io::Cursor::new(&mut asphalt_buf),
+            WSIZE as u32,
+            WSIZE as u32,
+        );
         enc.set_color(png::ColorType::Grayscale);
         enc.set_depth(png::BitDepth::Eight);
         let mut w = enc.write_header()?;
-        w.write_image_data(&vec![128u8; 512 * 512])?;
+        w.write_image_data(&asphalt_grid)?;
+    }
+    let mut grass_buf = Vec::new();
+    {
+        let mut enc = png::Encoder::new(
+            std::io::Cursor::new(&mut grass_buf),
+            WSIZE as u32,
+            WSIZE as u32,
+        );
+        enc.set_color(png::ColorType::Grayscale);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut w = enc.write_header()?;
+        w.write_image_data(&grass_grid)?;
     }
 
     let file = std::fs::File::create(out_zip)?;
@@ -96,8 +137,8 @@ pub fn export_fs25_zip(ir_root: &Path, out_zip: &Path, mod_name: &str) -> Result
     write_zip_entry(&mut zip, "maps/map.xml", map_xml.as_bytes())?;
     write_zip_entry(&mut zip, "maps/vehicles.xml", empty_items_xml.as_bytes())?;
     write_zip_entry(&mut zip, "maps/placeables.xml", empty_items_xml.as_bytes())?;
-    write_zip_entry(&mut zip, "maps/data/grass01_weight.png", &weight_buf)?;
-    write_zip_entry(&mut zip, "maps/data/asphalt01_weight.png", &weight_buf)?;
+    write_zip_entry(&mut zip, "maps/data/grass01_weight.png", &grass_buf)?;
+    write_zip_entry(&mut zip, "maps/data/asphalt01_weight.png", &asphalt_buf)?;
     write_zip_entry(&mut zip, "ATTRIBUTION.txt", attr.as_bytes())?;
     zip.finish()?;
 

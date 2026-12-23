@@ -43,7 +43,7 @@ public static class ScsMapBuilder
             CityScale = 1,
         };
 
-        var assets = AssetCatalog.Inspect(null);
+        var assets = AssetCatalog.Inspect(null, dlcMode);
         var motorwayLook = assets.RoadMotorway ?? "un22_2m";
         var primaryLook = assets.RoadPrimary ?? "un11_2m";
         var urbanLook = assets.RoadUrban ?? primaryLook;

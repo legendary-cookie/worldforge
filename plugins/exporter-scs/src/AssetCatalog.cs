@@ -69,7 +69,7 @@ public static class AssetCatalog
         "dust_collector", "chemical_processing", "grain_elevator", "logistic_add"
     ];
 
-    public static AssetCatalogInfo Inspect(string? gameDir)
+    public static AssetCatalogInfo Inspect(string? gameDir, string dlcMode = "owned")
     {
         var probe = GameProbe.Probe(gameDir);
         if (!probe.Found || probe.InstallPath is null)
@@ -109,6 +109,15 @@ public static class AssetCatalog
                     foreach (Match m in RoadLookRegex.Matches(text))
                     {
                         var tok = m.Groups[1].Value;
+                        if (dlcMode == "base" && (tok.StartsWith("ibe_", StringComparison.OrdinalIgnoreCase)
+                            || tok.StartsWith("greece_", StringComparison.OrdinalIgnoreCase)
+                            || tok.StartsWith("blkw_", StringComparison.OrdinalIgnoreCase)
+                            || tok.StartsWith("rus_", StringComparison.OrdinalIgnoreCase)
+                            || tok.StartsWith("poc_", StringComparison.OrdinalIgnoreCase)
+                            || tok.StartsWith("lux_", StringComparison.OrdinalIgnoreCase)))
+                        {
+                            continue;
+                        }
                         if (!LegacyLookRegex.IsMatch(tok) && !roadLooks.Contains(tok))
                         {
                             roadLooks.Add(tok);
@@ -130,6 +139,15 @@ public static class AssetCatalog
                     foreach (Match m in TerrainMatBlockRegex.Matches(text))
                     {
                         var tok = m.Groups[1].Value;
+                        if (dlcMode == "base" && (tok.StartsWith("ibe_", StringComparison.OrdinalIgnoreCase)
+                            || tok.StartsWith("greece_", StringComparison.OrdinalIgnoreCase)
+                            || tok.StartsWith("blkw_", StringComparison.OrdinalIgnoreCase)
+                            || tok.StartsWith("rus_", StringComparison.OrdinalIgnoreCase)
+                            || tok.StartsWith("poc_", StringComparison.OrdinalIgnoreCase)
+                            || tok.StartsWith("lux_", StringComparison.OrdinalIgnoreCase)))
+                        {
+                            continue;
+                        }
                         var body = m.Groups[2].Value;
                         var nm = NameFieldRegex.Match(body).Groups[1].Value;
                         if ((nm.Contains("grass", StringComparison.OrdinalIgnoreCase) || nm.Contains("meadow", StringComparison.OrdinalIgnoreCase))
@@ -158,6 +176,15 @@ public static class AssetCatalog
                     foreach (Match m in VegDataBlockRegex.Matches(text))
                     {
                         var tok = m.Groups[1].Value;
+                        if (dlcMode == "base" && (tok.StartsWith("ibe_", StringComparison.OrdinalIgnoreCase)
+                            || tok.StartsWith("greece_", StringComparison.OrdinalIgnoreCase)
+                            || tok.StartsWith("blkw_", StringComparison.OrdinalIgnoreCase)
+                            || tok.StartsWith("rus_", StringComparison.OrdinalIgnoreCase)
+                            || tok.StartsWith("poc_", StringComparison.OrdinalIgnoreCase)
+                            || tok.StartsWith("lux_", StringComparison.OrdinalIgnoreCase)))
+                        {
+                            continue;
+                        }
                         var body = m.Groups[2].Value;
                         var nm = NameFieldRegex.Match(body).Groups[1].Value;
                         if ((nm.Contains("forest", StringComparison.OrdinalIgnoreCase)
@@ -187,6 +214,15 @@ public static class AssetCatalog
                     foreach (Match m in ModelDefBlockRegex.Matches(text))
                     {
                         var tok = m.Groups[1].Value;
+                        if (dlcMode == "base" && (tok.StartsWith("ibe_", StringComparison.OrdinalIgnoreCase)
+                            || tok.StartsWith("greece_", StringComparison.OrdinalIgnoreCase)
+                            || tok.StartsWith("blkw_", StringComparison.OrdinalIgnoreCase)
+                            || tok.StartsWith("rus_", StringComparison.OrdinalIgnoreCase)
+                            || tok.StartsWith("poc_", StringComparison.OrdinalIgnoreCase)
+                            || tok.StartsWith("lux_", StringComparison.OrdinalIgnoreCase)))
+                        {
+                            continue;
+                        }
                         var body = m.Groups[2].Value;
                         var descMatch = ModelDescRegex.Match(body);
                         if (!descMatch.Success) continue;

@@ -27,10 +27,24 @@ pnpm --dir studio-ui install
 pnpm --dir studio-ui build
 ```
 
-### 2. Build `plugins/exporter-scs` (Requires .NET 9 SDK)
+### 2. Build `plugins/exporter-scs` (Requires .NET 10 SDK)
 ```bash
-dotnet publish plugins/exporter-scs/src/WorldForge.ExporterScs.csproj -c Release -o plugins/exporter-scs/dist
+dotnet publish plugins/exporter-scs/src/WorldForge.ExporterScs.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -o plugins/exporter-scs/dist
 ```
+
+---
+
+## Exporter Maturity & Data Sources
+
+| Exporter | Status | Notes |
+| --- | --- | --- |
+| **ETS2 / ATS (`.scs`)** | **Beta** | `BezierPatch` terrain, `.pmd`-verified buildings, bridges, guardrails, junction prefabs, starter `Garage` + `Service`. |
+| **glTF / GLB (`.glb`)** | **Beta** | Multi-material terrain mesh, road ribbons, extruded 3D buildings, LOD0/LOD1. |
+| **BeamNG.drive (`.zip`)** | **Alpha** | 16-bit heightmap, `DecalRoad` splines, terrain materials, landcover-driven forest items. |
+| **Minecraft Java (`.zip`)** | **Alpha** | 16-section Anvil chunks with `block_states` palette, roads, and extruded brick buildings. |
+| **Farming Simulator 22/25 (`.zip`)** | **Experimental** | `modDesc.xml`, 513×513 DEM, companion XMLs, and road/grass weight maps. |
+
+**Active Data Sources:** OpenStreetMap (Overpass / Geofabrik `.osm.pbf`) + AWS Mapzen Terrarium DEM + procedural sparse-region roadside building synthesis. (`ATTRIBUTION.txt` records only the datasets actually used in each build.)
 
 ### 3. Launch WorldForge Studio (Native Desktop App)
 ```bash

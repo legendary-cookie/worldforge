@@ -35,7 +35,21 @@ pub fn compile_tiles_parallel(
         .into_par_iter()
         .try_for_each(|mut input| -> Result<()> {
             let tile_dir = ir_root.join("tiles").join(&input.tile_id);
-            if tile_dir.join("elevation.tif").exists() && tile_dir.join("roads.parquet").exists() {
+            let hash_path = tile_dir.join(".tile_hash");
+            let elev_sum: f32 = input.rasters.elevation_m.iter().take(64).sum();
+            let input_hash = format!(
+                "v0.2.0:{:?}:{:.4}:{:.4}:{}:{}:{:.2}",
+                manifest.scale,
+                manifest.origin_lat,
+                manifest.origin_lon,
+                input.vectors.roads.len(),
+                input.vectors.buildings.len(),
+                elev_sum
+            );
+            if tile_dir.join("elevation.tif").exists()
+                && tile_dir.join("roads.parquet").exists()
+                && std::fs::read_to_string(&hash_path).ok().as_deref() == Some(input_hash.as_str())
+            {
                 skipped.fetch_add(1, Ordering::Relaxed);
                 return Ok(());
             }
@@ -79,6 +93,7 @@ pub fn compile_tiles_parallel(
             }
             write_tile_rasters(&tile_dir, &input.rasters)?;
             write_tile_vectors(&tile_dir, &input.vectors)?;
+            std::fs::write(&hash_path, input_hash)?;
             compiled.fetch_add(1, Ordering::Relaxed);
             Ok(())
         })?;

@@ -74,6 +74,7 @@ export default function App() {
   const [includeNc, setIncludeNc] = useState(false);
   const [offlineDemo, setOfflineDemo] = useState(false);
   const [pbfPath, setPbfPath] = useState("");
+  const [maxTiles, setMaxTiles] = useState(4);
 
   const [plugins, setPlugins] = useState<PluginManifest[]>([]);
   const [selectedPlugin, setSelectedPlugin] = useState("gltf");
@@ -201,7 +202,7 @@ export default function App() {
         selection_name: selectedPlace.name,
         selection_scope: selectedPlace.scope,
         bbox: selectedPlace.bbox,
-        max_tiles: 4,
+        max_tiles: maxTiles,
         pbf_path: pbfPath.trim() || undefined,
       });
       setBuiltTiles(res.tiles);
@@ -398,6 +399,18 @@ export default function App() {
               <option value="Fast">Fast (OSM + 30m DEM + WorldCover)</option>
               <option value="Balanced">Balanced (+ Overture + Canopy + Climate)</option>
               <option value="Ultra">Ultra (+ National LiDAR + 3D/Signs)</option>
+            </select>
+          </label>
+
+          <label className="field">
+            Max Sectors to Build
+            <select value={maxTiles} onChange={(e) => setMaxTiles(Number(e.target.value))}>
+              <option value={1}>1 Sector (4 × 4 km)</option>
+              <option value={4}>4 Sectors (2 × 2)</option>
+              <option value={9}>9 Sectors (3 × 3)</option>
+              <option value={16}>16 Sectors (4 × 4)</option>
+              <option value={36}>36 Sectors (6 × 6)</option>
+              <option value={64}>64 Sectors (8 × 8)</option>
             </select>
           </label>
 

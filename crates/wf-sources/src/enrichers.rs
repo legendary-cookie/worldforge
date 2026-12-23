@@ -12,6 +12,29 @@ pub struct AttributionCollector {
 }
 
 impl AttributionCollector {
+    pub fn for_actual_sources(
+        used_osm: bool,
+        used_terrarium: bool,
+        include_non_commercial: bool,
+    ) -> Self {
+        let mut c = Self::default();
+        if used_osm {
+            c.add_optional("OpenStreetMap", "ODbL", false);
+        }
+        if used_terrarium {
+            c.add_optional(
+                "AWS Mapzen Terrarium / Copernicus GLO-30",
+                "Open / CC-BY 4.0",
+                false,
+            );
+        }
+        if include_non_commercial {
+            c.add_optional("FABDEM", "CC BY-NC-SA 4.0", true);
+            c.add_optional("EOX Sentinel-2 Cloudless", "CC BY-NC-SA 4.0", true);
+        }
+        c
+    }
+
     pub fn for_preset(preset: DataPreset) -> Self {
         let mut c = Self::default();
         c.add_optional("OpenStreetMap", "ODbL", false);

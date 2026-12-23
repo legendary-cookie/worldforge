@@ -1,4 +1,4 @@
-use crate::{build_attribution_txt, load_first_tile, sample_bilinear, write_zip_entry};
+use crate::{build_attribution_txt, load_stitched_world, sample_bilinear, write_zip_entry};
 use anyhow::Result;
 use flate2::Compression;
 use flate2::write::{GzEncoder, ZlibEncoder};
@@ -20,7 +20,10 @@ pub fn export_minecraft_zip(
     out_zip: &Path,
     mod_name: &str,
 ) -> Result<MinecraftSummary> {
-    let (_tile_id, rasters, vectors) = load_first_tile(ir_root)?;
+    let world = load_stitched_world(ir_root)?;
+    let rasters = world.rasters;
+    let vectors = world.vectors;
+    let world_size = world.world_size_m.max(1.0);
     if let Some(parent) = out_zip.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -30,7 +33,7 @@ pub fn export_minecraft_zip(
     // Build 256x256 block surface height & block-type map (16x16 chunks)
     const SIZE: usize = 256;
     let mut heights = vec![64i32; SIZE * SIZE];
-    let mut surface_kind = vec![0u8; SIZE * SIZE]; // 0=grass, 1=road(gray_concrete), 2=building(bricks)
+    let mut surface_kind = vec![0u8; SIZE * SIZE]; // 0=grass, 1=road(gray_concrete), 2=building(bricks), 3=water
 
     let min_e = rasters
         .elevation_m
@@ -45,15 +48,27 @@ pub fn export_minecraft_zip(
             let u = x as f64 / (SIZE - 1) as f64;
             let e = (sample_bilinear(&rasters, u, v) - min_e).clamp(0.0, 160.0);
             heights[z * SIZE + x] = 64 + (e * 0.4).round() as i32;
+            let lx = ((u * f64::from(rasters.width.saturating_sub(1))).round() as usize)
+                .min(rasters.width.saturating_sub(1) as usize);
+            let lz = ((v * f64::from(rasters.height.saturating_sub(1))).round() as usize)
+                .min(rasters.height.saturating_sub(1) as usize);
+            if rasters
+                .landcover
+                .get(lz * (rasters.width as usize) + lx)
+                .copied()
+                == Some(5)
+            {
+                surface_kind[z * SIZE + x] = 3;
+            }
         }
     }
 
     for road in vectors.roads.iter().take(600) {
         for win in road.points_xyz.windows(2) {
-            let x0 = ((win[0][0] / 4000.0) * (SIZE - 1) as f64).clamp(0.0, (SIZE - 1) as f64);
-            let z0 = ((win[0][2] / 4000.0) * (SIZE - 1) as f64).clamp(0.0, (SIZE - 1) as f64);
-            let x1 = ((win[1][0] / 4000.0) * (SIZE - 1) as f64).clamp(0.0, (SIZE - 1) as f64);
-            let z1 = ((win[1][2] / 4000.0) * (SIZE - 1) as f64).clamp(0.0, (SIZE - 1) as f64);
+            let x0 = ((win[0][0] / world_size) * (SIZE - 1) as f64).clamp(0.0, (SIZE - 1) as f64);
+            let z0 = ((win[0][2] / world_size) * (SIZE - 1) as f64).clamp(0.0, (SIZE - 1) as f64);
+            let x1 = ((win[1][0] / world_size) * (SIZE - 1) as f64).clamp(0.0, (SIZE - 1) as f64);
+            let z1 = ((win[1][2] / world_size) * (SIZE - 1) as f64).clamp(0.0, (SIZE - 1) as f64);
             let steps = ((x1 - x0).abs().max((z1 - z0).abs()).ceil() as usize).max(1);
             for s in 0..=steps {
                 let t = s as f64 / steps as f64;
@@ -67,15 +82,52 @@ pub fn export_minecraft_zip(
     }
 
     for b in vectors.buildings.iter().take(400) {
-        if let Some(first) = b.footprint_xy.first() {
-            let bx = ((first[0] / 4000.0) * (SIZE - 1) as f64)
-                .clamp(0.0, (SIZE - 1) as f64)
-                .round() as usize;
-            let bz = ((first[1] / 4000.0) * (SIZE - 1) as f64)
-                .clamp(0.0, (SIZE - 1) as f64)
-                .round() as usize;
-            if bx < SIZE && bz < SIZE {
-                surface_kind[bz * SIZE + bx] = 2;
+        if b.footprint_xy.len() < 3 {
+            continue;
+        }
+        let min_bx = ((b
+            .footprint_xy
+            .iter()
+            .map(|p| p[0])
+            .fold(f64::INFINITY, f64::min)
+            / world_size)
+            * (SIZE - 1) as f64)
+            .floor()
+            .clamp(0.0, (SIZE - 1) as f64) as usize;
+        let max_bx = ((b
+            .footprint_xy
+            .iter()
+            .map(|p| p[0])
+            .fold(f64::NEG_INFINITY, f64::max)
+            / world_size)
+            * (SIZE - 1) as f64)
+            .ceil()
+            .clamp(0.0, (SIZE - 1) as f64) as usize;
+        let min_bz = ((b
+            .footprint_xy
+            .iter()
+            .map(|p| p[1])
+            .fold(f64::INFINITY, f64::min)
+            / world_size)
+            * (SIZE - 1) as f64)
+            .floor()
+            .clamp(0.0, (SIZE - 1) as f64) as usize;
+        let max_bz = ((b
+            .footprint_xy
+            .iter()
+            .map(|p| p[1])
+            .fold(f64::NEG_INFINITY, f64::max)
+            / world_size)
+            * (SIZE - 1) as f64)
+            .ceil()
+            .clamp(0.0, (SIZE - 1) as f64) as usize;
+        for bz in min_bz..=max_bz {
+            for bx in min_bx..=max_bx {
+                let wx = (bx as f64 / (SIZE - 1) as f64) * world_size;
+                let wz = (bz as f64 / (SIZE - 1) as f64) * world_size;
+                if point_in_poly(wx, wz, &b.footprint_xy) {
+                    surface_kind[bz * SIZE + bx] = 2;
+                }
             }
         }
     }
@@ -238,6 +290,7 @@ fn build_chunk_nbt(
                         match kind {
                             1 => 5, // gray_concrete road
                             2 => 6, // bricks building base
+                            3 => 7, // water
                             _ => 4, // grass_block
                         }
                     } else if kind == 2 && wy <= surf_h + 5 {
@@ -265,6 +318,24 @@ fn build_chunk_nbt(
 
     nbt.push(0); // end root
     nbt
+}
+
+fn point_in_poly(x: f64, y: f64, poly: &[[f64; 2]]) -> bool {
+    let mut inside = false;
+    let mut j = poly.len().saturating_sub(1);
+    for i in 0..poly.len() {
+        let xi = poly[i][0];
+        let yi = poly[i][1];
+        let xj = poly[j][0];
+        let yj = poly[j][1];
+        let intersect = ((yi > y) != (yj > y))
+            && (x < (xj - xi) * (y - yi) / ((yj - yi).abs().max(1e-12) * (yj - yi).signum()) + xi);
+        if intersect {
+            inside = !inside;
+        }
+        j = i;
+    }
+    inside
 }
 
 fn nbt_tag_header(out: &mut Vec<u8>, tag_type: u8, name: &str) {

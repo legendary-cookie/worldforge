@@ -1,6 +1,10 @@
 use std::f64::consts::PI;
 
-const EARTH_RADIUS_M: f64 = 6_378_137.0;
+const WGS84_A: f64 = 6_378_137.0;
+const WGS84_F: f64 = 1.0 / 298.257_223_563;
+const WGS84_E2: f64 = WGS84_F * (2.0 - WGS84_F);
+const WGS84_EP2: f64 = WGS84_E2 / (1.0 - WGS84_E2);
+const TM_K0: f64 = 0.9996;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TileCoord {
@@ -14,11 +18,23 @@ impl TileCoord {
     }
 }
 
+fn meridional_arc(phi: f64) -> f64 {
+    let e2 = WGS84_E2;
+    let e4 = e2 * e2;
+    let e6 = e4 * e2;
+    let c0 = 1.0 - e2 / 4.0 - 3.0 * e4 / 64.0 - 5.0 * e6 / 256.0;
+    let c2 = 3.0 * e2 / 8.0 + 3.0 * e4 / 32.0 + 45.0 * e6 / 1024.0;
+    let c4 = 15.0 * e4 / 256.0 + 45.0 * e6 / 1024.0;
+    let c6 = 35.0 * e6 / 3072.0;
+    WGS84_A * (c0 * phi - c2 * (2.0 * phi).sin() + c4 * (4.0 * phi).sin() - c6 * (6.0 * phi).sin())
+}
+
+/// Local WGS-84 Transverse Mercator projector centered at `(origin_lat_deg, origin_lon_deg)`.
 #[derive(Debug, Clone, Copy)]
 pub struct LocalProjector {
     pub origin_lat_rad: f64,
     pub origin_lon_rad: f64,
-    cos_origin_lat: f64,
+    m0: f64,
 }
 
 impl LocalProjector {
@@ -28,21 +44,88 @@ impl LocalProjector {
         Self {
             origin_lat_rad,
             origin_lon_rad,
-            cos_origin_lat: origin_lat_rad.cos().max(1e-6),
+            m0: meridional_arc(origin_lat_rad),
         }
     }
 
     pub fn project(&self, lat_deg: f64, lon_deg: f64) -> (f64, f64) {
-        let lat = lat_deg * PI / 180.0;
-        let lon = lon_deg * PI / 180.0;
-        let x = EARTH_RADIUS_M * (lon - self.origin_lon_rad) * self.cos_origin_lat;
-        let y = EARTH_RADIUS_M * (lat - self.origin_lat_rad);
+        let phi = lat_deg * PI / 180.0;
+        let lam = lon_deg * PI / 180.0;
+        let sin_phi = phi.sin();
+        let cos_phi = phi.cos();
+        let tan_phi = phi.tan();
+
+        let n = WGS84_A / (1.0 - WGS84_E2 * sin_phi * sin_phi).sqrt();
+        let t = tan_phi * tan_phi;
+        let c = WGS84_EP2 * cos_phi * cos_phi;
+        let a = cos_phi * (lam - self.origin_lon_rad);
+        let a2 = a * a;
+        let a3 = a2 * a;
+        let a4 = a2 * a2;
+        let a5 = a4 * a;
+        let a6 = a4 * a2;
+
+        let x = TM_K0
+            * n
+            * (a + (1.0 - t + c) * a3 / 6.0
+                + (5.0 - 18.0 * t + t * t + 72.0 * c - 58.0 * WGS84_EP2) * a5 / 120.0);
+
+        let m = meridional_arc(phi);
+        let y = TM_K0
+            * ((m - self.m0)
+                + n * tan_phi
+                    * (a2 / 2.0
+                        + (5.0 - t + 9.0 * c + 4.0 * c * c) * a4 / 24.0
+                        + (61.0 - 58.0 * t + t * t + 600.0 * c - 330.0 * WGS84_EP2) * a6 / 720.0));
         (x, y)
     }
 
     pub fn unproject(&self, x: f64, y: f64) -> (f64, f64) {
-        let lat_rad = self.origin_lat_rad + (y / EARTH_RADIUS_M);
-        let lon_rad = self.origin_lon_rad + (x / (EARTH_RADIUS_M * self.cos_origin_lat));
+        let m = self.m0 + y / TM_K0;
+        let e1 = (1.0 - (1.0 - WGS84_E2).sqrt()) / (1.0 + (1.0 - WGS84_E2).sqrt());
+        let mu = m
+            / (WGS84_A
+                * (1.0
+                    - WGS84_E2 / 4.0
+                    - 3.0 * WGS84_E2 * WGS84_E2 / 64.0
+                    - 5.0 * WGS84_E2.powi(3) / 256.0));
+        let phi1 = mu
+            + (3.0 * e1 / 2.0 - 27.0 * e1.powi(3) / 32.0) * (2.0 * mu).sin()
+            + (21.0 * e1 * e1 / 16.0 - 55.0 * e1.powi(4) / 32.0) * (4.0 * mu).sin()
+            + (151.0 * e1.powi(3) / 96.0) * (6.0 * mu).sin()
+            + (1097.0 * e1.powi(4) / 512.0) * (8.0 * mu).sin();
+
+        let sin_p1 = phi1.sin();
+        let cos_p1 = phi1.cos();
+        let tan_p1 = phi1.tan();
+        let n1 = WGS84_A / (1.0 - WGS84_E2 * sin_p1 * sin_p1).sqrt();
+        let t1 = tan_p1 * tan_p1;
+        let c1 = WGS84_EP2 * cos_p1 * cos_p1;
+        let r1 = WGS84_A * (1.0 - WGS84_E2) / (1.0 - WGS84_E2 * sin_p1 * sin_p1).powf(1.5);
+        let d = x / (n1 * TM_K0);
+        let d2 = d * d;
+        let d3 = d2 * d;
+        let d4 = d2 * d2;
+        let d5 = d4 * d;
+        let d6 = d4 * d2;
+
+        let lat_rad = phi1
+            - (n1 * tan_p1 / r1)
+                * (d2 / 2.0
+                    - (5.0 + 3.0 * t1 + 10.0 * c1 - 4.0 * c1 * c1 - 9.0 * WGS84_EP2) * d4 / 24.0
+                    + (61.0 + 90.0 * t1 + 298.0 * c1 + 45.0 * t1 * t1
+                        - 252.0 * WGS84_EP2
+                        - 3.0 * c1 * c1)
+                        * d6
+                        / 720.0);
+
+        let lon_rad = self.origin_lon_rad
+            + (d - (1.0 + 2.0 * t1 + c1) * d3 / 6.0
+                + (5.0 - 2.0 * c1 + 28.0 * t1 - 3.0 * c1 * c1 + 8.0 * WGS84_EP2 + 24.0 * t1 * t1)
+                    * d5
+                    / 120.0)
+                / cos_p1;
+
         (lat_rad * 180.0 / PI, lon_rad * 180.0 / PI)
     }
 }

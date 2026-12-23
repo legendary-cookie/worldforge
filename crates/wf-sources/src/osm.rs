@@ -33,7 +33,21 @@ enum OverpassElement {
     Relation {
         #[allow(dead_code)]
         id: u64,
+        #[serde(default)]
+        members: Vec<OverpassMember>,
+        #[serde(default)]
+        tags: HashMap<String, String>,
     },
+}
+
+#[derive(Deserialize)]
+struct OverpassMember {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(rename = "ref")]
+    ref_id: u64,
+    #[serde(default)]
+    role: String,
 }
 
 fn pick_display_name(tags: &HashMap<String, String>) -> Option<String> {
@@ -73,114 +87,182 @@ pub fn parse_overpass_json(raw: &str, proj: &LocalProjector) -> Result<TileVecto
         }
     }
 
+    let mut ways_by_id: HashMap<u64, Vec<[f64; 2]>> = HashMap::new();
+    let mut relations: Vec<(u64, Vec<OverpassMember>, HashMap<String, String>)> = Vec::new();
     for el in parsed.elements {
-        if let OverpassElement::Way {
-            id,
-            nodes: refs,
-            tags,
-        } = el
-        {
-            let pts_xy: Vec<[f64; 2]> = refs
-                .iter()
-                .filter_map(|nid| nodes.get(nid).map(|&(x, y)| [x, y]))
-                .collect();
-            if pts_xy.len() < 2 {
-                continue;
-            }
-            if let Some(highway) = tags.get("highway") {
-                let lanes = tags
-                    .get("lanes")
-                    .and_then(|v| v.parse::<u8>().ok())
-                    .unwrap_or(2);
-                let speed_kph = tags
-                    .get("maxspeed")
-                    .and_then(|v| v.parse::<u16>().ok())
-                    .unwrap_or(50);
-                let z_layer = tags
-                    .get("layer")
-                    .and_then(|v| v.parse::<i8>().ok())
-                    .unwrap_or(0);
-                let oneway = tags.get("oneway").map(|v| v == "yes").unwrap_or(false);
-                let surface = tags
-                    .get("surface")
-                    .cloned()
-                    .unwrap_or_else(|| "asphalt".to_string());
-                vectors.roads.push(RoadFeature {
-                    id,
-                    class: highway.clone(),
-                    lanes,
-                    width_m: f32::from(lanes) * 3.5,
-                    surface,
-                    speed_kph,
-                    z_layer,
-                    oneway,
-                    points_xyz: pts_xy.into_iter().map(|[x, y]| [x, 0.0, y]).collect(),
-                });
-            } else if tags.contains_key("building") {
-                let floors = tags
-                    .get("building:levels")
-                    .and_then(|v| v.parse::<u16>().ok())
-                    .unwrap_or(2);
-                let height_m = tags
-                    .get("height")
-                    .and_then(|v| v.parse::<f32>().ok())
-                    .unwrap_or_else(|| f32::from(floors) * 3.2);
-                vectors.buildings.push(BuildingFeature {
-                    id,
-                    height_m,
-                    ground_y: 0.0,
-                    floors,
-                    roof_shape: tags
-                        .get("roof:shape")
-                        .cloned()
-                        .unwrap_or_else(|| "flat".to_string()),
-                    roof_color: tags
-                        .get("roof:colour")
-                        .cloned()
-                        .unwrap_or_else(|| "#666666".to_string()),
-                    material: tags
-                        .get("building:material")
-                        .cloned()
-                        .unwrap_or_else(|| "concrete".to_string()),
-                    use_kind: tags
-                        .get("building")
-                        .cloned()
-                        .unwrap_or_else(|| "yes".to_string()),
-                    landmark: tags.contains_key("wikidata"),
-                    footprint_xy: pts_xy,
-                });
-            } else if tags.contains_key("railway") {
-                vectors.rails.push(RailFeature {
-                    id,
-                    electrified: tags.get("electrified").map(|v| v != "no").unwrap_or(false),
-                    z_layer: tags
+        match el {
+            OverpassElement::Way {
+                id,
+                nodes: refs,
+                tags,
+            } => {
+                let pts_xy: Vec<[f64; 2]> = refs
+                    .iter()
+                    .filter_map(|nid| nodes.get(nid).map(|&(x, y)| [x, y]))
+                    .collect();
+                if pts_xy.len() < 2 {
+                    continue;
+                }
+                ways_by_id.insert(id, pts_xy.clone());
+                if let Some(highway) = tags.get("highway") {
+                    let lanes = tags
+                        .get("lanes")
+                        .and_then(|v| v.parse::<u8>().ok())
+                        .unwrap_or(2);
+                    let speed_kph = tags
+                        .get("maxspeed")
+                        .and_then(|v| v.parse::<u16>().ok())
+                        .unwrap_or(50);
+                    let z_layer = tags
                         .get("layer")
                         .and_then(|v| v.parse::<i8>().ok())
-                        .unwrap_or(0),
-                    points_xyz: pts_xy.into_iter().map(|[x, y]| [x, 0.0, y]).collect(),
-                });
-            } else if tags.contains_key("waterway")
-                || tags.get("natural").map(|v| v == "water").unwrap_or(false)
-            {
-                vectors.water.push(WaterFeature {
-                    id,
-                    is_polygon: tags.get("natural").map(|v| v == "water").unwrap_or(false),
-                    width_m: 10.0,
-                    points_xy: pts_xy,
-                });
+                        .unwrap_or(0);
+                    let oneway = tags.get("oneway").map(|v| v == "yes").unwrap_or(false);
+                    let surface = tags
+                        .get("surface")
+                        .cloned()
+                        .unwrap_or_else(|| "asphalt".to_string());
+                    vectors.roads.push(RoadFeature {
+                        id,
+                        class: highway.clone(),
+                        lanes,
+                        width_m: f32::from(lanes) * 3.5,
+                        surface,
+                        speed_kph,
+                        z_layer,
+                        oneway,
+                        points_xyz: pts_xy.into_iter().map(|[x, y]| [x, 0.0, y]).collect(),
+                    });
+                } else if tags.contains_key("building") {
+                    let floors = tags
+                        .get("building:levels")
+                        .and_then(|v| v.parse::<u16>().ok())
+                        .unwrap_or(2);
+                    let height_m = tags
+                        .get("height")
+                        .and_then(|v| v.parse::<f32>().ok())
+                        .unwrap_or_else(|| f32::from(floors) * 3.2);
+                    vectors.buildings.push(BuildingFeature {
+                        id,
+                        height_m,
+                        ground_y: 0.0,
+                        floors,
+                        roof_shape: tags
+                            .get("roof:shape")
+                            .cloned()
+                            .unwrap_or_else(|| "flat".to_string()),
+                        roof_color: tags
+                            .get("roof:colour")
+                            .cloned()
+                            .unwrap_or_else(|| "#666666".to_string()),
+                        material: tags
+                            .get("building:material")
+                            .cloned()
+                            .unwrap_or_else(|| "concrete".to_string()),
+                        use_kind: tags
+                            .get("building")
+                            .cloned()
+                            .unwrap_or_else(|| "yes".to_string()),
+                        landmark: tags.contains_key("wikidata"),
+                        footprint_xy: pts_xy,
+                    });
+                } else if tags.contains_key("railway") {
+                    vectors.rails.push(RailFeature {
+                        id,
+                        electrified: tags.get("electrified").map(|v| v != "no").unwrap_or(false),
+                        z_layer: tags
+                            .get("layer")
+                            .and_then(|v| v.parse::<i8>().ok())
+                            .unwrap_or(0),
+                        points_xyz: pts_xy.into_iter().map(|[x, y]| [x, 0.0, y]).collect(),
+                    });
+                } else if tags.contains_key("waterway")
+                    || tags.get("natural").map(|v| v == "water").unwrap_or(false)
+                {
+                    vectors.water.push(WaterFeature {
+                        id,
+                        is_polygon: tags.get("natural").map(|v| v == "water").unwrap_or(false),
+                        width_m: 10.0,
+                        points_xy: pts_xy,
+                    });
+                }
             }
+            OverpassElement::Relation { id, members, tags } => {
+                relations.push((id, members, tags));
+            }
+            OverpassElement::Node { .. } => {}
+        }
+    }
+
+    for (id, members, tags) in relations {
+        let is_water = tags.get("natural").map(|v| v == "water").unwrap_or(false)
+            || tags.contains_key("waterway");
+        let is_building = tags.contains_key("building");
+        if !is_water && !is_building {
+            continue;
+        }
+        let mut ring = Vec::new();
+        for m in members {
+            if m.kind == "way"
+                && (m.role == "outer" || m.role.is_empty())
+                && let Some(pts) = ways_by_id.get(&m.ref_id)
+            {
+                ring.extend_from_slice(pts);
+            }
+        }
+        if ring.len() < 3 {
+            continue;
+        }
+        if is_water {
+            vectors.water.push(WaterFeature {
+                id,
+                is_polygon: true,
+                width_m: 10.0,
+                points_xy: ring,
+            });
+        } else if is_building {
+            vectors.buildings.push(BuildingFeature {
+                id,
+                height_m: 10.0,
+                ground_y: 0.0,
+                floors: 3,
+                roof_shape: "flat".to_string(),
+                roof_color: "#666666".to_string(),
+                material: "concrete".to_string(),
+                use_kind: "yes".to_string(),
+                landmark: tags.contains_key("wikidata"),
+                footprint_xy: ring,
+            });
         }
     }
     Ok(vectors)
 }
 
 pub fn read_osm_pbf(path: &Path, proj: &LocalProjector) -> Result<TileVectors> {
+    read_osm_pbf_bbox(path, proj, -90.0, -180.0, 90.0, 180.0)
+}
+
+pub fn read_osm_pbf_bbox(
+    path: &Path,
+    proj: &LocalProjector,
+    south: f64,
+    west: f64,
+    north: f64,
+    east: f64,
+) -> Result<TileVectors> {
     let reader = ElementReader::from_path(path)?;
     let mut nodes: HashMap<i64, (f64, f64)> = HashMap::new();
     let mut economy_admin = Vec::new();
     let mut raw_ways: Vec<(u64, Vec<i64>, HashMap<String, String>)> = Vec::new();
+    let s_pad = south - 0.02;
+    let n_pad = north + 0.02;
+    let w_pad = west - 0.02;
+    let e_pad = east + 0.02;
     reader.for_each(|el| match el {
         Element::Node(n) => {
+            if n.lat() < s_pad || n.lat() > n_pad || n.lon() < w_pad || n.lon() > e_pad {
+                return;
+            }
             let (x, y) = proj.project(n.lat(), n.lon());
             nodes.insert(n.id(), (x, y));
             let mut place_kind = None;
@@ -208,6 +290,9 @@ pub fn read_osm_pbf(path: &Path, proj: &LocalProjector) -> Result<TileVectors> {
             }
         }
         Element::DenseNode(n) => {
+            if n.lat() < s_pad || n.lat() > n_pad || n.lon() < w_pad || n.lon() > e_pad {
+                return;
+            }
             let (x, y) = proj.project(n.lat(), n.lon());
             nodes.insert(n.id(), (x, y));
             let mut place_kind = None;
@@ -419,7 +504,7 @@ pub async fn fetch_osm_bbox(
         )
     } else {
         format!(
-            "[out:json][timeout:35];(way[\"highway\"~\"motorway|motorway_link|trunk|trunk_link|primary|primary_link|secondary|secondary_link|tertiary|tertiary_link|residential|unclassified|living_street\"]({south},{west},{north},{east});way[\"building\"]({south},{west},{north},{east});way[\"waterway\"]({south},{west},{north},{east});way[\"natural\"=\"water\"]({south},{west},{north},{east});node[\"place\"~\"city|town|village|suburb\"]({south},{west},{north},{east}););(._;>;);out body;"
+            "[out:json][timeout:35];(way[\"highway\"~\"motorway|motorway_link|trunk|trunk_link|primary|primary_link|secondary|secondary_link|tertiary|tertiary_link|residential|unclassified|living_street\"]({south},{west},{north},{east});way[\"building\"]({south},{west},{north},{east});way[\"railway\"]({south},{west},{north},{east});way[\"waterway\"]({south},{west},{north},{east});way[\"natural\"=\"water\"]({south},{west},{north},{east});node[\"place\"~\"city|town|village|suburb\"]({south},{west},{north},{east}););(._;>;);out body;"
         )
     };
     let client = reqwest::Client::builder()
@@ -506,18 +591,23 @@ pub async fn download_geofabrik_pbf(
     {
         return Ok((out_path, meta.len(), true));
     }
-    let client = reqwest::Client::builder()
-        .user_agent("WorldForge/0.1 (+https://github.com/worldforge)")
-        .timeout(std::time::Duration::from_secs(300))
-        .build()?;
-    let bytes = client
-        .get(url)
-        .send()
-        .await?
-        .error_for_status()?
-        .bytes()
-        .await?;
-    let len = bytes.len() as u64;
-    std::fs::write(&out_path, &bytes)?;
+    let part_path = dest_dir.join(format!(
+        "{}-latest.osm.pbf.part",
+        country_code.to_ascii_lowercase()
+    ));
+    let out_clone = out_path.clone();
+    let len = tokio::task::spawn_blocking(move || -> Result<u64> {
+        let client = reqwest::blocking::Client::builder()
+            .user_agent("WorldForge/0.2 (+https://github.com/legendary-cookie/worldforge)")
+            .timeout(std::time::Duration::from_secs(600))
+            .build()?;
+        let mut resp = client.get(url).send()?.error_for_status()?;
+        let mut writer = std::io::BufWriter::new(std::fs::File::create(&part_path)?);
+        let bytes_copied = std::io::copy(&mut resp, &mut writer)?;
+        drop(writer);
+        std::fs::rename(&part_path, &out_clone)?;
+        Ok(bytes_copied)
+    })
+    .await??;
     Ok((out_path, len, false))
 }

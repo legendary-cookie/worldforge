@@ -1,6 +1,6 @@
 use crate::plugin::{PluginEvent, PluginManifest, PluginRegistry, run_plugin_command};
 use axum::extract::{Path, Query, State, ws::WebSocketUpgrade};
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::broadcast;
-use tower_http::cors::CorsLayer;
+use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::services::{ServeDir, ServeFile};
 use wf_compiler::pipeline::{TileInput, compile_tiles_parallel};
 use wf_export_gltf::{GlbExportOptions, LodLevel, export_tile_glb};
@@ -24,7 +24,7 @@ use wf_sources::elevation::{
 };
 use wf_sources::enrichers::AttributionCollector;
 use wf_sources::osm::{
-    download_geofabrik_pbf, fetch_osm_bbox, rasterize_landcover_from_vectors, read_osm_pbf,
+    download_geofabrik_pbf, fetch_osm_bbox, rasterize_landcover_from_vectors, read_osm_pbf_bbox,
 };
 
 #[derive(Clone)]
@@ -167,7 +167,19 @@ pub fn build_router(state: AppState) -> Router {
             get(preview_glb),
         )
         .route("/api/jobs/{job_id}/ws", get(job_ws))
-        .layer(CorsLayer::permissive())
+        .layer(
+            CorsLayer::new()
+                .allow_origin(AllowOrigin::predicate(|origin: &HeaderValue, _| {
+                    let s = origin.to_str().unwrap_or("");
+                    s.starts_with("http://127.0.0.1")
+                        || s.starts_with("http://localhost")
+                        || s == "tauri://localhost"
+                        || s == "http://tauri.localhost"
+                        || s == "https://tauri.localhost"
+                }))
+                .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
+                .allow_headers([header::CONTENT_TYPE]),
+        )
         .with_state(state);
 
     if ui_dist.exists() {
@@ -374,25 +386,14 @@ async fn build_project(
     }
     let _ = state.progress_tx.send(format!("Starting build for {id}"));
 
-    let mut collector = AttributionCollector::for_preset(req.preset);
-    if req.include_non_commercial {
-        collector.add_optional("FABDEM", "CC BY-NC-SA 4.0", true);
-        collector.add_optional("EOX Sentinel-2 Cloudless", "CC BY-NC-SA 4.0", true);
-    }
-    let attribution = collector.entries();
-    let has_non_commercial = attribution.iter().any(|a| a.non_commercial);
-
     let ir_root = state
         .workspace_root
         .join("projects")
         .join(&id)
         .join("ir/v1");
     let tiles_root = ir_root.join("tiles");
-    if tiles_root.exists() {
-        let _ = std::fs::remove_dir_all(&tiles_root);
-    }
 
-    let max_tiles = req.max_tiles.unwrap_or(4).clamp(1, 16);
+    let max_tiles = req.max_tiles.unwrap_or(4).clamp(1, 64);
     let (tile_ids, total_estimated_tiles) = if let Some([south, west, north, east]) = req.bbox {
         let lat_mid = (south + north) * 0.5;
         let width_m = ((east - west).abs() * 111_320.0 * lat_mid.to_radians().cos().max(0.1))
@@ -418,18 +419,19 @@ async fn build_project(
         (vec!["t+0000+0000".to_string()], 1)
     };
 
-    let selection_name = req.selection_name.clone().unwrap_or_else(|| id.clone());
+    if tiles_root.exists()
+        && let Ok(entries) = std::fs::read_dir(&tiles_root)
+    {
+        for entry in entries.flatten() {
+            if let Some(name) = entry.file_name().to_str()
+                && !tile_ids.iter().any(|t| t == name)
+            {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+        }
+    }
 
-    let manifest = WorldManifest {
-        schema_version: "1.0.0".to_string(),
-        origin_lat: req.origin_lat,
-        origin_lon: req.origin_lon,
-        scale: req.scale,
-        preset: req.preset,
-        tile_size_m: 4000.0,
-        tiles: tile_ids.clone(),
-        attribution: attribution.clone(),
-    };
+    let selection_name = req.selection_name.clone().unwrap_or_else(|| id.clone());
 
     let mut used_live_osm = false;
     let mut fallback_reason: Option<String> = None;
@@ -502,9 +504,11 @@ async fn build_project(
             let _ = state
                 .progress_tx
                 .send(format!("Reading local .osm.pbf for {selection_name}..."));
-            match tokio::task::spawn_blocking(move || read_osm_pbf(&pbf_file, &proj_copy))
-                .await
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            match tokio::task::spawn_blocking(move || {
+                read_osm_pbf_bbox(&pbf_file, &proj_copy, south, west, north, east)
+            })
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
             {
                 Ok(v) => {
                     used_live_osm = true;
@@ -745,6 +749,25 @@ async fn build_project(
             });
         }
         built_inputs
+    };
+
+    let attribution = AttributionCollector::for_actual_sources(
+        used_live_osm,
+        !req.offline_demo,
+        req.include_non_commercial,
+    )
+    .entries();
+    let has_non_commercial = attribution.iter().any(|a| a.non_commercial);
+
+    let manifest = WorldManifest {
+        schema_version: "1.0.0".to_string(),
+        origin_lat: req.origin_lat,
+        origin_lon: req.origin_lon,
+        scale: req.scale,
+        preset: req.preset,
+        tile_size_m: 4000.0,
+        tiles: tile_ids.clone(),
+        attribution: attribution.clone(),
     };
 
     let road_count: usize = inputs.iter().map(|t| t.vectors.roads.len()).sum();

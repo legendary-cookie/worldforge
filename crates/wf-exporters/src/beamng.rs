@@ -1,6 +1,6 @@
 use crate::{
-    build_attribution_txt, encode_16bit_gray_png, export_glb_bytes, load_first_tile,
-    write_zip_entry,
+    build_attribution_txt, encode_16bit_gray_png, export_glb_bytes, load_stitched_world,
+    sample_bilinear, write_zip_entry,
 };
 use anyhow::Result;
 use serde::Serialize;
@@ -15,7 +15,11 @@ pub struct BeamNgSummary {
 }
 
 pub fn export_beamng_zip(ir_root: &Path, out_zip: &Path, mod_name: &str) -> Result<BeamNgSummary> {
-    let (tile_id, rasters, vectors) = load_first_tile(ir_root)?;
+    let world = load_stitched_world(ir_root)?;
+    let tile_id = world.first_tile_id;
+    let rasters = world.rasters;
+    let vectors = world.vectors;
+    let half_w = world.world_size_m * 0.5;
     if let Some(parent) = out_zip.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -122,12 +126,29 @@ pub fn export_beamng_zip(ir_root: &Path, out_zip: &Path, mod_name: &str) -> Resu
             "diffuseColor": [0.22, 0.23, 0.25, 1.0]
         }
     });
-    let forest_json = serde_json::json!({
-        "forestItems": [
-            { "type": "pine_tree", "pos": [120.0, 140.0, 12.0], "scale": 1.1 },
-            { "type": "pine_tree", "pos": [-180.0, 210.0, 15.0], "scale": 0.95 }
-        ]
-    });
+    let mut forest_items = Vec::new();
+    let rw = rasters.width as usize;
+    let rh = rasters.height as usize;
+    for row in 0..rh {
+        for col in 0..rw {
+            if forest_items.len() >= 400 {
+                break;
+            }
+            if rasters.landcover.get(row * rw + col).copied() == Some(2) {
+                let u = col as f64 / (rw.saturating_sub(1).max(1) as f64);
+                let v = row as f64 / (rh.saturating_sub(1).max(1) as f64);
+                let wx = u * world.world_size_m - half_w;
+                let wz = v * world.world_size_m - half_w;
+                let wy = sample_bilinear(&rasters, u, v);
+                forest_items.push(serde_json::json!({
+                    "type": "pine_tree",
+                    "pos": [wx, wz, wy],
+                    "scale": 0.9 + ((row + col) % 4) as f32 * 0.1
+                }));
+            }
+        }
+    }
+    let forest_json = serde_json::json!({ "forestItems": forest_items });
 
     let file = std::fs::File::create(out_zip)?;
     let mut zip = ZipWriter::new(file);
