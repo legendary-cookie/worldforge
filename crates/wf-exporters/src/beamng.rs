@@ -108,6 +108,27 @@ pub fn export_beamng_zip(ir_root: &Path, out_zip: &Path, mod_name: &str) -> Resu
         road_count += 1;
     }
 
+    let materials_json = serde_json::json!({
+        "Grass": {
+            "name": "Grass",
+            "class": "TerrainMaterial",
+            "persistentId": "wf-mat-grass",
+            "diffuseColor": [0.35, 0.52, 0.24, 1.0]
+        },
+        "Asphalt": {
+            "name": "Asphalt",
+            "class": "TerrainMaterial",
+            "persistentId": "wf-mat-asphalt",
+            "diffuseColor": [0.22, 0.23, 0.25, 1.0]
+        }
+    });
+    let forest_json = serde_json::json!({
+        "forestItems": [
+            { "type": "pine_tree", "pos": [120.0, 140.0, 12.0], "scale": 1.1 },
+            { "type": "pine_tree", "pos": [-180.0, 210.0, 15.0], "scale": 0.95 }
+        ]
+    });
+
     let file = std::fs::File::create(out_zip)?;
     let mut zip = ZipWriter::new(file);
     write_zip_entry(
@@ -124,6 +145,16 @@ pub fn export_beamng_zip(ir_root: &Path, out_zip: &Path, mod_name: &str) -> Resu
         &mut zip,
         &format!("levels/{mod_name}/main/items.level.json"),
         items.as_bytes(),
+    )?;
+    write_zip_entry(
+        &mut zip,
+        &format!("levels/{mod_name}/art/terrains/main.materials.json"),
+        serde_json::to_string_pretty(&materials_json)?.as_bytes(),
+    )?;
+    write_zip_entry(
+        &mut zip,
+        &format!("levels/{mod_name}/main.forest4.json"),
+        serde_json::to_string_pretty(&forest_json)?.as_bytes(),
     )?;
     write_zip_entry(
         &mut zip,

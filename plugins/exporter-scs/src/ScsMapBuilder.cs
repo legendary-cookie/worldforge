@@ -92,6 +92,11 @@ public static class ScsMapBuilder
             var offX = tx * 4000f;
             var offZ = -ty * 4000f;
 
+            // Place junction prefabs first so road splines clear their 20m footprint
+            var junctionCenters = tile.Junctions is not null
+                ? PlaceJunctionPrefabs(map, assets, tile.Junctions, tile.Elevation, offX, offZ)
+                : new List<Vector2>();
+
             var roadSegments2D = new List<(Vector2 A, Vector2 B)>();
             var tileRoadSegs = 0;
 
@@ -128,15 +133,24 @@ public static class ScsMapBuilder
                     }
                 }
 
-                var seg = Road.Add(map, pts[0], pts[1], roadLook);
-                ConfigureRoadSegment(seg, road.Class, road.ZLayer > 0, grassMat, forestVeg, guardrailTok, bridgeRailTok, tileRoadSegs);
-                roadCount++;
-                tileRoadSegs++;
-
-                for (var i = 2; i < pts.Count; i++)
+                Road? seg = null;
+                for (var i = 0; i < pts.Count - 1; i++)
                 {
                     if (tileRoadSegs >= roadSegCapPerTile) break;
-                    seg = seg.Append(pts[i]);
+                    var mid = new Vector2((pts[i].X + pts[i + 1].X) * 0.5f, (pts[i].Z + pts[i + 1].Z) * 0.5f);
+                    if (junctionCenters.Any(jc => Vector2.DistanceSquared(jc, mid) < 20f * 20f))
+                    {
+                        seg = null;
+                        continue;
+                    }
+                    if (seg is null)
+                    {
+                        seg = Road.Add(map, pts[i], pts[i + 1], roadLook);
+                    }
+                    else
+                    {
+                        seg = seg.Append(pts[i + 1]);
+                    }
                     ConfigureRoadSegment(seg, road.Class, road.ZLayer > 0, grassMat, forestVeg, guardrailTok, bridgeRailTok, tileRoadSegs);
                     roadCount++;
                     tileRoadSegs++;
@@ -181,12 +195,6 @@ public static class ScsMapBuilder
             if (tile.Water is not null)
             {
                 BuildWaterFeatures(map, tile.Water, tile.Elevation, offX, offZ, waterMat);
-            }
-
-            // Real junction prefabs (roundabouts & major intersections)
-            if (tile.Junctions is not null)
-            {
-                PlaceJunctionPrefabs(map, assets, tile.Junctions, tile.Elevation, offX, offZ);
             }
 
             if (tile.EconomyAdmin is not null)
@@ -451,7 +459,7 @@ public static class ScsMapBuilder
         _ = Service.Add(map, srvPrefab, srvPos);
     }
 
-    private static void PlaceJunctionPrefabs(
+    private static List<Vector2> PlaceJunctionPrefabs(
         Map map,
         AssetCatalogInfo assets,
         List<JunctionDto> junctions,
@@ -482,6 +490,7 @@ public static class ScsMapBuilder
             placedPts.Add(pt2D);
             count++;
         }
+        return placedPts;
     }
 
     private static string SanitizeSiiString(string raw)

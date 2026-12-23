@@ -16,11 +16,13 @@ import {
   PluginManifest,
   ScaleMode,
   buildProject,
+  downloadGeofabrikPbf,
   exportProject,
   installEts2Mod,
   launchEts2Editor,
   listPlugins,
   openExportFolder,
+  pickPbfFile,
   probePlugin,
   searchAtlas,
 } from "./api";
@@ -419,12 +421,50 @@ export default function App() {
 
           <label className="field">
             Local .osm.pbf (Optional)
-            <input
-              type="text"
-              placeholder="C:\maps\liechtenstein-latest.osm.pbf"
-              value={pbfPath}
-              onChange={(e) => setPbfPath(e.target.value)}
-            />
+            <div style={{ display: "flex", gap: 4 }}>
+              <input
+                type="text"
+                style={{ flex: 1, minWidth: 0 }}
+                placeholder="C:\maps\region-latest.osm.pbf"
+                value={pbfPath}
+                onChange={(e) => setPbfPath(e.target.value)}
+              />
+              <button
+                type="button"
+                className="btn secondary"
+                style={{ padding: "4px 8px", width: "auto" }}
+                disabled={busy}
+                onClick={() =>
+                  pickPbfFile().then((r) => {
+                    if (r.path) setPbfPath(r.path);
+                  })
+                }
+              >
+                Browse
+              </button>
+              {selectedPlace.countryCode && (
+                <button
+                  type="button"
+                  className="btn secondary"
+                  style={{ padding: "4px 8px", width: "auto" }}
+                  disabled={busy}
+                  onClick={() => {
+                    setBusy(true);
+                    downloadGeofabrikPbf(selectedPlace.countryCode!)
+                      .then((r) => {
+                        setPbfPath(r.path);
+                        setStatusLine(
+                          `Geofabrik ${selectedPlace.countryCode} ready (${(r.bytes / 1048576).toFixed(1)} MB)`
+                        );
+                      })
+                      .catch((err) => setStatusLine(`PBF download error: ${String(err)}`))
+                      .finally(() => setBusy(false));
+                  }}
+                >
+                  Get {selectedPlace.countryCode}
+                </button>
+              )}
+            </div>
           </label>
 
           {hasNc && (

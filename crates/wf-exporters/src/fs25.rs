@@ -71,11 +71,33 @@ pub fn export_fs25_zip(ir_root: &Path, out_zip: &Path, mod_name: &str) -> Result
     }
     i3d.push_str("  </Scene>\n</i3D>\n");
 
+    let map_xml = r#"<?xml version="1.0" encoding="utf-8" standalone="no" ?>
+<map width="2048" height="2048" imageFilename="maps/map_dem.png">
+    <terrain filename="maps/map.i3d"/>
+</map>
+"#;
+    let empty_items_xml =
+        "<?xml version=\"1.0\" encoding=\"utf-8\" standalone=\"no\" ?>\n<items/>\n";
+
+    let mut weight_buf = Vec::new();
+    {
+        let mut enc = png::Encoder::new(std::io::Cursor::new(&mut weight_buf), 512, 512);
+        enc.set_color(png::ColorType::Grayscale);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut w = enc.write_header()?;
+        w.write_image_data(&vec![128u8; 512 * 512])?;
+    }
+
     let file = std::fs::File::create(out_zip)?;
     let mut zip = ZipWriter::new(file);
     write_zip_entry(&mut zip, "modDesc.xml", mod_desc.as_bytes())?;
     write_zip_entry(&mut zip, "maps/map_dem.png", &png_bytes)?;
     write_zip_entry(&mut zip, "maps/map.i3d", i3d.as_bytes())?;
+    write_zip_entry(&mut zip, "maps/map.xml", map_xml.as_bytes())?;
+    write_zip_entry(&mut zip, "maps/vehicles.xml", empty_items_xml.as_bytes())?;
+    write_zip_entry(&mut zip, "maps/placeables.xml", empty_items_xml.as_bytes())?;
+    write_zip_entry(&mut zip, "maps/data/grass01_weight.png", &weight_buf)?;
+    write_zip_entry(&mut zip, "maps/data/asphalt01_weight.png", &weight_buf)?;
     write_zip_entry(&mut zip, "ATTRIBUTION.txt", attr.as_bytes())?;
     zip.finish()?;
 

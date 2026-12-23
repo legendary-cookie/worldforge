@@ -464,3 +464,60 @@ pub async fn fetch_osm_bbox(
     cache.put_bytes("overpass", &key, resp.as_bytes())?;
     parse_overpass_json(&resp, proj)
 }
+
+pub fn geofabrik_url_for_country(code: &str) -> Option<&'static str> {
+    match code.trim().to_ascii_uppercase().as_str() {
+        "LI" => Some("https://download.geofabrik.de/europe/liechtenstein-latest.osm.pbf"),
+        "LU" => Some("https://download.geofabrik.de/europe/luxembourg-latest.osm.pbf"),
+        "MT" => Some("https://download.geofabrik.de/europe/malta-latest.osm.pbf"),
+        "AD" => Some("https://download.geofabrik.de/europe/andorra-latest.osm.pbf"),
+        "MC" => Some("https://download.geofabrik.de/europe/monaco-latest.osm.pbf"),
+        "CH" => Some("https://download.geofabrik.de/europe/switzerland-latest.osm.pbf"),
+        "AT" => Some("https://download.geofabrik.de/europe/austria-latest.osm.pbf"),
+        "NL" => Some("https://download.geofabrik.de/europe/netherlands-latest.osm.pbf"),
+        "DE" => Some("https://download.geofabrik.de/europe/germany-latest.osm.pbf"),
+        "FR" => Some("https://download.geofabrik.de/europe/france-latest.osm.pbf"),
+        "GB" | "UK" => Some("https://download.geofabrik.de/europe/great-britain-latest.osm.pbf"),
+        "IT" => Some("https://download.geofabrik.de/europe/italy-latest.osm.pbf"),
+        "ES" => Some("https://download.geofabrik.de/europe/spain-latest.osm.pbf"),
+        "NO" => Some("https://download.geofabrik.de/europe/norway-latest.osm.pbf"),
+        "SE" => Some("https://download.geofabrik.de/europe/sweden-latest.osm.pbf"),
+        "PL" => Some("https://download.geofabrik.de/europe/poland-latest.osm.pbf"),
+        "KR" => Some("https://download.geofabrik.de/asia/south-korea-latest.osm.pbf"),
+        "KP" => Some("https://download.geofabrik.de/asia/north-korea-latest.osm.pbf"),
+        "JP" => Some("https://download.geofabrik.de/asia/japan-latest.osm.pbf"),
+        _ => None,
+    }
+}
+
+pub async fn download_geofabrik_pbf(
+    country_code: &str,
+    dest_dir: &Path,
+) -> Result<(std::path::PathBuf, u64, bool)> {
+    let url = geofabrik_url_for_country(country_code)
+        .ok_or_else(|| anyhow::anyhow!("No Geofabrik extract mapped for {country_code}"))?;
+    std::fs::create_dir_all(dest_dir)?;
+    let out_path = dest_dir.join(format!(
+        "{}-latest.osm.pbf",
+        country_code.to_ascii_lowercase()
+    ));
+    if let Ok(meta) = std::fs::metadata(&out_path)
+        && meta.len() > 1024
+    {
+        return Ok((out_path, meta.len(), true));
+    }
+    let client = reqwest::Client::builder()
+        .user_agent("WorldForge/0.1 (+https://github.com/worldforge)")
+        .timeout(std::time::Duration::from_secs(300))
+        .build()?;
+    let bytes = client
+        .get(url)
+        .send()
+        .await?
+        .error_for_status()?
+        .bytes()
+        .await?;
+    let len = bytes.len() as u64;
+    std::fs::write(&out_path, &bytes)?;
+    Ok((out_path, len, false))
+}

@@ -23,7 +23,9 @@ use wf_sources::elevation::{
     ElevationCascade, FlatZeroProvider, TerrariumHttpProvider, sample_elevation_grid,
 };
 use wf_sources::enrichers::AttributionCollector;
-use wf_sources::osm::{fetch_osm_bbox, rasterize_landcover_from_vectors, read_osm_pbf};
+use wf_sources::osm::{
+    download_geofabrik_pbf, fetch_osm_bbox, rasterize_landcover_from_vectors, read_osm_pbf,
+};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -101,6 +103,23 @@ pub struct AtlasSearchResult {
 }
 
 #[derive(Deserialize)]
+pub struct GeofabrikRequest {
+    pub country_code: String,
+}
+
+#[derive(Serialize)]
+pub struct GeofabrikResponse {
+    pub path: String,
+    pub bytes: u64,
+    pub cached: bool,
+}
+
+#[derive(Serialize)]
+pub struct PickPbfResponse {
+    pub path: Option<String>,
+}
+
+#[derive(Deserialize)]
 pub struct ExportRequest {
     pub plugin_id: String,
     pub tile_id: String,
@@ -130,6 +149,8 @@ pub fn build_router(state: AppState) -> Router {
     let mut router = Router::new()
         .route("/api/health", get(health))
         .route("/api/atlas/search", get(atlas_search))
+        .route("/api/sources/geofabrik", post(fetch_geofabrik))
+        .route("/api/dialog/pick-pbf", post(pick_pbf_dialog))
         .route("/api/plugins", get(list_plugins))
         .route("/api/plugins/{id}/probe", post(probe_plugin))
         .route("/api/projects", post(create_project))
@@ -259,6 +280,59 @@ async fn atlas_search(
         let _ = cache.put_bytes("nominatim", &cache_key, &bytes);
     }
     Json(results)
+}
+
+async fn fetch_geofabrik(
+    State(state): State<AppState>,
+    Json(req): Json<GeofabrikRequest>,
+) -> Result<Json<GeofabrikResponse>, StatusCode> {
+    let dest_dir = state.workspace_root.join("pbf_cache");
+    let _ = state.progress_tx.send(format!(
+        "Downloading Geofabrik .osm.pbf for {}...",
+        req.country_code
+    ));
+    let (path, bytes, cached) = download_geofabrik_pbf(&req.country_code, &dest_dir)
+        .await
+        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+    let _ = state.progress_tx.send(format!(
+        "Geofabrik .osm.pbf ready: {} ({:.1} MB)",
+        path.display(),
+        bytes as f64 / (1024.0 * 1024.0)
+    ));
+    Ok(Json(GeofabrikResponse {
+        path: path.to_string_lossy().to_string(),
+        bytes,
+        cached,
+    }))
+}
+
+async fn pick_pbf_dialog() -> Json<PickPbfResponse> {
+    #[cfg(target_os = "windows")]
+    {
+        let out = tokio::task::spawn_blocking(|| {
+            std::process::Command::new("powershell")
+                .args([
+                    "-NoProfile",
+                    "-STA",
+                    "-Command",
+                    "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Filter = 'OSM PBF (*.osm.pbf)|*.osm.pbf|All files (*.*)|*.*'; if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }",
+                ])
+                .output()
+                .ok()
+                .and_then(|o| {
+                    let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                    if s.is_empty() { None } else { Some(s) }
+                })
+        })
+        .await
+        .ok()
+        .flatten();
+        Json(PickPbfResponse { path: out })
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Json(PickPbfResponse { path: None })
+    }
 }
 
 async fn list_plugins(State(state): State<AppState>) -> Json<Vec<PluginManifest>> {
@@ -557,42 +631,51 @@ async fn build_project(
             let mut tv = TileVectors::default();
 
             for road in &raw_vectors.roads {
-                if road.points_xyz.is_empty() {
+                if road.points_xyz.len() < 2 {
                     continue;
                 }
-                let r_min_x = road
-                    .points_xyz
-                    .iter()
-                    .map(|p| p[0])
-                    .fold(f64::INFINITY, f64::min);
-                let r_max_x = road
-                    .points_xyz
-                    .iter()
-                    .map(|p| p[0])
-                    .fold(f64::NEG_INFINITY, f64::max);
-                let r_min_y = road
-                    .points_xyz
-                    .iter()
-                    .map(|p| p[2])
-                    .fold(f64::INFINITY, f64::min);
-                let r_max_y = road
-                    .points_xyz
-                    .iter()
-                    .map(|p| p[2])
-                    .fold(f64::NEG_INFINITY, f64::max);
-                if r_max_x < min_x || r_min_x > max_x || r_max_y < min_y || r_min_y > max_y {
-                    continue;
+                let mut current_pts: Vec<[f64; 3]> = Vec::new();
+                for win in road.points_xyz.windows(2) {
+                    if let Some(((x0, y0), (x1, y1))) = clip_segment_to_box(
+                        (win[0][0], win[0][2]),
+                        (win[1][0], win[1][2]),
+                        min_x,
+                        max_x,
+                        min_y,
+                        max_y,
+                    ) {
+                        let lx0 = x0 - min_x;
+                        let lz0 = tile_span_m - (y0 - min_y);
+                        let lx1 = x1 - min_x;
+                        let lz1 = tile_span_m - (y1 - min_y);
+                        if current_pts.is_empty() {
+                            let e0 = sample_grid_elev(&elev, 96, 96, tile_span_m, lx0, lz0);
+                            current_pts.push([lx0, e0, lz0]);
+                        } else {
+                            let last = current_pts[current_pts.len() - 1];
+                            if (last[0] - lx0).hypot(last[2] - lz0) > 1.0 {
+                                let mut seg_road = road.clone();
+                                seg_road.points_xyz = std::mem::take(&mut current_pts);
+                                tv.roads.push(seg_road);
+                                let e0 = sample_grid_elev(&elev, 96, 96, tile_span_m, lx0, lz0);
+                                current_pts.push([lx0, e0, lz0]);
+                            }
+                        }
+                        let e1 = sample_grid_elev(&elev, 96, 96, tile_span_m, lx1, lz1);
+                        current_pts.push([lx1, e1, lz1]);
+                    } else if current_pts.len() >= 2 {
+                        let mut seg_road = road.clone();
+                        seg_road.points_xyz = std::mem::take(&mut current_pts);
+                        tv.roads.push(seg_road);
+                    } else {
+                        current_pts.clear();
+                    }
                 }
-                let mut r = road.clone();
-                for pt in &mut r.points_xyz {
-                    let lx = (pt[0] - min_x).clamp(0.0, tile_span_m);
-                    let ly_north = (pt[2] - min_y).clamp(0.0, tile_span_m);
-                    let lz = tile_span_m - ly_north;
-                    pt[0] = lx;
-                    pt[2] = lz;
-                    pt[1] = sample_grid_elev(&elev, 96, 96, tile_span_m, lx, lz);
+                if current_pts.len() >= 2 {
+                    let mut seg_road = road.clone();
+                    seg_road.points_xyz = current_pts;
+                    tv.roads.push(seg_road);
                 }
-                tv.roads.push(r);
             }
 
             for b in &raw_vectors.buildings {
@@ -686,6 +769,53 @@ async fn build_project(
         attribution,
         has_non_commercial,
     }))
+}
+
+fn clip_segment_to_box(
+    p0: (f64, f64),
+    p1: (f64, f64),
+    min_x: f64,
+    max_x: f64,
+    min_y: f64,
+    max_y: f64,
+) -> Option<((f64, f64), (f64, f64))> {
+    let dx = p1.0 - p0.0;
+    let dy = p1.1 - p0.1;
+    let mut t0 = 0.0f64;
+    let mut t1 = 1.0f64;
+    for (p, q) in [
+        (-dx, p0.0 - min_x),
+        (dx, max_x - p0.0),
+        (-dy, p0.1 - min_y),
+        (dy, max_y - p0.1),
+    ] {
+        if p.abs() < 1e-12 {
+            if q < 0.0 {
+                return None;
+            }
+        } else {
+            let r = q / p;
+            if p < 0.0 {
+                if r > t1 {
+                    return None;
+                }
+                if r > t0 {
+                    t0 = r;
+                }
+            } else {
+                if r < t0 {
+                    return None;
+                }
+                if r < t1 {
+                    t1 = r;
+                }
+            }
+        }
+    }
+    Some((
+        (p0.0 + t0 * dx, p0.1 + t0 * dy),
+        (p0.0 + t1 * dx, p0.1 + t1 * dy),
+    ))
 }
 
 fn sample_grid_elev(elev: &[f32], w: u32, h: u32, tile_size_m: f64, x: f64, z: f64) -> f64 {

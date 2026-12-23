@@ -228,6 +228,11 @@ mod tests {
         assert!(z1.by_name("levels/demo/info.json").is_ok());
         assert!(z1.by_name("levels/demo/demo.ter.png").is_ok());
         assert!(z1.by_name("levels/demo/main/items.level.json").is_ok());
+        assert!(
+            z1.by_name("levels/demo/art/terrains/main.materials.json")
+                .is_ok()
+        );
+        assert!(z1.by_name("levels/demo/main.forest4.json").is_ok());
 
         let fs25_zip = dir.path().join("fs25.zip");
         let f_res = export_fs25_zip(&ir_root, &fs25_zip, "demo").unwrap();
@@ -236,6 +241,8 @@ mod tests {
         assert!(z2.by_name("modDesc.xml").is_ok());
         assert!(z2.by_name("maps/map_dem.png").is_ok());
         assert!(z2.by_name("maps/map.i3d").is_ok());
+        assert!(z2.by_name("maps/map.xml").is_ok());
+        assert!(z2.by_name("maps/data/grass01_weight.png").is_ok());
 
         let mc_zip = dir.path().join("minecraft.zip");
         let m_res = export_minecraft_zip(&ir_root, &mc_zip, "demo").unwrap();
@@ -247,5 +254,12 @@ mod tests {
         mca.read_to_end(&mut mca_bytes).unwrap();
         assert!(mca_bytes.len() >= 8192);
         assert_eq!(mca_bytes.len() % 4096, 0);
+        let mut dec = flate2::read::ZlibDecoder::new(&mca_bytes[8192 + 5..]);
+        let mut chunk_nbt = Vec::new();
+        dec.read_to_end(&mut chunk_nbt).unwrap();
+        let nbt_lossy = String::from_utf8_lossy(&chunk_nbt);
+        assert!(nbt_lossy.contains("sections"));
+        assert!(nbt_lossy.contains("block_states"));
+        assert!(nbt_lossy.contains("minecraft:grass_block"));
     }
 }

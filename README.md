@@ -12,9 +12,10 @@ Convert any real-world city, region, country, or continent into playable, lightw
 - **`crates/wf-sources`**: Free data fetchers (OpenStreetMap Overpass/PBF, AWS Mapzen Terrarium DEM cascade, disk cache, and automatic `ATTRIBUTION.txt` + non-commercial license guard).
 - **`crates/wf-compiler`**: Parallel `rayon` tile compiler with 4 deterministic normalization passes (road grade clamping & bridge elevation, `rstar` junction clustering, building-to-road clearance, and scale pruning for `1:1`–`1:19`).
 - **`crates/wf-export-gltf`**: Built-in Rust GLB 2.0 exporter with terrain LODs, road ribbons, `earcutr`-triangulated 3D buildings, and `ATTRIBUTION.txt`.
-- **`crates/wf-server`**: Axum HTTP/WebSocket server, `wf` CLI, and language-agnostic plugin orchestrator (`plugins/*/plugin.json`).
-- **`plugins/exporter-scs`**: C# / `.NET` plugin wrapping `sk-zk/TruckLib` to probe local ETS2/ATS installs, export `ir/v1` into `.mbd` + sectors + `def/` + `manifest.sii` + Store-mode `.scs` archives, and verify output.
-- **`studio-ui`**: React + TypeScript + MapLibre GL JS (2D region picker) + Three.js (live `.glb` 3D tile preview).
+- **`crates/wf-exporters`**: Built-in Rust exporters for **BeamNG.drive (`.zip`)**, **Farming Simulator 22/25 (`.zip`)**, and **Minecraft Java Edition 1.21 (`.zip` Anvil `.mca` + `level.dat`)**.
+- **`crates/wf-server`**: Axum HTTP/WebSocket server, `wf` CLI, Geofabrik `.osm.pbf` downloader, and plugin orchestrator (`plugins/*/plugin.json`).
+- **`plugins/exporter-scs`**: Self-contained C# / `.NET 10` plugin wrapping `sk-zk/TruckLib 0.5.4` to probe local ETS2/ATS installs, sculpt `8×8` `BezierPatch` terrain, place `.pmd`-verified 3D buildings, bridges, guardrails, junction prefabs, and a starter `Garage` + `Service` hub into `.scs` archives.
+- **`studio-ui`**: React + TypeScript + MapLibre GL JS (2D Continent/Country/Region/City atlas) + Three.js (live `.glb` 3D tile preview).
 
 ---
 

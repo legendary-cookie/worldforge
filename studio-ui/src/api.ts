@@ -128,3 +128,21 @@ export async function launchEts2Editor(projectId: string): Promise<PluginEvent> 
   if (!res.ok) throw new Error(`Launch ETS2 Editor failed (export .scs first): ${res.status}`);
   return res.json();
 }
+
+export async function downloadGeofabrikPbf(
+  countryCode: string
+): Promise<{ path: string; bytes: number; cached: boolean }> {
+  const res = await fetch("/api/sources/geofabrik", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ country_code: countryCode }),
+  });
+  if (!res.ok) throw new Error(`Geofabrik download failed: ${res.status}`);
+  return res.json();
+}
+
+export async function pickPbfFile(): Promise<{ path: string | null }> {
+  const res = await fetch("/api/dialog/pick-pbf", { method: "POST" });
+  if (!res.ok) return { path: null };
+  return res.json();
+}

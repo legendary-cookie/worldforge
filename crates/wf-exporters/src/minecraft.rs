@@ -171,13 +171,99 @@ fn build_chunk_nbt(
     nbt_int(&mut nbt, "DataVersion", DATA_VERSION);
     nbt_int(&mut nbt, "xPos", cx as i32);
     nbt_int(&mut nbt, "zPos", cz as i32);
-    nbt_int(&mut nbt, "yPos", -4);
+    nbt_int(&mut nbt, "yPos", 0);
     nbt_string(&mut nbt, "Status", "minecraft:full");
-    let top_h = heights[(cz * 16) * size + (cx * 16)];
-    let top_k = surface_kind[(cz * 16) * size + (cx * 16)];
-    nbt_int(&mut nbt, "wfSurfaceY", top_h);
-    nbt_int(&mut nbt, "wfSurfaceKind", i32::from(top_k));
-    nbt.push(0);
+
+    // sections: TAG_List (9) of TAG_Compound (10), 16 vertical sections (Y = 0..15)
+    nbt_tag_header(&mut nbt, 9, "sections");
+    nbt.push(10); // element type: TAG_Compound
+    nbt.extend_from_slice(&(16i32).to_be_bytes());
+
+    let palette = [
+        "minecraft:air",           // 0
+        "minecraft:bedrock",       // 1
+        "minecraft:stone",         // 2
+        "minecraft:dirt",          // 3
+        "minecraft:grass_block",   // 4
+        "minecraft:gray_concrete", // 5
+        "minecraft:bricks",        // 6
+        "minecraft:water",         // 7
+    ];
+
+    for sec_y in 0i32..16 {
+        nbt_tag_header(&mut nbt, 3, "Y");
+        // Actually Y is TAG_Byte (1) in Anvil 1.21; overwrite tag type byte to 1:
+        let len_so_far = nbt.len();
+        nbt[len_so_far - 4] = 1; // TAG_Byte
+        nbt.push(sec_y as u8);
+
+        // biomes compound
+        nbt_tag_header(&mut nbt, 10, "biomes");
+        nbt_tag_header(&mut nbt, 9, "palette");
+        nbt.push(8); // TAG_String
+        nbt.extend_from_slice(&(1i32).to_be_bytes());
+        let b_str = b"minecraft:plains";
+        nbt.extend_from_slice(&(b_str.len() as u16).to_be_bytes());
+        nbt.extend_from_slice(b_str);
+        nbt.push(0); // end biomes
+
+        // block_states compound
+        nbt_tag_header(&mut nbt, 10, "block_states");
+        nbt_tag_header(&mut nbt, 9, "palette");
+        nbt.push(10); // TAG_Compound
+        nbt.extend_from_slice(&(palette.len() as i32).to_be_bytes());
+        for block_name in palette {
+            nbt_string(&mut nbt, "Name", block_name);
+            nbt.push(0);
+        }
+
+        // 4096 blocks packed at 4 bits/block = 256 i64s (16 blocks per i64)
+        let mut longs = [0i64; 256];
+        let y_base = sec_y * 16;
+        for ly in 0..16 {
+            let wy = y_base + ly;
+            for lz in 0..16 {
+                let wz = cz * 16 + lz;
+                for lx in 0..16 {
+                    let wx = cx * 16 + lx;
+                    let surf_h = heights[wz * size + wx];
+                    let kind = surface_kind[wz * size + wx];
+                    let block_id: u64 = if wy == 0 {
+                        1 // bedrock
+                    } else if wy < surf_h - 2 {
+                        2 // stone
+                    } else if wy < surf_h {
+                        3 // dirt
+                    } else if wy == surf_h {
+                        match kind {
+                            1 => 5, // gray_concrete road
+                            2 => 6, // bricks building base
+                            _ => 4, // grass_block
+                        }
+                    } else if kind == 2 && wy <= surf_h + 5 {
+                        6 // extruded 3D brick building
+                    } else {
+                        0 // air
+                    };
+                    let idx = (ly as usize) * 256 + lz * 16 + lx;
+                    let long_idx = idx / 16;
+                    let bit_off = (idx % 16) * 4;
+                    longs[long_idx] |= (block_id << bit_off) as i64;
+                }
+            }
+        }
+
+        nbt_tag_header(&mut nbt, 12, "data"); // TAG_Long_Array
+        nbt.extend_from_slice(&(256i32).to_be_bytes());
+        for val in longs {
+            nbt.extend_from_slice(&val.to_be_bytes());
+        }
+
+        nbt.push(0); // end block_states
+        nbt.push(0); // end section compound
+    }
+
+    nbt.push(0); // end root
     nbt
 }
 
