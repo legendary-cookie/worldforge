@@ -199,7 +199,7 @@ fn build_buildings_collada_dae(
             flat.push(pt[1]);
         }
         let roof_tris = earcutr::earcut(&flat, &[], 2).unwrap_or_default();
-        for tri in roof_tris.chunks_exact(3) {
+        for tri in roof_tris.as_chunks::<3>().0 {
             let (i0, i1, i2) = (tri[0], tri[1], tri[2]);
             let p0 = ring[i0];
             let p1 = ring[i1];

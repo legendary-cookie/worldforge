@@ -729,7 +729,7 @@ mod tests {
             .map(|s| s.parse().unwrap())
             .collect();
         let mut roof_tri_count = 0usize;
-        for tri in idx_vals.chunks_exact(6) {
+        for tri in idx_vals.as_chunks::<6>().0 {
             let ni = tri[1];
             let nz = n_vals[ni * 3 + 2];
             if nz > 0.9 {
