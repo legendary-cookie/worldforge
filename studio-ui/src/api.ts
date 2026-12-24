@@ -37,7 +37,10 @@ export interface BuildProjectResponse {
   road_count: number;
   building_count: number;
   used_live_osm: boolean;
+  used_live_dem?: boolean;
   fallback_reason?: string | null;
+  failed_tiles?: string[];
+  partial_coverage_warning?: string | null;
   attribution: AttributionEntry[];
   has_non_commercial: boolean;
   dem_resolution?: number;
@@ -129,10 +132,15 @@ export async function openExportFolder(projectId: string): Promise<PluginEvent> 
 
 export async function installEts2Mod(
   projectId: string,
-  gameTarget = "ets2"
+  gameTarget = "ets2",
+  dlcMode?: string,
+  perfTier?: string
 ): Promise<PluginEvent> {
+  const params = new URLSearchParams({ game: gameTarget });
+  if (dlcMode) params.set("dlc_mode", dlcMode);
+  if (perfTier) params.set("perf_tier", perfTier);
   const res = await fetch(
-    `/api/projects/${encodeURIComponent(projectId)}/install-ets2?game=${encodeURIComponent(gameTarget)}`,
+    `/api/projects/${encodeURIComponent(projectId)}/install-ets2?${params.toString()}`,
     { method: "POST" }
   );
   if (!res.ok)
@@ -144,10 +152,15 @@ export async function installEts2Mod(
 
 export async function launchEts2Editor(
   projectId: string,
-  gameTarget = "ets2"
+  gameTarget = "ets2",
+  dlcMode?: string,
+  perfTier?: string
 ): Promise<PluginEvent> {
+  const params = new URLSearchParams({ game: gameTarget });
+  if (dlcMode) params.set("dlc_mode", dlcMode);
+  if (perfTier) params.set("perf_tier", perfTier);
   const res = await fetch(
-    `/api/projects/${encodeURIComponent(projectId)}/launch-ets2-editor?game=${encodeURIComponent(gameTarget)}`,
+    `/api/projects/${encodeURIComponent(projectId)}/launch-ets2-editor?${params.toString()}`,
     { method: "POST" }
   );
   if (!res.ok)

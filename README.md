@@ -6,6 +6,20 @@ Convert any real-world city, region, country, multi-country combo, continent, or
 
 ---
 
+## What's New in v0.3.2 (Playability & Integrity Hardening)
+
+- **Mandatory Pre-Install Archive Integrity Verification**:
+  - `install-ets2` and `launch-ets2-editor` now require a valid `.scs.meta.json` integrity receipt matching project ID, target game, DLC mode, and performance tier, verify ZIP header magic and exact **SHA-256** checksum before touching the destination `mod/` folder, stage copies to `.tmp` with post-copy checksum verification, propagate backup failures, and restore `.bak` automatically on write failure.
+  - Changing export performance tier or DLC mode in Studio UI immediately disables Copy/Launch until re-exported.
+- **Complete Cache Validation & Atomic Batch Publishing**:
+  - `wf-ir` exports the canonical 13-file `TILE_OUTPUT_FILES` inventory directly alongside its writers (including `props.parquet`, `elevation.f32`, and `landcover.u8`).
+  - `wf-compiler` hashes all persisted features including full `props` and `junctions`, stages all dirty tiles in `.staging_batch`, validates completeness, and swaps tiles + `manifest.json` atomically with `.prev_batch` rollback so interrupted builds never mix revisions.
+- **Compressed Mountain Terrain Vertical Scaling & Slope Relaxation**:
+  - Added proportional vertical relief compression (`ScaleMode::vertical_divisor`) and iterative `smooth_terrain_dem` (`<= 65%` max rock cliff) before `<= 8%` road grading so mountainous regions (e.g. Liechtenstein at `1:5`) remain smooth and drivable instead of producing `>100%` vertical walls.
+- **Honest Per-Tile Coverage & DEM Attribution**:
+  - `sample_elevation_grid_tracked` uses exact inverse Transverse Mercator (`LocalProjector::unproject`) and tracks whether live Terrarium elevation actually succeeded (never attributing flat fallbacks to Terrarium).
+  - Partial Overpass tile failures are returned in `failed_tiles` + `partial_coverage_warning` and surfaced as an explicit warning banner in the UI.
+
 ## What's New in v0.3.1 (Stability & Integrity Release)
 
 - **Fixed Packaged Desktop White Screen**: Corrected Tauri v2 `resources` directory mapping in `crates/wf-desktop/tauri.conf.json` so `studio-ui/dist/assets/*` preserves its exact directory hierarchy, and added startup bundle validation (`is_valid_ui_dist`) in `paths.rs`.

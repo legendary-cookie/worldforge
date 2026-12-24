@@ -16,11 +16,34 @@ use std::sync::Arc;
 use tiff::decoder::{Decoder, DecodingResult};
 use tiff::encoder::{TiffEncoder, colortype};
 
+/// Canonical inventory of every file written by `write_tile_rasters` + `write_tile_vectors`.
+/// Kept next to the writers so cache validation cannot drift from serialized outputs.
+pub const TILE_OUTPUT_FILES: &[&str] = &[
+    "elevation.tif",
+    "landcover.tif",
+    "canopy.tif",
+    "environment.tif",
+    "elevation.f32",
+    "landcover.u8",
+    "roads.parquet",
+    "junctions.parquet",
+    "rails.parquet",
+    "water.parquet",
+    "buildings.parquet",
+    "props.parquet",
+    "economy_admin.parquet",
+];
+
 pub fn write_manifest(ir_root: &Path, manifest: &WorldManifest) -> Result<()> {
     fs::create_dir_all(ir_root)?;
+    let tmp_path = ir_root.join("manifest.json.tmp");
     let path = ir_root.join("manifest.json");
     let json = serde_json::to_string_pretty(manifest)?;
-    fs::write(path, json)?;
+    fs::write(&tmp_path, json)?;
+    if path.exists() {
+        fs::remove_file(&path)?;
+    }
+    fs::rename(&tmp_path, &path)?;
     Ok(())
 }
 

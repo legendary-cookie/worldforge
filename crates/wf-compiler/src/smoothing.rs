@@ -72,6 +72,52 @@ pub fn smooth_and_clamp_roads(roads: &mut [RoadFeature], max_grade: f64) {
     }
 }
 
+/// Iteratively relaxes extreme terrain cliffs so adjacent elevation samples stay
+/// within `max_slope` (rise/run), preventing >100% walls on compressed mountain tiles.
+pub fn smooth_terrain_dem(rasters: &mut TileRasters, tile_size_m: f64, max_slope: f32) {
+    let w = rasters.width as usize;
+    let h = rasters.height as usize;
+    if w < 2 || h < 2 || rasters.elevation_m.len() < w * h {
+        return;
+    }
+    let cell_w = (tile_size_m / (w - 1) as f64) as f32;
+    let cell_h = (tile_size_m / (h - 1) as f64) as f32;
+    let max_dx = (cell_w * max_slope).max(0.5);
+    let max_dy = (cell_h * max_slope).max(0.5);
+
+    for _ in 0..16 {
+        let mut changed = false;
+        for row in 0..h {
+            for col in 0..w {
+                let idx = row * w + col;
+                if col + 1 < w {
+                    let r_idx = row * w + (col + 1);
+                    let diff = rasters.elevation_m[r_idx] - rasters.elevation_m[idx];
+                    if diff.abs() > max_dx {
+                        let excess = (diff.abs() - max_dx) * 0.5 * diff.signum();
+                        rasters.elevation_m[idx] += excess;
+                        rasters.elevation_m[r_idx] -= excess;
+                        changed = true;
+                    }
+                }
+                if row + 1 < h {
+                    let d_idx = (row + 1) * w + col;
+                    let diff = rasters.elevation_m[d_idx] - rasters.elevation_m[idx];
+                    if diff.abs() > max_dy {
+                        let excess = (diff.abs() - max_dy) * 0.5 * diff.signum();
+                        rasters.elevation_m[idx] += excess;
+                        rasters.elevation_m[d_idx] -= excess;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+}
+
 pub fn carve_roadbeds_into_dem(rasters: &mut TileRasters, roads: &[RoadFeature], tile_size_m: f64) {
     if rasters.width == 0 || rasters.height == 0 {
         return;

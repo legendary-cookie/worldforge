@@ -116,12 +116,16 @@ impl ElevationCascade {
     }
 
     pub fn sample(&self, lat: f64, lon: f64) -> f32 {
+        self.sample_with_provider(lat, lon).0
+    }
+
+    pub fn sample_with_provider(&self, lat: f64, lon: f64) -> (f32, &'static str) {
         for provider in &self.providers {
             if let Some(val) = provider.sample(lat, lon) {
-                return val;
+                return (val, provider.name());
             }
         }
-        0.0
+        (0.0, "FlatZeroFallback")
     }
 }
 
@@ -133,17 +137,34 @@ pub fn sample_elevation_grid(
     height: u32,
     tile_size_m: f64,
 ) -> Vec<f32> {
+    sample_elevation_grid_tracked(cascade, origin_lat, origin_lon, width, height, tile_size_m).0
+}
+
+/// Samples a `width × height` elevation grid using exact WGS-84 inverse Transverse Mercator
+/// coordinates and returns `(elevations, used_live_provider)` so flat fallbacks are never
+/// misattributed to live DEM providers.
+pub fn sample_elevation_grid_tracked(
+    cascade: &ElevationCascade,
+    origin_lat: f64,
+    origin_lon: f64,
+    width: u32,
+    height: u32,
+    tile_size_m: f64,
+) -> (Vec<f32>, bool) {
     let mut out = Vec::with_capacity((width * height) as usize);
-    let meters_per_deg_lat = 111_320.0;
-    let meters_per_deg_lon = 111_320.0 * (origin_lat * PI / 180.0).cos().max(0.1);
+    let mut used_live = false;
+    let proj = wf_ir::projection::LocalProjector::new(origin_lat, origin_lon);
     for py in 0..height {
         let dy = (f64::from(py) / f64::from((height.saturating_sub(1)).max(1))) * tile_size_m;
-        let lat = origin_lat + dy / meters_per_deg_lat;
         for px in 0..width {
             let dx = (f64::from(px) / f64::from((width.saturating_sub(1)).max(1))) * tile_size_m;
-            let lon = origin_lon + dx / meters_per_deg_lon;
-            out.push(cascade.sample(lat, lon));
+            let (lat, lon) = proj.unproject(dx, dy);
+            let (val, provider) = cascade.sample_with_provider(lat, lon);
+            if provider != "FlatZeroFallback" {
+                used_live = true;
+            }
+            out.push(val);
         }
     }
-    out
+    (out, used_live)
 }

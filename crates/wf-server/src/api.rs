@@ -5,6 +5,7 @@ use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::broadcast;
@@ -20,7 +21,7 @@ use wf_ir::schema::{
 };
 use wf_sources::cache::DiskCache;
 use wf_sources::elevation::{
-    ElevationCascade, FlatZeroProvider, TerrariumHttpProvider, sample_elevation_grid,
+    ElevationCascade, FlatZeroProvider, TerrariumHttpProvider, sample_elevation_grid_tracked,
 };
 use wf_sources::enrichers::AttributionCollector;
 use wf_sources::osm::{
@@ -81,7 +82,10 @@ pub struct BuildProjectResponse {
     pub road_count: usize,
     pub building_count: usize,
     pub used_live_osm: bool,
+    pub used_live_dem: bool,
     pub fallback_reason: Option<String>,
+    pub failed_tiles: Vec<String>,
+    pub partial_coverage_warning: Option<String>,
     pub attribution: Vec<AttributionEntry>,
     pub has_non_commercial: bool,
     pub dem_resolution: u32,
@@ -141,6 +145,10 @@ fn default_game_target() -> String {
 pub struct GameTargetQuery {
     #[serde(default = "default_game_target")]
     pub game: String,
+    #[serde(default)]
+    pub dlc_mode: Option<String>,
+    #[serde(default)]
+    pub perf_tier: Option<String>,
 }
 
 fn default_dlc_mode() -> String {
@@ -502,7 +510,9 @@ async fn build_project(
     };
 
     let mut used_live_osm = false;
+    let mut used_live_dem = false;
     let mut fallback_reason: Option<String> = None;
+    let mut failed_tiles: Vec<String> = Vec::new();
     let mut built_bbox: Option<[f64; 4]> = req.bbox;
     let inputs: Vec<TileInput> = if req.offline_demo {
         let _ = state.progress_tx.send(format!(
@@ -656,6 +666,7 @@ async fn build_project(
                     Err(e) => {
                         let msg = format!("Overpass tile {tid} failed: {e}");
                         let _ = state.progress_tx.send(msg.clone());
+                        failed_tiles.push(tid.clone());
                         if fallback_reason.is_none() {
                             fallback_reason = Some(msg);
                         }
@@ -719,12 +730,12 @@ async fn build_project(
             let (tile_south, tile_west) =
                 proj.unproject(f64::from(tx) * tile_span_m, f64::from(ty) * tile_span_m);
             let cache_clone = cache.clone();
-            let elev = tokio::task::spawn_blocking(move || {
+            let (elev, tile_used_live_dem) = tokio::task::spawn_blocking(move || {
                 let cascade = ElevationCascade::new(vec![
                     Box::new(TerrariumHttpProvider::new(cache_clone, 12)),
                     Box::new(FlatZeroProvider),
                 ]);
-                sample_elevation_grid(
+                sample_elevation_grid_tracked(
                     &cascade,
                     tile_south,
                     tile_west,
@@ -735,6 +746,9 @@ async fn build_project(
             })
             .await
             .map_err(|_| json_err(StatusCode::INTERNAL_SERVER_ERROR, "DEM worker panicked"))?;
+            if tile_used_live_dem {
+                used_live_dem = true;
+            }
             tile_dems.push((tid.clone(), tx, ty, elev));
         }
 
@@ -932,11 +946,26 @@ async fn build_project(
 
     let attribution = AttributionCollector::for_actual_sources(
         used_live_osm,
-        !req.offline_demo,
+        used_live_dem,
         req.include_non_commercial,
     )
     .entries();
     let has_non_commercial = attribution.iter().any(|a| a.non_commercial);
+    let partial_coverage_warning = if !failed_tiles.is_empty() {
+        Some(format!(
+            "Partial OSM coverage: {} of {} tile(s) failed to download ({}).",
+            failed_tiles.len(),
+            tile_ids.len(),
+            failed_tiles.join(", ")
+        ))
+    } else if !req.offline_demo && !used_live_dem {
+        Some(
+            "Terrarium elevation service was unreachable; terrain fell back to flat zero elevation."
+                .to_string(),
+        )
+    } else {
+        None
+    };
 
     let manifest = WorldManifest {
         schema_version: "1.0.0".to_string(),
@@ -984,7 +1013,10 @@ async fn build_project(
         road_count,
         building_count,
         used_live_osm,
+        used_live_dem,
         fallback_reason,
+        failed_tiles,
+        partial_coverage_warning,
         attribution,
         has_non_commercial,
         dem_resolution: if req.offline_demo {
@@ -1301,11 +1333,23 @@ async fn open_export_folder(
     }))
 }
 
+fn compute_file_sha256(path: &std::path::Path) -> Result<String, (StatusCode, Json<PluginEvent>)> {
+    let bytes = std::fs::read(path).map_err(|e| {
+        json_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Failed to read {}: {e}", path.display()),
+        )
+    })?;
+    Ok(hex::encode(Sha256::digest(&bytes)))
+}
+
 fn verify_scs_artifact_for_game(
     export_dir: &std::path::Path,
     id: &str,
     game: &str,
-) -> Result<PathBuf, (StatusCode, Json<PluginEvent>)> {
+    expected_dlc_mode: Option<&str>,
+    expected_perf_tier: Option<&str>,
+) -> Result<(PathBuf, String), (StatusCode, Json<PluginEvent>)> {
     let scs_path = export_dir.join(format!("{id}_{game}.scs"));
     if !scs_path.is_file() {
         return Err(json_err(
@@ -1318,22 +1362,179 @@ fn verify_scs_artifact_for_game(
             ),
         ));
     }
+
     let meta_path = export_dir.join(format!("{id}_{game}.scs.meta.json"));
-    if meta_path.is_file()
-        && let Ok(text) = std::fs::read_to_string(&meta_path)
-        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&text)
-        && let Some(meta_game) = val.get("game_target").and_then(|v| v.as_str())
-        && !meta_game.eq_ignore_ascii_case(game)
-    {
+    if !meta_path.is_file() {
         return Err(json_err(
             StatusCode::CONFLICT,
             format!(
-                "Archive metadata targets '{}', refusing to install into '{}'.",
+                "Missing integrity receipt '{}' for {}. Re-export before installing.",
+                meta_path.display(),
+                game.to_uppercase()
+            ),
+        ));
+    }
+    let meta_text = std::fs::read_to_string(&meta_path).map_err(|e| {
+        json_err(
+            StatusCode::CONFLICT,
+            format!("Unreadable integrity receipt: {e}"),
+        )
+    })?;
+    let val: serde_json::Value = serde_json::from_str(&meta_text).map_err(|e| {
+        json_err(
+            StatusCode::CONFLICT,
+            format!("Corrupt integrity receipt JSON: {e}"),
+        )
+    })?;
+
+    let meta_game = val
+        .get("game_target")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if !meta_game.eq_ignore_ascii_case(game) {
+        return Err(json_err(
+            StatusCode::CONFLICT,
+            format!(
+                "Archive receipt targets '{}', refusing to install into '{}'.",
                 meta_game, game
             ),
         ));
     }
-    Ok(scs_path)
+    let meta_project = val.get("project_id").and_then(|v| v.as_str()).unwrap_or("");
+    if meta_project != id {
+        return Err(json_err(
+            StatusCode::CONFLICT,
+            format!(
+                "Archive receipt belongs to project '{}', expected '{}'.",
+                meta_project, id
+            ),
+        ));
+    }
+    if let Some(req_dlc) = expected_dlc_mode.filter(|s| !s.is_empty()) {
+        let meta_dlc = val.get("dlc_mode").and_then(|v| v.as_str()).unwrap_or("");
+        if !meta_dlc.eq_ignore_ascii_case(req_dlc) {
+            return Err(json_err(
+                StatusCode::CONFLICT,
+                format!(
+                    "Exported archive used DLC mode '{}' instead of '{}'. Re-export with current settings first.",
+                    meta_dlc, req_dlc
+                ),
+            ));
+        }
+    }
+    if let Some(req_perf) = expected_perf_tier.filter(|s| !s.is_empty()) {
+        let meta_perf = val.get("perf_tier").and_then(|v| v.as_str()).unwrap_or("");
+        if !meta_perf.eq_ignore_ascii_case(req_perf) {
+            return Err(json_err(
+                StatusCode::CONFLICT,
+                format!(
+                    "Exported archive used performance tier '{}' instead of '{}'. Re-export with current settings first.",
+                    meta_perf, req_perf
+                ),
+            ));
+        }
+    }
+
+    let expected_sha = val
+        .get("sha256")
+        .and_then(|v| v.as_str())
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(|| {
+            json_err(
+                StatusCode::CONFLICT,
+                "Integrity receipt is missing a valid SHA-256 checksum. Re-export before installing.",
+            )
+        })?
+        .to_ascii_lowercase();
+
+    let raw_bytes = std::fs::read(&scs_path).map_err(|e| {
+        json_err(
+            StatusCode::CONFLICT,
+            format!("Failed to read archive for verification: {e}"),
+        )
+    })?;
+    if raw_bytes.len() < 22 || !raw_bytes.starts_with(b"PK\x03\x04") {
+        return Err(json_err(
+            StatusCode::CONFLICT,
+            "Archive is truncated or not a valid ZIP/.scs package. Re-export before installing.",
+        ));
+    }
+    let actual_sha = hex::encode(Sha256::digest(&raw_bytes));
+    if actual_sha != expected_sha {
+        return Err(json_err(
+            StatusCode::CONFLICT,
+            format!(
+                "Archive SHA-256 checksum mismatch (expected {}, got {}). Refusing to install corrupted archive.",
+                &expected_sha[..12],
+                &actual_sha[..12]
+            ),
+        ));
+    }
+
+    Ok((scs_path, actual_sha))
+}
+
+fn install_verified_scs_atomic(
+    src_scs: &std::path::Path,
+    expected_sha: &str,
+    mod_dir: &std::path::Path,
+    id: &str,
+    game: &str,
+) -> Result<PathBuf, (StatusCode, Json<PluginEvent>)> {
+    std::fs::create_dir_all(mod_dir)
+        .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?;
+
+    let dst_scs = mod_dir.join(format!("{id}_{game}.scs"));
+    let staged_scs = mod_dir.join(format!("{id}_{game}.scs.tmp"));
+    let backup_scs = mod_dir.join(format!("{id}_{game}.scs.bak"));
+
+    std::fs::copy(src_scs, &staged_scs).map_err(|e| {
+        let _ = std::fs::remove_file(&staged_scs);
+        json_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Failed to stage archive copy: {e}"),
+        )
+    })?;
+
+    let staged_sha = compute_file_sha256(&staged_scs)?;
+    if staged_sha != expected_sha {
+        let _ = std::fs::remove_file(&staged_scs);
+        return Err(json_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Staged archive checksum mismatch after copy; destination left untouched.",
+        ));
+    }
+
+    let had_existing = dst_scs.exists();
+    if had_existing {
+        std::fs::copy(&dst_scs, &backup_scs).map_err(|e| {
+            let _ = std::fs::remove_file(&staged_scs);
+            json_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to back up existing mod before replace: {e}"),
+            )
+        })?;
+        std::fs::remove_file(&dst_scs).map_err(|e| {
+            let _ = std::fs::remove_file(&staged_scs);
+            json_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to replace existing mod: {e}"),
+            )
+        })?;
+    }
+
+    if let Err(e) = std::fs::rename(&staged_scs, &dst_scs) {
+        let _ = std::fs::remove_file(&staged_scs);
+        if had_existing && backup_scs.exists() {
+            let _ = std::fs::copy(&backup_scs, &dst_scs);
+        }
+        return Err(json_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Failed to finalize installed mod (restored backup): {e}"),
+        ));
+    }
+
+    Ok(dst_scs)
 }
 
 async fn install_ets2_mod(
@@ -1350,7 +1551,13 @@ async fn install_ets2_mod(
         .join("projects")
         .join(&id)
         .join("export");
-    let src_scs = verify_scs_artifact_for_game(&export_dir, &id, game)?;
+    let (src_scs, expected_sha) = verify_scs_artifact_for_game(
+        &export_dir,
+        &id,
+        game,
+        q.dlc_mode.as_deref(),
+        q.perf_tier.as_deref(),
+    )?;
 
     let user_profile = std::env::var_os("USERPROFILE")
         .map(PathBuf::from)
@@ -1361,21 +1568,14 @@ async fn install_ets2_mod(
         "Euro Truck Simulator 2"
     };
     let mod_dir = user_profile.join("Documents").join(game_folder).join("mod");
-    std::fs::create_dir_all(&mod_dir)
-        .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?;
-    let dst_scs = mod_dir.join(format!("{id}_{game}.scs"));
-    if dst_scs.exists() {
-        let backup = mod_dir.join(format!("{id}_{game}.scs.bak"));
-        let _ = std::fs::copy(&dst_scs, &backup);
-    }
-    std::fs::copy(&src_scs, &dst_scs)
-        .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?;
+    let dst_scs = install_verified_scs_atomic(&src_scs, &expected_sha, &mod_dir, &id, game)?;
     Ok(Json(PluginEvent {
         status: "ok".to_string(),
         message: format!(
-            "Installed {} mod to {}",
+            "Verified & installed {} mod to {} (SHA-256 {})",
             game.to_uppercase(),
-            dst_scs.display()
+            dst_scs.display(),
+            &expected_sha[..12]
         ),
         data: None,
     }))
@@ -1395,7 +1595,13 @@ async fn launch_ets2_editor(
         .join("projects")
         .join(&id)
         .join("export");
-    let src_scs = verify_scs_artifact_for_game(&export_dir, &id, game)?;
+    let (src_scs, expected_sha) = verify_scs_artifact_for_game(
+        &export_dir,
+        &id,
+        game,
+        q.dlc_mode.as_deref(),
+        q.perf_tier.as_deref(),
+    )?;
 
     let user_profile = std::env::var_os("USERPROFILE")
         .map(PathBuf::from)
@@ -1407,15 +1613,7 @@ async fn launch_ets2_editor(
         "Euro Truck Simulator 2"
     };
     let mod_dir = user_profile.join("Documents").join(game_folder).join("mod");
-    std::fs::create_dir_all(&mod_dir)
-        .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?;
-    let dst_scs = mod_dir.join(format!("{id}_{game}.scs"));
-    if dst_scs.exists() {
-        let backup = mod_dir.join(format!("{id}_{game}.scs.bak"));
-        let _ = std::fs::copy(&dst_scs, &backup);
-    }
-    std::fs::copy(&src_scs, &dst_scs)
-        .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?;
+    let _ = install_verified_scs_atomic(&src_scs, &expected_sha, &mod_dir, &id, game)?;
 
     let ets2_exe = if is_ats {
         PathBuf::from(

@@ -1,13 +1,16 @@
 use crate::buildings::{clear_and_align_buildings, synthesize_sparse_buildings};
 use crate::junctions::cluster_junctions;
 use crate::scale::apply_scale_and_prune;
-use crate::smoothing::{carve_roadbeds_into_dem, simplify_roads_rdp, smooth_and_clamp_roads};
-use anyhow::Result;
+use crate::smoothing::{
+    carve_roadbeds_into_dem, simplify_roads_rdp, smooth_and_clamp_roads, smooth_terrain_dem,
+};
+use anyhow::{Context, Result};
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 use std::path::Path;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use wf_ir::io::{write_manifest, write_tile_rasters, write_tile_vectors};
+use wf_ir::io::{TILE_OUTPUT_FILES, write_manifest, write_tile_rasters, write_tile_vectors};
 use wf_ir::schema::{TileRasters, TileVectors, WorldManifest};
 
 #[derive(Clone)]
@@ -23,23 +26,11 @@ pub struct CompileSummary {
     pub skipped_count: usize,
 }
 
-const REQUIRED_TILE_FILES: &[&str] = &[
-    "elevation.tif",
-    "landcover.tif",
-    "canopy.tif",
-    "environment.tif",
-    "roads.parquet",
-    "buildings.parquet",
-    "junctions.parquet",
-    "rails.parquet",
-    "water.parquet",
-    "economy_admin.parquet",
-];
-
 fn has_complete_tile_inventory(tile_dir: &Path) -> bool {
-    REQUIRED_TILE_FILES
+    TILE_OUTPUT_FILES
         .iter()
         .all(|name| tile_dir.join(name).is_file())
+        && tile_dir.join(".tile_hash").is_file()
 }
 
 fn hash_str(h: &mut Sha256, s: &str) {
@@ -49,7 +40,7 @@ fn hash_str(h: &mut Sha256, s: &str) {
 
 fn compute_tile_input_hash(manifest: &WorldManifest, input: &TileInput) -> String {
     let mut hasher = Sha256::new();
-    hash_str(&mut hasher, "wf-compiler-v0.3.1");
+    hash_str(&mut hasher, "wf-compiler-v0.3.2");
     hash_str(&mut hasher, &manifest.schema_version);
     hash_str(&mut hasher, &format!("{:?}", manifest.scale));
     hash_str(&mut hasher, &format!("{:?}", manifest.preset));
@@ -89,6 +80,20 @@ fn compute_tile_input_hash(manifest: &WorldManifest, input: &TileInput) -> Strin
         }
     }
 
+    // Full junctions payload
+    hasher.update((input.vectors.junctions.len() as u64).to_le_bytes());
+    for j in &input.vectors.junctions {
+        hasher.update(j.id.to_le_bytes());
+        hash_str(&mut hasher, &format!("{:?}", j.kind));
+        hasher.update(j.x.to_le_bytes());
+        hasher.update(j.y.to_le_bytes());
+        hasher.update(j.z.to_le_bytes());
+        hasher.update((j.edge_angles_rad.len() as u64).to_le_bytes());
+        for a in &j.edge_angles_rad {
+            hasher.update(a.to_le_bytes());
+        }
+    }
+
     // Full buildings payload (all attributes + every footprint vertex)
     hasher.update((input.vectors.buildings.len() as u64).to_le_bytes());
     for b in &input.vectors.buildings {
@@ -106,6 +111,17 @@ fn compute_tile_input_hash(manifest: &WorldManifest, input: &TileInput) -> Strin
             hasher.update(pt[0].to_le_bytes());
             hasher.update(pt[1].to_le_bytes());
         }
+    }
+
+    // Full props payload
+    hasher.update((input.vectors.props.len() as u64).to_le_bytes());
+    for p in &input.vectors.props {
+        hasher.update(p.id.to_le_bytes());
+        hash_str(&mut hasher, &p.kind);
+        hasher.update(p.x.to_le_bytes());
+        hasher.update(p.y.to_le_bytes());
+        hasher.update(p.z.to_le_bytes());
+        hasher.update(p.heading_rad.to_le_bytes());
     }
 
     // Full rails payload
@@ -156,10 +172,19 @@ pub fn compile_tiles_parallel(
 ) -> Result<CompileSummary> {
     let tiles_root = ir_root.join("tiles");
     std::fs::create_dir_all(&tiles_root)?;
+
+    let batch_stage = ir_root.join(".staging_batch");
+    if batch_stage.exists() {
+        std::fs::remove_dir_all(&batch_stage)?;
+    }
+    std::fs::create_dir_all(&batch_stage)?;
+
     let compiled = AtomicUsize::new(0);
     let skipped = AtomicUsize::new(0);
+    let staged_ids: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-    inputs
+    // Phase 1: Compile & write all dirty tiles into `.staging_batch` without touching live tiles
+    let compile_res: Result<()> = inputs
         .into_par_iter()
         .try_for_each(|mut input| -> Result<()> {
             let tile_dir = tiles_root.join(&input.tile_id);
@@ -172,7 +197,32 @@ pub fn compile_tiles_parallel(
                 return Ok(());
             }
 
+            // Apply horizontal scale pruning + proportional vertical terrain compression
             apply_scale_and_prune(&mut input.vectors, manifest.scale);
+            let v_div = manifest.scale.vertical_divisor();
+            if v_div > 1.0 {
+                let v_div_f32 = v_div as f32;
+                for e in &mut input.rasters.elevation_m {
+                    *e /= v_div_f32;
+                }
+                for r in &mut input.vectors.roads {
+                    for pt in &mut r.points_xyz {
+                        pt[1] /= v_div;
+                    }
+                }
+                for rail in &mut input.vectors.rails {
+                    for pt in &mut rail.points_xyz {
+                        pt[1] /= v_div;
+                    }
+                }
+                for prop in &mut input.vectors.props {
+                    prop.y /= v_div;
+                }
+            }
+
+            // Relax >65% cliff walls on compressed mountain terrain before road grading
+            smooth_terrain_dem(&mut input.rasters, manifest.tile_size_m, 0.65);
+
             let rdp_eps = match manifest.scale {
                 wf_ir::schema::ScaleMode::OneToOne => 1.5,
                 wf_ir::schema::ScaleMode::OneToFive => 4.0,
@@ -218,25 +268,73 @@ pub fn compile_tiles_parallel(
                 }
             }
 
-            // Stage tile outputs in a temporary directory and publish only after complete validation
-            let stage_dir = tiles_root.join(format!("{}.tmp", input.tile_id));
-            if stage_dir.exists() {
-                let _ = std::fs::remove_dir_all(&stage_dir);
-            }
-            write_tile_rasters(&stage_dir, &input.rasters)?;
-            write_tile_vectors(&stage_dir, &input.vectors)?;
-            std::fs::write(stage_dir.join(".tile_hash"), &input_hash)?;
+            let tile_stage = batch_stage.join(&input.tile_id);
+            write_tile_rasters(&tile_stage, &input.rasters)?;
+            write_tile_vectors(&tile_stage, &input.vectors)?;
+            std::fs::write(tile_stage.join(".tile_hash"), &input_hash)?;
 
-            if tile_dir.exists() {
-                std::fs::remove_dir_all(&tile_dir)?;
+            if !has_complete_tile_inventory(&tile_stage) {
+                anyhow::bail!("staged tile {} failed completeness check", input.tile_id);
             }
-            std::fs::rename(&stage_dir, &tile_dir)?;
+            staged_ids
+                .lock()
+                .expect("staged_ids mutex poisoned")
+                .push(input.tile_id);
             compiled.fetch_add(1, Ordering::Relaxed);
             Ok(())
-        })?;
+        });
 
-    // Publish manifest only after every tile compiled cleanly
-    write_manifest(ir_root, manifest)?;
+    if let Err(err) = compile_res {
+        let _ = std::fs::remove_dir_all(&batch_stage);
+        return Err(err);
+    }
+
+    // Phase 2: Rollback-safe publish of all staged tiles + atomic manifest swap
+    let ids_to_publish = staged_ids.into_inner().expect("staged_ids mutex poisoned");
+    let prev_batch = ir_root.join(".prev_batch");
+    if prev_batch.exists() {
+        let _ = std::fs::remove_dir_all(&prev_batch);
+    }
+    std::fs::create_dir_all(&prev_batch)?;
+
+    let mut swapped: Vec<String> = Vec::new();
+    let publish_res: Result<()> = (|| {
+        for tid in &ids_to_publish {
+            let live_dir = tiles_root.join(tid);
+            let staged_dir = batch_stage.join(tid);
+            let backup_dir = prev_batch.join(tid);
+            if live_dir.exists() {
+                std::fs::rename(&live_dir, &backup_dir)
+                    .with_context(|| format!("backing up prior tile {tid}"))?;
+            }
+            std::fs::rename(&staged_dir, &live_dir)
+                .with_context(|| format!("publishing staged tile {tid}"))?;
+            swapped.push(tid.clone());
+        }
+        write_manifest(ir_root, manifest)?;
+        Ok(())
+    })();
+
+    if let Err(err) = publish_res {
+        // Roll back any tiles moved during this batch so live state never mixes revisions
+        for tid in swapped.iter().rev() {
+            let live_dir = tiles_root.join(tid);
+            let backup_dir = prev_batch.join(tid);
+            let _ = std::fs::remove_dir_all(&live_dir);
+            if backup_dir.exists() {
+                let _ = std::fs::rename(&backup_dir, &live_dir);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&batch_stage);
+        let _ = std::fs::remove_dir_all(&prev_batch);
+        return Err(err);
+    }
+
+    let _ = std::fs::remove_dir_all(&batch_stage);
+    let _ = std::fs::remove_dir_all(&prev_batch);
+    if !ir_root.join("manifest.json").is_file() {
+        write_manifest(ir_root, manifest)?;
+    }
 
     Ok(CompileSummary {
         compiled_count: compiled.load(Ordering::Relaxed),

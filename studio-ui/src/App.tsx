@@ -112,7 +112,8 @@ export default function App() {
   const [activeTile, setActiveTile] = useState("t+0000+0000");
   const [glbVersion, setGlbVersion] = useState(0);
   const [lastBuildKey, setLastBuildKey] = useState<string | null>(null);
-  const [exportedGames, setExportedGames] = useState<string[]>([]);
+  const [exportedScsKeys, setExportedScsKeys] = useState<string[]>([]);
+  const [partialCoverageWarning, setPartialCoverageWarning] = useState<string | null>(null);
   const [attribution, setAttribution] = useState<AttributionEntry[]>([]);
   const [hasNc, setHasNc] = useState(false);
   const [probeInfo, setProbeInfo] = useState<PluginEvent | null>(null);
@@ -137,8 +138,9 @@ export default function App() {
     [projectId, selectedPlace.bbox, scale, preset, maxTiles, offlineDemo, pbfPath]
   );
   const hasFreshBuild = lastBuildKey !== null && lastBuildKey === desiredBuildKey;
+  const currentScsExportKey = `${desiredBuildKey}|${gameTarget}|${dlcMode}|${perfTier}`;
   const hasExportedCurrentGame =
-    hasFreshBuild && exportedGames.includes(gameTarget);
+    hasFreshBuild && exportedScsKeys.includes(currentScsExportKey);
   const plannedSectors = Math.min(gridStats.totalSectors, maxTiles);
   const coveragePct =
     gridStats.totalSectors > 0
@@ -226,13 +228,15 @@ export default function App() {
     setSelectedPlaces([place]);
     setScale(place.recommendedScale);
     setPbfPath("");
-    setExportedGames([]);
+    setExportedScsKeys([]);
+    setPartialCoverageWarning(null);
     setStatusLine(`Selected ${place.name} (${place.scope}) · ${formatScale(place.recommendedScale)}`);
   };
 
   const togglePlace = (place: AtlasPlace) => {
     setPbfPath("");
-    setExportedGames([]);
+    setExportedScsKeys([]);
+    setPartialCoverageWarning(null);
     setSelectedPlaces((prev) => {
       const exists = prev.some((p) => p.id === place.id);
       const next = exists
@@ -278,7 +282,8 @@ export default function App() {
       setActiveTile(res.tiles[0] ?? "t+0000+0000");
       setGlbVersion(Date.now());
       setLastBuildKey(buildKeySnapshot);
-      setExportedGames([]);
+      setExportedScsKeys([]);
+      setPartialCoverageWarning(res.partial_coverage_warning ?? null);
       setAttribution(res.attribution);
       setHasNc(res.has_non_commercial);
       setViewMode("3d");
@@ -319,8 +324,8 @@ export default function App() {
         game_target: gameTarget,
       });
       if (selectedPlugin === "scs") {
-        setExportedGames((prev) =>
-          prev.includes(gameTarget) ? prev : [...prev, gameTarget]
+        setExportedScsKeys((prev) =>
+          prev.includes(currentScsExportKey) ? prev : [...prev, currentScsExportKey]
         );
       }
       setStatusLine(`Export (${selectedPlugin}): ${ev.message}`);
@@ -596,6 +601,10 @@ export default function App() {
             </div>
           </label>
 
+          {partialCoverageWarning && (
+            <div className="warn-box">{partialCoverageWarning}</div>
+          )}
+
           {hasNc && (
             <div className="warn-box">
               Non-commercial datasets enabled. Do not distribute commercially.
@@ -686,7 +695,7 @@ export default function App() {
             <button
               className="btn secondary"
               onClick={() =>
-                installEts2Mod(projectId, gameTarget)
+                installEts2Mod(projectId, gameTarget, dlcMode, perfTier)
                   .then((ev) => setStatusLine(ev.message))
                   .catch((err) => setStatusLine(`Install error: ${String(err)}`))
               }
@@ -694,7 +703,7 @@ export default function App() {
               title={
                 hasExportedCurrentGame
                   ? `Install verified ${gameTarget.toUpperCase()} archive`
-                  : `Export for ${gameTarget.toUpperCase()} first`
+                  : `Export for ${gameTarget.toUpperCase()} (${dlcMode}/${perfTier}) first`
               }
             >
               Copy to {gameTarget.toUpperCase()}
@@ -704,7 +713,7 @@ export default function App() {
           <button
             className="btn secondary"
             onClick={() =>
-              launchEts2Editor(projectId, gameTarget)
+              launchEts2Editor(projectId, gameTarget, dlcMode, perfTier)
                 .then((ev) => setStatusLine(ev.message))
                 .catch((err) => setStatusLine(`Launch ${gameTarget.toUpperCase()} error: ${String(err)}`))
             }

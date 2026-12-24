@@ -281,4 +281,156 @@ mod tests {
         assert!((vectors.rails[0].points_xyz[0][0] - 100.0).abs() < 1e-6);
         assert!((vectors.rails[0].points_xyz[0][2] - 200.0).abs() < 1e-6);
     }
+
+    #[test]
+    fn cache_invalidates_on_prop_move_and_missing_binary_rasters() {
+        let dir = tempfile::tempdir().unwrap();
+        let ir_root = dir.path().join("ir/v1");
+        let manifest = WorldManifest {
+            schema_version: "1.0.0".to_string(),
+            origin_lat: 47.37,
+            origin_lon: 8.54,
+            scale: ScaleMode::OneToOne,
+            preset: DataPreset::Balanced,
+            tile_size_m: 4000.0,
+            tiles: vec!["t+0000+0000".to_string()],
+            attribution: vec![],
+        };
+        let make_input = |prop_x: f64| {
+            vec![TileInput {
+                tile_id: "t+0000+0000".to_string(),
+                rasters: TileRasters {
+                    width: 4,
+                    height: 4,
+                    elevation_m: vec![10.0; 16],
+                    landcover: vec![1; 16],
+                    canopy_m: vec![5; 16],
+                    environment_rgba: vec![100; 64],
+                },
+                vectors: TileVectors {
+                    props: vec![wf_ir::schema::PropFeature {
+                        id: 42,
+                        kind: "sign".to_string(),
+                        x: prop_x,
+                        y: 10.0,
+                        z: 20.0,
+                        heading_rad: 0.5,
+                    }],
+                    ..Default::default()
+                },
+            }]
+        };
+
+        let r1 = compile_tiles_parallel(&ir_root, &manifest, make_input(1.0)).unwrap();
+        assert_eq!(r1.compiled_count, 1);
+
+        // Moving a prop from x=1 to x=2 MUST recompile and persist x=2
+        let r2 = compile_tiles_parallel(&ir_root, &manifest, make_input(2.0)).unwrap();
+        assert_eq!(r2.compiled_count, 1);
+        assert_eq!(r2.skipped_count, 0);
+        let stored = wf_ir::io::read_tile_vectors(&ir_root.join("tiles/t+0000+0000")).unwrap();
+        assert!((stored.props[0].x - 2.0).abs() < 1e-6);
+
+        // Removing elevation.f32, landcover.u8, or props.parquet MUST invalidate cache & restore them
+        for missing_file in ["elevation.f32", "landcover.u8", "props.parquet"] {
+            let p = ir_root.join("tiles/t+0000+0000").join(missing_file);
+            std::fs::remove_file(&p).unwrap();
+            let rebuild = compile_tiles_parallel(&ir_root, &manifest, make_input(2.0)).unwrap();
+            assert_eq!(
+                rebuild.compiled_count, 1,
+                "missing {missing_file} should force recompile"
+            );
+            assert!(p.is_file(), "{missing_file} must be restored");
+        }
+    }
+
+    #[test]
+    fn compressed_mountain_terrain_scales_vertically_and_clamps_cliffs() {
+        let dir = tempfile::tempdir().unwrap();
+        let ir_root = dir.path().join("ir/v1");
+        let manifest = WorldManifest {
+            schema_version: "1.0.0".to_string(),
+            origin_lat: 47.16,
+            origin_lon: 9.555,
+            scale: ScaleMode::OneToFive,
+            preset: DataPreset::Ultra,
+            tile_size_m: 4000.0,
+            tiles: vec!["t+0000+0000".to_string()],
+            attribution: vec![],
+        };
+        // Simulate Liechtenstein Alpine relief: 2,122m elevation jump across a 4km compressed tile
+        let w = 64u32;
+        let h = 64u32;
+        let mut elev = vec![0.0f32; (w * h) as usize];
+        for row in 0..h {
+            for col in 0..w {
+                let cliff = if col >= w / 2 { 2122.0 } else { 0.0 };
+                elev[(row * w + col) as usize] = cliff;
+            }
+        }
+        let inputs = vec![TileInput {
+            tile_id: "t+0000+0000".to_string(),
+            rasters: TileRasters {
+                width: w,
+                height: h,
+                elevation_m: elev,
+                landcover: vec![1; (w * h) as usize],
+                canopy_m: vec![6; (w * h) as usize],
+                environment_rgba: vec![128; (w * h * 4) as usize],
+            },
+            vectors: TileVectors {
+                roads: vec![RoadFeature {
+                    id: 1,
+                    class: "primary".to_string(),
+                    lanes: 2,
+                    width_m: 7.0,
+                    surface: "asphalt".to_string(),
+                    speed_kph: 60,
+                    z_layer: 0,
+                    oneway: false,
+                    points_xyz: vec![[500.0, 0.0, 2000.0], [1000.0, 2122.0, 2000.0]],
+                }],
+                ..Default::default()
+            },
+        }];
+
+        compile_tiles_parallel(&ir_root, &manifest, inputs).unwrap();
+        let rasters = wf_ir::io::read_tile_rasters(&ir_root.join("tiles/t+0000+0000")).unwrap();
+        let vectors = wf_ir::io::read_tile_vectors(&ir_root.join("tiles/t+0000+0000")).unwrap();
+
+        let min_e = rasters
+            .elevation_m
+            .iter()
+            .copied()
+            .fold(f32::INFINITY, f32::min);
+        let max_e = rasters
+            .elevation_m
+            .iter()
+            .copied()
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            max_e - min_e < 600.0,
+            "1:5 vertical relief should compress 2122m cliff below 600m, got {}",
+            max_e - min_e
+        );
+
+        let spacing = (4000.0 / (w - 1) as f64) as f32;
+        let mut steep_pairs = 0usize;
+        for row in 0..(h as usize) {
+            for col in 0..(w as usize - 1) {
+                let d = (rasters.elevation_m[row * (w as usize) + col + 1]
+                    - rasters.elevation_m[row * (w as usize) + col])
+                    .abs();
+                if d > spacing {
+                    steep_pairs += 1;
+                }
+            }
+        }
+        assert_eq!(steep_pairs, 0, "no terrain pairs should exceed 100% grade");
+
+        let rpts = &vectors.roads[0].points_xyz;
+        let horiz = (rpts[1][0] - rpts[0][0]).hypot(rpts[1][2] - rpts[0][2]);
+        let grade = (rpts[1][1] - rpts[0][1]).abs() / horiz.max(1.0);
+        assert!(grade <= 0.081, "road grade must stay <= 8%, got {grade}");
+    }
 }

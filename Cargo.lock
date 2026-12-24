@@ -5327,7 +5327,7 @@ checksum = "a28ac98ddc8b9274cb41bb4d9d4d5c425b6020c50c46f25559911905610b4a88"
 
 [[package]]
 name = "wf-compiler"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "anyhow",
  "hex",
@@ -5340,7 +5340,7 @@ dependencies = [
 
 [[package]]
 name = "wf-desktop"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "anyhow",
  "axum",
@@ -5354,7 +5354,7 @@ dependencies = [
 
 [[package]]
 name = "wf-export-gltf"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "anyhow",
  "earcutr",
@@ -5383,7 +5383,7 @@ dependencies = [
 
 [[package]]
 name = "wf-ir"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "anyhow",
  "arrow",
@@ -5397,15 +5397,17 @@ dependencies = [
 
 [[package]]
 name = "wf-server"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "anyhow",
  "axum",
  "clap",
  "gltf",
+ "hex",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "tokio",
  "tower-http",
@@ -5418,7 +5420,7 @@ dependencies = [
 
 [[package]]
 name = "wf-sources"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "anyhow",
  "hex",

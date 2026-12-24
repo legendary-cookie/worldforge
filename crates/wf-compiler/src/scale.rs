@@ -64,4 +64,8 @@ pub fn apply_scale_and_prune(vectors: &mut TileVectors, scale: ScaleMode) {
             pt[2] /= div;
         }
     }
+    for prop in &mut vectors.props {
+        prop.x /= div;
+        prop.z /= div;
+    }
 }

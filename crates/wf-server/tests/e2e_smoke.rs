@@ -193,6 +193,44 @@ async fn live_server_serves_compiled_tile_glb_and_attribution() {
         .unwrap();
     assert_eq!(ats_missing.status(), reqwest::StatusCode::NOT_FOUND);
 
+    // Corrupted/truncated archive MUST be rejected with 409 Conflict (never installed!)
+    let exp_dir = ws_root.join("projects/corrupt_proj/export");
+    std::fs::create_dir_all(&exp_dir).unwrap();
+    let scs_file = exp_dir.join("corrupt_proj_ets2.scs");
+    let mut fake_zip = b"PK\x03\x04".to_vec();
+    fake_zip.extend_from_slice(&[0xAB; 96]); // 100-byte truncated archive
+    std::fs::write(&scs_file, &fake_zip).unwrap();
+    // Missing metadata receipt -> MUST return 409 Conflict
+    let no_meta = client
+        .post(format!(
+            "http://{addr}/api/projects/corrupt_proj/install-ets2?game=ets2"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_meta.status(), reqwest::StatusCode::CONFLICT);
+    // Receipt with original SHA-256 that doesn't match truncated 100-byte file -> MUST return 409 Conflict
+    std::fs::write(
+        exp_dir.join("corrupt_proj_ets2.scs.meta.json"),
+        serde_json::json!({
+            "project_id": "corrupt_proj",
+            "game_target": "ets2",
+            "dlc_mode": "base",
+            "perf_tier": "balanced",
+            "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let bad_sha = client
+        .post(format!(
+            "http://{addr}/api/projects/corrupt_proj/install-ets2?game=ets2&dlc_mode=base&perf_tier=balanced"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_sha.status(), reqwest::StatusCode::CONFLICT);
+
     let export_resp = client
         .post(format!("http://{addr}/api/projects/demo_fast/export"))
         .json(&serde_json::json!({
