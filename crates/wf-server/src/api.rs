@@ -84,11 +84,11 @@ fn emit_progress(
     total: usize,
     message: &str,
 ) {
-    let pct = if total > 0 {
-        ((current.min(total) * 100) / total).min(100)
-    } else {
-        0
-    };
+    let pct = current
+        .min(total)
+        .saturating_mul(100)
+        .checked_div(total)
+        .map_or(0, |v| v.min(100));
     let payload = serde_json::json!({
         "type": "progress",
         "project_id": project_id,
@@ -930,7 +930,7 @@ async fn list_projects(State(state): State<AppState>) -> Json<Vec<ProjectSummary
             exported_files,
         });
     }
-    out.sort_by(|a, b| b.updated_at_unix.cmp(&a.updated_at_unix));
+    out.sort_by_key(|a| std::cmp::Reverse(a.updated_at_unix));
     Json(out)
 }
 
