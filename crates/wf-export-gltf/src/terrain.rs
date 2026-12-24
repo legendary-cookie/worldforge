@@ -1,11 +1,51 @@
 use crate::glb::LodLevel;
 use wf_ir::schema::TileRasters;
 
+pub fn biome_vertex_color(landcover: u8, elev: f32, min_e: f32, max_e: f32) -> [f32; 4] {
+    let mut rgb = match landcover {
+        5 => [0.18, 0.34, 0.42], // water shore
+        4 => [0.38, 0.39, 0.41], // urban slate
+        3 => [0.48, 0.46, 0.22], // golden farmland
+        2 => [0.12, 0.26, 0.12], // deep forest green
+        6 => [0.42, 0.40, 0.38], // alpine rock
+        _ => [0.24, 0.40, 0.19], // meadow / grass
+    };
+    let span = max_e - min_e;
+    if span > 150.0 {
+        let h_norm = ((elev - min_e) / span).clamp(0.0, 1.0);
+        if h_norm > 0.72 {
+            // Blend high peaks toward alpine rock then snow
+            let rock_t = ((h_norm - 0.72) / 0.16).clamp(0.0, 1.0);
+            let rock = [0.44f32, 0.42, 0.40];
+            for k in 0..3 {
+                rgb[k] = rgb[k] * (1.0 - rock_t) + rock[k] * rock_t;
+            }
+            if h_norm > 0.85 {
+                let snow_t = ((h_norm - 0.85) / 0.12).clamp(0.0, 1.0);
+                let snow = [0.88f32, 0.90, 0.94];
+                for k in 0..3 {
+                    rgb[k] = rgb[k] * (1.0 - snow_t) + snow[k] * snow_t;
+                }
+            }
+        }
+    }
+    [rgb[0], rgb[1], rgb[2], 1.0]
+}
+
 pub fn build_terrain_mesh(
     rasters: &TileRasters,
     tile_size_m: f64,
     lod: LodLevel,
 ) -> (Vec<[f32; 3]>, Vec<u32>) {
+    let (positions, _colors, indices) = build_terrain_mesh_with_colors(rasters, tile_size_m, lod);
+    (positions, indices)
+}
+
+pub fn build_terrain_mesh_with_colors(
+    rasters: &TileRasters,
+    tile_size_m: f64,
+    lod: LodLevel,
+) -> (Vec<[f32; 3]>, Vec<[f32; 4]>, Vec<u32>) {
     let step = match lod {
         LodLevel::Lod0 => 1usize,
         LodLevel::Lod1 => 2usize,
@@ -13,10 +53,24 @@ pub fn build_terrain_mesh(
     let w = (rasters.width as usize).max(2);
     let h = (rasters.height as usize).max(2);
     let mut positions = Vec::new();
+    let mut colors = Vec::new();
     let mut indices = Vec::new();
 
-    let cols = ((w - 1) / step) + 1;
-    let rows = ((h - 1) / step) + 1;
+    let min_e = rasters
+        .elevation_m
+        .iter()
+        .copied()
+        .fold(f32::INFINITY, f32::min);
+    let max_e = rasters
+        .elevation_m
+        .iter()
+        .copied()
+        .fold(f32::NEG_INFINITY, f32::max);
+    let min_e = if min_e.is_finite() { min_e } else { 0.0 };
+    let max_e = if max_e.is_finite() { max_e } else { 0.0 };
+
+    let cols = (w - 1).div_ceil(step) + 1;
+    let rows = (h - 1).div_ceil(step) + 1;
 
     for r in 0..rows {
         let py = (r * step).min(h - 1);
@@ -24,8 +78,11 @@ pub fn build_terrain_mesh(
         for c in 0..cols {
             let px = (c * step).min(w - 1);
             let x = (px as f64 / (w - 1) as f64) * tile_size_m;
-            let elev = rasters.elevation_m.get(py * w + px).copied().unwrap_or(0.0);
+            let idx = py * w + px;
+            let elev = rasters.elevation_m.get(idx).copied().unwrap_or(0.0);
+            let lc = rasters.landcover.get(idx).copied().unwrap_or(1);
             positions.push([x as f32, elev, z as f32]);
+            colors.push(biome_vertex_color(lc, elev, min_e, max_e));
         }
     }
 
@@ -39,5 +96,5 @@ pub fn build_terrain_mesh(
         }
     }
 
-    (positions, indices)
+    (positions, colors, indices)
 }

@@ -1,14 +1,18 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  ArrowsClockwise,
   CaretLeft,
   CaretRight,
   Check,
   CheckCircle,
   Compass,
+  Copy,
   Cube,
   DownloadSimple,
+  Export,
   FolderOpen,
   Hammer,
+  ListBullets,
   MagnifyingGlass,
   MapTrifold,
   Moon,
@@ -17,7 +21,9 @@ import {
   SidebarSimple,
   SlidersHorizontal,
   SpinnerGap,
+  Stop,
   Sun,
+  Trash,
   WarningCircle,
   X,
 } from "@phosphor-icons/react";
@@ -26,9 +32,14 @@ import {
   DataPreset,
   PluginEvent,
   PluginManifest,
+  ProgressFrame,
+  ProjectSummary,
   ScaleMode,
   buildProject,
+  cancelBuild,
+  deleteProject,
   downloadGeofabrikPbf,
+  exportHaulpackManifest,
   exportProject,
   getJobWsUrl,
   getSessionToken,
@@ -36,6 +47,7 @@ import {
   installEts2Mod,
   launchEts2Editor,
   listPlugins,
+  listProjects,
   openExportFolder,
   pickPbfFile,
   probePlugin,
@@ -47,10 +59,21 @@ import {
   AtlasScope,
   computeSectorGrid,
   mergePlaceBboxes,
+  scaleDivisor,
 } from "./data/atlas";
 import MapPicker from "./components/MapPicker";
-import Viewport3D from "./components/Viewport3D";
-import { formatCustomPlaceName, formatScale, slugify } from "./utils";
+import {
+  formatBytes,
+  formatCustomPlaceName,
+  formatScale,
+  parseWsMessage,
+  scaleAwareClickBbox,
+  slugify,
+} from "./utils";
+
+const Viewport3D = lazy(() => import("./components/Viewport3D"));
+const ALL_SECTORS_TILE_ID = "__all__";
+const LOG_RING_LIMIT = 100;
 
 const SCOPE_TABS: { id: AtlasScope; label: string }[] = [
   { id: "continent", label: "Continents" },
@@ -72,10 +95,26 @@ const PRESET_OPTIONS: { id: DataPreset; label: string; spec: string }[] = [
   { id: "Ultra", label: "Ultra", spec: "128 DEM" },
 ];
 
+const MINECRAFT_SCALES = [1, 2, 4, 8] as const;
 const SECTOR_BUDGETS = [1, 4, 9, 16, 36, 64] as const;
 
 type DataSourceKind = "live" | "pbf" | "demo";
 type InspectorTab = "build" | "export";
+type LeftHudTab = "atlas" | "projects";
+
+interface LogEntry {
+  ts: string;
+  message: string;
+}
+
+function formatNow(): string {
+  return new Date().toLocaleTimeString([], {
+    hour12: false,
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  });
+}
 
 function shortExporterName(p: PluginManifest): string {
   switch (p.id) {
@@ -114,6 +153,7 @@ function exporterExtension(id: string): string {
 export default function App() {
   const [theme, setTheme] = useState<"dark" | "light">("dark");
   const [viewMode, setViewMode] = useState<"2d" | "3d">("2d");
+  const [leftTab, setLeftTab] = useState<LeftHudTab>("atlas");
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>("build");
   const [leftHudOpen, setLeftHudOpen] = useState(true);
   const [rightHudOpen, setRightHudOpen] = useState(true);
@@ -126,6 +166,11 @@ export default function App() {
   const [selectedPlaces, setSelectedPlaces] = useState<AtlasPlace[]>([
     ATLAS_PLACES.find((p) => p.id === "zurich") ?? ATLAS_PLACES[0],
   ]);
+
+  const [savedProjects, setSavedProjects] = useState<ProjectSummary[]>([]);
+  const [loadingProjects, setLoadingProjects] = useState(false);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [openedProjectId, setOpenedProjectId] = useState<string | null>(null);
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -170,9 +215,13 @@ export default function App() {
   const [dlcMode, setDlcMode] = useState("base");
   const [perfTier, setPerfTier] = useState("balanced");
   const [gameTarget, setGameTarget] = useState<"ets2" | "ats">("ets2");
+  const [minecraftScale, setMinecraftScale] = useState<number>(4);
 
   const [busy, setBusy] = useState(false);
   const [busyLabel, setBusyLabel] = useState("Working...");
+  const [activeBuildProjectId, setActiveBuildProjectId] = useState<string | null>(null);
+  const activeBuildProjectIdRef = useRef<string | null>(null);
+  const [progress, setProgress] = useState<ProgressFrame | null>(null);
   const [builtProjectId, setBuiltProjectId] = useState<string | null>(null);
   const [builtTiles, setBuiltTiles] = useState<string[]>([]);
   const [activeTile, setActiveTile] = useState("t+0000+0000");
@@ -184,6 +233,30 @@ export default function App() {
   const [hasNc, setHasNc] = useState(false);
   const [probeInfo, setProbeInfo] = useState<PluginEvent | null>(null);
   const [statusLine, setStatusLine] = useState("WorldForge Studio ready.");
+  const [logOpen, setLogOpen] = useState(false);
+  const [activityLog, setActivityLog] = useState<LogEntry[]>([
+    { ts: formatNow(), message: "WorldForge Studio v0.4.0 ready." },
+  ]);
+
+  const reportStatus = useCallback((message: string) => {
+    setStatusLine(message);
+    setActivityLog((prev) => {
+      const next = [...prev, { ts: formatNow(), message }];
+      return next.length > LOG_RING_LIMIT ? next.slice(next.length - LOG_RING_LIMIT) : next;
+    });
+  }, []);
+
+  const refreshProjects = useCallback(async () => {
+    setLoadingProjects(true);
+    try {
+      const list = await listProjects();
+      setSavedProjects(list);
+    } catch {
+      // Backend may be offline or restarting
+    } finally {
+      setLoadingProjects(false);
+    }
+  }, []);
 
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
@@ -209,6 +282,7 @@ export default function App() {
       } else if (e.key === "/") {
         e.preventDefault();
         setLeftHudOpen(true);
+        setLeftTab("atlas");
         searchInputRef.current?.focus();
       }
     };
@@ -220,8 +294,8 @@ export default function App() {
   const missingPbfPath = sourceKind === "pbf" && effectivePbfPath.length === 0;
 
   const projectId = useMemo(
-    () => slugify(selectedPlace.name, selectedPlace.bbox),
-    [selectedPlace.name, selectedPlace.bbox]
+    () => openedProjectId ?? slugify(selectedPlace.name, selectedPlace.bbox),
+    [openedProjectId, selectedPlace.name, selectedPlace.bbox]
   );
   const gridStats = useMemo(
     () => computeSectorGrid(selectedPlace.bbox, scale),
@@ -276,11 +350,13 @@ export default function App() {
           setSelectedPlugin("scs");
         }
       })
-      .catch((err) => setStatusLine(`Plugin discovery failed: ${String(err)}`));
+      .catch((err) => reportStatus(`Plugin discovery failed: ${String(err)}`));
 
     getSupportedGeofabrikCountries().then((codes) =>
       setSupportedGeofabrik(codes.map((c) => c.toUpperCase()))
     );
+
+    void refreshProjects();
 
     let ws: WebSocket | null = null;
     let disposed = false;
@@ -295,9 +371,17 @@ export default function App() {
         setWsConnected(true);
       };
       ws.onmessage = (ev) => {
-        if (ev.data !== "connected") {
-          setStatusLine(String(ev.data));
+        const raw = String(ev.data);
+        if (raw === "connected") return;
+        const parsed = parseWsMessage(raw);
+        if (
+          parsed.progress &&
+          (!parsed.progress.project_id ||
+            parsed.progress.project_id === activeBuildProjectIdRef.current)
+        ) {
+          setProgress(parsed.progress);
         }
+        reportStatus(parsed.text);
       };
       ws.onclose = () => {
         setWsConnected(false);
@@ -314,7 +398,7 @@ export default function App() {
       if (retryTimer) clearTimeout(retryTimer);
       if (ws) ws.close();
     };
-  }, []);
+  }, [refreshProjects, reportStatus]);
 
   useEffect(() => {
     const q = searchQuery.trim();
@@ -334,7 +418,7 @@ export default function App() {
               name: item.name,
               parent: item.display_name,
               scope: item.scope,
-              countryCode: item.country_code,
+              countryCode: item.country_code?.toUpperCase(),
               areaKm2: 0,
               recommendedScale:
                 item.scope === "continent"
@@ -383,19 +467,24 @@ export default function App() {
     return ATLAS_PLACES.filter((p) => p.scope === scopeTab);
   }, [scopeTab, searchQuery, remoteResults]);
 
-  const selectPlace = (place: AtlasPlace) => {
+  const selectPlace = (place: AtlasPlace, preserveScale = false) => {
+    setOpenedProjectId(null);
     setSelectedPlaces([place]);
-    setScale(place.recommendedScale);
+    if (!preserveScale) {
+      setScale(place.recommendedScale);
+    }
     setPbfPath("");
     if (sourceKind === "pbf") setSourceKind("live");
     setExportedScsKeys([]);
     setPartialCoverageWarning(null);
-    setStatusLine(
-      `Selected ${place.name} (${place.scope}) · ${formatScale(place.recommendedScale)}`
+    const activeScale = preserveScale ? scale : place.recommendedScale;
+    reportStatus(
+      `Selected ${place.name} (${place.scope}) · ${formatScale(activeScale)}`
     );
   };
 
   const togglePlace = (place: AtlasPlace) => {
+    setOpenedProjectId(null);
     setPbfPath("");
     if (sourceKind === "pbf") setSourceKind("live");
     setExportedScsKeys([]);
@@ -410,32 +499,131 @@ export default function App() {
   };
 
   const handleSourceChange = (next: DataSourceKind) => {
+    setOpenedProjectId(null);
     setSourceKind(next);
     setOfflineDemo(next === "demo");
   };
 
   const handleMapClick = (lat: number, lon: number) => {
-    const dLat = 0.036;
-    const dLon = dLat / Math.max(Math.cos((lat * Math.PI) / 180), 0.1);
+    const bbox = scaleAwareClickBbox(lat, lon, scale);
+    const sideKm = 4 * scaleDivisor(scale);
     const label = formatCustomPlaceName(lat, lon);
     const custom: AtlasPlace = {
       id: `custom_${lat.toFixed(4)}_${lon.toFixed(4)}`,
       name: label,
-      scope: "city",
-      areaKm2: 16,
-      recommendedScale: "OneToOne",
-      bbox: [lat - dLat / 2, lon - dLon / 2, lat + dLat / 2, lon + dLon / 2],
+      scope: sideKm >= 40 ? "region" : "city",
+      areaKm2: Math.round(sideKm * sideKm),
+      recommendedScale: scale,
+      bbox,
       center: [lat, lon],
     };
-    selectPlace(custom);
+    selectPlace(custom, true);
+  };
+
+  const handleDrawBbox = (bbox: [number, number, number, number]) => {
+    const [south, west, north, east] = bbox;
+    const centerLat = (south + north) * 0.5;
+    const centerLon = (west + east) * 0.5;
+    const heightKm = Math.abs(north - south) * 111.32;
+    const widthKm =
+      Math.abs(east - west) * 111.32 * Math.max(Math.cos((centerLat * Math.PI) / 180), 0.1);
+    const areaKm2 = Math.max(1, Math.round(widthKm * heightKm));
+    const custom: AtlasPlace = {
+      id: `box_${centerLat.toFixed(4)}_${centerLon.toFixed(4)}_${areaKm2}`,
+      name: `Custom Box ${centerLat.toFixed(2)}°${centerLat >= 0 ? "N" : "S"}`,
+      scope: areaKm2 > 5000 ? "region" : "city",
+      areaKm2,
+      recommendedScale: scale,
+      bbox,
+      center: [centerLat, centerLon],
+    };
+    selectPlace(custom, true);
+    reportStatus(
+      `Custom box selected (${widthKm.toFixed(1)} × ${heightKm.toFixed(1)} km · ${areaKm2.toLocaleString()} km²)`
+    );
+  };
+
+  const handleOpenProject = (proj: ProjectSummary) => {
+    const fallbackBbox = scaleAwareClickBbox(proj.origin_lat, proj.origin_lon, proj.scale);
+    const bbox = proj.bbox ?? fallbackBbox;
+    const center: [number, number] = [(bbox[0] + bbox[2]) * 0.5, (bbox[1] + bbox[3]) * 0.5];
+    const restoredPlace: AtlasPlace = {
+      id: proj.id,
+      name: proj.selection_name,
+      scope: "region",
+      areaKm2: 0,
+      recommendedScale: proj.scale,
+      bbox,
+      center,
+    };
+    const nextMaxTiles = Math.max(maxTiles, proj.tiles.length || 1);
+    setOpenedProjectId(proj.id);
+    setSelectedPlaces([restoredPlace]);
+    setScale(proj.scale);
+    setPreset(proj.preset);
+    setMaxTiles(nextMaxTiles);
+    setOfflineDemo(false);
+    setSourceKind("live");
+    setPbfPath("");
+    setBuiltProjectId(proj.id);
+    setBuiltTiles(proj.tiles);
+    setActiveTile(proj.tiles.length > 1 ? ALL_SECTORS_TILE_ID : (proj.tiles[0] ?? "t+0000+0000"));
+    setGlbVersion(Date.now());
+    setLastBuildKey(
+      JSON.stringify([proj.id, bbox, proj.scale, proj.preset, nextMaxTiles, false, ""])
+    );
+    setViewMode("3d");
+    setInspectorTab("export");
+    reportStatus(`Opened saved project "${proj.selection_name}" (${proj.tiles.length} sector(s))`);
+  };
+
+  const handleDeleteProject = async (id: string) => {
+    try {
+      const ev = await deleteProject(id);
+      setConfirmDeleteId(null);
+      if (builtProjectId === id) {
+        setBuiltProjectId(null);
+        setBuiltTiles([]);
+        setLastBuildKey(null);
+        setGlbVersion(0);
+      }
+      if (openedProjectId === id) {
+        setOpenedProjectId(null);
+      }
+      reportStatus(ev.message || `Deleted project ${id}`);
+      await refreshProjects();
+    } catch (err) {
+      reportStatus(`Delete error: ${String(err)}`);
+    }
+  };
+
+  const handleCancelBuild = async () => {
+    const targetId = activeBuildProjectIdRef.current ?? activeBuildProjectId;
+    if (!targetId) return;
+    try {
+      const ev = await cancelBuild(targetId);
+      reportStatus(ev.message || "Cancellation requested.");
+    } catch (err) {
+      reportStatus(`Cancel error: ${String(err)}`);
+    }
   };
 
   const handleBuild = async () => {
+    const buildTargetId = projectId;
+    activeBuildProjectIdRef.current = buildTargetId;
+    setActiveBuildProjectId(buildTargetId);
     setBusy(true);
     setBusyLabel("Building Sectors...");
+    setProgress({
+      type: "progress",
+      project_id: buildTargetId,
+      stage: "init",
+      pct: 4,
+      message: "Starting build pipeline...",
+    });
     try {
       const buildKeySnapshot = desiredBuildKey;
-      const res = await buildProject(projectId, {
+      const res = await buildProject(buildTargetId, {
         origin_lat: selectedPlace.center[0],
         origin_lon: selectedPlace.center[1],
         scale,
@@ -450,7 +638,9 @@ export default function App() {
       });
       setBuiltProjectId(res.project_id);
       setBuiltTiles(res.tiles);
-      setActiveTile(res.tiles[0] ?? "t+0000+0000");
+      setActiveTile(
+        res.tiles.length > 1 ? ALL_SECTORS_TILE_ID : (res.tiles[0] ?? "t+0000+0000")
+      );
       setGlbVersion(Date.now());
       setLastBuildKey(buildKeySnapshot);
       setExportedScsKeys([]);
@@ -462,18 +652,33 @@ export default function App() {
       const demTag = res.dem_resolution
         ? `${res.dem_resolution}×${res.dem_resolution} DEM`
         : "DEM";
-      const sourceLabel = !res.used_live_osm
-        ? "Offline Synthetic Demo"
-        : res.used_live_dem
-          ? "Live OSM + Terrarium DEM"
-          : "Live OSM + Flat DEM Fallback";
-      setStatusLine(
-        `Built ${res.tiles.length}/${res.total_estimated_tiles} sector(s) for ${res.selection_name} (${res.road_count} roads, ${res.building_count} buildings, ${demTag}) · ${sourceLabel}`
+      const layers: string[] = [];
+      if (!res.used_live_osm) {
+        layers.push("Offline Synthetic Demo");
+      } else {
+        layers.push("Live OSM");
+        if (res.used_copernicus_dem) {
+          layers.push("Copernicus DEM");
+        } else if (res.used_live_dem) {
+          layers.push("Terrarium DEM");
+        } else {
+          layers.push("Flat DEM Fallback");
+        }
+        if (res.used_worldcover) {
+          layers.push("WorldCover");
+        }
+      }
+      reportStatus(
+        `Built ${res.tiles.length}/${res.total_estimated_tiles} sector(s) for ${res.selection_name} (${res.road_count} roads, ${res.building_count} buildings, ${demTag}) · ${layers.join(" + ")}`
       );
+      void refreshProjects();
     } catch (err) {
-      setStatusLine(`Build error: ${String(err)}`);
+      reportStatus(`Build error: ${String(err)}`);
     } finally {
+      activeBuildProjectIdRef.current = null;
+      setActiveBuildProjectId(null);
       setBusy(false);
+      setProgress(null);
     }
   };
 
@@ -483,11 +688,11 @@ export default function App() {
     try {
       const ev = await probePlugin(selectedPlugin, gameTarget);
       setProbeInfo(ev);
-      setStatusLine(
+      reportStatus(
         `Probe (${selectedPlugin}${selectedPlugin === "scs" ? `/${gameTarget.toUpperCase()}` : ""}): ${ev.message}`
       );
     } catch (err) {
-      setStatusLine(`Probe error: ${String(err)}`);
+      reportStatus(`Probe error: ${String(err)}`);
     } finally {
       setBusy(false);
     }
@@ -496,22 +701,60 @@ export default function App() {
   const handleExport = async () => {
     setBusy(true);
     setBusyLabel("Exporting Mod...");
+    const targetTile =
+      activeTile === ALL_SECTORS_TILE_ID
+        ? selectedPlugin === "gltf"
+          ? ALL_SECTORS_TILE_ID
+          : (builtTiles[0] ?? "t+0000+0000")
+        : activeTile;
     try {
       const ev = await exportProject(projectId, {
         plugin_id: selectedPlugin,
-        tile_id: activeTile,
+        tile_id: targetTile,
         dlc_mode: dlcMode,
         perf_tier: perfTier,
         game_target: gameTarget,
+        minecraft_scale: selectedPlugin === "minecraft" ? minecraftScale : undefined,
       });
       if (selectedPlugin === "scs") {
         setExportedScsKeys((prev) =>
           prev.includes(currentScsExportKey) ? prev : [...prev, currentScsExportKey]
         );
       }
-      setStatusLine(`Export (${selectedPlugin}): ${ev.message}`);
+      reportStatus(`Export (${selectedPlugin}): ${ev.message}`);
+      void refreshProjects();
     } catch (err) {
-      setStatusLine(`Export error: ${String(err)}`);
+      reportStatus(`Export error: ${String(err)}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleExportHaulpack = async () => {
+    setBusy(true);
+    setBusyLabel("Exporting HaulPack...");
+    try {
+      const ev = await exportHaulpackManifest(projectId, gameTarget);
+      const manifestJson =
+        typeof ev.data?.json === "string" ? ev.data.json : undefined;
+      const manifestPath =
+        typeof ev.data?.path === "string" ? ev.data.path : undefined;
+      let copied = false;
+      if (manifestJson && navigator.clipboard?.writeText) {
+        try {
+          await navigator.clipboard.writeText(manifestJson);
+          copied = true;
+        } catch {
+          // Clipboard permission may be unavailable in embedded WebView
+        }
+      }
+      reportStatus(
+        `HaulPack manifest exported${manifestPath ? ` → ${manifestPath}` : ""}${
+          copied ? " (JSON copied to clipboard)" : ""
+        }`
+      );
+    } catch (err) {
+      reportStatus(`HaulPack export error: ${String(err)}`);
     } finally {
       setBusy(false);
     }
@@ -526,20 +769,35 @@ export default function App() {
         setPbfPath(r.path);
         setSourceKind("pbf");
         setOfflineDemo(false);
-        setStatusLine(
+        reportStatus(
           `Geofabrik ${selectedPlace.countryCode} ready (${(r.bytes / 1048576).toFixed(1)} MB)`
         );
       })
-      .catch((err) => setStatusLine(`PBF download error: ${String(err)}`))
+      .catch((err) => reportStatus(`PBF download error: ${String(err)}`))
       .finally(() => setBusy(false));
   };
 
+  const handleCopyLog = async () => {
+    const text = activityLog.map((e) => `[${e.ts}] ${e.message}`).join("\n");
+    if (navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(text);
+        setStatusLine("Activity log copied to clipboard.");
+      } catch {
+        setStatusLine("Clipboard unavailable.");
+      }
+    }
+  };
+
   const sessionToken = getSessionToken();
+  const tokenQs = sessionToken ? `&token=${encodeURIComponent(sessionToken)}` : "";
   const glbUrl =
     glbVersion > 0 && builtProjectId
-      ? `/api/projects/${encodeURIComponent(builtProjectId)}/tiles/${activeTile}/preview.glb?t=${glbVersion}${
-          sessionToken ? `&token=${encodeURIComponent(sessionToken)}` : ""
-        }`
+      ? activeTile === ALL_SECTORS_TILE_ID && builtTiles.length > 1
+        ? `/api/projects/${encodeURIComponent(builtProjectId)}/preview-world.glb?t=${glbVersion}${tokenQs}`
+        : `/api/projects/${encodeURIComponent(builtProjectId)}/tiles/${encodeURIComponent(
+            activeTile === ALL_SECTORS_TILE_ID ? (builtTiles[0] ?? "t+0000+0000") : activeTile
+          )}/preview.glb?t=${glbVersion}${tokenQs}`
       : null;
 
   const toggleAllHuds = () => {
@@ -547,6 +805,12 @@ export default function App() {
     setLeftHudOpen(next);
     setRightHudOpen(next);
   };
+
+  const progressPct =
+    progress?.pct ??
+    (progress?.current !== undefined && progress?.total
+      ? Math.min(100, Math.round((progress.current / progress.total) * 100))
+      : null);
 
   return (
     <div className="studio-root">
@@ -571,7 +835,7 @@ export default function App() {
           </div>
           <div className="brand-title">
             <span className="brand-name">WorldForge</span>
-            <span className="brand-tag">Studio</span>
+            <span className="brand-tag">v0.4.0</span>
           </div>
         </div>
 
@@ -580,6 +844,7 @@ export default function App() {
           className="breadcrumb-pill"
           onClick={() => {
             setLeftHudOpen(true);
+            setLeftTab("atlas");
             searchInputRef.current?.focus();
           }}
           title="Focus Atlas search (/)"
@@ -651,22 +916,37 @@ export default function App() {
             leftHudOpen={leftHudOpen}
             rightHudOpen={rightHudOpen}
             onMapClick={handleMapClick}
+            onDrawBbox={handleDrawBbox}
           />
         ) : (
-          <Viewport3D
-            glbUrl={glbUrl}
-            tiles={builtTiles}
-            activeTile={activeTile}
-            theme={theme}
-            busy={busy}
-            selectionName={selectedPlace.name}
-            onSelectTile={(t) => {
-              setActiveTile(t);
-              setGlbVersion(Date.now());
-            }}
-            onQuickBuild={handleBuild}
-            onBackToAtlas={() => setViewMode("2d")}
-          />
+          <Suspense
+            fallback={
+              <div className="viewport-overlay">
+                <div className="viewport-card">
+                  <div className="viewport-card-icon">
+                    <SpinnerGap size={22} className="spin" />
+                  </div>
+                  <h3>Loading 3D Engine</h3>
+                  <p>Initializing Three.js viewport chunk...</p>
+                </div>
+              </div>
+            }
+          >
+            <Viewport3D
+              glbUrl={glbUrl}
+              tiles={builtTiles}
+              activeTile={activeTile}
+              theme={theme}
+              busy={busy}
+              selectionName={selectedPlace.name}
+              onSelectTile={(t) => {
+                setActiveTile(t);
+                setGlbVersion(Date.now());
+              }}
+              onQuickBuild={handleBuild}
+              onBackToAtlas={() => setViewMode("2d")}
+            />
+          </Suspense>
         )}
       </main>
 
@@ -705,136 +985,264 @@ export default function App() {
         <div className="hud-header">
           <div className="hud-title-group">
             <Compass size={15} style={{ color: "var(--accent)" }} />
-            <span className="hud-title">World Atlas</span>
-            <span className="hud-count">{visiblePlaces.length}</span>
+            <span className="hud-title">
+              {leftTab === "atlas" ? "World Atlas" : "Saved Projects"}
+            </span>
+            <span className="hud-count">
+              {leftTab === "atlas" ? visiblePlaces.length : savedProjects.length}
+            </span>
           </div>
-          <button
-            type="button"
-            className="hud-close-btn"
-            onClick={() => setLeftHudOpen(false)}
-            title="Collapse Atlas panel"
-            aria-label="Collapse Atlas panel"
-          >
-            <CaretLeft size={14} />
-          </button>
+          <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+            {leftTab === "projects" && (
+              <button
+                type="button"
+                className="hud-close-btn"
+                onClick={() => void refreshProjects()}
+                title="Refresh saved projects"
+                aria-label="Refresh saved projects"
+              >
+                <ArrowsClockwise size={13} className={loadingProjects ? "spin" : ""} />
+              </button>
+            )}
+            <button
+              type="button"
+              className="hud-close-btn"
+              onClick={() => setLeftHudOpen(false)}
+              title="Collapse Atlas panel"
+              aria-label="Collapse Atlas panel"
+            >
+              <CaretLeft size={14} />
+            </button>
+          </div>
         </div>
 
         <div className="hud-scroll">
-          <div className="search-wrap">
-            <span className="search-icon" aria-hidden="true">
-              {searchingRemote ? (
-                <SpinnerGap size={15} className="spin" />
-              ) : (
-                <MagnifyingGlass size={15} />
-              )}
-            </span>
-            <input
-              ref={searchInputRef}
-              type="text"
-              className="search-input"
-              placeholder="Search any place worldwide..."
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-            />
-            {searchQuery && (
-              <button
-                type="button"
-                className="search-clear"
-                onClick={() => setSearchQuery("")}
-                aria-label="Clear search"
-              >
-                <X size={12} />
-              </button>
-            )}
+          <div className="segmented-track cols-2" role="tablist" aria-label="Explorer section">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={leftTab === "atlas"}
+              className={`segmented-btn ${leftTab === "atlas" ? "active" : ""}`}
+              onClick={() => setLeftTab("atlas")}
+            >
+              Atlas
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={leftTab === "projects"}
+              className={`segmented-btn ${leftTab === "projects" ? "active" : ""}`}
+              onClick={() => {
+                setLeftTab("projects");
+                void refreshProjects();
+              }}
+            >
+              Projects ({savedProjects.length})
+            </button>
           </div>
 
-          {searchQuery.trim().length < 2 && (
-            <div className="segmented-track cols-4" role="tablist" aria-label="Geographic scope">
-              {SCOPE_TABS.map((tab) => (
-                <button
-                  key={tab.id}
-                  type="button"
-                  role="tab"
-                  aria-selected={scopeTab === tab.id}
-                  className={`segmented-btn ${scopeTab === tab.id ? "active" : ""}`}
-                  onClick={() => setScopeTab(tab.id)}
-                >
-                  {tab.label}
-                </button>
-              ))}
-            </div>
-          )}
-
-          {selectedPlaces.length > 1 && (
-            <div className="multi-bar">
-              {selectedPlaces.map((p) => (
-                <button
-                  key={p.id}
-                  type="button"
-                  className="multi-chip"
-                  onClick={() => togglePlace(p)}
-                  title="Remove from merged region"
-                >
-                  {p.name}
-                  <X size={11} />
-                </button>
-              ))}
-            </div>
-          )}
-
-          <div className="place-list">
-            {visiblePlaces.length === 0 ? (
-              <div className="empty-hint">
-                No matching locations found. Try another city, region, or click directly on the 2D map.
-              </div>
-            ) : (
-              visiblePlaces.map((place) => {
-                const isSelected = selectedPlaces.some((p) => p.id === place.id);
-                return (
-                  <div
-                    key={place.id}
-                    className={`place-item ${isSelected ? "active" : ""}`}
+          {leftTab === "atlas" ? (
+            <>
+              <div className="search-wrap">
+                <span className="search-icon" aria-hidden="true">
+                  {searchingRemote ? (
+                    <SpinnerGap size={15} className="spin" />
+                  ) : (
+                    <MagnifyingGlass size={15} />
+                  )}
+                </span>
+                <input
+                  ref={searchInputRef}
+                  type="text"
+                  className="search-input"
+                  placeholder="Search any place worldwide..."
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                />
+                {searchQuery && (
+                  <button
+                    type="button"
+                    className="search-clear"
+                    onClick={() => setSearchQuery("")}
+                    aria-label="Clear search"
                   >
+                    <X size={12} />
+                  </button>
+                )}
+              </div>
+
+              {searchQuery.trim().length < 2 && (
+                <div className="segmented-track cols-4" role="tablist" aria-label="Geographic scope">
+                  {SCOPE_TABS.map((tab) => (
                     <button
+                      key={tab.id}
                       type="button"
-                      className="place-select-btn"
-                      onClick={() => selectPlace(place)}
+                      role="tab"
+                      aria-selected={scopeTab === tab.id}
+                      className={`segmented-btn ${scopeTab === tab.id ? "active" : ""}`}
+                      onClick={() => setScopeTab(tab.id)}
                     >
-                      <span className="place-name">{place.name}</span>
-                      <span className="place-sub">
-                        {place.areaKm2 > 0
-                          ? `${place.areaKm2.toLocaleString()} km²`
-                          : place.scope}
-                        {place.parent ? ` · ${place.parent}` : ""}
-                      </span>
+                      {tab.label}
                     </button>
-                    <div className="place-actions">
-                      <span className="scale-badge">
-                        {formatScale(place.recommendedScale)}
-                      </span>
-                      <button
-                        type="button"
-                        className={`place-add-btn ${isSelected ? "selected" : ""}`}
-                        onClick={() => togglePlace(place)}
-                        title={
-                          isSelected
-                            ? "Selected (click to remove in multi-select)"
-                            : "Combine into multi-region selection"
-                        }
-                        aria-label={
-                          isSelected
-                            ? `Remove ${place.name} from selection`
-                            : `Add ${place.name} to selection`
-                        }
-                      >
-                        {isSelected ? <Check size={12} weight="bold" /> : "+"}
-                      </button>
-                    </div>
+                  ))}
+                </div>
+              )}
+
+              {selectedPlaces.length > 1 && (
+                <div className="multi-bar">
+                  {selectedPlaces.map((p) => (
+                    <button
+                      key={p.id}
+                      type="button"
+                      className="multi-chip"
+                      onClick={() => togglePlace(p)}
+                      title="Remove from merged region"
+                    >
+                      {p.name}
+                      <X size={11} />
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              <div className="place-list">
+                {visiblePlaces.length === 0 ? (
+                  <div className="empty-hint">
+                    No matching locations found. Try another city, region, or click/draw directly on the 2D map.
                   </div>
-                );
-              })
-            )}
-          </div>
+                ) : (
+                  visiblePlaces.map((place) => {
+                    const isSelected = selectedPlaces.some((p) => p.id === place.id);
+                    return (
+                      <div
+                        key={place.id}
+                        className={`place-item ${isSelected ? "active" : ""}`}
+                      >
+                        <button
+                          type="button"
+                          className="place-select-btn"
+                          onClick={() => selectPlace(place)}
+                        >
+                          <span className="place-name">{place.name}</span>
+                          <span className="place-sub">
+                            {place.areaKm2 > 0
+                              ? `${place.areaKm2.toLocaleString()} km²`
+                              : place.scope}
+                            {place.parent ? ` · ${place.parent}` : ""}
+                          </span>
+                        </button>
+                        <div className="place-actions">
+                          <span className="scale-badge">
+                            {formatScale(place.recommendedScale)}
+                          </span>
+                          <button
+                            type="button"
+                            className={`place-add-btn ${isSelected ? "selected" : ""}`}
+                            onClick={() => togglePlace(place)}
+                            title={
+                              isSelected
+                                ? "Selected (click to remove in multi-select)"
+                                : "Combine into multi-region selection"
+                            }
+                            aria-label={
+                              isSelected
+                                ? `Remove ${place.name} from selection`
+                                : `Add ${place.name} to selection`
+                            }
+                          >
+                            {isSelected ? <Check size={12} weight="bold" /> : "+"}
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            </>
+          ) : (
+            <div className="place-list">
+              {savedProjects.length === 0 ? (
+                <div className="empty-hint">
+                  No saved builds on disk yet. Select a region in Atlas and click Build World.
+                </div>
+              ) : (
+                savedProjects.map((proj) => {
+                  const isOpen = builtProjectId === proj.id;
+                  const confirming = confirmDeleteId === proj.id;
+                  return (
+                    <div
+                      key={proj.id}
+                      className={`project-card ${isOpen ? "active" : ""}`}
+                    >
+                      <div className="project-card-head">
+                        <span className="place-name">{proj.selection_name}</span>
+                        <span className="scale-badge">{formatScale(proj.scale)}</span>
+                      </div>
+                      <div className="project-card-meta mono">
+                        <span>{proj.tiles.length} sector{proj.tiles.length === 1 ? "" : "s"}</span>
+                        <span>·</span>
+                        <span>{formatBytes(proj.disk_bytes)}</span>
+                        <span>·</span>
+                        <span>{proj.preset}</span>
+                      </div>
+                      {proj.exported_files.length > 0 && (
+                        <div className="project-card-badges">
+                          {proj.exported_files.slice(0, 4).map((f) => (
+                            <span key={f} className="project-badge">
+                              {f}
+                            </span>
+                          ))}
+                          {proj.exported_files.length > 4 && (
+                            <span className="project-badge">
+                              +{proj.exported_files.length - 4}
+                            </span>
+                          )}
+                        </div>
+                      )}
+                      <div className="project-card-actions">
+                        <button
+                          type="button"
+                          className="btn compact"
+                          onClick={() => handleOpenProject(proj)}
+                        >
+                          <Cube size={13} />
+                          Open
+                        </button>
+                        {confirming ? (
+                          <div style={{ display: "inline-flex", gap: 4 }}>
+                            <button
+                              type="button"
+                              className="btn danger compact"
+                              onClick={() => void handleDeleteProject(proj.id)}
+                            >
+                              Confirm
+                            </button>
+                            <button
+                              type="button"
+                              className="btn secondary compact"
+                              onClick={() => setConfirmDeleteId(null)}
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            className="btn secondary compact"
+                            onClick={() => setConfirmDeleteId(proj.id)}
+                            title={`Delete ${proj.selection_name}`}
+                            aria-label={`Delete ${proj.selection_name}`}
+                          >
+                            <Trash size={13} />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          )}
         </div>
       </aside>
 
@@ -1161,6 +1569,28 @@ export default function App() {
                 </div>
               </div>
 
+              {selectedPlugin === "minecraft" && (
+                <div className="field-group">
+                  <div className="field-head">
+                    <span>Minecraft Scale</span>
+                    <span className="field-hint">1:{minecraftScale} m/block</span>
+                  </div>
+                  <div className="segmented-track cols-4">
+                    {MINECRAFT_SCALES.map((s) => (
+                      <button
+                        key={s}
+                        type="button"
+                        aria-pressed={minecraftScale === s}
+                        className={`segmented-btn ${minecraftScale === s ? "active-accent" : ""}`}
+                        onClick={() => setMinecraftScale(s)}
+                      >
+                        1:{s}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
               {selectedPlugin === "scs" && (
                 <>
                   <div className="field-group">
@@ -1255,21 +1685,60 @@ export default function App() {
         </div>
 
         <div className="hud-footer">
+          {busy && (
+            <div className="progress-box">
+              <div className="progress-head">
+                <span className="progress-stage">
+                  {progress?.stage ?? busyLabel}
+                </span>
+                <span className="mono">
+                  {progressPct !== null ? `${progressPct}%` : "…"}
+                </span>
+              </div>
+              <div className="progress-track">
+                <div
+                  className={`progress-fill ${progressPct === null ? "indeterminate" : ""}`}
+                  style={{ width: progressPct !== null ? `${progressPct}%` : "35%" }}
+                />
+              </div>
+            </div>
+          )}
+
           {inspectorTab === "build" ? (
-            <button
-              type="button"
-              className="btn"
-              onClick={handleBuild}
-              disabled={busy || missingPbfPath}
-              title={missingPbfPath ? "Select a local .osm.pbf file first" : undefined}
-            >
-              {busy ? (
-                <SpinnerGap size={15} className="spin" />
+            busy ? (
+              activeBuildProjectId !== null ? (
+                <div className="btn-row-2">
+                  <button type="button" className="btn" disabled>
+                    <SpinnerGap size={15} className="spin" />
+                    {busyLabel}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn danger"
+                    onClick={() => void handleCancelBuild()}
+                  >
+                    <Stop size={14} weight="fill" />
+                    Cancel
+                  </button>
+                </div>
               ) : (
+                <button type="button" className="btn" disabled>
+                  <SpinnerGap size={15} className="spin" />
+                  {busyLabel}
+                </button>
+              )
+            ) : (
+              <button
+                type="button"
+                className="btn"
+                onClick={handleBuild}
+                disabled={missingPbfPath}
+                title={missingPbfPath ? "Select a local .osm.pbf file first" : undefined}
+              >
                 <Hammer size={15} weight="bold" />
-              )}
-              {busy ? busyLabel : hasFreshBuild ? "Rebuild World" : "Build World"}
-            </button>
+                {hasFreshBuild ? "Rebuild World" : "Build World"}
+              </button>
+            )
           ) : (
             <>
               <div className="btn-row-2">
@@ -1303,8 +1772,8 @@ export default function App() {
                   className="btn secondary"
                   onClick={() =>
                     openExportFolder(projectId)
-                      .then((ev) => setStatusLine(ev.message))
-                      .catch((err) => setStatusLine(`Open folder error: ${String(err)}`))
+                      .then((ev) => reportStatus(ev.message))
+                      .catch((err) => reportStatus(`Open folder error: ${String(err)}`))
                   }
                   disabled={busy}
                 >
@@ -1316,8 +1785,8 @@ export default function App() {
                   className="btn secondary"
                   onClick={() =>
                     installEts2Mod(projectId, gameTarget, dlcMode, perfTier)
-                      .then((ev) => setStatusLine(ev.message))
-                      .catch((err) => setStatusLine(`Install error: ${String(err)}`))
+                      .then((ev) => reportStatus(ev.message))
+                      .catch((err) => reportStatus(`Install error: ${String(err)}`))
                   }
                   disabled={busy || selectedPlugin !== "scs" || !hasExportedCurrentGame}
                   title={
@@ -1330,15 +1799,27 @@ export default function App() {
                 </button>
               </div>
 
+              {selectedPlugin === "scs" && hasExportedCurrentGame && (
+                <button
+                  type="button"
+                  className="btn secondary"
+                  onClick={() => void handleExportHaulpack()}
+                  disabled={busy}
+                >
+                  <Export size={14} />
+                  Export for HaulPack (.haulpack.json)
+                </button>
+              )}
+
               {selectedPlugin === "scs" && (
                 <button
                   type="button"
                   className="btn secondary"
                   onClick={() =>
                     launchEts2Editor(projectId, gameTarget, dlcMode, perfTier)
-                      .then((ev) => setStatusLine(ev.message))
+                      .then((ev) => reportStatus(ev.message))
                       .catch((err) =>
-                        setStatusLine(`Launch ${gameTarget.toUpperCase()} error: ${String(err)}`)
+                        reportStatus(`Launch ${gameTarget.toUpperCase()} error: ${String(err)}`)
                       )
                   }
                   disabled={busy || !hasExportedCurrentGame}
@@ -1351,6 +1832,58 @@ export default function App() {
           )}
         </div>
       </aside>
+
+      {logOpen && (
+        <section className="log-drawer" aria-label="Activity Log">
+          <div className="log-drawer-header">
+            <div className="hud-title-group">
+              <ListBullets size={14} style={{ color: "var(--accent)" }} />
+              <span className="hud-title">Activity Log</span>
+              <span className="hud-count">{activityLog.length}</span>
+            </div>
+            <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+              <button
+                type="button"
+                className="btn secondary compact"
+                onClick={() => void handleCopyLog()}
+              >
+                <Copy size={12} />
+                Copy Log
+              </button>
+              <button
+                type="button"
+                className="btn secondary compact"
+                onClick={() => setActivityLog([])}
+              >
+                Clear
+              </button>
+              <button
+                type="button"
+                className="hud-close-btn"
+                onClick={() => setLogOpen(false)}
+                aria-label="Close Activity Log"
+              >
+                <X size={13} />
+              </button>
+            </div>
+          </div>
+          <div className="log-drawer-body mono">
+            {activityLog.length === 0 ? (
+              <div className="log-empty">No activity logged yet.</div>
+            ) : (
+              activityLog
+                .slice()
+                .reverse()
+                .map((entry, idx) => (
+                  <div key={`${entry.ts}-${idx}`} className="log-entry">
+                    <span className="log-ts">{entry.ts}</span>
+                    <span className="log-msg">{entry.message}</span>
+                  </div>
+                ))
+            )}
+          </div>
+        </section>
+      )}
 
       <footer className="statusbar">
         <div className="status-left">
@@ -1365,10 +1898,16 @@ export default function App() {
             </span>
           </div>
         </div>
-        <div className="status-feed">
+        <button
+          type="button"
+          className="status-log-btn"
+          onClick={() => setLogOpen((o) => !o)}
+          title="Toggle Activity Log drawer"
+        >
           {busy && <SpinnerGap size={12} className="spin" style={{ color: "var(--accent)" }} />}
           <span className="status-feed-text">{statusLine}</span>
-        </div>
+          <span className="hud-count">{activityLog.length}</span>
+        </button>
       </footer>
     </div>
   );

@@ -1,6 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { computeGridSlice, formatCustomPlaceName, slugify } from "../src/utils.ts";
+import {
+  computeGridSlice,
+  formatBytes,
+  formatCustomPlaceName,
+  normalizeBbox,
+  parseWsMessage,
+  scaleAwareClickBbox,
+  slugify,
+} from "../src/utils.ts";
 import { computeSectorGrid, mergePlaceBboxes } from "../src/data/atlas.ts";
 
 test("slugify prevents collisions and preserves coordinate sign letters", () => {
@@ -57,4 +65,83 @@ test("mergePlaceBboxes merges extents and collects unique country codes", () => 
   assert.deepEqual(merged.bbox, [41.33, -5.14, 55.06, 15.04]);
   assert.deepEqual(merged.countryCodes, ["DE", "FR"]);
   assert.equal(merged.name, "Germany + France");
+});
+
+test("scaleAwareClickBbox produces exactly one scaled sector footprint", () => {
+  const lat = 47.37;
+  const lon = 8.54;
+  const b1 = scaleAwareClickBbox(lat, lon, "OneToOne");
+  const b5 = scaleAwareClickBbox(lat, lon, "OneToFive");
+  const b10 = scaleAwareClickBbox(lat, lon, "OneToTen");
+  const b19 = scaleAwareClickBbox(lat, lon, "OneToNineteen");
+
+  const span1 = b1[2] - b1[0];
+  const span5 = b5[2] - b5[0];
+  const span10 = b10[2] - b10[0];
+  const span19 = b19[2] - b19[0];
+
+  assert.ok(Math.abs(span5 / span1 - 5) < 0.01);
+  assert.ok(Math.abs(span10 / span1 - 10) < 0.01);
+  assert.ok(Math.abs(span19 / span1 - 19) < 0.01);
+
+  assert.ok(computeSectorGrid(b1, "OneToOne").totalSectors <= 4);
+  assert.ok(computeSectorGrid(b19, "OneToNineteen").totalSectors <= 4);
+});
+
+test("normalizeBbox orders coordinates to [south, west, north, east]", () => {
+  assert.deepEqual(
+    normalizeBbox([48.0, 10.0], [46.0, 8.0]),
+    [46.0, 8.0, 48.0, 10.0]
+  );
+  assert.deepEqual(
+    normalizeBbox([46.0, 10.0], [48.0, 8.0]),
+    [46.0, 8.0, 48.0, 10.0]
+  );
+});
+
+test("formatBytes formats project disk usage cleanly", () => {
+  assert.equal(formatBytes(0), "0 B");
+  assert.equal(formatBytes(512), "512 B");
+  assert.equal(formatBytes(2048), "2.0 KB");
+  assert.equal(formatBytes(5 * 1024 * 1024), "5.0 MB");
+  assert.equal(formatBytes(2 * 1024 * 1024 * 1024), "2.00 GB");
+});
+
+test("parseWsMessage handles plain strings and structured JSON progress frames", () => {
+  const plain = parseWsMessage("Fetching Overpass roads...");
+  assert.equal(plain.text, "Fetching Overpass roads...");
+  assert.equal(plain.progress, undefined);
+
+  const json = parseWsMessage(
+    JSON.stringify({
+      type: "progress",
+      project_id: "zurich_123456",
+      stage: "dem",
+      current: 2,
+      total: 4,
+      pct: 50,
+      message: "Downloading elevation tiles (2/4)",
+    })
+  );
+  assert.equal(json.text, "Downloading elevation tiles (2/4)");
+  assert.equal(json.progress?.stage, "dem");
+  assert.equal(json.progress?.pct, 50);
+  assert.equal(json.progress?.current, 2);
+  assert.equal(json.progress?.total, 4);
+
+  // Clamps out-of-range pct
+  const clamped = parseWsMessage(
+    JSON.stringify({ type: "progress", pct: 145, message: "Done" })
+  );
+  assert.equal(clamped.progress?.pct, 100);
+
+  // Invalid JSON falls back gracefully
+  const bad = parseWsMessage("{not valid json");
+  assert.equal(bad.text, "{not valid json");
+  assert.equal(bad.progress, undefined);
+
+  // Non-progress JSON falls back gracefully
+  const other = parseWsMessage(JSON.stringify({ foo: "bar" }));
+  assert.equal(other.text, '{"foo":"bar"}');
+  assert.equal(other.progress, undefined);
 });

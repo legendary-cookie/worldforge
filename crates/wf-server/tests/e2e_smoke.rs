@@ -67,6 +67,7 @@ async fn live_server_serves_compiled_tile_glb_and_attribution() {
         auth_token: None,
         allowed_origin: None,
         ui_error_html: None,
+        active_builds: Default::default(),
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -273,6 +274,120 @@ async fn live_server_serves_compiled_tile_glb_and_attribution() {
         .unwrap();
     assert!(supported.contains(&"CH".to_string()));
     assert!(supported.contains(&"US".to_string()));
+
+    // Offline demo at 1:19 scale MUST preserve road span across tile (not shrink to 180m)
+    let build_19: serde_json::Value = client
+        .post(format!("http://{addr}/api/projects/demo_19/build"))
+        .json(&serde_json::json!({
+            "origin_lat": 47.16,
+            "origin_lon": 9.55,
+            "scale": "OneToNineteen",
+            "preset": "Balanced",
+            "include_non_commercial": false,
+            "offline_demo": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(build_19["road_count"].as_u64().unwrap() >= 2);
+    let vecs_19 =
+        wf_ir::io::read_tile_vectors(&ws_root.join("projects/demo_19/ir/v1/tiles/t+0000+0000"))
+            .unwrap();
+    let max_road_x = vecs_19
+        .roads
+        .iter()
+        .flat_map(|r| r.points_xyz.iter().map(|p| p[0]))
+        .fold(0.0f64, f64::max);
+    assert!(
+        max_road_x > 3000.0,
+        "1:19 offline demo road must span >3000m across tile, got {max_road_x}"
+    );
+
+    // GET /api/projects lists built projects
+    let projects: Vec<serde_json::Value> = client
+        .get(format!("http://{addr}/api/projects"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(projects.iter().any(|p| p["id"] == "demo_19"));
+
+    // GET /api/projects/{id}/preview-world.glb serves valid stitched GLB
+    let world_glb_resp = client
+        .get(format!(
+            "http://{addr}/api/projects/demo_19/preview-world.glb"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert!(world_glb_resp.status().is_success());
+    let world_glb_bytes = world_glb_resp.bytes().await.unwrap();
+    let world_gltf = Gltf::from_slice(&world_glb_bytes).unwrap();
+    assert!(world_gltf.nodes().any(|n| n.name() == Some("terrain")));
+
+    // Cancel on idle project returns 404
+    let cancel_idle = client
+        .post(format!("http://{addr}/api/projects/demo_19/cancel"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cancel_idle.status(), reqwest::StatusCode::NOT_FOUND);
+
+    // export-haulpack emits valid HaulPack manifest when .scs.meta.json exists
+    let hp_dir = ws_root.join("projects/hp_proj/export");
+    std::fs::create_dir_all(&hp_dir).unwrap();
+    std::fs::write(
+        hp_dir.join("hp_proj_ets2.scs.meta.json"),
+        serde_json::json!({
+            "project_id": "hp_proj",
+            "game_target": "ets2",
+            "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let hp_resp: serde_json::Value = client
+        .post(format!(
+            "http://{addr}/api/projects/hp_proj/export-haulpack?game=ets2"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(hp_resp["status"], "ok");
+    assert_eq!(hp_resp["data"]["package_id"], "hp_proj_ets2");
+    assert!(
+        hp_resp["data"]["json"]
+            .as_str()
+            .unwrap()
+            .contains("sha256:aaaa")
+    );
+    assert_eq!(
+        hp_resp["data"]["manifest"]["items"][0]["packageId"],
+        "hp_proj_ets2"
+    );
+    assert_eq!(hp_resp["data"]["manifest"]["items"][0]["enabled"], true);
+    assert_eq!(
+        hp_resp["data"]["manifest"]["items"][0]["contentFingerprint"],
+        "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    );
+    assert!(hp_dir.join("hp_proj_ets2.haulpack.json").is_file());
+
+    // DELETE /api/projects/{id} removes project folder cleanly
+    let del_resp = client
+        .delete(format!("http://{addr}/api/projects/demo_19"))
+        .send()
+        .await
+        .unwrap();
+    assert!(del_resp.status().is_success());
+    assert!(!ws_root.join("projects/demo_19").exists());
 }
 
 #[tokio::test]
@@ -301,6 +416,7 @@ async fn auth_token_protects_post_and_ws_and_injects_meta() {
         auth_token: Some(token.clone()),
         allowed_origin: Some(format!("http://{addr}")),
         ui_error_html: None,
+        active_builds: Default::default(),
     };
     tokio::spawn(async move {
         axum::serve(listener, build_router(state)).await.unwrap();
@@ -333,6 +449,10 @@ async fn auth_token_protects_post_and_ws_and_injects_meta() {
     assert!(
         csp.contains("script-src 'self'"),
         "CSP script-src wrong: {csp}"
+    );
+    assert!(
+        csp.contains("https://*.openfreemap.org"),
+        "CSP missing *.openfreemap.org: {csp}"
     );
     let html = html_resp.text().await.unwrap();
     assert!(html.contains(&format!(r#"<meta name="wf-token" content="{token}" />"#)));
@@ -390,6 +510,31 @@ async fn auth_token_protects_post_and_ws_and_injects_meta() {
         .await
         .unwrap();
     assert_eq!(ws_unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // WS upgrade with disallowed Origin -> 403
+    let ws_bad_origin = client
+        .get(format!("http://{addr}/api/jobs/default/ws?token={token}"))
+        .header("Origin", "https://attacker.example")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ws_bad_origin.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // DELETE without token -> 401
+    let del_unauth = client
+        .delete(format!("http://{addr}/api/projects/demo"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // preview-world.glb without token -> 401
+    let world_unauth = client
+        .get(format!("http://{addr}/api/projects/demo/preview-world.glb"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(world_unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
 }
 
 #[tokio::test]
@@ -405,6 +550,7 @@ async fn diagnostic_html_served_when_ui_error_set() {
         auth_token: None,
         allowed_origin: None,
         ui_error_html: Some("<h1>UI Missing Diagnostic</h1>".to_string()),
+        active_builds: Default::default(),
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -414,4 +560,212 @@ async fn diagnostic_html_served_when_ui_error_set() {
     let resp = reqwest::get(format!("http://{addr}/")).await.unwrap();
     assert_eq!(resp.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
     assert!(resp.text().await.unwrap().contains("UI Missing Diagnostic"));
+}
+
+#[tokio::test]
+async fn delete_project_rejects_reparse_and_respects_active_build_lock() {
+    let dir = tempdir().unwrap();
+    let ws_root = dir.path().to_path_buf();
+    let projects_root = ws_root.join("projects");
+    std::fs::create_dir_all(&projects_root).unwrap();
+
+    // Real project that can be safely deleted
+    let real_proj = projects_root.join("realproj");
+    std::fs::create_dir_all(&real_proj).unwrap();
+    std::fs::write(real_proj.join("marker.txt"), "ok").unwrap();
+
+    // Victim directory outside projects_root
+    let victim = dir.path().join("victim");
+    std::fs::create_dir_all(&victim).unwrap();
+    std::fs::write(victim.join("secret.txt"), "keep").unwrap();
+
+    // Junction / symlink alias inside projects_root pointing to victim
+    let alias_proj = projects_root.join("aliasproj");
+    #[cfg(windows)]
+    let alias_created = std::process::Command::new("cmd")
+        .args([
+            "/C",
+            "mklink",
+            "/J",
+            &alias_proj.to_string_lossy(),
+            &victim.to_string_lossy(),
+        ])
+        .status()
+        .is_ok_and(|s| s.success());
+    #[cfg(unix)]
+    let alias_created = std::os::unix::fs::symlink(&victim, &alias_proj).is_ok();
+
+    let (progress_tx, _) = broadcast::channel(8);
+    let active_builds: Arc<
+        std::sync::Mutex<std::collections::HashMap<String, Arc<std::sync::atomic::AtomicBool>>>,
+    > = Default::default();
+    let state = AppState {
+        workspace_root: ws_root.clone(),
+        ui_dist_dir: ws_root.join("missing"),
+        registry: Arc::new(PluginRegistry::discover(&ws_root.join("plugins")).unwrap()),
+        progress_tx,
+        auth_token: None,
+        allowed_origin: None,
+        ui_error_html: None,
+        active_builds: active_builds.clone(),
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, build_router(state)).await.unwrap();
+    });
+    let client = reqwest::Client::new();
+
+    if alias_created {
+        let resp = client
+            .delete(format!("http://{addr}/api/projects/aliasproj"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::BAD_REQUEST,
+            "deleting symlink/junction alias must fail with 400"
+        );
+        assert!(
+            victim.join("secret.txt").exists(),
+            "victim directory contents must survive rejected delete"
+        );
+    }
+
+    // Active build lock (normalized lowercase on Windows) must reject delete with 409
+    let lock_key = if cfg!(windows) {
+        "realproj".to_string()
+    } else {
+        "RealProj".to_string()
+    };
+    active_builds.lock().unwrap().insert(
+        lock_key.clone(),
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    );
+    let target_name = "RealProj";
+    let conflict = client
+        .delete(format!("http://{addr}/api/projects/{target_name}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(conflict.status(), reqwest::StatusCode::CONFLICT);
+    assert!(real_proj.exists());
+    active_builds.lock().unwrap().remove(&lock_key);
+
+    // Safe delete now succeeds
+    let ok = client
+        .delete(format!("http://{addr}/api/projects/realproj"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), reqwest::StatusCode::OK);
+    assert!(!real_proj.exists());
+}
+
+#[tokio::test]
+async fn export_supports_minecraft_scale_and_stitched_gltf_all_sectors() {
+    let dir = tempdir().unwrap();
+    let ws_root = dir.path().to_path_buf();
+    let ir_root = ws_root.join("projects/demo/ir/v1");
+    let tiles = vec!["t+0000+0000".to_string(), "t+0001+0000".to_string()];
+    let manifest = WorldManifest {
+        schema_version: "1.0.0".to_string(),
+        origin_lat: 52.52,
+        origin_lon: 13.405,
+        origin_sw_lat: None,
+        origin_sw_lon: None,
+        scale: ScaleMode::OneToOne,
+        preset: DataPreset::Balanced,
+        tile_size_m: 4000.0,
+        tiles: tiles.clone(),
+        attribution: vec![],
+    };
+    let inputs = tiles
+        .iter()
+        .map(|tid| TileInput {
+            tile_id: tid.clone(),
+            rasters: TileRasters {
+                width: 4,
+                height: 4,
+                elevation_m: vec![10.0; 16],
+                landcover: vec![1; 16],
+                canopy_m: vec![0; 16],
+                environment_rgba: vec![120; 64],
+            },
+            vectors: TileVectors::default(),
+        })
+        .collect();
+    compile_tiles_parallel(&ir_root, &manifest, inputs).unwrap();
+
+    let (progress_tx, _) = broadcast::channel(8);
+    let state = AppState {
+        workspace_root: ws_root.clone(),
+        ui_dist_dir: ws_root.join("missing"),
+        registry: Arc::new(PluginRegistry::discover(&ws_root.join("plugins")).unwrap()),
+        progress_tx,
+        auth_token: None,
+        allowed_origin: None,
+        ui_error_html: None,
+        active_builds: Default::default(),
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, build_router(state)).await.unwrap();
+    });
+    let client = reqwest::Client::new();
+
+    // Invalid minecraft_scale -> 400
+    let bad = client
+        .post(format!("http://{addr}/api/projects/demo/export"))
+        .json(&serde_json::json!({
+            "plugin_id": "minecraft",
+            "tile_id": "__all__",
+            "minecraft_scale": 3
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // Valid minecraft_scale=8 -> 200 with requested_meters_per_block=8
+    let good_mc = client
+        .post(format!("http://{addr}/api/projects/demo/export"))
+        .json(&serde_json::json!({
+            "plugin_id": "minecraft",
+            "tile_id": "__all__",
+            "minecraft_scale": 8
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(good_mc.status(), reqwest::StatusCode::OK);
+    let mc_body: serde_json::Value = good_mc.json().await.unwrap();
+    assert_eq!(mc_body["data"]["requested_meters_per_block"], 8);
+    assert!(
+        mc_body["data"]["effective_meters_per_block"]
+            .as_f64()
+            .unwrap()
+            > 0.0
+    );
+
+    // glTF with tile_id="__all__" -> exports stitched demo_world.glb + ATTRIBUTION.txt
+    let good_glb = client
+        .post(format!("http://{addr}/api/projects/demo/export"))
+        .json(&serde_json::json!({
+            "plugin_id": "gltf",
+            "tile_id": "__all__"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(good_glb.status(), reqwest::StatusCode::OK);
+    let world_glb = ws_root.join("projects/demo/export/demo_world.glb");
+    assert!(world_glb.is_file(), "stitched world GLB must be written");
+    assert!(
+        ws_root
+            .join("projects/demo/export/ATTRIBUTION.txt")
+            .is_file()
+    );
 }

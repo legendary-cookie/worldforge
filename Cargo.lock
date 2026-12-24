@@ -5238,7 +5238,7 @@ checksum = "a28ac98ddc8b9274cb41bb4d9d4d5c425b6020c50c46f25559911905610b4a88"
 
 [[package]]
 name = "wf-compiler"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "getrandom 0.4.4",
@@ -5252,7 +5252,7 @@ dependencies = [
 
 [[package]]
 name = "wf-desktop"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -5266,7 +5266,7 @@ dependencies = [
 
 [[package]]
 name = "wf-export-gltf"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "earcutr",
@@ -5280,9 +5280,10 @@ dependencies = [
 
 [[package]]
 name = "wf-exporters"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "anyhow",
+ "earcutr",
  "flate2",
  "png",
  "serde",
@@ -5295,7 +5296,7 @@ dependencies = [
 
 [[package]]
 name = "wf-ir"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "arrow",
@@ -5309,7 +5310,7 @@ dependencies = [
 
 [[package]]
 name = "wf-server"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -5333,7 +5334,7 @@ dependencies = [
 
 [[package]]
 name = "wf-sources"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "getrandom 0.4.4",
@@ -5345,6 +5346,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
+ "tiff",
  "tokio",
  "wf-ir",
 ]

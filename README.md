@@ -6,6 +6,25 @@ Convert any real-world city, region, country, multi-country combo, continent, or
 
 ---
 
+## What's New in v0.4.0 (Playable SCS Road Graphs, Upgraded Multi-Game Exporters & Studio UX)
+
+- **Playable ETS2 / ATS Exporter (`plugins/exporter-scs`)**:
+  - **Zero UTF-8 BOM** across all generated `.sii` and `.sui` files (`UTF8Encoding(false)`), preventing SCS `@include` parse errors.
+  - **Authentic European/American Base Assets**: Excluded cross-game ATS/Academy/PoC/machinery tokens (`ne_*`, `ut_*`, `az_*`, `aca_*`, `poc_*`, asphalt plants) on ETS2, fixed real `amsterdam_port` ferry terminals, base `service` & `gasstation_small` fuel stations, distinct urban roads (`un11_sw`), meadow terrain, and European forest vegetation (`v2_1`), with single-session cached HashFS prefab loading.
+  - **Real TruckLib Road-Graph Connectivity**: Starter Hub (Crossroad + Garage + Service), Company Depots, and OSM Fuel/Rest Stations splice directly into real OSM road segments (`TrySplitRoadWithCrossroad` / open-endpoint `INode` merging), verified via post-`Map.Open` BFS reachability (`StarterHubConnectedToRoadGraph`).
+  - **Calibrated `def/map_data.sii`** using verified ETS2 1.58 schema fields (`road_color`, `zoom_uplift[0..7]`, dynamic `ui_map_center`), polygon-clipped water patches, and gentle `-0.35m` roadbed transitions.
+- **Geospatial, Compiler & glTF Upgrades**:
+  - Filtered non-drivable OSM highways (`footway`/`cycleway`/`steps`/`construction`), preserved railways in `.osm.pbf`, extracted fuel/rest POIs and real OSM `landuse`/`natural` polygons, added `CopernicusGlo30Provider` + Terrarium z13 on `Ultra`, and populated Nominatim `country_code` for one-click Geofabrik downloads.
+  - Upgraded compiler with true 3D RDP hillcrest preservation, tunnel offsets (`z_layer < 0`), post-reconcile grade clamping, smooth cosine embankment feathering, tile-salted sparse building IDs, post-compile telemetry counts, and cancellable builds.
+  - Upgraded `wf-export-gltf` with baked `NORMAL` attributes, biome + elevation `COLOR_0` vertex colors, named layer nodes (`terrain`, `water`, `roads`, `rails`, `buildings`), boundary-exact LOD1 meshes, and full multi-tile stitched `preview-world.glb` / `"__all__"` export.
+- **Game-Ready Secondary Exporters**:
+  - **Minecraft 1.21**: Selectable `1`/`2`/`4`/`8` m/block multi-region (`r.X.Z.mca`) Anvil export, full 24 sections (`-4..19`), `isLightOn: 0b`, accurate `OCEAN_FLOOR` / `MOTION_BLOCKING_NO_LEAVES` heightmaps, Nether/End stubs + `structure_overrides: []`, landcover-mapped biomes, and hollow level-roofed buildings with windows.
+  - **BeamNG.drive**: Exact `TER_SIZE - 1` `squareSize`, `Forest` + `ScatterSky` + `WaterPlane`, Earcut-triangulated CCW Collada `.dae` buildings (`TSStatic`), full-map tree scatter, and PBR v1.5 terrain materials.
+  - **Farming Simulator 25**: `descVersion="95"`, `FSBaseMission`, generated `icon.png`, fixed relative `maps/map.i3d` paths, scaled `1025×1025` DEM, road/forest/farmland weight maps, and `farmlands.xml`.
+- **Studio UI & Security Hardening**:
+  - Split `studio-ui` main JS bundle by **82.4%** (`1,953 kB -> 343 kB`) via lazy `Viewport3D` / Three.js + MapLibre chunking and trimmed font subsets.
+  - Added **Saved Projects Manager** (`GET`/`DELETE /api/projects` with symlink/NTFS-junction rejection & build-lock exclusion), interactive **Draw Box** + scale-aware map click, **Multi-Tile Stitched 3D Preview** with per-layer visibility toggles, **Progress Bar + Build Cancellation + Activity Log Drawer**, **Minecraft Scale Selector**, and **One-Click "Export for HaulPack" (`.haulpack.json`)** bridge.
+
 ## What's New in v0.3.3 (Security, Geospatial, Compiler & Exporter Hardening)
 
 - **Dependency & Security Hardening**:
@@ -94,11 +113,11 @@ Convert any real-world city, region, country, multi-country combo, continent, or
 
 | Exporter | Status | What's Implemented | Current Limitations |
 | --- | --- | --- | --- |
-| **ETS2 / ATS (`.scs`)** | **Beta** | Standalone `.mbd` module, `def/map_data.sii`, `BezierPatch` terrain, `.pmd`-verified buildings, bridges, guardrails, junctions, country borders, ferry ports, company depots, `Garage`, `Service`, `--dlc-mode`. | Recommended one-time `edit_build` + `edit_save` in ETS2/ATS Map Editor to rebuild SCS binary navigation/routing caches; in-game truck driving on v0.3.0 has not yet been automated via Steam. |
-| **glTF / GLB (`.glb`)** | **Beta** | Multi-material terrain mesh, road ribbons, extruded 3D buildings, LOD0/LOD1. | Exports per-tile `.glb`. |
-| **BeamNG.drive (`.zip`)** | **Alpha** | Multi-tile stitched 16-bit heightmap, aligned `DecalRoad` splines, terrain materials, landcover-driven forest items. | Experimental; not yet verified inside BeamNG.drive runtime. |
-| **Minecraft Java (`.zip`)** | **Alpha** | Full `512×512` (`32×32` chunks, `1024` chunks) Anvil `r.0.0.mca` + `level.dat` (DataVersion `3953`), polygon buildings, roads, water. | Fixed to single `r.0.0.mca` region; test in a separate world save first on newer Minecraft versions. |
-| **Farming Simulator 22/25 (`.zip`)** | **Experimental** | `modDesc.xml`, 513×513 DEM (`1024×1024` @ 2m/px, `patchSize="64"`), companion XMLs, road/grass weight maps. | Experimental Giants Editor DEM/weight-map scaffold; does not yet generate full FS25 road meshes or placeable buildings. |
+| **ETS2 / ATS (`.scs`)** | **Beta** | Standalone `.mbd` module, BOM-free SII/SUI, calibrated ETS2 1.58 `def/map_data.sii`, authentic base buildings/roads/vegetation, road-graph-connected Starter Hub/Company Depots/Fuel Stations (BFS-verified after `Map.Open`), clipped water, country borders, coastal ferry ports, `--dlc-mode`, and `.haulpack.json` bridge. | Recommended one-time `edit_build` + `edit_save` in ETS2/ATS Map Editor to rebuild SCS binary navigation/routing caches. |
+| **glTF / GLB (`.glb`)** | **Beta** | Single-tile and multi-tile stitched `world.glb`, baked vertex normals, biome/elevation vertex colors, named layer nodes (`terrain`, `water`, `roads`, `rails`, `buildings`), boundary-exact LOD0/LOD1. | Flat vertex-colored PBR (no procedural raster texture atlases yet). |
+| **BeamNG.drive (`.zip`)** | **Alpha+** | Multi-tile binary `.ter` v9, exact `squareSize`, `DecalRoad`, `Forest` + full-map scatter, `ScatterSky`, `WaterPlane`, Earcut Collada `.dae` buildings (`TSStatic`), PBR v1.5 materials. | Not yet verified inside BeamNG.drive runtime. |
+| **Minecraft Java (`.zip`)** | **Beta** | Multi-region Anvil `r.X.Z.mca` (`1`/`2`/`4`/`8` m/block), 24 sections (`-64..319`), 1.21 `level.dat` (DataVersion `3953`, Nether/End stubs, `structure_overrides: []`), biomes, hollow level-roofed buildings with windows, accurate `OCEAN_FLOOR`. | Capped at `4×4` regions (`2048×2048` blocks) per export; test in a dedicated world save first. |
+| **Farming Simulator 25 (`.zip`)** | **Alpha** | `modDesc.xml` (`descVersion="95"`, `FSBaseMission`), generated `icon.png`, `1025×1025` DEM, fixed relative `maps/map.i3d`, asphalt/grass/forest/farmland weight maps, `farmlands.xml`. | Experimental Giants Editor scaffold; building positions are `TransformGroup` anchors (no custom `.i3d` building meshes or `.gdm` binary density maps yet). |
 
 **Active Data Sources:** OpenStreetMap (Overpass API / streaming Geofabrik `.osm.pbf`) + AWS Mapzen Terrarium DEM + procedural sparse-region roadside building synthesis. (`ATTRIBUTION.txt` lists **only** the datasets actually downloaded in each build.)
 

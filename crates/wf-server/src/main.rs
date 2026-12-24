@@ -52,6 +52,7 @@ async fn main() -> Result<()> {
                 auth_token: Some(token),
                 allowed_origin: Some(origin.clone()),
                 ui_error_html: None,
+                active_builds: Default::default(),
             };
             let app = build_router(state);
             println!("WorldForge server listening on {origin}");

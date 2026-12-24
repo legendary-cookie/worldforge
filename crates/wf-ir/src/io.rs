@@ -8,6 +8,8 @@ use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
 use parquet::arrow::ArrowWriter;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use parquet::basic::Compression;
+use parquet::file::properties::WriterProperties;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::fs::{self, File};
@@ -192,7 +194,10 @@ fn write_json_parquet<T: Serialize>(path: &Path, items: &[T]) -> Result<()> {
     let array = Arc::new(StringArray::from(payloads));
     let batch = RecordBatch::try_new(schema.clone(), vec![array])?;
     let file = File::create(path)?;
-    let mut writer = ArrowWriter::try_new(file, schema, None)?;
+    let props = WriterProperties::builder()
+        .set_compression(Compression::SNAPPY)
+        .build();
+    let mut writer = ArrowWriter::try_new(file, schema, Some(props))?;
     writer.write(&batch)?;
     writer.close()?;
     Ok(())

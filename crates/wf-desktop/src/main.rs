@@ -90,6 +90,7 @@ fn main() {
                 auth_token: Some(token.clone()),
                 allowed_origin: Some(origin.clone()),
                 ui_error_html,
+                active_builds: Default::default(),
             };
 
             tauri::async_runtime::spawn(async move {

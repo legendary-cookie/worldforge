@@ -38,6 +38,8 @@ export interface BuildProjectResponse {
   building_count: number;
   used_live_osm: boolean;
   used_live_dem?: boolean;
+  used_copernicus_dem?: boolean;
+  used_worldcover?: boolean;
   fallback_reason?: string | null;
   failed_tiles?: string[];
   partial_coverage_warning?: string | null;
@@ -45,6 +47,30 @@ export interface BuildProjectResponse {
   has_non_commercial: boolean;
   dem_resolution?: number;
   built_bbox?: [number, number, number, number] | null;
+}
+
+export interface ProjectSummary {
+  id: string;
+  selection_name: string;
+  origin_lat: number;
+  origin_lon: number;
+  scale: ScaleMode;
+  preset: DataPreset;
+  tiles: string[];
+  bbox?: [number, number, number, number] | null;
+  disk_bytes: number;
+  updated_at_unix: number;
+  exported_files: string[];
+}
+
+export interface ProgressFrame {
+  type: "progress";
+  project_id?: string;
+  stage?: string;
+  current?: number;
+  total?: number;
+  pct?: number;
+  message: string;
 }
 
 declare global {
@@ -150,6 +176,42 @@ export async function buildProject(
   return res.json();
 }
 
+export async function listProjects(): Promise<ProjectSummary[]> {
+  const res = await fetch("/api/projects");
+  if (!res.ok) throw new Error(await readApiError(res, "Failed to list projects"));
+  return res.json();
+}
+
+export async function deleteProject(id: string): Promise<PluginEvent> {
+  const res = await fetch(`/api/projects/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+    headers: authHeaders(),
+  });
+  if (!res.ok) throw new Error(await readApiError(res, "Delete project failed"));
+  return res.json();
+}
+
+export async function cancelBuild(id: string): Promise<PluginEvent> {
+  const res = await fetch(`/api/projects/${encodeURIComponent(id)}/cancel`, {
+    method: "POST",
+    headers: authHeaders(),
+  });
+  if (!res.ok) throw new Error(await readApiError(res, "Cancel build failed"));
+  return res.json();
+}
+
+export async function exportHaulpackManifest(
+  id: string,
+  gameTarget: "ets2" | "ats" = "ets2"
+): Promise<PluginEvent> {
+  const res = await fetch(
+    `/api/projects/${encodeURIComponent(id)}/export-haulpack?game=${encodeURIComponent(gameTarget)}`,
+    { method: "POST", headers: authHeaders() }
+  );
+  if (!res.ok) throw new Error(await readApiError(res, "HaulPack export failed"));
+  return res.json();
+}
+
 export async function exportProject(
   projectId: string,
   payload: {
@@ -158,6 +220,7 @@ export async function exportProject(
     dlc_mode: string;
     perf_tier: string;
     game_target?: string;
+    minecraft_scale?: number;
   }
 ): Promise<PluginEvent> {
   const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/export`, {

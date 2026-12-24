@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::f64::consts::PI;
 use wf_ir::schema::{RoadFeature, TileRasters};
 
 pub fn sample_elevation_bilinear(rasters: &TileRasters, tile_size_m: f64, x: f64, z: f64) -> f32 {
@@ -55,19 +56,28 @@ fn rdp_3d(pts: &[[f64; 3]], eps: f64) -> Vec<[f64; 3]> {
     if pts.len() <= 2 {
         return pts.to_vec();
     }
+    const Y_SCALE: f64 = 4.0;
     let a = pts[0];
     let b = pts[pts.len() - 1];
-    let dx = b[0] - a[0];
-    let dz = b[2] - a[2];
-    let seg_len = (dx * dx + dz * dz).sqrt();
+    let abx = b[0] - a[0];
+    let aby = (b[1] - a[1]) * Y_SCALE;
+    let abz = b[2] - a[2];
+    let len2 = abx * abx + aby * aby + abz * abz;
 
     let mut max_d = 0.0f64;
     let mut max_i = 0usize;
     for (i, p) in pts.iter().enumerate().skip(1).take(pts.len() - 2) {
-        let d = if seg_len < 1e-6 {
-            ((p[0] - a[0]).powi(2) + (p[2] - a[2]).powi(2)).sqrt()
+        let apx = p[0] - a[0];
+        let apy = (p[1] - a[1]) * Y_SCALE;
+        let apz = p[2] - a[2];
+        let d = if len2 < 1e-12 {
+            (apx * apx + apy * apy + apz * apz).sqrt()
         } else {
-            ((dz * p[0] - dx * p[2] + b[0] * a[2] - b[2] * a[0]).abs()) / seg_len
+            let t = ((apx * abx + apy * aby + apz * abz) / len2).clamp(0.0, 1.0);
+            let rx = apx - abx * t;
+            let ry = apy - aby * t;
+            let rz = apz - abz * t;
+            (rx * rx + ry * ry + rz * rz).sqrt()
         };
         if d > max_d {
             max_d = d;
@@ -85,44 +95,50 @@ fn rdp_3d(pts: &[[f64; 3]], eps: f64) -> Vec<[f64; 3]> {
     }
 }
 
+fn clamp_road_grade_bidirectional(points: &mut [[f64; 3]], max_grade: f64) {
+    // Forward clamp pass
+    for i in 1..points.len() {
+        let prev = points[i - 1];
+        let curr = &mut points[i];
+        let horiz = ((curr[0] - prev[0]).powi(2) + (curr[2] - prev[2]).powi(2))
+            .sqrt()
+            .max(1.0);
+        let max_dy = horiz * max_grade;
+        let dy = curr[1] - prev[1];
+        if dy.abs() > max_dy {
+            curr[1] = prev[1] + dy.signum() * max_dy;
+        }
+    }
+    // Backward clamp pass for smooth bidirectional slope symmetry
+    for i in (0..points.len().saturating_sub(1)).rev() {
+        let next = points[i + 1];
+        let curr = &mut points[i];
+        let horiz = ((next[0] - curr[0]).powi(2) + (next[2] - curr[2]).powi(2))
+            .sqrt()
+            .max(1.0);
+        let max_dy = horiz * max_grade;
+        let dy = curr[1] - next[1];
+        if dy.abs() > max_dy {
+            curr[1] = next[1] + dy.signum() * max_dy;
+        }
+    }
+}
+
 pub fn smooth_and_clamp_roads(roads: &mut [RoadFeature], max_grade: f64) {
     for road in roads.iter_mut() {
-        let bridge_offset = if road.z_layer > 0 {
+        let layer_offset = if road.z_layer > 0 {
             f64::from(road.z_layer) * 6.0
+        } else if road.z_layer < 0 {
+            -5.0 * f64::from(road.z_layer.unsigned_abs())
         } else {
             0.0
         };
-        if bridge_offset > 0.0 {
+        if layer_offset.abs() > 1e-9 {
             for pt in &mut road.points_xyz {
-                pt[1] += bridge_offset;
+                pt[1] += layer_offset;
             }
         }
-        // Forward clamp pass
-        for i in 1..road.points_xyz.len() {
-            let prev = road.points_xyz[i - 1];
-            let curr = &mut road.points_xyz[i];
-            let horiz = ((curr[0] - prev[0]).powi(2) + (curr[2] - prev[2]).powi(2))
-                .sqrt()
-                .max(1.0);
-            let max_dy = horiz * max_grade;
-            let dy = curr[1] - prev[1];
-            if dy.abs() > max_dy {
-                curr[1] = prev[1] + dy.signum() * max_dy;
-            }
-        }
-        // Backward clamp pass for smooth bidirectional slope symmetry
-        for i in (0..road.points_xyz.len().saturating_sub(1)).rev() {
-            let next = road.points_xyz[i + 1];
-            let curr = &mut road.points_xyz[i];
-            let horiz = ((next[0] - curr[0]).powi(2) + (next[2] - curr[2]).powi(2))
-                .sqrt()
-                .max(1.0);
-            let max_dy = horiz * max_grade;
-            let dy = curr[1] - next[1];
-            if dy.abs() > max_dy {
-                curr[1] = next[1] + dy.signum() * max_dy;
-            }
-        }
+        clamp_road_grade_bidirectional(&mut road.points_xyz, max_grade);
     }
 
     // Reconcile shared endpoint elevations across same-layer intersecting roads
@@ -152,6 +168,7 @@ pub fn smooth_and_clamp_roads(roads: &mut [RoadFeature], max_grade: f64) {
         }
     }
     for road in roads.iter_mut() {
+        let mut touched = false;
         if let Some(first) = road.points_xyz.first_mut() {
             let k = (
                 (first[0] * 0.5).round() as i64,
@@ -162,6 +179,7 @@ pub fn smooth_and_clamp_roads(roads: &mut [RoadFeature], max_grade: f64) {
                 && count > 1
             {
                 first[1] = sum / (count as f64);
+                touched = true;
             }
         }
         if road.points_xyz.len() > 1
@@ -176,7 +194,13 @@ pub fn smooth_and_clamp_roads(roads: &mut [RoadFeature], max_grade: f64) {
                 && count > 1
             {
                 last[1] = sum / (count as f64);
+                touched = true;
             }
+        }
+        // Final grade-clamp pass after endpoint reconciliation so intersections never
+        // re-introduce >max_grade vertical jumps.
+        if touched {
+            clamp_road_grade_bidirectional(&mut road.points_xyz, max_grade);
         }
     }
 }
@@ -236,12 +260,19 @@ pub fn carve_roadbeds_into_dem(rasters: &mut TileRasters, roads: &[RoadFeature],
     let scale_x = (w - 1) as f64 / tile_size_m;
     let scale_z = (h - 1) as f64 / tile_size_m;
     let cell_m = (tile_size_m / (w - 1) as f64).max(1.0);
+    let apron = 2.0 * cell_m;
+
+    let orig = rasters.elevation_m.clone();
+    let mut max_w = vec![0.0f32; orig.len()];
+    let mut target = orig.clone();
 
     for road in roads {
         if road.z_layer != 0 {
             continue;
         }
-        let brush_r = ((f64::from(road.width_m) * 0.5) / cell_m).ceil() as isize;
+        let road_hw = (f64::from(road.width_m) * 0.5).max(cell_m * 0.5);
+        let total_r = road_hw + apron;
+        let brush_r = (total_r / cell_m).ceil() as isize;
         for win in road.points_xyz.windows(2) {
             let x0 = win[0][0] * scale_x;
             let y0 = win[0][1];
@@ -252,8 +283,10 @@ pub fn carve_roadbeds_into_dem(rasters: &mut TileRasters, roads: &[RoadFeature],
             let steps = ((x1 - x0).abs().max((z1 - z0).abs()).ceil() as usize).max(1);
             for s in 0..=steps {
                 let t = s as f64 / steps as f64;
-                let cx = (x0 + (x1 - x0) * t).round().clamp(0.0, (w - 1) as f64) as isize;
-                let cz = (z0 + (z1 - z0) * t).round().clamp(0.0, (h - 1) as f64) as isize;
+                let gx = x0 + (x1 - x0) * t;
+                let gz = z0 + (z1 - z0) * t;
+                let cx = gx.round().clamp(0.0, (w - 1) as f64) as isize;
+                let cz = gz.round().clamp(0.0, (h - 1) as f64) as isize;
                 let elev = (y0 + (y1 - y0) * t) as f32;
                 for dz in -brush_r..=brush_r {
                     let pz = cz + dz;
@@ -265,15 +298,30 @@ pub fn carve_roadbeds_into_dem(rasters: &mut TileRasters, roads: &[RoadFeature],
                         if px < 0 || px >= w as isize {
                             continue;
                         }
-                        if (dx * dx + dz * dz) as f64 <= (brush_r as f64 + 0.5).powi(2) {
-                            let idx = (pz as usize) * w + (px as usize);
-                            if let Some(cell) = rasters.elevation_m.get_mut(idx) {
-                                *cell = elev;
-                            }
+                        let dist_m = ((px as f64 - gx).hypot(pz as f64 - gz)) * cell_m;
+                        let weight = if dist_m <= road_hw {
+                            1.0f32
+                        } else if dist_m < total_r {
+                            let u = (dist_m - road_hw) / apron;
+                            (0.5 * (1.0 + (PI * u).cos())) as f32
+                        } else {
+                            continue;
+                        };
+                        let idx = (pz as usize) * w + (px as usize);
+                        if idx < max_w.len() && weight > max_w[idx] {
+                            max_w[idx] = weight;
+                            target[idx] = elev;
                         }
                     }
                 }
             }
+        }
+    }
+
+    for (i, cell) in rasters.elevation_m.iter_mut().enumerate() {
+        let wt = max_w[i];
+        if wt > 0.0 {
+            *cell = orig[i] * (1.0 - wt) + target[i] * wt;
         }
     }
 }

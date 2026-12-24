@@ -208,4 +208,97 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn osm_filters_non_drivable_highways_infers_oneway_and_extracts_pois_and_landcover() {
+        use super::osm::{parse_overpass_json_full, rasterize_landcover_with_polygons};
+
+        let sample = r#"{
+            "elements": [
+                {"type":"node","id":1,"lat":52.5200,"lon":13.4050},
+                {"type":"node","id":2,"lat":52.5210,"lon":13.4060},
+                {"type":"node","id":3,"lat":52.5200,"lon":13.4060},
+                {"type":"node","id":4,"lat":52.5205,"lon":13.4055,"tags":{"amenity":"fuel"}},
+                {"type":"node","id":5,"lat":52.5206,"lon":13.4056,"tags":{"highway":"rest_area"}},
+                {"type":"way","id":10,"nodes":[1,2],"tags":{"highway":"footway"}},
+                {"type":"way","id":11,"nodes":[1,2],"tags":{"highway":"cycleway"}},
+                {"type":"way","id":12,"nodes":[1,2],"tags":{"highway":"steps"}},
+                {"type":"way","id":13,"nodes":[1,2],"tags":{"highway":"track"}},
+                {"type":"way","id":14,"nodes":[1,2],"tags":{"highway":"motorway"}},
+                {"type":"way","id":15,"nodes":[1,2,3,1],"tags":{"highway":"residential","junction":"roundabout"}},
+                {"type":"way","id":20,"nodes":[1,2,3,1],"tags":{"landuse":"forest"}}
+            ]
+        }"#;
+        let proj = LocalProjector::new(52.5200, 13.4050);
+        let extract = parse_overpass_json_full(sample, &proj).unwrap();
+        assert_eq!(
+            extract.vectors.roads.len(),
+            2,
+            "only motorway + roundabout kept"
+        );
+        assert!(extract.vectors.roads.iter().all(|r| r.oneway));
+        assert_eq!(extract.vectors.props.len(), 2);
+        assert!(extract.vectors.props.iter().any(|p| p.kind == "fuel"));
+        assert!(extract.vectors.props.iter().any(|p| p.kind == "rest_area"));
+        assert_eq!(extract.landcover_polygons.len(), 1);
+        assert_eq!(extract.landcover_polygons[0].code, 2);
+
+        // Verify landuse polygon actually rasterizes into forest code 2
+        let elev = vec![100.0f32; 16 * 16];
+        let poly = super::osm::LandcoverPolygon {
+            code: 2,
+            points_xy: vec![
+                [500.0, 500.0],
+                [2500.0, 500.0],
+                [2500.0, 2500.0],
+                [500.0, 2500.0],
+            ],
+        };
+        let lc = rasterize_landcover_with_polygons(
+            &wf_ir::schema::TileVectors::default(),
+            &[poly],
+            &elev,
+            16,
+            16,
+            4000.0,
+        );
+        assert_eq!(lc[6 * 16 + 6], 2);
+    }
+
+    #[test]
+    fn copernicus_tile_id_and_detailed_attribution_work() {
+        use super::elevation::CopernicusGlo30Provider;
+        let (lat_i, lon_i, id) = CopernicusGlo30Provider::tile_id_for_lat_lon(47.37, 8.54);
+        assert_eq!((lat_i, lon_i), (47, 8));
+        assert_eq!(id, "Copernicus_DSM_COG_10_N47_00_E008_00_DEM");
+        let (_, _, s_id) = CopernicusGlo30Provider::tile_id_for_lat_lon(-33.86, 151.21);
+        assert_eq!(s_id, "Copernicus_DSM_COG_10_S34_00_E151_00_DEM");
+
+        let attr = AttributionCollector::for_actual_sources_detailed(true, true, true, true, false)
+            .entries();
+        assert!(attr.iter().any(|a| a.dataset.contains("Copernicus")));
+        assert!(attr.iter().any(|a| a.dataset.contains("Landuse")));
+        assert!(attr.iter().any(|a| a.dataset.contains("Terrarium")));
+        assert!(attr.iter().any(|a| a.dataset == "OpenStreetMap"));
+    }
+
+    #[test]
+    fn classify_pbf_way_tags_admits_ordinary_railways() {
+        use super::osm::classify_pbf_way_tags;
+        let (_, admit_rail) = classify_pbf_way_tags([("railway", "rail")]);
+        assert!(admit_rail, "ordinary railway=rail must be admitted");
+
+        let (_, admit_road) = classify_pbf_way_tags([("highway", "primary")]);
+        assert!(admit_road, "drivable highway must be admitted");
+
+        let (_, admit_footway) = classify_pbf_way_tags([("highway", "footway")]);
+        assert!(!admit_footway, "footway must not be admitted");
+
+        let (_, admit_bldg) = classify_pbf_way_tags([("building", "yes")]);
+        assert!(admit_bldg, "building must be admitted");
+
+        let (keep_untagged, admit_untagged) = classify_pbf_way_tags([] as [(&str, &str); 0]);
+        assert!(keep_untagged, "untagged way kept for relation lookup");
+        assert!(!admit_untagged, "untagged way not emitted standalone");
+    }
 }

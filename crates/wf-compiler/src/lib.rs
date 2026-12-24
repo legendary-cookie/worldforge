@@ -651,4 +651,172 @@ mod tests {
             assert!((left.elevation_m[r * 4 + 3] - 20.0).abs() < 1e-4);
         }
     }
+
+    #[test]
+    fn rdp_3d_preserves_hillcrest_on_straight_road() {
+        use super::smoothing::simplify_roads_rdp;
+        let mut roads = vec![RoadFeature {
+            id: 1,
+            class: "primary".to_string(),
+            lanes: 2,
+            width_m: 7.0,
+            surface: "asphalt".to_string(),
+            speed_kph: 80,
+            z_layer: 0,
+            oneway: false,
+            points_xyz: vec![[0.0, 0.0, 0.0], [50.0, 10.0, 0.0], [100.0, 0.0, 0.0]],
+        }];
+        simplify_roads_rdp(&mut roads, 2.0);
+        assert_eq!(
+            roads[0].points_xyz.len(),
+            3,
+            "straight road hillcrest must be preserved by 3D RDP"
+        );
+    }
+
+    #[test]
+    fn tunnel_offsets_downward_and_reconcile_reclamps_grade() {
+        let mut roads = vec![
+            RoadFeature {
+                id: 1,
+                class: "motorway".to_string(),
+                lanes: 2,
+                width_m: 7.0,
+                surface: "asphalt".to_string(),
+                speed_kph: 100,
+                z_layer: -1,
+                oneway: true,
+                points_xyz: vec![[0.0, 20.0, 0.0], [100.0, 20.0, 0.0]],
+            },
+            RoadFeature {
+                id: 2,
+                class: "primary".to_string(),
+                lanes: 2,
+                width_m: 7.0,
+                surface: "asphalt".to_string(),
+                speed_kph: 60,
+                z_layer: 0,
+                oneway: false,
+                points_xyz: vec![[0.0, 0.0, 0.0], [50.0, 0.0, 0.0]],
+            },
+            RoadFeature {
+                id: 3,
+                class: "primary".to_string(),
+                lanes: 2,
+                width_m: 7.0,
+                surface: "asphalt".to_string(),
+                speed_kph: 60,
+                z_layer: 0,
+                oneway: false,
+                points_xyz: vec![[0.0, 40.0, 0.0], [50.0, 40.0, 0.0]],
+            },
+        ];
+        smooth_and_clamp_roads(&mut roads, 0.08);
+        assert!(
+            (roads[0].points_xyz[0][1] - 15.0).abs() < 1e-4,
+            "tunnel z_layer=-1 must lower road by -5m"
+        );
+        // After endpoint reconciliation at (0,0), grade across road 2 must still be <= 0.08
+        let r2 = &roads[1].points_xyz;
+        let g2 = (r2[1][1] - r2[0][1]).abs() / (r2[1][0] - r2[0][0]).hypot(r2[1][2] - r2[0][2]);
+        assert!(
+            g2 <= 0.0801,
+            "post-reconciliation grade on road 2 must stay <= 8%, got {g2}"
+        );
+    }
+
+    #[test]
+    fn carve_roadbeds_uses_smooth_cosine_embankment_apron() {
+        use super::smoothing::carve_roadbeds_into_dem;
+        let w = 21u32;
+        let h = 21u32;
+        let mut rasters = TileRasters {
+            width: w,
+            height: h,
+            elevation_m: vec![100.0; (w * h) as usize],
+            landcover: vec![1; (w * h) as usize],
+            canopy_m: vec![0; (w * h) as usize],
+            environment_rgba: vec![0; (w * h * 4) as usize],
+        };
+        let roads = vec![RoadFeature {
+            id: 1,
+            class: "primary".to_string(),
+            lanes: 2,
+            width_m: 10.0,
+            surface: "asphalt".to_string(),
+            speed_kph: 60,
+            z_layer: 0,
+            oneway: false,
+            points_xyz: vec![[0.0, 0.0, 100.0], [200.0, 0.0, 100.0]],
+        }];
+        carve_roadbeds_into_dem(&mut rasters, &roads, 200.0);
+        // Row 10 is road centerline (z=100), cell_m=10, apron=20m -> row 11 is halfway down cosine apron
+        let center = rasters.elevation_m[10 * 21 + 10];
+        let apron_mid = rasters.elevation_m[11 * 21 + 10];
+        let far = rasters.elevation_m[15 * 21 + 10];
+        assert!(
+            center.abs() < 1e-3,
+            "road center carved to 0.0, got {center}"
+        );
+        assert!(
+            apron_mid > 1.0 && apron_mid < 99.0,
+            "embankment apron must feather smoothly instead of 90-degree step, got {apron_mid}"
+        );
+        assert!(
+            (far - 100.0).abs() < 1e-3,
+            "far terrain untouched, got {far}"
+        );
+    }
+
+    #[test]
+    fn compile_tiles_parallel_cancellable_aborts_and_cleans_stage() {
+        use super::pipeline::compile_tiles_parallel_cancellable;
+        use std::sync::atomic::AtomicBool;
+        let dir = tempfile::tempdir().unwrap();
+        let ir_root = dir.path().join("ir/v1");
+        let manifest = WorldManifest {
+            schema_version: "1.0.0".to_string(),
+            origin_lat: 52.52,
+            origin_lon: 13.405,
+            origin_sw_lat: None,
+            origin_sw_lon: None,
+            scale: ScaleMode::OneToOne,
+            preset: DataPreset::Balanced,
+            tile_size_m: 4000.0,
+            tiles: vec!["t+0000+0000".to_string()],
+            attribution: vec![],
+        };
+        let inputs = vec![TileInput {
+            tile_id: "t+0000+0000".to_string(),
+            rasters: TileRasters {
+                width: 4,
+                height: 4,
+                elevation_m: vec![10.0; 16],
+                landcover: vec![1; 16],
+                canopy_m: vec![0; 16],
+                environment_rgba: vec![128; 64],
+            },
+            vectors: TileVectors::default(),
+        }];
+        let cancel = AtomicBool::new(true);
+        let res = compile_tiles_parallel_cancellable(&ir_root, &manifest, inputs, Some(&cancel));
+        assert!(res.is_err(), "cancelled compile must return an error");
+        assert!(
+            !ir_root.join("manifest.json").exists(),
+            "cancelled compile must not publish manifest"
+        );
+        let leftover_stages: Vec<_> = std::fs::read_dir(&ir_root)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".staging_batch")
+            })
+            .collect();
+        assert!(
+            leftover_stages.is_empty(),
+            "cancelled compile must remove .staging_batch directory"
+        );
+    }
 }

@@ -159,4 +159,43 @@ mod tests {
             "expected wrapped lon -179.5, got {rlon}"
         );
     }
+
+    #[test]
+    fn vector_parquet_uses_snappy_compression_and_payload_column() {
+        let dir = tempdir().unwrap();
+        let tile_dir = dir.path().join("tiles/t+0000+0000");
+        let roads: Vec<RoadFeature> = (0..64)
+            .map(|i| RoadFeature {
+                id: i,
+                class: "primary".to_string(),
+                lanes: 2,
+                width_m: 7.0,
+                surface: "asphalt".to_string(),
+                speed_kph: 80,
+                z_layer: 0,
+                oneway: false,
+                points_xyz: vec![[i as f64, 0.0, 0.0], [i as f64 + 100.0, 0.0, 50.0]],
+            })
+            .collect();
+        let vectors = TileVectors {
+            roads,
+            ..Default::default()
+        };
+        write_tile_vectors(&tile_dir, &vectors).unwrap();
+
+        let p = tile_dir.join("roads.parquet");
+        let file = std::fs::File::open(&p).unwrap();
+        let builder =
+            parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(file).unwrap();
+        let schema = builder.schema();
+        assert_eq!(schema.field(0).name(), "payload");
+        let rg = builder.metadata().row_group(0);
+        assert_eq!(
+            rg.column(0).compression(),
+            parquet::basic::Compression::SNAPPY
+        );
+
+        let loaded = read_tile_vectors(&tile_dir).unwrap();
+        assert_eq!(loaded.roads.len(), 64);
+    }
 }

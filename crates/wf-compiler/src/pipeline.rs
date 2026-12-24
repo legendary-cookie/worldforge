@@ -1,4 +1,4 @@
-use crate::buildings::{clear_and_align_buildings, synthesize_sparse_buildings};
+use crate::buildings::{clear_and_align_buildings, synthesize_sparse_buildings_with_seed};
 use crate::junctions::cluster_junctions;
 use crate::scale::apply_scale_and_prune;
 use crate::smoothing::{
@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use wf_ir::io::{TILE_OUTPUT_FILES, write_manifest, write_tile_rasters, write_tile_vectors};
 use wf_ir::schema::{TileRasters, TileVectors, WorldManifest};
 
@@ -26,6 +26,8 @@ pub struct TileInput {
 pub struct CompileSummary {
     pub compiled_count: usize,
     pub skipped_count: usize,
+    pub total_roads: usize,
+    pub total_buildings: usize,
 }
 
 fn has_complete_tile_inventory(tile_dir: &Path) -> bool {
@@ -42,7 +44,7 @@ fn hash_str(h: &mut Sha256, s: &str) {
 
 fn compute_tile_input_hash(manifest: &WorldManifest, input: &TileInput) -> String {
     let mut hasher = Sha256::new();
-    hash_str(&mut hasher, "wf-compiler-v0.3.3");
+    hash_str(&mut hasher, "wf-compiler-v0.4.0");
     hash_str(&mut hasher, &manifest.schema_version);
     hash_str(&mut hasher, &format!("{:?}", manifest.scale));
     hash_str(&mut hasher, &format!("{:?}", manifest.preset));
@@ -176,10 +178,27 @@ fn parse_tile_coords(tile_id: &str) -> Option<(i32, i32)> {
     None
 }
 
+fn check_cancelled(cancel: Option<&AtomicBool>, batch_stage: &Path) -> Result<()> {
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        let _ = std::fs::remove_dir_all(batch_stage);
+        anyhow::bail!("Build cancelled by user");
+    }
+    Ok(())
+}
+
 pub fn compile_tiles_parallel(
     ir_root: &Path,
     manifest: &WorldManifest,
     inputs: Vec<TileInput>,
+) -> Result<CompileSummary> {
+    compile_tiles_parallel_cancellable(ir_root, manifest, inputs, None)
+}
+
+pub fn compile_tiles_parallel_cancellable(
+    ir_root: &Path,
+    manifest: &WorldManifest,
+    inputs: Vec<TileInput>,
+    cancel: Option<&AtomicBool>,
 ) -> Result<CompileSummary> {
     let tiles_root = ir_root.join("tiles");
     std::fs::create_dir_all(&tiles_root)?;
@@ -228,16 +247,24 @@ pub fn compile_tiles_parallel(
 
     let compiled = AtomicUsize::new(0);
     let skipped = AtomicUsize::new(0);
+    let total_roads = AtomicUsize::new(0);
+    let total_buildings = AtomicUsize::new(0);
     let staged_ids: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
     let mut dirty_tiles: Vec<(TileInput, String)> = Vec::new();
     for (idx, inp) in inputs.into_iter().enumerate() {
         if !dirty[idx] {
             skipped.fetch_add(1, Ordering::Relaxed);
+            if let Ok(cached_vecs) = wf_ir::io::read_tile_vectors(&tiles_root.join(&inp.tile_id)) {
+                total_roads.fetch_add(cached_vecs.roads.len(), Ordering::Relaxed);
+                total_buildings.fetch_add(cached_vecs.buildings.len(), Ordering::Relaxed);
+            }
         } else {
             dirty_tiles.push((inp, pre_hashes[idx].clone()));
         }
     }
+
+    check_cancelled(cancel, &batch_stage)?;
 
     // Step 1: Smooth DEM, resample/RDP/grade roads, and carve roadbeds BEFORE border sync
     dirty_tiles.par_iter_mut().for_each(|(input, _)| {
@@ -332,19 +359,31 @@ pub fn compile_tiles_parallel(
         }
     }
 
+    check_cancelled(cancel, &batch_stage)?;
+
     // Step 3: Finish junctions, building synthesis/clearance, ground_y (from final synced DEM) & stage writes
     let compile_res: Result<()> =
         dirty_tiles
             .into_par_iter()
             .try_for_each(|(mut input, input_hash)| -> Result<()> {
+                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    anyhow::bail!("Build cancelled by user");
+                }
                 input.vectors.junctions = cluster_junctions(&input.vectors.roads, 18.0);
-                synthesize_sparse_buildings(
+                let tile_seed = parse_tile_coords(&input.tile_id)
+                    .map(|(tx, ty)| {
+                        ((tx.wrapping_add(32_768) as u64) << 16)
+                            | (ty.wrapping_add(32_768) as u64 & 0xFFFF)
+                    })
+                    .unwrap_or(0);
+                synthesize_sparse_buildings_with_seed(
                     &input.vectors.roads,
                     &mut input.vectors.buildings,
                     &input.rasters.landcover,
                     input.rasters.width,
                     input.rasters.height,
                     manifest.tile_size_m,
+                    tile_seed,
                 );
                 clear_and_align_buildings(&input.vectors.roads, &mut input.vectors.buildings, 2.0);
                 if !input.rasters.elevation_m.is_empty()
@@ -372,6 +411,8 @@ pub fn compile_tiles_parallel(
                 if !has_complete_tile_inventory(&tile_stage) {
                     anyhow::bail!("staged tile {} failed completeness check", input.tile_id);
                 }
+                total_roads.fetch_add(input.vectors.roads.len(), Ordering::Relaxed);
+                total_buildings.fetch_add(input.vectors.buildings.len(), Ordering::Relaxed);
                 staged_ids
                     .lock()
                     .expect("staged_ids mutex poisoned")
@@ -384,6 +425,8 @@ pub fn compile_tiles_parallel(
         let _ = std::fs::remove_dir_all(&batch_stage);
         return Err(err);
     }
+
+    check_cancelled(cancel, &batch_stage)?;
 
     // Phase 2: Rollback-safe publish of all staged tiles + atomic manifest swap
     let ids_to_publish = staged_ids.into_inner().expect("staged_ids mutex poisoned");
@@ -432,5 +475,7 @@ pub fn compile_tiles_parallel(
     Ok(CompileSummary {
         compiled_count: compiled.load(Ordering::Relaxed),
         skipped_count: skipped.load(Ordering::Relaxed),
+        total_roads: total_roads.load(Ordering::Relaxed),
+        total_buildings: total_buildings.load(Ordering::Relaxed),
     })
 }

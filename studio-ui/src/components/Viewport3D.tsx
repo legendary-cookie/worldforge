@@ -12,6 +12,18 @@ import {
   SunHorizon,
 } from "@phosphor-icons/react";
 
+export const ALL_SECTORS_TILE_ID = "__all__";
+
+export type LayerKey = "terrain" | "roads" | "buildings" | "water" | "rails";
+
+const LAYER_OPTIONS: { key: LayerKey; label: string }[] = [
+  { key: "terrain", label: "Terrain" },
+  { key: "roads", label: "Roads" },
+  { key: "buildings", label: "Buildings" },
+  { key: "water", label: "Water" },
+  { key: "rails", label: "Rails" },
+];
+
 interface Viewport3DProps {
   glbUrl: string | null;
   tiles: string[];
@@ -36,6 +48,22 @@ function disposeObject3D(root: THREE.Object3D) {
   });
 }
 
+function applyLayerVisibility(
+  root: THREE.Object3D,
+  visibility: Record<LayerKey, boolean>
+) {
+  root.traverse((obj) => {
+    const name = obj.name?.toLowerCase() ?? "";
+    if (!name) return;
+    for (const opt of LAYER_OPTIONS) {
+      if (name === opt.key || name.startsWith(`${opt.key}_`) || name.startsWith(`${opt.key}-`)) {
+        obj.visible = visibility[opt.key];
+        break;
+      }
+    }
+  });
+}
+
 export default function Viewport3D({
   glbUrl,
   tiles,
@@ -52,6 +80,13 @@ export default function Viewport3D({
   const [wireframe, setWireframe] = useState(false);
   const [showGrid, setShowGrid] = useState(true);
   const [daylightRig, setDaylightRig] = useState(false);
+  const [layerVisible, setLayerVisible] = useState<Record<LayerKey, boolean>>({
+    terrain: true,
+    roads: true,
+    buildings: true,
+    water: true,
+    rails: true,
+  });
 
   const rendererRef = useRef<THREE.WebGLRenderer | null>(null);
   const sceneRef = useRef<THREE.Scene | null>(null);
@@ -67,6 +102,8 @@ export default function Viewport3D({
   );
   const wireframeRef = useRef(wireframe);
   wireframeRef.current = wireframe;
+  const layerVisibleRef = useRef(layerVisible);
+  layerVisibleRef.current = layerVisible;
 
   // Persistent WebGLRenderer, Scene, Camera, and OrbitControls across glbUrl swaps
   useEffect(() => {
@@ -257,12 +294,23 @@ export default function Viewport3D({
             if (!obj.geometry.attributes.normal) {
               obj.geometry.computeVertexNormals();
             }
-            if (obj.material instanceof THREE.MeshStandardMaterial) {
-              obj.material.side = THREE.DoubleSide;
-              obj.material.wireframe = wireframeRef.current;
+            const hasVertexColors = Boolean(obj.geometry.attributes.color);
+            const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+            for (const mat of mats) {
+              if (mat instanceof THREE.MeshStandardMaterial) {
+                mat.side = THREE.DoubleSide;
+                mat.wireframe = wireframeRef.current;
+                if (hasVertexColors) {
+                  mat.vertexColors = true;
+                  mat.needsUpdate = true;
+                }
+              }
             }
           }
         });
+
+        applyLayerVisibility(gltf.scene, layerVisibleRef.current);
+
         scene.add(gltf.scene);
         currentModelRef.current = gltf.scene;
 
@@ -297,11 +345,25 @@ export default function Viewport3D({
   useEffect(() => {
     if (!currentModelRef.current) return;
     currentModelRef.current.traverse((obj) => {
-      if (obj instanceof THREE.Mesh && obj.material instanceof THREE.MeshStandardMaterial) {
-        obj.material.wireframe = wireframe;
+      if (obj instanceof THREE.Mesh) {
+        const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+        for (const mat of mats) {
+          if (mat instanceof THREE.MeshStandardMaterial) {
+            mat.wireframe = wireframe;
+          }
+        }
       }
     });
   }, [wireframe]);
+
+  useEffect(() => {
+    if (!currentModelRef.current) return;
+    applyLayerVisibility(currentModelRef.current, layerVisible);
+  }, [layerVisible]);
+
+  const toggleLayer = (key: LayerKey) => {
+    setLayerVisible((prev) => ({ ...prev, [key]: !prev[key] }));
+  };
 
   const setCameraPreset = (preset: "iso" | "top") => {
     const camera = cameraRef.current;
@@ -339,6 +401,7 @@ export default function Viewport3D({
               value={activeTile}
               onChange={(e) => onSelectTile(e.target.value)}
             >
+              <option value={ALL_SECTORS_TILE_ID}>All Sectors (Stitched)</option>
               {tiles.map((t) => (
                 <option key={t} value={t}>
                   Sector {t}
@@ -394,6 +457,22 @@ export default function Viewport3D({
           Daylight
         </button>
       </div>
+
+      {glbUrl && (
+        <div className="viewport-layers-bar" role="toolbar" aria-label="Layer visibility">
+          {LAYER_OPTIONS.map((layer) => (
+            <button
+              key={layer.key}
+              type="button"
+              aria-pressed={layerVisible[layer.key]}
+              className={`layer-pill ${layerVisible[layer.key] ? "active" : ""}`}
+              onClick={() => toggleLayer(layer.key)}
+            >
+              {layer.label}
+            </button>
+          ))}
+        </div>
+      )}
 
       <div ref={hostRef} style={{ width: "100%", height: "100%" }} />
 

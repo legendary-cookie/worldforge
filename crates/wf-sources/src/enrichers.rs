@@ -17,11 +17,33 @@ impl AttributionCollector {
     pub fn for_actual_sources(
         used_osm: bool,
         used_terrarium: bool,
+        include_non_commercial: bool,
+    ) -> Self {
+        Self::for_actual_sources_detailed(
+            used_osm,
+            used_terrarium,
+            false,
+            false,
+            include_non_commercial,
+        )
+    }
+
+    pub fn for_actual_sources_detailed(
+        used_osm: bool,
+        used_terrarium: bool,
+        used_copernicus: bool,
+        used_osm_landcover: bool,
         _include_non_commercial: bool,
     ) -> Self {
         let mut c = Self::default();
         if used_osm {
             c.add_optional("OpenStreetMap", "ODbL", false);
+        }
+        if used_osm_landcover {
+            c.add_optional("OpenStreetMap Landuse / Natural Polygons", "ODbL", false);
+        }
+        if used_copernicus {
+            c.add_optional("Copernicus DEM GLO-30 (ESA / Airbus)", "CC-BY 4.0", false);
         }
         if used_terrarium {
             c.add_optional(

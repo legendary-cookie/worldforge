@@ -6,8 +6,74 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use wf_ir::projection::LocalProjector;
 use wf_ir::schema::{
-    BuildingFeature, EconomyAdminFeature, RailFeature, RoadFeature, TileVectors, WaterFeature,
+    BuildingFeature, EconomyAdminFeature, PropFeature, RailFeature, RoadFeature, TileVectors,
+    WaterFeature,
 };
+
+/// Real OSM landuse/natural polygon extracted alongside `TileVectors` for rasterization
+/// into `landcover.tif` / `landcover.u8` without altering the persisted Parquet contract.
+#[derive(Debug, Clone)]
+pub struct LandcoverPolygon {
+    pub code: u8,
+    pub points_xy: Vec<[f64; 2]>,
+}
+
+/// Complete OSM extraction bundle including vector features and landcover polygons.
+#[derive(Debug, Clone, Default)]
+pub struct OsmExtract {
+    pub vectors: TileVectors,
+    pub landcover_polygons: Vec<LandcoverPolygon>,
+}
+
+/// Returns `true` only for motor-vehicle-drivable highway classes.
+pub fn is_drivable_highway(highway: &str) -> bool {
+    !matches!(
+        highway,
+        "footway"
+            | "cycleway"
+            | "path"
+            | "steps"
+            | "pedestrian"
+            | "corridor"
+            | "bridleway"
+            | "elevator"
+            | "platform"
+            | "bus_stop"
+            | "proposed"
+            | "construction"
+            | "track"
+            | "raceway"
+    )
+}
+
+/// Maps OSM `landuse` / `natural` tags to WorldForge landcover codes:
+/// `1` = grass/meadow/heath, `2` = forest/wood/scrub, `3` = farmland/vineyard/orchard/sand/beach,
+/// `4` = urban (residential/industrial/commercial), `5` = water/wetland, `6` = rock/quarry/glacier.
+pub fn landcover_code_from_tag(k: &str, v: &str) -> Option<u8> {
+    match (k, v) {
+        ("landuse", "forest") | ("natural", "wood") | ("natural", "scrub") => Some(2),
+        ("landuse", "farmland" | "vineyard" | "orchard") | ("natural", "sand" | "beach") => Some(3),
+        ("landuse", "residential" | "industrial" | "commercial") => Some(4),
+        ("landuse", "meadow") | ("natural", "heath") => Some(1),
+        ("landuse", "quarry") | ("natural", "bare_rock" | "glacier") => Some(6),
+        ("natural", "wetland" | "water") => Some(5),
+        _ => None,
+    }
+}
+
+pub fn landcover_code_from_tags(tags: &HashMap<String, String>) -> Option<u8> {
+    if let Some(v) = tags.get("natural")
+        && let Some(code) = landcover_code_from_tag("natural", v)
+    {
+        return Some(code);
+    }
+    if let Some(v) = tags.get("landuse")
+        && let Some(code) = landcover_code_from_tag("landuse", v)
+    {
+        return Some(code);
+    }
+    None
+}
 
 #[derive(Deserialize)]
 struct OverpassResponse {
@@ -208,6 +274,9 @@ fn push_road_from_tags(
     tags: &HashMap<String, String>,
     pts_xy: Vec<[f64; 2]>,
 ) {
+    if !is_drivable_highway(highway) {
+        return;
+    }
     let lanes = parse_lanes(tags.get("lanes").map(String::as_str));
     let speed_kph = parse_maxspeed_kph(tags.get("maxspeed").map(String::as_str), highway);
     let z_layer = tags
@@ -215,7 +284,13 @@ fn push_road_from_tags(
         .and_then(|v| v.parse::<i8>().ok())
         .unwrap_or(0);
     let oneway_tag = tags.get("oneway").map(String::as_str).unwrap_or("");
-    let oneway = matches!(oneway_tag, "yes" | "true" | "1" | "-1");
+    let oneway = match oneway_tag {
+        "yes" | "true" | "1" | "-1" => true,
+        "no" | "false" | "0" => false,
+        _ => {
+            highway == "motorway" || tags.get("junction").map(String::as_str) == Some("roundabout")
+        }
+    };
     let surface = tags
         .get("surface")
         .cloned()
@@ -274,9 +349,14 @@ fn make_building_from_tags(
 }
 
 pub fn parse_overpass_json(raw: &str, proj: &LocalProjector) -> Result<TileVectors> {
+    Ok(parse_overpass_json_full(raw, proj)?.vectors)
+}
+
+pub fn parse_overpass_json_full(raw: &str, proj: &LocalProjector) -> Result<OsmExtract> {
     let parsed: OverpassResponse = serde_json::from_str(raw)?;
     let mut nodes: HashMap<u64, (f64, f64)> = HashMap::new();
     let mut vectors = TileVectors::default();
+    let mut landcover_polygons = Vec::new();
     for el in &parsed.elements {
         if let OverpassElement::Node { id, lat, lon, tags } = el {
             let (x, y) = proj.project(*lat, *lon);
@@ -301,6 +381,28 @@ pub fn parse_overpass_json(raw: &str, proj: &LocalProjector) -> Result<TileVecto
                     y,
                 });
             }
+            if tags.get("amenity").map(String::as_str) == Some("fuel") {
+                vectors.props.push(PropFeature {
+                    id: *id,
+                    kind: "fuel".to_string(),
+                    x,
+                    y: 0.0,
+                    z: y,
+                    heading_rad: 0.0,
+                });
+            } else if matches!(
+                tags.get("highway").map(String::as_str),
+                Some("services" | "rest_area")
+            ) {
+                vectors.props.push(PropFeature {
+                    id: *id,
+                    kind: "rest_area".to_string(),
+                    x,
+                    y: 0.0,
+                    z: y,
+                    heading_rad: 0.0,
+                });
+            }
         }
     }
 
@@ -320,7 +422,15 @@ pub fn parse_overpass_json(raw: &str, proj: &LocalProjector) -> Result<TileVecto
                 if pts_xy.len() < 2 {
                     continue;
                 }
-                ways_by_id.insert(id, pts_xy.clone());
+                let is_poly_candidate = tags.contains_key("building")
+                    || tags.contains_key("waterway")
+                    || tags.contains_key("natural")
+                    || tags.contains_key("landuse")
+                    || tags.is_empty();
+                let is_road_or_rail = tags.contains_key("highway") || tags.contains_key("railway");
+                if is_poly_candidate || !is_road_or_rail {
+                    ways_by_id.insert(id, pts_xy.clone());
+                }
                 if let Some(highway) = tags.get("highway") {
                     push_road_from_tags(&mut vectors.roads, id, highway, &tags, pts_xy);
                 } else if tags.contains_key("building") {
@@ -349,6 +459,13 @@ pub fn parse_overpass_json(raw: &str, proj: &LocalProjector) -> Result<TileVecto
                             .unwrap_or(10.0),
                         points_xy: pts_xy,
                     });
+                } else if pts_xy.len() >= 3
+                    && let Some(code) = landcover_code_from_tags(&tags)
+                {
+                    landcover_polygons.push(LandcoverPolygon {
+                        code,
+                        points_xy: pts_xy,
+                    });
                 }
             }
             OverpassElement::Relation { id, members, tags } => {
@@ -362,7 +479,12 @@ pub fn parse_overpass_json(raw: &str, proj: &LocalProjector) -> Result<TileVecto
         let is_water = tags.get("natural").map(|v| v == "water").unwrap_or(false)
             || tags.contains_key("waterway");
         let is_building = tags.contains_key("building");
-        if !is_water && !is_building {
+        let lc_code = if !is_water && !is_building {
+            landcover_code_from_tags(&tags)
+        } else {
+            None
+        };
+        if !is_water && !is_building && lc_code.is_none() {
             continue;
         }
         let outer_segs: Vec<Vec<[f64; 2]>> = members
@@ -388,14 +510,110 @@ pub fn parse_overpass_json(raw: &str, proj: &LocalProjector) -> Result<TileVecto
                     bf.height_m = 10.0;
                 }
                 vectors.buildings.push(bf);
+            } else if let Some(code) = lc_code {
+                landcover_polygons.push(LandcoverPolygon {
+                    code,
+                    points_xy: ring,
+                });
             }
         }
     }
-    Ok(vectors)
+    Ok(OsmExtract {
+        vectors,
+        landcover_polygons,
+    })
+}
+
+fn record_pbf_node_features<'a>(
+    id: u64,
+    x: f64,
+    y: f64,
+    tags: impl Iterator<Item = (&'a str, &'a str)>,
+    economy_admin: &mut Vec<EconomyAdminFeature>,
+    props: &mut Vec<PropFeature>,
+) {
+    let mut place_kind = None;
+    let mut place_name = None;
+    let mut country_code = String::new();
+    let mut poi_kind = None;
+    for (k, v) in tags {
+        if k == "place" && matches!(v, "city" | "town" | "village" | "suburb") {
+            place_kind = Some(v.to_string());
+        } else if (k == "name:en" || ((k == "int_name" || k == "name") && place_name.is_none()))
+            && !v.trim().is_empty()
+        {
+            place_name = Some(v.trim().to_string());
+        } else if (k == "addr:country" || k == "is_in:country_code") && country_code.is_empty() {
+            country_code = v.trim().to_string();
+        } else if k == "amenity" && v == "fuel" {
+            poi_kind = Some("fuel");
+        } else if k == "highway" && matches!(v, "services" | "rest_area") && poi_kind.is_none() {
+            poi_kind = Some("rest_area");
+        }
+    }
+    if let (Some(kind), Some(name)) = (place_kind, place_name) {
+        let side = driving_side_for_country(&country_code).to_string();
+        economy_admin.push(EconomyAdminFeature {
+            id,
+            kind,
+            name,
+            country_code,
+            driving_side: side,
+            x,
+            y,
+        });
+    }
+    if let Some(kind) = poi_kind {
+        props.push(PropFeature {
+            id,
+            kind: kind.to_string(),
+            x,
+            y: 0.0,
+            z: y,
+            heading_rad: 0.0,
+        });
+    }
 }
 
 pub fn read_osm_pbf(path: &Path, proj: &LocalProjector) -> Result<TileVectors> {
     read_osm_pbf_bbox(path, proj, -90.0, -180.0, 90.0, 180.0)
+}
+
+pub fn classify_pbf_way_tags<'a, I>(tags: I) -> (bool, bool)
+where
+    I: IntoIterator<Item = (&'a str, &'a str)>,
+{
+    let mut has_drivable_highway = false;
+    let mut is_railway = false;
+    let mut has_road_or_rail = false;
+    let mut has_poly_tag = false;
+    let mut has_any_tag = false;
+    let mut is_interesting = false;
+    for (k, v) in tags {
+        has_any_tag = true;
+        if k == "highway" {
+            has_road_or_rail = true;
+            if is_drivable_highway(v) {
+                has_drivable_highway = true;
+                is_interesting = true;
+            }
+        } else if k == "railway" {
+            has_road_or_rail = true;
+            is_railway = true;
+            is_interesting = true;
+        } else if k == "building"
+            || k == "waterway"
+            || (k == "natural" && v == "water")
+            || landcover_code_from_tag(k, v).is_some()
+        {
+            has_poly_tag = true;
+            is_interesting = true;
+        }
+    }
+    let keep_for_rel = has_poly_tag || !has_any_tag || !has_road_or_rail;
+    let admit_way =
+        is_interesting && (has_drivable_highway || is_railway || has_poly_tag || !has_road_or_rail);
+    (keep_for_rel, admit_way)
 }
 
 pub fn read_osm_pbf_bbox(
@@ -406,9 +624,21 @@ pub fn read_osm_pbf_bbox(
     north: f64,
     east: f64,
 ) -> Result<TileVectors> {
+    Ok(read_osm_pbf_bbox_full(path, proj, south, west, north, east)?.vectors)
+}
+
+pub fn read_osm_pbf_bbox_full(
+    path: &Path,
+    proj: &LocalProjector,
+    south: f64,
+    west: f64,
+    north: f64,
+    east: f64,
+) -> Result<OsmExtract> {
     let reader = ElementReader::from_path(path)?;
     let mut nodes: HashMap<i64, (f64, f64)> = HashMap::new();
     let mut economy_admin = Vec::new();
+    let mut props = Vec::new();
     let mut ways_by_id: HashMap<u64, Vec<[f64; 2]>> = HashMap::new();
     type RawWay = (u64, Vec<[f64; 2]>, HashMap<String, String>);
     let mut raw_ways: Vec<RawWay> = Vec::new();
@@ -425,35 +655,14 @@ pub fn read_osm_pbf_bbox(
             }
             let (x, y) = proj.project(n.lat(), n.lon());
             nodes.insert(n.id(), (x, y));
-            let mut place_kind = None;
-            let mut place_name = None;
-            let mut country_code = String::new();
-            for (k, v) in n.tags() {
-                if k == "place" && matches!(v, "city" | "town" | "village" | "suburb") {
-                    place_kind = Some(v.to_string());
-                } else if (k == "name:en"
-                    || ((k == "int_name" || k == "name") && place_name.is_none()))
-                    && !v.trim().is_empty()
-                {
-                    place_name = Some(v.trim().to_string());
-                } else if (k == "addr:country" || k == "is_in:country_code")
-                    && country_code.is_empty()
-                {
-                    country_code = v.trim().to_string();
-                }
-            }
-            if let (Some(kind), Some(name)) = (place_kind, place_name) {
-                let side = driving_side_for_country(&country_code).to_string();
-                economy_admin.push(EconomyAdminFeature {
-                    id: n.id() as u64,
-                    kind,
-                    name,
-                    country_code,
-                    driving_side: side,
-                    x,
-                    y,
-                });
-            }
+            record_pbf_node_features(
+                n.id() as u64,
+                x,
+                y,
+                n.tags(),
+                &mut economy_admin,
+                &mut props,
+            );
         }
         Element::DenseNode(n) => {
             if n.lat() < s_pad || n.lat() > n_pad || n.lon() < w_pad || n.lon() > e_pad {
@@ -461,35 +670,14 @@ pub fn read_osm_pbf_bbox(
             }
             let (x, y) = proj.project(n.lat(), n.lon());
             nodes.insert(n.id(), (x, y));
-            let mut place_kind = None;
-            let mut place_name = None;
-            let mut country_code = String::new();
-            for (k, v) in n.tags() {
-                if k == "place" && matches!(v, "city" | "town" | "village" | "suburb") {
-                    place_kind = Some(v.to_string());
-                } else if (k == "name:en"
-                    || ((k == "int_name" || k == "name") && place_name.is_none()))
-                    && !v.trim().is_empty()
-                {
-                    place_name = Some(v.trim().to_string());
-                } else if (k == "addr:country" || k == "is_in:country_code")
-                    && country_code.is_empty()
-                {
-                    country_code = v.trim().to_string();
-                }
-            }
-            if let (Some(kind), Some(name)) = (place_kind, place_name) {
-                let side = driving_side_for_country(&country_code).to_string();
-                economy_admin.push(EconomyAdminFeature {
-                    id: n.id() as u64,
-                    kind,
-                    name,
-                    country_code,
-                    driving_side: side,
-                    x,
-                    y,
-                });
-            }
+            record_pbf_node_features(
+                n.id() as u64,
+                x,
+                y,
+                n.tags(),
+                &mut economy_admin,
+                &mut props,
+            );
         }
         Element::Way(w) => {
             // Filter by bbox node membership BEFORE allocating any tag HashMap
@@ -505,20 +693,11 @@ pub fn read_osm_pbf_bbox(
                 return;
             }
             let wid = w.id() as u64;
-            let mut is_interesting = false;
-            for (k, v) in w.tags() {
-                if k == "highway"
-                    || k == "building"
-                    || k == "railway"
-                    || k == "waterway"
-                    || (k == "natural" && v == "water")
-                {
-                    is_interesting = true;
-                    break;
-                }
+            let (keep_for_rel, admit_way) = classify_pbf_way_tags(w.tags());
+            if keep_for_rel {
+                ways_by_id.insert(wid, pts_xy.clone());
             }
-            ways_by_id.insert(wid, pts_xy.clone());
-            if is_interesting {
+            if admit_way {
                 let tags: HashMap<String, String> = w
                     .tags()
                     .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -529,14 +708,17 @@ pub fn read_osm_pbf_bbox(
         Element::Relation(rel) => {
             let mut is_water = false;
             let mut is_building = false;
+            let mut is_landcover = false;
             for (k, v) in rel.tags() {
                 if (k == "natural" && v == "water") || k == "waterway" {
                     is_water = true;
                 } else if k == "building" {
                     is_building = true;
+                } else if landcover_code_from_tag(k, v).is_some() {
+                    is_landcover = true;
                 }
             }
-            if !is_water && !is_building {
+            if !is_water && !is_building && !is_landcover {
                 return;
             }
             let outer_ids: Vec<u64> = rel
@@ -567,8 +749,10 @@ pub fn read_osm_pbf_bbox(
 
     let mut vectors = TileVectors {
         economy_admin,
+        props,
         ..Default::default()
     };
+    let mut landcover_polygons = Vec::new();
     for (id, pts_xy, tags) in raw_ways {
         if let Some(highway) = tags.get("highway") {
             push_road_from_tags(&mut vectors.roads, id, highway, &tags, pts_xy);
@@ -598,6 +782,13 @@ pub fn read_osm_pbf_bbox(
                     .unwrap_or(10.0),
                 points_xy: pts_xy,
             });
+        } else if pts_xy.len() >= 3
+            && let Some(code) = landcover_code_from_tags(&tags)
+        {
+            landcover_polygons.push(LandcoverPolygon {
+                code,
+                points_xy: pts_xy,
+            });
         }
     }
 
@@ -605,6 +796,11 @@ pub fn read_osm_pbf_bbox(
         let is_water = tags.get("natural").map(|v| v == "water").unwrap_or(false)
             || tags.contains_key("waterway");
         let is_building = tags.contains_key("building");
+        let lc_code = if !is_water && !is_building {
+            landcover_code_from_tags(&tags)
+        } else {
+            None
+        };
         let outer_segs: Vec<Vec<[f64; 2]>> = outer_ids
             .into_iter()
             .filter_map(|wid| ways_by_id.get(&wid).cloned())
@@ -627,10 +823,18 @@ pub fn read_osm_pbf_bbox(
                     bf.height_m = 10.0;
                 }
                 vectors.buildings.push(bf);
+            } else if let Some(code) = lc_code {
+                landcover_polygons.push(LandcoverPolygon {
+                    code,
+                    points_xy: ring,
+                });
             }
         }
     }
-    Ok(vectors)
+    Ok(OsmExtract {
+        vectors,
+        landcover_polygons,
+    })
 }
 
 fn point_in_poly_2d(x: f64, y: f64, poly: &[[f64; 2]]) -> bool {
@@ -733,6 +937,20 @@ pub fn rasterize_landcover_from_vectors(
     h: u32,
     tile_size_m: f64,
 ) -> Vec<u8> {
+    rasterize_landcover_with_polygons(vectors, &[], elev, w, h, tile_size_m)
+}
+
+/// Rasterize biome codes into a `w × h` grid, layering real OSM `landuse` / `natural`
+/// polygons over slope/elevation heuristics before stamping buildings and water:
+/// `1` = grass, `2` = forest, `3` = farmland, `4` = urban, `5` = water, `6` = rock.
+pub fn rasterize_landcover_with_polygons(
+    vectors: &TileVectors,
+    landcover_polygons: &[LandcoverPolygon],
+    elev: &[f32],
+    w: u32,
+    h: u32,
+    tile_size_m: f64,
+) -> Vec<u8> {
     let total = (w as usize) * (h as usize);
     let mut lc = vec![1u8; total];
     if w == 0 || h == 0 {
@@ -765,6 +983,27 @@ pub fn rasterize_landcover_from_vectors(
         }
     }
 
+    // Apply real OSM landuse/natural polygons (larger polygons first so nested clearings win)
+    let mut sorted: Vec<&LandcoverPolygon> = landcover_polygons
+        .iter()
+        .filter(|p| p.points_xy.len() >= 3)
+        .collect();
+    sorted.sort_by(|a, b| {
+        let bbox_area = |poly: &[[f64; 2]]| -> f64 {
+            let min_x = poly.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min);
+            let max_x = poly.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max);
+            let min_y = poly.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min);
+            let max_y = poly.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max);
+            (max_x - min_x).max(0.0) * (max_y - min_y).max(0.0)
+        };
+        bbox_area(&b.points_xy)
+            .partial_cmp(&bbox_area(&a.points_xy))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    for poly in sorted {
+        fill_polygon_in_grid(&mut lc, &poly.points_xy, wu, hu, tile_size_m, poly.code);
+    }
+
     for b in &vectors.buildings {
         if b.footprint_xy.len() >= 3 {
             fill_polygon_in_grid(&mut lc, &b.footprint_xy, wu, hu, tile_size_m, 4);
@@ -790,10 +1029,23 @@ pub async fn fetch_osm_bbox(
     cache: &DiskCache,
     proj: &LocalProjector,
 ) -> Result<TileVectors> {
-    let key = format!("v2:{south:.5},{west:.5},{north:.5},{east:.5}");
+    Ok(fetch_osm_bbox_full(south, west, north, east, cache, proj)
+        .await?
+        .vectors)
+}
+
+pub async fn fetch_osm_bbox_full(
+    south: f64,
+    west: f64,
+    north: f64,
+    east: f64,
+    cache: &DiskCache,
+    proj: &LocalProjector,
+) -> Result<OsmExtract> {
+    let key = format!("v3:{south:.5},{west:.5},{north:.5},{east:.5}");
     if let Some(cached) = cache.get_bytes("overpass", &key)? {
         let raw = String::from_utf8(cached)?;
-        return parse_overpass_json(&raw, proj);
+        return parse_overpass_json_full(&raw, proj);
     }
     let span = (north - south).abs().max((east - west).abs());
     let query = if span > 0.40 {
@@ -802,11 +1054,11 @@ pub async fn fetch_osm_bbox(
         )
     } else {
         format!(
-            "[out:json][timeout:35];(way[\"highway\"~\"motorway|motorway_link|trunk|trunk_link|primary|primary_link|secondary|secondary_link|tertiary|tertiary_link|residential|unclassified|living_street\"]({south},{west},{north},{east});way[\"building\"]({south},{west},{north},{east});relation[\"building\"]({south},{west},{north},{east});way[\"railway\"]({south},{west},{north},{east});way[\"waterway\"]({south},{west},{north},{east});way[\"natural\"=\"water\"]({south},{west},{north},{east});relation[\"natural\"=\"water\"]({south},{west},{north},{east});node[\"place\"~\"city|town|village|suburb\"]({south},{west},{north},{east}););(._;>;);out body;"
+            "[out:json][timeout:35];(way[\"highway\"~\"motorway|motorway_link|trunk|trunk_link|primary|primary_link|secondary|secondary_link|tertiary|tertiary_link|residential|unclassified|living_street\"]({south},{west},{north},{east});way[\"building\"]({south},{west},{north},{east});relation[\"building\"]({south},{west},{north},{east});way[\"railway\"]({south},{west},{north},{east});way[\"waterway\"]({south},{west},{north},{east});way[\"natural\"~\"water|wood|scrub|heath|bare_rock|sand|beach|glacier|wetland\"]({south},{west},{north},{east});relation[\"natural\"=\"water\"]({south},{west},{north},{east});way[\"landuse\"~\"forest|farmland|residential|industrial|commercial|meadow|quarry|vineyard|orchard\"]({south},{west},{north},{east});node[\"place\"~\"city|town|village|suburb\"]({south},{west},{north},{east});node[\"amenity\"=\"fuel\"]({south},{west},{north},{east});node[\"highway\"~\"services|rest_area\"]({south},{west},{north},{east}););(._;>;);out body;"
         )
     };
     let client = reqwest::Client::builder()
-        .user_agent("WorldForge/0.3.3 (+https://github.com/worldforge)")
+        .user_agent("WorldForge/0.4.0 (+https://github.com/worldforge)")
         .timeout(std::time::Duration::from_secs(30))
         .build()?;
     let endpoints = [
@@ -845,7 +1097,7 @@ pub async fn fetch_osm_bbox(
         }
     };
     cache.put_bytes("overpass", &key, resp.as_bytes())?;
-    parse_overpass_json(&resp, proj)
+    parse_overpass_json_full(&resp, proj)
 }
 
 pub fn supported_geofabrik_countries() -> &'static [&'static str] {
@@ -911,7 +1163,7 @@ pub async fn download_geofabrik_pbf(
     let out_clone = out_path.clone();
     let len = tokio::task::spawn_blocking(move || -> Result<u64> {
         let client = reqwest::blocking::Client::builder()
-            .user_agent("WorldForge/0.3.3 (+https://github.com/legendary-cookie/worldforge)")
+            .user_agent("WorldForge/0.4.0 (+https://github.com/legendary-cookie/worldforge)")
             .timeout(std::time::Duration::from_secs(600))
             .build()?;
         let mut resp = client.get(url).send()?.error_for_status()?;

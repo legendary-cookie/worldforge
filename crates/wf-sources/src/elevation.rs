@@ -1,8 +1,9 @@
 use crate::cache::DiskCache;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::f64::consts::PI;
 use std::io::Cursor;
 use std::sync::Mutex;
+use tiff::decoder::{Decoder as TiffDecoder, DecodingResult};
 
 pub fn decode_terrarium_rgb(r: u8, g: u8, b: u8) -> f32 {
     (f32::from(r) * 256.0 + f32::from(g) + f32::from(b) / 256.0) - 32768.0
@@ -61,12 +62,13 @@ pub struct TerrariumHttpProvider {
     zoom: u32,
     client: reqwest::blocking::Client,
     decoded_cache: DecodedTileCache,
+    failed_tiles: Mutex<HashSet<(u32, u32)>>,
 }
 
 impl TerrariumHttpProvider {
     pub fn new(cache: DiskCache, zoom: u32) -> Self {
         let client = reqwest::blocking::Client::builder()
-            .user_agent("WorldForge/0.3.3 (+https://github.com/worldforge)")
+            .user_agent("WorldForge/0.4.0 (+https://github.com/worldforge)")
             .connect_timeout(std::time::Duration::from_secs(10))
             .timeout(std::time::Duration::from_secs(15))
             .build()
@@ -76,10 +78,16 @@ impl TerrariumHttpProvider {
             zoom,
             client,
             decoded_cache: Mutex::new(HashMap::new()),
+            failed_tiles: Mutex::new(HashSet::new()),
         }
     }
 
     fn fetch_tile_png(&self, x: u32, y: u32) -> Option<Vec<u8>> {
+        if let Ok(failed) = self.failed_tiles.lock()
+            && failed.contains(&(x, y))
+        {
+            return None;
+        }
         let key = format!("{}/{}/{}", self.zoom, x, y);
         if let Ok(Some(bytes)) = self.cache.get_bytes("terrarium", &key) {
             return Some(bytes);
@@ -88,18 +96,174 @@ impl TerrariumHttpProvider {
             "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{}/{}/{}.png",
             self.zoom, x, y
         );
-        let bytes = self
+        let bytes = match self
             .client
             .get(&url)
             .send()
-            .ok()?
-            .error_for_status()
-            .ok()?
-            .bytes()
-            .ok()?
-            .to_vec();
+            .and_then(|r| r.error_for_status())
+            .and_then(|r| r.bytes())
+        {
+            Ok(b) => b.to_vec(),
+            Err(_) => {
+                if let Ok(mut failed) = self.failed_tiles.lock() {
+                    failed.insert((x, y));
+                }
+                return None;
+            }
+        };
         let _ = self.cache.put_bytes("terrarium", &key, &bytes);
         Some(bytes)
+    }
+}
+
+type DecodedGeoTiffCache = Mutex<HashMap<(i32, i32), (u32, u32, Vec<f32>)>>;
+
+/// Optional Copernicus DEM GLO-30 (~30m global GeoTIFF COG) provider backed by AWS Open Data.
+/// Falls back cleanly (caching failed tile IDs per run) so `ElevationCascade` drops down to
+/// Terrarium z12/z13 -> FlatZeroFallback without slowing offline or ocean queries.
+pub struct CopernicusGlo30Provider {
+    cache: DiskCache,
+    enabled: bool,
+    client: reqwest::blocking::Client,
+    decoded_cache: DecodedGeoTiffCache,
+    failed_tiles: Mutex<HashSet<(i32, i32)>>,
+}
+
+impl CopernicusGlo30Provider {
+    pub fn new(cache: DiskCache, enabled: bool) -> Self {
+        let client = reqwest::blocking::Client::builder()
+            .user_agent("WorldForge/0.4.0 (+https://github.com/worldforge)")
+            .connect_timeout(std::time::Duration::from_secs(4))
+            .timeout(std::time::Duration::from_secs(8))
+            .build()
+            .unwrap_or_else(|_| reqwest::blocking::Client::new());
+        Self {
+            cache,
+            enabled,
+            client,
+            decoded_cache: Mutex::new(HashMap::new()),
+            failed_tiles: Mutex::new(HashSet::new()),
+        }
+    }
+
+    pub fn tile_id_for_lat_lon(lat: f64, lon: f64) -> (i32, i32, String) {
+        let lat_i = lat.floor() as i32;
+        let lon_i = lon.floor() as i32;
+        let ns = if lat_i >= 0 {
+            format!("N{lat_i:02}_00")
+        } else {
+            format!("S{:02}_00", lat_i.abs())
+        };
+        let ew = if lon_i >= 0 {
+            format!("E{lon_i:03}_00")
+        } else {
+            format!("W{:03}_00", lon_i.abs())
+        };
+        (lat_i, lon_i, format!("Copernicus_DSM_COG_10_{ns}_{ew}_DEM"))
+    }
+
+    fn fetch_tile_tif(&self, tile_id: &str, key_xy: (i32, i32)) -> Option<Vec<u8>> {
+        if let Ok(Some(bytes)) = self.cache.get_bytes("copernicus_glo30", tile_id) {
+            return Some(bytes);
+        }
+        if !self.enabled {
+            return None;
+        }
+        let url = format!("https://copernicus-dem-30m.s3.amazonaws.com/{tile_id}/{tile_id}.tif");
+        let bytes = match self
+            .client
+            .get(&url)
+            .send()
+            .and_then(|r| r.error_for_status())
+            .and_then(|r| r.bytes())
+        {
+            Ok(b) => b.to_vec(),
+            Err(_) => {
+                if let Ok(mut failed) = self.failed_tiles.lock() {
+                    failed.insert(key_xy);
+                }
+                return None;
+            }
+        };
+        let _ = self.cache.put_bytes("copernicus_glo30", tile_id, &bytes);
+        Some(bytes)
+    }
+}
+
+fn sample_f32_grid_bilinear(elev: &[f32], w: u32, h: u32, u: f64, v: f64) -> Option<f32> {
+    let wf = w as usize;
+    let hf = h as usize;
+    if wf == 0 || hf == 0 || elev.len() < wf * hf {
+        return None;
+    }
+    let fx = (u.clamp(0.0, 1.0) * (wf.saturating_sub(1) as f64)).clamp(0.0, (wf - 1) as f64);
+    let fy = (v.clamp(0.0, 1.0) * (hf.saturating_sub(1) as f64)).clamp(0.0, (hf - 1) as f64);
+    let x0 = fx.floor() as usize;
+    let y0 = fy.floor() as usize;
+    let x1 = (x0 + 1).min(wf - 1);
+    let y1 = (y0 + 1).min(hf - 1);
+    let tx = (fx - x0 as f64) as f32;
+    let ty = (fy - y0 as f64) as f32;
+    let e00 = elev[y0 * wf + x0];
+    let e10 = elev[y0 * wf + x1];
+    let e01 = elev[y1 * wf + x0];
+    let e11 = elev[y1 * wf + x1];
+    if !(e00.is_finite() && e10.is_finite() && e01.is_finite() && e11.is_finite()) {
+        return None;
+    }
+    let top = e00 + (e10 - e00) * tx;
+    let bot = e01 + (e11 - e01) * tx;
+    Some(top + (bot - top) * ty)
+}
+
+impl ElevationProvider for CopernicusGlo30Provider {
+    fn name(&self) -> &'static str {
+        "Copernicus-DEM-GLO-30"
+    }
+
+    fn sample(&self, lat: f64, lon: f64) -> Option<f32> {
+        let (lat_i, lon_i, tile_id) = Self::tile_id_for_lat_lon(lat, lon);
+        if let Ok(failed) = self.failed_tiles.lock()
+            && failed.contains(&(lat_i, lon_i))
+        {
+            return None;
+        }
+        let u = (lon - f64::from(lon_i)).clamp(0.0, 1.0);
+        // GeoTIFF row 0 is north edge (lat_i + 1.0), row h-1 is south edge (lat_i)
+        let v = (f64::from(lat_i + 1) - lat).clamp(0.0, 1.0);
+
+        if let Ok(guard) = self.decoded_cache.lock()
+            && let Some((w, h, data)) = guard.get(&(lat_i, lon_i))
+        {
+            return sample_f32_grid_bilinear(data, *w, *h, u, v);
+        }
+
+        let bytes = self.fetch_tile_tif(&tile_id, (lat_i, lon_i))?;
+        let mut decoder = match TiffDecoder::new(Cursor::new(bytes)) {
+            Ok(d) => d,
+            Err(_) => {
+                if let Ok(mut failed) = self.failed_tiles.lock() {
+                    failed.insert((lat_i, lon_i));
+                }
+                return None;
+            }
+        };
+        let (w, h) = decoder.dimensions().ok()?;
+        let data: Vec<f32> = match decoder.read_image() {
+            Ok(DecodingResult::F32(v)) => v,
+            Ok(DecodingResult::I16(v)) => v.into_iter().map(f32::from).collect(),
+            _ => {
+                if let Ok(mut failed) = self.failed_tiles.lock() {
+                    failed.insert((lat_i, lon_i));
+                }
+                return None;
+            }
+        };
+        let val = sample_f32_grid_bilinear(&data, w, h, u, v);
+        if let Ok(mut guard) = self.decoded_cache.lock() {
+            guard.insert((lat_i, lon_i), (w, h, data));
+        }
+        val
     }
 }
 
@@ -207,6 +371,13 @@ pub fn sample_elevation_grid_tracked(
     sample_elevation_grid_with_projector(cascade, &proj, 0.0, 0.0, width, height, tile_size_m)
 }
 
+/// Report detailing elevations sampled and which live DEM providers supplied data.
+pub struct ElevationSampleReport {
+    pub elevations: Vec<f32>,
+    pub used_terrarium: bool,
+    pub used_copernicus: bool,
+}
+
 /// Samples a `width × height` elevation grid using a shared world `LocalProjector` over
 /// `[min_x, min_x + tile_size_m] × [min_y, min_y + tile_size_m]` so adjacent tiles in a
 /// multi-tile build share identical edge coordinates with zero seam drift.
@@ -219,8 +390,33 @@ pub fn sample_elevation_grid_with_projector(
     height: u32,
     tile_size_m: f64,
 ) -> (Vec<f32>, bool) {
+    let report = sample_elevation_grid_with_projector_report(
+        cascade,
+        proj,
+        min_x,
+        min_y,
+        width,
+        height,
+        tile_size_m,
+    );
+    (
+        report.elevations,
+        report.used_terrarium || report.used_copernicus,
+    )
+}
+
+pub fn sample_elevation_grid_with_projector_report(
+    cascade: &ElevationCascade,
+    proj: &wf_ir::projection::LocalProjector,
+    min_x: f64,
+    min_y: f64,
+    width: u32,
+    height: u32,
+    tile_size_m: f64,
+) -> ElevationSampleReport {
     let mut out = Vec::with_capacity((width * height) as usize);
-    let mut used_live = false;
+    let mut used_terrarium = false;
+    let mut used_copernicus = false;
     let denom_x = f64::from((width.saturating_sub(1)).max(1));
     let denom_y = f64::from((height.saturating_sub(1)).max(1));
     for py in 0..height {
@@ -229,11 +425,17 @@ pub fn sample_elevation_grid_with_projector(
             let dx = min_x + (f64::from(px) / denom_x) * tile_size_m;
             let (lat, lon) = proj.unproject(dx, dy);
             let (val, provider) = cascade.sample_with_provider(lat, lon);
-            if provider != "FlatZeroFallback" {
-                used_live = true;
+            match provider {
+                "Copernicus-DEM-GLO-30" => used_copernicus = true,
+                "FlatZeroFallback" => {}
+                _ => used_terrarium = true,
             }
             out.push(val);
         }
     }
-    (out, used_live)
+    ElevationSampleReport {
+        elevations: out,
+        used_terrarium,
+        used_copernicus,
+    }
 }

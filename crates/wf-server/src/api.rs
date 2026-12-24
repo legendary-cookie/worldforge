@@ -3,20 +3,24 @@ use axum::extract::{Path, Query, Request, State, ws::WebSocketUpgrade};
 use axum::http::{HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufReader, Read};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use tokio::sync::broadcast;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::services::ServeDir;
-use wf_compiler::pipeline::{TileInput, compile_tiles_parallel};
-use wf_export_gltf::{GlbExportOptions, LodLevel, export_tile_glb};
-use wf_exporters::{export_beamng_zip, export_fs25_zip, export_minecraft_zip};
+use wf_compiler::pipeline::{TileInput, compile_tiles_parallel_cancellable};
+use wf_export_gltf::{
+    GlbExportOptions, LodLevel, export_stitched_world_glb_bytes, export_tile_glb,
+};
+use wf_exporters::{export_beamng_zip, export_fs25_zip, export_minecraft_zip_with_scale};
+use wf_ir::io::read_manifest;
 use wf_ir::projection::{LocalProjector, TileCoord};
 use wf_ir::schema::{
     AttributionEntry, BuildingFeature, DataPreset, RoadFeature, ScaleMode, TileRasters,
@@ -24,13 +28,17 @@ use wf_ir::schema::{
 };
 use wf_sources::cache::DiskCache;
 use wf_sources::elevation::{
-    ElevationCascade, FlatZeroProvider, TerrariumHttpProvider, sample_elevation_grid_with_projector,
+    CopernicusGlo30Provider, ElevationCascade, FlatZeroProvider, TerrariumHttpProvider,
+    sample_elevation_grid_with_projector_report,
 };
 use wf_sources::enrichers::AttributionCollector;
 use wf_sources::osm::{
-    download_geofabrik_pbf, fetch_osm_bbox, rasterize_landcover_from_vectors, read_osm_pbf_bbox,
-    supported_geofabrik_countries,
+    LandcoverPolygon, download_geofabrik_pbf, fetch_osm_bbox_full,
+    rasterize_landcover_with_polygons, read_osm_pbf_bbox_full, supported_geofabrik_countries,
 };
+
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -41,6 +49,136 @@ pub struct AppState {
     pub auth_token: Option<String>,
     pub allowed_origin: Option<String>,
     pub ui_error_html: Option<String>,
+    pub active_builds: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+}
+
+fn active_build_key(id: &str) -> String {
+    #[cfg(windows)]
+    {
+        id.to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        id.to_string()
+    }
+}
+
+struct ActiveBuildGuard {
+    builds: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    key: String,
+}
+
+impl Drop for ActiveBuildGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.builds.lock() {
+            map.remove(&self.key);
+        }
+    }
+}
+
+fn emit_progress(
+    tx: &broadcast::Sender<String>,
+    project_id: &str,
+    stage: &str,
+    current: usize,
+    total: usize,
+    message: &str,
+) {
+    let pct = if total > 0 {
+        ((current.min(total) * 100) / total).min(100)
+    } else {
+        0
+    };
+    let payload = serde_json::json!({
+        "type": "progress",
+        "project_id": project_id,
+        "stage": stage,
+        "current": current,
+        "total": total,
+        "pct": pct,
+        "message": message
+    });
+    let _ = tx.send(payload.to_string());
+}
+
+fn is_unc_or_device_path(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    lower.starts_with(r"\\?\unc\")
+        || s.starts_with("//")
+        || s.starts_with(r"\??\")
+        || (s.starts_with(r"\\") && !s.starts_with(r"\\?\"))
+}
+
+fn has_pbf_ext(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    lower.ends_with(".osm.pbf") || lower.ends_with(".pbf")
+}
+
+fn validate_pbf_path(raw: &str) -> Result<PathBuf, (StatusCode, Json<PluginEvent>)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(json_err(StatusCode::BAD_REQUEST, "Empty PBF path"));
+    }
+    if is_unc_or_device_path(trimmed) || trimmed.starts_with(r"\\?\") {
+        return Err(json_err(
+            StatusCode::BAD_REQUEST,
+            "UNC/network paths are not permitted for local PBF input",
+        ));
+    }
+    if !has_pbf_ext(trimmed) {
+        return Err(json_err(
+            StatusCode::BAD_REQUEST,
+            "Local PBF path must end in .osm.pbf or .pbf",
+        ));
+    }
+    let canon = std::fs::canonicalize(trimmed).map_err(|_| {
+        json_err(
+            StatusCode::BAD_REQUEST,
+            format!("Local .osm.pbf file not found: {trimmed}"),
+        )
+    })?;
+    let canon_str = canon.to_string_lossy();
+    if is_unc_or_device_path(&canon_str) {
+        return Err(json_err(
+            StatusCode::BAD_REQUEST,
+            "UNC/network paths are not permitted for local PBF input",
+        ));
+    }
+    let canon_name = canon.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if !has_pbf_ext(canon_name) {
+        return Err(json_err(
+            StatusCode::BAD_REQUEST,
+            "Resolved local PBF target must end in .osm.pbf or .pbf",
+        ));
+    }
+    let canon_meta = std::fs::symlink_metadata(&canon).map_err(|_| {
+        json_err(
+            StatusCode::BAD_REQUEST,
+            format!("Local .osm.pbf file metadata unavailable: {trimmed}"),
+        )
+    })?;
+    if !canon_meta.is_file() {
+        return Err(json_err(
+            StatusCode::BAD_REQUEST,
+            format!("Local .osm.pbf path is not a regular file: {trimmed}"),
+        ));
+    }
+    Ok(canon)
+}
+
+#[derive(Serialize)]
+pub struct ProjectSummary {
+    pub id: String,
+    pub selection_name: String,
+    pub origin_lat: f64,
+    pub origin_lon: f64,
+    pub scale: Option<ScaleMode>,
+    pub preset: Option<DataPreset>,
+    pub tiles: Vec<String>,
+    pub bbox: Option<[f64; 4]>,
+    pub disk_bytes: u64,
+    pub updated_at_unix: u64,
+    pub exported_files: Vec<String>,
 }
 
 pub fn generate_session_token() -> String {
@@ -167,6 +305,8 @@ pub struct ExportRequest {
     pub perf_tier: String,
     #[serde(default = "default_game_target")]
     pub game_target: String,
+    #[serde(default)]
+    pub minecraft_scale: Option<u32>,
 }
 
 fn default_game_target() -> String {
@@ -289,7 +429,14 @@ fn is_allowed_host(host: &str, allowed_origin: Option<&str>) -> bool {
     port.is_none_or(|p| !p.is_empty() && p.parse::<u16>().is_ok())
 }
 
-const STUDIO_CSP_HEADER: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://tiles.openfreemap.org; connect-src 'self' http://127.0.0.1:* ws://127.0.0.1:* https://tiles.openfreemap.org; worker-src 'self' blob:; font-src 'self' data:;";
+const STUDIO_CSP_HEADER: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://tiles.openfreemap.org https://*.openfreemap.org; connect-src 'self' http://127.0.0.1:* ws://127.0.0.1:* https://tiles.openfreemap.org https://*.openfreemap.org; worker-src 'self' blob:; font-src 'self' data:;";
+
+fn is_mutating_method(m: &Method) -> bool {
+    matches!(
+        *m,
+        Method::POST | Method::DELETE | Method::PUT | Method::PATCH
+    )
+}
 
 async fn require_session_token(
     State(state): State<AppState>,
@@ -315,8 +462,12 @@ async fn require_session_token(
                 .into_response();
         }
 
-        // 2. Origin check on POST requests when Origin header is present
-        if req.method() == Method::POST
+        let path = req.uri().path();
+        let is_ws = path.starts_with("/api/jobs/") && path.ends_with("/ws");
+        let is_preview = path.ends_with("/preview.glb") || path.ends_with("/preview-world.glb");
+
+        // 2. Origin check on ALL mutating requests and WS upgrades when Origin header is present
+        if (is_mutating_method(req.method()) || is_ws)
             && let Some(origin) = req
                 .headers()
                 .get(header::ORIGIN)
@@ -334,9 +485,8 @@ async fn require_session_token(
                 .into_response();
         }
 
-        // 3. Session token enforcement on POST, WS, and preview.glb
-        let path = req.uri().path();
-        if req.method() == Method::POST {
+        // 3. Session token enforcement on mutating methods, WS, and GLB previews
+        if is_mutating_method(req.method()) {
             let provided = req
                 .headers()
                 .get("x-wf-token")
@@ -353,9 +503,7 @@ async fn require_session_token(
                 )
                     .into_response();
             }
-        } else if (path.starts_with("/api/jobs/") && path.ends_with("/ws"))
-            || path.ends_with("/preview.glb")
-        {
+        } else if is_ws || is_preview {
             let header_tok = req
                 .headers()
                 .get("x-wf-token")
@@ -429,14 +577,21 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/dialog/pick-pbf", post(pick_pbf_dialog))
         .route("/api/plugins", get(list_plugins))
         .route("/api/plugins/{id}/probe", post(probe_plugin))
-        .route("/api/projects", post(create_project))
+        .route("/api/projects", get(list_projects).post(create_project))
+        .route("/api/projects/{id}", delete(delete_project))
         .route("/api/projects/{id}/build", post(build_project))
+        .route("/api/projects/{id}/cancel", post(cancel_project_build))
         .route("/api/projects/{id}/export", post(export_project))
+        .route("/api/projects/{id}/export-haulpack", post(export_haulpack))
         .route("/api/projects/{id}/open-export", post(open_export_folder))
         .route("/api/projects/{id}/install-ets2", post(install_ets2_mod))
         .route(
             "/api/projects/{id}/launch-ets2-editor",
             post(launch_ets2_editor),
+        )
+        .route(
+            "/api/projects/{id}/preview-world.glb",
+            get(preview_world_glb),
         )
         .route(
             "/api/projects/{id}/tiles/{tile_id}/preview.glb",
@@ -472,7 +627,14 @@ pub fn build_router(state: AppState) -> Router {
                         allowed_origin.as_deref(),
                     )
                 }))
-                .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
+                .allow_methods([
+                    Method::GET,
+                    Method::POST,
+                    Method::DELETE,
+                    Method::PUT,
+                    Method::PATCH,
+                    Method::OPTIONS,
+                ])
                 .allow_headers([header::CONTENT_TYPE, HeaderName::from_static("x-wf-token")]),
         )
         .with_state(state)
@@ -499,7 +661,7 @@ async fn atlas_search(
     }
 
     let Ok(client) = reqwest::Client::builder()
-        .user_agent("WorldForge/0.1 (+https://github.com/worldforge)")
+        .user_agent("WorldForge/0.4.0 (+https://github.com/worldforge)")
         .timeout(std::time::Duration::from_secs(12))
         .build()
     else {
@@ -510,6 +672,7 @@ async fn atlas_search(
         .get("https://nominatim.openstreetmap.org/search")
         .query(&[
             ("format", "jsonv2"),
+            ("addressdetails", "1"),
             ("polygon_geojson", "1"),
             ("polygon_threshold", "0.01"),
             ("limit", "8"),
@@ -563,12 +726,18 @@ async fn atlas_search(
                 _ => "city",
             }
             .to_string();
+            let country_code = item
+                .get("address")
+                .and_then(|a| a.get("country_code"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_ascii_uppercase())
+                .filter(|s| !s.is_empty());
             let geojson = item.get("geojson").cloned();
             Some(AtlasSearchResult {
                 name,
                 display_name,
                 scope,
-                country_code: None,
+                country_code,
                 bbox: [south, west, north, east],
                 center: [lat, lon],
                 geojson,
@@ -609,8 +778,10 @@ async fn fetch_geofabrik(
 async fn pick_pbf_dialog() -> Json<PickPbfResponse> {
     #[cfg(target_os = "windows")]
     {
+        use std::os::windows::process::CommandExt;
         let out = tokio::task::spawn_blocking(|| {
             std::process::Command::new("powershell")
+                .creation_flags(CREATE_NO_WINDOW)
                 .args([
                     "-NoProfile",
                     "-STA",
@@ -668,6 +839,225 @@ async fn probe_plugin(
     Ok(Json(ev))
 }
 
+fn compute_dir_size_bytes(path: &std::path::Path) -> u64 {
+    let mut total = 0u64;
+    if let Ok(entries) = std::fs::read_dir(path) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_file() {
+                total = total.saturating_add(entry.metadata().map(|m| m.len()).unwrap_or(0));
+            } else if p.is_dir() {
+                total = total.saturating_add(compute_dir_size_bytes(&p));
+            }
+        }
+    }
+    total
+}
+
+async fn list_projects(State(state): State<AppState>) -> Json<Vec<ProjectSummary>> {
+    let projects_root = state.workspace_root.join("projects");
+    let Ok(entries) = std::fs::read_dir(&projects_root) else {
+        return Json(Vec::new());
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let proj_dir = entry.path();
+        if !proj_dir.is_dir() {
+            continue;
+        }
+        let Some(id) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if !is_safe_segment(&id) {
+            continue;
+        }
+        let ir_root = proj_dir.join("ir/v1");
+        let manifest = read_manifest(&ir_root).ok();
+        let meta: Option<serde_json::Value> =
+            std::fs::read_to_string(proj_dir.join("project.json"))
+                .ok()
+                .and_then(|t| serde_json::from_str(&t).ok());
+        let selection_name = meta
+            .as_ref()
+            .and_then(|m| m.get("selection_name").and_then(|v| v.as_str()))
+            .map(str::to_string)
+            .unwrap_or_else(|| id.clone());
+        let bbox = meta.as_ref().and_then(|m| {
+            m.get("bbox").and_then(|v| {
+                let arr = v.as_array()?;
+                if arr.len() == 4 {
+                    Some([
+                        arr[0].as_f64()?,
+                        arr[1].as_f64()?,
+                        arr[2].as_f64()?,
+                        arr[3].as_f64()?,
+                    ])
+                } else {
+                    None
+                }
+            })
+        });
+        let updated_at_unix = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let mut exported_files = Vec::new();
+        if let Ok(exp_entries) = std::fs::read_dir(proj_dir.join("export")) {
+            for ee in exp_entries.flatten() {
+                if ee.path().is_file()
+                    && let Some(name) = ee.file_name().to_str()
+                {
+                    exported_files.push(name.to_string());
+                }
+            }
+        }
+        exported_files.sort();
+        let disk_bytes = compute_dir_size_bytes(&proj_dir);
+        out.push(ProjectSummary {
+            id,
+            selection_name,
+            origin_lat: manifest.as_ref().map(|m| m.origin_lat).unwrap_or(0.0),
+            origin_lon: manifest.as_ref().map(|m| m.origin_lon).unwrap_or(0.0),
+            scale: manifest.as_ref().map(|m| m.scale),
+            preset: manifest.as_ref().map(|m| m.preset),
+            tiles: manifest.map(|m| m.tiles).unwrap_or_default(),
+            bbox,
+            disk_bytes,
+            updated_at_unix,
+            exported_files,
+        });
+    }
+    out.sort_by(|a, b| b.updated_at_unix.cmp(&a.updated_at_unix));
+    Json(out)
+}
+
+async fn delete_project(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<PluginEvent>, (StatusCode, Json<PluginEvent>)> {
+    if !is_safe_segment(&id) {
+        return Err(json_err(StatusCode::BAD_REQUEST, "Invalid project id"));
+    }
+    let lock_key = active_build_key(&id);
+    let delete_guard = {
+        let mut map = state
+            .active_builds
+            .lock()
+            .map_err(|_| json_err(StatusCode::INTERNAL_SERVER_ERROR, "Build lock poisoned"))?;
+        if map.contains_key(&lock_key) {
+            return Err(json_err(
+                StatusCode::CONFLICT,
+                format!("Cannot delete '{id}' while a build or delete is in progress"),
+            ));
+        }
+        map.insert(lock_key.clone(), Arc::new(AtomicBool::new(false)));
+        ActiveBuildGuard {
+            builds: state.active_builds.clone(),
+            key: lock_key,
+        }
+    };
+    let projects_root = state.workspace_root.join("projects");
+    let proj_dir = projects_root.join(&id);
+    let id_log = id.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), (StatusCode, Json<PluginEvent>)> {
+        let _guard = delete_guard;
+        if !projects_root.exists() {
+            return Err(json_err(StatusCode::NOT_FOUND, "Project not found"));
+        }
+        let meta = match std::fs::symlink_metadata(&proj_dir) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(json_err(StatusCode::NOT_FOUND, "Project not found"));
+            }
+            Err(e) => {
+                return Err(json_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Failed to inspect project '{id_log}': {e}"),
+                ));
+            }
+        };
+        #[cfg(windows)]
+        let is_reparse = {
+            use std::os::windows::fs::MetadataExt;
+            meta.file_attributes() & 0x0400 != 0
+        };
+        #[cfg(not(windows))]
+        let is_reparse = false;
+        if meta.file_type().is_symlink() || is_reparse {
+            return Err(json_err(
+                StatusCode::BAD_REQUEST,
+                "Refusing to delete symlink or reparse point project directory",
+            ));
+        }
+        if !meta.is_dir() {
+            return Err(json_err(
+                StatusCode::BAD_REQUEST,
+                "Invalid project directory",
+            ));
+        }
+        let canon_root = std::fs::canonicalize(&projects_root)
+            .map_err(|_| json_err(StatusCode::INTERNAL_SERVER_ERROR, "Canonicalize failed"))?;
+        let canon_proj = std::fs::canonicalize(&proj_dir)
+            .map_err(|_| json_err(StatusCode::BAD_REQUEST, "Invalid project directory"))?;
+        let expected_name = proj_dir
+            .file_name()
+            .ok_or_else(|| json_err(StatusCode::BAD_REQUEST, "Invalid project path"))?;
+        if canon_proj != canon_root.join(expected_name) {
+            return Err(json_err(StatusCode::BAD_REQUEST, "Invalid project path"));
+        }
+        std::fs::remove_dir_all(&proj_dir)
+            .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?;
+        Ok(())
+    })
+    .await
+    .map_err(|_| json_err(StatusCode::INTERNAL_SERVER_ERROR, "Delete worker panicked"))??;
+    Ok(Json(PluginEvent {
+        status: "ok".to_string(),
+        message: format!("Deleted project {id}"),
+        data: None,
+    }))
+}
+
+async fn cancel_project_build(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<PluginEvent>, (StatusCode, Json<PluginEvent>)> {
+    if !is_safe_segment(&id) {
+        return Err(json_err(StatusCode::BAD_REQUEST, "Invalid project id"));
+    }
+    let lock_key = active_build_key(&id);
+    let flag = {
+        let map = state
+            .active_builds
+            .lock()
+            .map_err(|_| json_err(StatusCode::INTERNAL_SERVER_ERROR, "Build lock poisoned"))?;
+        map.get(&lock_key).cloned()
+    };
+    let Some(flag) = flag else {
+        return Err(json_err(
+            StatusCode::NOT_FOUND,
+            format!("No active build found for '{id}'"),
+        ));
+    };
+    flag.store(true, Ordering::Relaxed);
+    emit_progress(
+        &state.progress_tx,
+        &id,
+        "cancelling",
+        0,
+        1,
+        &format!("Cancelling build for {id}..."),
+    );
+    Ok(Json(PluginEvent {
+        status: "ok".to_string(),
+        message: format!("Cancellation requested for {id}"),
+        data: None,
+    }))
+}
+
 async fn create_project(
     State(state): State<AppState>,
     Json(req): Json<CreateProjectRequest>,
@@ -688,7 +1078,36 @@ async fn build_project(
     if !is_safe_segment(&id) {
         return Err(json_err(StatusCode::BAD_REQUEST, "Invalid project id"));
     }
-    let _ = state.progress_tx.send(format!("Starting build for {id}"));
+
+    // Per-project build mutex: refuse concurrent overlapping builds/deletes on the same project
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let lock_key = active_build_key(&id);
+    {
+        let mut map = state
+            .active_builds
+            .lock()
+            .map_err(|_| json_err(StatusCode::INTERNAL_SERVER_ERROR, "Build lock poisoned"))?;
+        if map.contains_key(&lock_key) {
+            return Err(json_err(
+                StatusCode::CONFLICT,
+                format!("A build is already running for project '{id}'"),
+            ));
+        }
+        map.insert(lock_key.clone(), cancel_flag.clone());
+    }
+    let build_guard = ActiveBuildGuard {
+        builds: state.active_builds.clone(),
+        key: lock_key,
+    };
+
+    emit_progress(
+        &state.progress_tx,
+        &id,
+        "init",
+        0,
+        4,
+        &format!("Starting build for {id}"),
+    );
 
     let ir_root = state
         .workspace_root
@@ -729,36 +1148,64 @@ async fn build_project(
     };
 
     let mut used_live_osm = false;
-    let mut used_live_dem = false;
+    let mut used_live_terrarium = false;
+    let mut used_live_copernicus = false;
+    let mut used_osm_landcover = false;
     let mut fallback_reason: Option<String> = None;
     let mut failed_tiles: Vec<String> = Vec::new();
     let mut built_bbox: Option<[f64; 4]> = req.bbox;
     let inputs: Vec<TileInput> = if req.offline_demo {
-        let _ = state.progress_tx.send(format!(
-            "Generating {} ({} tile(s), offline demo, {:?} preset)...",
-            selection_name,
-            tile_ids.len(),
-            req.preset
-        ));
+        emit_progress(
+            &state.progress_tx,
+            &id,
+            "demo",
+            1,
+            4,
+            &format!(
+                "Generating {} ({} tile(s), offline demo, {:?} preset)...",
+                selection_name,
+                tile_ids.len(),
+                req.preset
+            ),
+        );
         let demo_grid = match req.preset {
             DataPreset::Fast => 12,
             DataPreset::Balanced => 16,
             DataPreset::Ultra => 24,
         };
-        let (base_rasters, base_vectors) = build_demo_tile_data(demo_grid);
+        let (base_rasters, base_vectors) = build_demo_tile_data(demo_grid, req.scale.divisor());
         tile_ids
             .iter()
-            .map(|tid| TileInput {
-                tile_id: tid.clone(),
-                rasters: base_rasters.clone(),
-                vectors: base_vectors.clone(),
+            .enumerate()
+            .map(|(tile_idx, tid)| {
+                let mut vecs = base_vectors.clone();
+                let id_base = (tile_idx as u64) * 1000;
+                for b in &mut vecs.buildings {
+                    b.id += id_base;
+                }
+                TileInput {
+                    tile_id: tid.clone(),
+                    rasters: base_rasters.clone(),
+                    vectors: vecs,
+                }
             })
             .collect()
     } else {
-        let _ = state.progress_tx.send(format!(
-            "Fetching OSM + Terrarium DEM ({dem_res}×{dem_res}) for {}...",
-            selection_name
-        ));
+        let terrarium_zoom = if req.preset == DataPreset::Ultra {
+            13
+        } else {
+            12
+        };
+        emit_progress(
+            &state.progress_tx,
+            &id,
+            "osm",
+            1,
+            4,
+            &format!(
+                "Fetching OSM + DEM (z{terrarium_zoom}, {dem_res}×{dem_res}) for {selection_name}..."
+            ),
+        );
         let cache = DiskCache::new(state.workspace_root.join("http_cache"));
         let tile_span_m = 4000.0 * req.scale.divisor();
         let side_cols = tile_ids
@@ -812,145 +1259,168 @@ async fn build_project(
         built_bbox = Some([south, west, north, east]);
 
         let span_deg = (north - south).abs().max((east - west).abs());
-        let mut raw_vectors = if let Some(pbf_str) =
-            req.pbf_path.as_deref().filter(|s| !s.trim().is_empty())
-        {
-            let pbf_file = PathBuf::from(pbf_str);
-            if !pbf_file.exists() {
-                return Err(json_err(
-                    StatusCode::BAD_REQUEST,
-                    format!("Local .osm.pbf file not found: {pbf_str}"),
-                ));
-            }
-            let proj_copy = proj;
-            let _ = state
-                .progress_tx
-                .send(format!("Reading local .osm.pbf for {selection_name}..."));
-            match tokio::task::spawn_blocking(move || {
-                read_osm_pbf_bbox(&pbf_file, &proj_copy, south, west, north, east)
-            })
-            .await
-            .map_err(|_| json_err(StatusCode::INTERNAL_SERVER_ERROR, "PBF worker panicked"))?
-            {
-                Ok(v) => {
-                    if v.roads.is_empty() && v.buildings.is_empty() {
-                        return Err(json_err(
-                            StatusCode::UNPROCESSABLE_ENTITY,
-                            format!(
-                                "Local PBF '{}' contains 0 roads and 0 buildings for '{}'. It likely covers a different region — clear the PBF path or download the matching country extract.",
-                                pbf_str, selection_name
-                            ),
-                        ));
-                    }
-                    used_live_osm = true;
-                    v
-                }
-                Err(e) => {
-                    return Err(json_err(
-                        StatusCode::UNPROCESSABLE_ENTITY,
-                        format!("Failed to read local .osm.pbf '{pbf_str}': {e}"),
-                    ));
-                }
-            }
-        } else if span_deg > 0.35 {
-            let mut merged = TileVectors::default();
-            let mut seen_roads: HashSet<u64> = HashSet::new();
-            let mut seen_buildings: HashSet<u64> = HashSet::new();
-            let mut seen_rails: HashSet<u64> = HashSet::new();
-            let mut seen_water: HashSet<u64> = HashSet::new();
-            let mut seen_admin: HashSet<u64> = HashSet::new();
-            for (idx, tid) in tile_ids.iter().enumerate() {
-                if idx > 0 {
-                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-                }
-                let tx = tid
-                    .get(1..6)
-                    .and_then(|s| s.parse::<i32>().ok())
-                    .unwrap_or(0);
-                let ty = tid
-                    .get(6..11)
-                    .and_then(|s| s.parse::<i32>().ok())
-                    .unwrap_or(0);
-                let min_x = f64::from(tx) * tile_span_m;
-                let min_y = f64::from(ty) * tile_span_m;
-                let (ts, tw) = proj.unproject(min_x, min_y);
-                let (tn_raw, te_raw) = proj.unproject(min_x + tile_span_m, min_y + tile_span_m);
-                let ts = ts.clamp(-85.0, 85.0);
-                let tw = tw.clamp(-180.0, 180.0);
-                let tn = tn_raw.min(north).clamp(-85.0, 85.0);
-                let te = te_raw.min(east).clamp(-180.0, 180.0);
-                if tn <= ts || te <= tw {
-                    continue;
-                }
-                let _ = state
-                    .progress_tx
-                    .send(format!("Fetching OSM tile {tid} for {selection_name}..."));
-                match fetch_osm_bbox(ts, tw, tn, te, &cache, &proj).await {
-                    Ok(v) => {
+        let (mut raw_vectors, raw_landcover_polys): (TileVectors, Vec<LandcoverPolygon>) =
+            if let Some(pbf_str) = req.pbf_path.as_deref().filter(|s| !s.trim().is_empty()) {
+                let pbf_file = validate_pbf_path(pbf_str)?;
+                let proj_copy = proj;
+                emit_progress(
+                    &state.progress_tx,
+                    &id,
+                    "osm",
+                    1,
+                    4,
+                    &format!("Reading local .osm.pbf for {selection_name}..."),
+                );
+                match tokio::task::spawn_blocking(move || {
+                    read_osm_pbf_bbox_full(&pbf_file, &proj_copy, south, west, north, east)
+                })
+                .await
+                .map_err(|_| json_err(StatusCode::INTERNAL_SERVER_ERROR, "PBF worker panicked"))?
+                {
+                    Ok(ext) => {
+                        if ext.vectors.roads.is_empty() && ext.vectors.buildings.is_empty() {
+                            return Err(json_err(
+                                StatusCode::UNPROCESSABLE_ENTITY,
+                                format!(
+                                    "Local PBF '{}' contains 0 roads and 0 buildings for '{}'. It likely covers a different region — clear the PBF path or download the matching country extract.",
+                                    pbf_str, selection_name
+                                ),
+                            ));
+                        }
                         used_live_osm = true;
-                        for r in v.roads {
-                            if seen_roads.insert(r.id) {
-                                merged.roads.push(r);
-                            }
-                        }
-                        for b in v.buildings {
-                            if seen_buildings.insert(b.id) {
-                                merged.buildings.push(b);
-                            }
-                        }
-                        for rail in v.rails {
-                            if seen_rails.insert(rail.id) {
-                                merged.rails.push(rail);
-                            }
-                        }
-                        for w in v.water {
-                            if seen_water.insert(w.id) {
-                                merged.water.push(w);
-                            }
-                        }
-                        for ea in v.economy_admin {
-                            if seen_admin.insert(ea.id) {
-                                merged.economy_admin.push(ea);
-                            }
-                        }
+                        (ext.vectors, ext.landcover_polygons)
                     }
                     Err(e) => {
-                        let msg = format!("Overpass tile {tid} failed: {e}");
-                        let _ = state.progress_tx.send(msg.clone());
-                        failed_tiles.push(tid.clone());
-                        if fallback_reason.is_none() {
-                            fallback_reason = Some(msg);
+                        return Err(json_err(
+                            StatusCode::UNPROCESSABLE_ENTITY,
+                            format!("Failed to read local .osm.pbf '{pbf_str}': {e}"),
+                        ));
+                    }
+                }
+            } else if span_deg > 0.35 {
+                let mut merged = TileVectors::default();
+                let mut merged_lc: Vec<LandcoverPolygon> = Vec::new();
+                let mut seen_roads: HashSet<u64> = HashSet::new();
+                let mut seen_buildings: HashSet<u64> = HashSet::new();
+                let mut seen_rails: HashSet<u64> = HashSet::new();
+                let mut seen_water: HashSet<u64> = HashSet::new();
+                let mut seen_props: HashSet<u64> = HashSet::new();
+                let mut seen_admin: HashSet<u64> = HashSet::new();
+                let total_osm_tiles = tile_ids.len().max(1);
+                for (idx, tid) in tile_ids.iter().enumerate() {
+                    if cancel_flag.load(Ordering::Relaxed) {
+                        return Err(json_err(StatusCode::CONFLICT, "Build cancelled by user"));
+                    }
+                    if idx > 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                    }
+                    let tx = tid
+                        .get(1..6)
+                        .and_then(|s| s.parse::<i32>().ok())
+                        .unwrap_or(0);
+                    let ty = tid
+                        .get(6..11)
+                        .and_then(|s| s.parse::<i32>().ok())
+                        .unwrap_or(0);
+                    let min_x = f64::from(tx) * tile_span_m;
+                    let min_y = f64::from(ty) * tile_span_m;
+                    let (ts, tw) = proj.unproject(min_x, min_y);
+                    let (tn_raw, te_raw) = proj.unproject(min_x + tile_span_m, min_y + tile_span_m);
+                    let ts = ts.clamp(-85.0, 85.0);
+                    let tw = tw.clamp(-180.0, 180.0);
+                    let tn = tn_raw.min(north).clamp(-85.0, 85.0);
+                    let te = te_raw.min(east).clamp(-180.0, 180.0);
+                    if tn <= ts || te <= tw {
+                        continue;
+                    }
+                    emit_progress(
+                        &state.progress_tx,
+                        &id,
+                        "osm",
+                        idx + 1,
+                        total_osm_tiles,
+                        &format!("Fetching OSM tile {tid} for {selection_name}..."),
+                    );
+                    match fetch_osm_bbox_full(ts, tw, tn, te, &cache, &proj).await {
+                        Ok(ext) => {
+                            used_live_osm = true;
+                            for r in ext.vectors.roads {
+                                if seen_roads.insert(r.id) {
+                                    merged.roads.push(r);
+                                }
+                            }
+                            for b in ext.vectors.buildings {
+                                if seen_buildings.insert(b.id) {
+                                    merged.buildings.push(b);
+                                }
+                            }
+                            for rail in ext.vectors.rails {
+                                if seen_rails.insert(rail.id) {
+                                    merged.rails.push(rail);
+                                }
+                            }
+                            for w in ext.vectors.water {
+                                if seen_water.insert(w.id) {
+                                    merged.water.push(w);
+                                }
+                            }
+                            for p in ext.vectors.props {
+                                if seen_props.insert(p.id) {
+                                    merged.props.push(p);
+                                }
+                            }
+                            for ea in ext.vectors.economy_admin {
+                                if seen_admin.insert(ea.id) {
+                                    merged.economy_admin.push(ea);
+                                }
+                            }
+                            merged_lc.extend(ext.landcover_polygons);
+                        }
+                        Err(e) => {
+                            let msg = format!("Overpass tile {tid} failed: {e}");
+                            emit_progress(
+                                &state.progress_tx,
+                                &id,
+                                "osm",
+                                idx + 1,
+                                total_osm_tiles,
+                                &msg,
+                            );
+                            failed_tiles.push(tid.clone());
+                            if fallback_reason.is_none() {
+                                fallback_reason = Some(msg);
+                            }
                         }
                     }
                 }
-            }
-            if used_live_osm {
-                merged
-            } else {
-                return Err(json_err(
-                    StatusCode::BAD_GATEWAY,
-                    format!(
-                        "Live OpenStreetMap download failed ({}). Retry, select a local .osm.pbf, or enable Offline Demo Mode.",
-                        fallback_reason.unwrap_or_else(|| "all endpoints unreachable".into())
-                    ),
-                ));
-            }
-        } else {
-            match fetch_osm_bbox(south, west, north, east, &cache, &proj).await {
-                Ok(v) => {
-                    used_live_osm = true;
-                    v
-                }
-                Err(e) => {
+                if used_live_osm {
+                    (merged, merged_lc)
+                } else {
                     return Err(json_err(
                         StatusCode::BAD_GATEWAY,
                         format!(
-                            "Live OpenStreetMap download failed ({e}). Retry, select a local .osm.pbf, or enable Offline Demo Mode."
+                            "Live OpenStreetMap download failed ({}). Retry, select a local .osm.pbf, or enable Offline Demo Mode.",
+                            fallback_reason.unwrap_or_else(|| "all endpoints unreachable".into())
                         ),
                     ));
                 }
-            }
-        };
+            } else {
+                match fetch_osm_bbox_full(south, west, north, east, &cache, &proj).await {
+                    Ok(ext) => {
+                        used_live_osm = true;
+                        (ext.vectors, ext.landcover_polygons)
+                    }
+                    Err(e) => {
+                        return Err(json_err(
+                            StatusCode::BAD_GATEWAY,
+                            format!(
+                                "Live OpenStreetMap download failed ({e}). Retry, select a local .osm.pbf, or enable Offline Demo Mode."
+                            ),
+                        ));
+                    }
+                }
+            };
+        used_osm_landcover = !raw_landcover_polys.is_empty();
 
         if req.preset == DataPreset::Fast {
             raw_vectors.roads.retain(|r| {
@@ -969,7 +1439,20 @@ async fn build_project(
         }
 
         let mut tile_dems: Vec<(String, i32, i32, Vec<f32>)> = Vec::with_capacity(tile_ids.len());
-        for tid in &tile_ids {
+        let enable_copernicus = req.preset == DataPreset::Ultra;
+        let total_dem_tiles = tile_ids.len().max(1);
+        for (idx, tid) in tile_ids.iter().enumerate() {
+            if cancel_flag.load(Ordering::Relaxed) {
+                return Err(json_err(StatusCode::CONFLICT, "Build cancelled by user"));
+            }
+            emit_progress(
+                &state.progress_tx,
+                &id,
+                "dem",
+                idx + 1,
+                total_dem_tiles,
+                &format!("Sampling elevation tile {tid} ({dem_res}×{dem_res})..."),
+            );
             let tx = tid
                 .get(1..6)
                 .and_then(|s| s.parse::<i32>().ok())
@@ -982,12 +1465,16 @@ async fn build_project(
             let min_y = f64::from(ty) * tile_span_m;
             let proj_copy = proj;
             let cache_clone = cache.clone();
-            let (elev, tile_used_live_dem) = tokio::task::spawn_blocking(move || {
+            let report = tokio::task::spawn_blocking(move || {
                 let cascade = ElevationCascade::new(vec![
-                    Box::new(TerrariumHttpProvider::new(cache_clone, 12)),
+                    Box::new(CopernicusGlo30Provider::new(
+                        cache_clone.clone(),
+                        enable_copernicus,
+                    )),
+                    Box::new(TerrariumHttpProvider::new(cache_clone, terrarium_zoom)),
                     Box::new(FlatZeroProvider),
                 ]);
-                sample_elevation_grid_with_projector(
+                sample_elevation_grid_with_projector_report(
                     &cascade,
                     &proj_copy,
                     min_x,
@@ -999,10 +1486,13 @@ async fn build_project(
             })
             .await
             .map_err(|_| json_err(StatusCode::INTERNAL_SERVER_ERROR, "DEM worker panicked"))?;
-            if tile_used_live_dem {
-                used_live_dem = true;
+            if report.used_terrarium {
+                used_live_terrarium = true;
             }
-            tile_dems.push((tid.clone(), tx, ty, elev));
+            if report.used_copernicus {
+                used_live_copernicus = true;
+            }
+            tile_dems.push((tid.clone(), tx, ty, report.elevations));
         }
 
         let min_elev = tile_dems
@@ -1088,11 +1578,14 @@ async fn build_project(
             }
 
             for b in &raw_vectors.buildings {
-                let Some(first) = b.footprint_xy.first() else {
+                if b.footprint_xy.is_empty() {
                     continue;
-                };
-                let b_tx = (first[0] / tile_span_m).floor() as i32;
-                let b_ty = (first[1] / tile_span_m).floor() as i32;
+                }
+                let n_pts = b.footprint_xy.len() as f64;
+                let cx_w = b.footprint_xy.iter().map(|p| p[0]).sum::<f64>() / n_pts;
+                let cy_w = b.footprint_xy.iter().map(|p| p[1]).sum::<f64>() / n_pts;
+                let b_tx = (cx_w / tile_span_m).floor() as i32;
+                let b_ty = (cy_w / tile_span_m).floor() as i32;
                 if b_tx != tx || b_ty != ty {
                     continue;
                 }
@@ -1101,12 +1594,23 @@ async fn build_project(
                     pt[0] -= min_x;
                     pt[1] = tile_span_m - (pt[1] - min_y);
                 }
-                let cx = bf.footprint_xy.iter().map(|p| p[0]).sum::<f64>()
-                    / (bf.footprint_xy.len().max(1) as f64);
-                let cz = bf.footprint_xy.iter().map(|p| p[1]).sum::<f64>()
-                    / (bf.footprint_xy.len().max(1) as f64);
+                let cx = bf.footprint_xy.iter().map(|p| p[0]).sum::<f64>() / n_pts;
+                let cz = bf.footprint_xy.iter().map(|p| p[1]).sum::<f64>() / n_pts;
                 bf.ground_y = sample_grid_elev(&elev, dem_res, dem_res, tile_span_m, cx, cz) as f32;
                 tv.buildings.push(bf);
+            }
+
+            for prop in &raw_vectors.props {
+                let p_tx = (prop.x / tile_span_m).floor() as i32;
+                let p_ty = (prop.z / tile_span_m).floor() as i32;
+                if p_tx != tx || p_ty != ty {
+                    continue;
+                }
+                let mut pf = prop.clone();
+                pf.x -= min_x;
+                pf.z = tile_span_m - (pf.z - min_y);
+                pf.y = sample_grid_elev(&elev, dem_res, dem_res, tile_span_m, pf.x, pf.z);
+                tv.props.push(pf);
             }
 
             for ea in &raw_vectors.economy_admin {
@@ -1143,6 +1647,22 @@ async fn build_project(
                             let e0 =
                                 sample_grid_elev(&elev, dem_res, dem_res, tile_span_m, lx0, lz0);
                             current_pts.push([lx0, e0, lz0]);
+                        } else {
+                            let last = current_pts[current_pts.len() - 1];
+                            if (last[0] - lx0).hypot(last[2] - lz0) > 1.0 {
+                                let mut seg_rail = rail.clone();
+                                seg_rail.points_xyz = std::mem::take(&mut current_pts);
+                                tv.rails.push(seg_rail);
+                                let e0 = sample_grid_elev(
+                                    &elev,
+                                    dem_res,
+                                    dem_res,
+                                    tile_span_m,
+                                    lx0,
+                                    lz0,
+                                );
+                                current_pts.push([lx0, e0, lz0]);
+                            }
                         }
                         let e1 = sample_grid_elev(&elev, dem_res, dem_res, tile_span_m, lx1, lz1);
                         current_pts.push([lx1, e1, lz1]);
@@ -1162,24 +1682,129 @@ async fn build_project(
             }
 
             for w in &raw_vectors.water {
-                let Some(first) = w.points_xy.first() else {
-                    continue;
-                };
-                let w_tx = (first[0] / tile_span_m).floor() as i32;
-                let w_ty = (first[1] / tile_span_m).floor() as i32;
-                if w_tx != tx || w_ty != ty {
+                if w.points_xy.is_empty() {
                     continue;
                 }
-                let mut wf = w.clone();
-                for pt in &mut wf.points_xy {
-                    pt[0] -= min_x;
-                    pt[1] = tile_span_m - (pt[1] - min_y);
+                if w.is_polygon {
+                    let w_min_x = w
+                        .points_xy
+                        .iter()
+                        .map(|p| p[0])
+                        .fold(f64::INFINITY, f64::min);
+                    let w_max_x = w
+                        .points_xy
+                        .iter()
+                        .map(|p| p[0])
+                        .fold(f64::NEG_INFINITY, f64::max);
+                    let w_min_y = w
+                        .points_xy
+                        .iter()
+                        .map(|p| p[1])
+                        .fold(f64::INFINITY, f64::min);
+                    let w_max_y = w
+                        .points_xy
+                        .iter()
+                        .map(|p| p[1])
+                        .fold(f64::NEG_INFINITY, f64::max);
+                    if w_max_x < min_x || w_min_x > max_x || w_max_y < min_y || w_min_y > max_y {
+                        continue;
+                    }
+                    let mut wf = w.clone();
+                    for pt in &mut wf.points_xy {
+                        pt[0] = (pt[0] - min_x).clamp(0.0, tile_span_m);
+                        pt[1] = (tile_span_m - (pt[1] - min_y)).clamp(0.0, tile_span_m);
+                    }
+                    tv.water.push(wf);
+                } else {
+                    let mut current_pts: Vec<[f64; 2]> = Vec::new();
+                    for win in w.points_xy.windows(2) {
+                        if let Some(((x0, y0), (x1, y1))) = clip_segment_to_box(
+                            (win[0][0], win[0][1]),
+                            (win[1][0], win[1][1]),
+                            min_x,
+                            max_x,
+                            min_y,
+                            max_y,
+                        ) {
+                            let lx0 = x0 - min_x;
+                            let lz0 = tile_span_m - (y0 - min_y);
+                            let lx1 = x1 - min_x;
+                            let lz1 = tile_span_m - (y1 - min_y);
+                            if current_pts.is_empty() {
+                                current_pts.push([lx0, lz0]);
+                            } else {
+                                let last = current_pts[current_pts.len() - 1];
+                                if (last[0] - lx0).hypot(last[1] - lz0) > 1.0 {
+                                    let mut seg_w = w.clone();
+                                    seg_w.points_xy = std::mem::take(&mut current_pts);
+                                    tv.water.push(seg_w);
+                                    current_pts.push([lx0, lz0]);
+                                }
+                            }
+                            current_pts.push([lx1, lz1]);
+                        } else if current_pts.len() >= 2 {
+                            let mut seg_w = w.clone();
+                            seg_w.points_xy = std::mem::take(&mut current_pts);
+                            tv.water.push(seg_w);
+                        } else {
+                            current_pts.clear();
+                        }
+                    }
+                    if current_pts.len() >= 2 {
+                        let mut seg_w = w.clone();
+                        seg_w.points_xy = current_pts;
+                        tv.water.push(seg_w);
+                    }
                 }
-                tv.water.push(wf);
             }
 
-            let landcover =
-                rasterize_landcover_from_vectors(&tv, &elev, dem_res, dem_res, tile_span_m);
+            let mut local_lc_polys: Vec<LandcoverPolygon> = Vec::new();
+            for lp in &raw_landcover_polys {
+                if lp.points_xy.len() < 3 {
+                    continue;
+                }
+                let p_min_x = lp
+                    .points_xy
+                    .iter()
+                    .map(|p| p[0])
+                    .fold(f64::INFINITY, f64::min);
+                let p_max_x = lp
+                    .points_xy
+                    .iter()
+                    .map(|p| p[0])
+                    .fold(f64::NEG_INFINITY, f64::max);
+                let p_min_y = lp
+                    .points_xy
+                    .iter()
+                    .map(|p| p[1])
+                    .fold(f64::INFINITY, f64::min);
+                let p_max_y = lp
+                    .points_xy
+                    .iter()
+                    .map(|p| p[1])
+                    .fold(f64::NEG_INFINITY, f64::max);
+                if p_max_x < min_x || p_min_x > max_x || p_max_y < min_y || p_min_y > max_y {
+                    continue;
+                }
+                let pts = lp
+                    .points_xy
+                    .iter()
+                    .map(|p| [p[0] - min_x, tile_span_m - (p[1] - min_y)])
+                    .collect();
+                local_lc_polys.push(LandcoverPolygon {
+                    code: lp.code,
+                    points_xy: pts,
+                });
+            }
+
+            let landcover = rasterize_landcover_with_polygons(
+                &tv,
+                &local_lc_polys,
+                &elev,
+                dem_res,
+                dem_res,
+                tile_span_m,
+            );
             let rasters = TileRasters {
                 width: dem_res,
                 height: dem_res,
@@ -1197,9 +1822,12 @@ async fn build_project(
         built_inputs
     };
 
-    let attribution = AttributionCollector::for_actual_sources(
+    let used_live_dem = used_live_terrarium || used_live_copernicus;
+    let attribution = AttributionCollector::for_actual_sources_detailed(
         used_live_osm,
-        used_live_dem,
+        used_live_terrarium,
+        used_live_copernicus,
+        used_osm_landcover,
         req.include_non_commercial,
     )
     .entries();
@@ -1233,40 +1861,89 @@ async fn build_project(
         attribution: attribution.clone(),
     };
 
-    let road_count: usize = inputs.iter().map(|t| t.vectors.roads.len()).sum();
-    let building_count: usize = inputs.iter().map(|t| t.vectors.buildings.len()).sum();
+    if cancel_flag.load(Ordering::Relaxed) {
+        return Err(json_err(StatusCode::CONFLICT, "Build cancelled by user"));
+    }
 
-    let _ = state
-        .progress_tx
-        .send("Compiling World IR (smoothing, junctions, buildings)...".to_string());
+    emit_progress(
+        &state.progress_tx,
+        &id,
+        "compile",
+        3,
+        4,
+        "Compiling World IR (smoothing, junctions, buildings)...",
+    );
     let ir_root_compile = ir_root.clone();
     let manifest_compile = manifest.clone();
-    tokio::task::spawn_blocking(move || {
-        compile_tiles_parallel(&ir_root_compile, &manifest_compile, inputs)
+    let cancel_for_compile = cancel_flag.clone();
+    let tiles_root_prune = tiles_root.clone();
+    let tile_ids_prune = tile_ids.clone();
+    let proj_dir_meta = state.workspace_root.join("projects").join(&id);
+    let id_meta = id.clone();
+    let selection_name_meta = selection_name.clone();
+    let compile_summary = tokio::task::spawn_blocking(move || {
+        // Hold build_guard inside the blocking worker so client disconnect cannot release lock early
+        let _guard = build_guard;
+        let summary = compile_tiles_parallel_cancellable(
+            &ir_root_compile,
+            &manifest_compile,
+            inputs,
+            Some(&cancel_for_compile),
+        )?;
+        if cancel_for_compile.load(Ordering::Relaxed) {
+            anyhow::bail!("Build cancelled by user");
+        }
+        // Persist lightweight project metadata sidecar for GET /api/projects
+        let _ = std::fs::write(
+            proj_dir_meta.join("project.json"),
+            serde_json::json!({
+                "id": id_meta,
+                "selection_name": selection_name_meta,
+                "bbox": built_bbox,
+                "road_count": summary.total_roads,
+                "building_count": summary.total_buildings,
+            })
+            .to_string(),
+        );
+        // Prune stale tiles only AFTER compilation succeeds cleanly
+        if tiles_root_prune.exists()
+            && let Ok(entries) = std::fs::read_dir(&tiles_root_prune)
+        {
+            for entry in entries.flatten() {
+                if let Some(name) = entry.file_name().to_str()
+                    && !tile_ids_prune.iter().any(|t| t == name)
+                {
+                    let _ = std::fs::remove_dir_all(entry.path());
+                }
+            }
+        }
+        Ok::<_, anyhow::Error>(summary)
     })
     .await
     .map_err(|_| json_err(StatusCode::INTERNAL_SERVER_ERROR, "Compile worker panicked"))?
     .map_err(|e| {
-        json_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Compile failed: {e}"),
-        )
+        if cancel_flag.load(Ordering::Relaxed) {
+            json_err(StatusCode::CONFLICT, "Build cancelled by user")
+        } else {
+            json_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Compile failed: {e}"),
+            )
+        }
     })?;
 
-    // Prune stale tiles only AFTER compilation succeeds cleanly
-    if tiles_root.exists()
-        && let Ok(entries) = std::fs::read_dir(&tiles_root)
-    {
-        for entry in entries.flatten() {
-            if let Some(name) = entry.file_name().to_str()
-                && !tile_ids.iter().any(|t| t == name)
-            {
-                let _ = std::fs::remove_dir_all(entry.path());
-            }
-        }
-    }
+    // Return POST-COMPILE road/building counts so UI telemetry matches compiled reality
+    let road_count = compile_summary.total_roads;
+    let building_count = compile_summary.total_buildings;
 
-    let _ = state.progress_tx.send(format!("Build complete for {id}"));
+    emit_progress(
+        &state.progress_tx,
+        &id,
+        "done",
+        4,
+        4,
+        &format!("Build complete for {id}"),
+    );
     Ok(Json(BuildProjectResponse {
         project_id: id,
         tiles: tile_ids,
@@ -1364,9 +2041,10 @@ fn sample_grid_elev(elev: &[f32], w: u32, h: u32, tile_size_m: f64, x: f64, z: f
     top + (bot - top) * tz
 }
 
-fn build_demo_tile_data(grid_size: u32) -> (TileRasters, TileVectors) {
+fn build_demo_tile_data(grid_size: u32, scale_divisor: f64) -> (TileRasters, TileVectors) {
     let w = grid_size.max(4);
     let h = grid_size.max(4);
+    let div = scale_divisor.max(1.0);
     let mut elevation_m = Vec::with_capacity((w * h) as usize);
     for y in 0..h {
         for x in 0..w {
@@ -1383,8 +2061,10 @@ fn build_demo_tile_data(grid_size: u32) -> (TileRasters, TileVectors) {
     };
     let mut buildings = Vec::new();
     for i in 0..8 {
-        let bx = 300.0 + (i as f64) * 180.0;
-        let by = 450.0 + ((i % 2) as f64) * 140.0;
+        let bx = (300.0 + (i as f64) * 180.0) * div;
+        let by = (450.0 + ((i % 2) as f64) * 140.0) * div;
+        let bw = 45.0 * div;
+        let bd = 35.0 * div;
         buildings.push(BuildingFeature {
             id: (i + 100) as u64,
             height_m: 10.0 + (i as f32) * 2.5,
@@ -1395,12 +2075,7 @@ fn build_demo_tile_data(grid_size: u32) -> (TileRasters, TileVectors) {
             material: "brick".to_string(),
             use_kind: "residential".to_string(),
             landmark: i == 0,
-            footprint_xy: vec![
-                [bx, by],
-                [bx + 45.0, by],
-                [bx + 45.0, by + 35.0],
-                [bx, by + 35.0],
-            ],
+            footprint_xy: vec![[bx, by], [bx + bw, by], [bx + bw, by + bd], [bx, by + bd]],
         });
     }
     let vectors = TileVectors {
@@ -1415,9 +2090,9 @@ fn build_demo_tile_data(grid_size: u32) -> (TileRasters, TileVectors) {
                 z_layer: 0,
                 oneway: true,
                 points_xyz: vec![
-                    [100.0, 5.0, 200.0],
-                    [1800.0, 12.0, 200.0],
-                    [3600.0, 15.0, 200.0],
+                    [100.0 * div, 5.0, 200.0 * div],
+                    [1800.0 * div, 12.0, 200.0 * div],
+                    [3600.0 * div, 15.0, 200.0 * div],
                 ],
             },
             RoadFeature {
@@ -1430,9 +2105,9 @@ fn build_demo_tile_data(grid_size: u32) -> (TileRasters, TileVectors) {
                 z_layer: 1,
                 oneway: false,
                 points_xyz: vec![
-                    [1800.0, 12.0, 50.0],
-                    [1800.0, 12.0, 200.0],
-                    [1800.0, 14.0, 2400.0],
+                    [1800.0 * div, 12.0, 50.0 * div],
+                    [1800.0 * div, 12.0, 200.0 * div],
+                    [1800.0 * div, 14.0, 2400.0 * div],
                 ],
             },
         ],
@@ -1517,10 +2192,17 @@ async fn export_project(
                 }));
             }
             "minecraft" => {
+                let scale = req.minecraft_scale.unwrap_or(4);
+                if !matches!(scale, 1 | 2 | 4 | 8) {
+                    return Err(json_err(
+                        StatusCode::BAD_REQUEST,
+                        format!("Invalid minecraft_scale {scale}; expected one of 1, 2, 4, or 8"),
+                    ));
+                }
                 let out_zip = export_dir.join(format!("{id}_minecraft.zip"));
                 let out_clone = out_zip.clone();
                 let summary = tokio::task::spawn_blocking(move || {
-                    export_minecraft_zip(&ir_root, &out_clone, &id_owned)
+                    export_minecraft_zip_with_scale(&ir_root, &out_clone, &id_owned, scale)
                 })
                 .await
                 .map_err(|_| {
@@ -1530,13 +2212,53 @@ async fn export_project(
                     )
                 })?
                 .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?;
+                let clamped = summary.effective_meters_per_block
+                    > f64::from(summary.requested_meters_per_block) + 0.05;
+                let msg = if clamped {
+                    format!(
+                        "Exported {} (clamped to {:.2} m/block from requested {} m/block due to 4×4 region cap)",
+                        out_zip.display(),
+                        summary.effective_meters_per_block,
+                        summary.requested_meters_per_block
+                    )
+                } else {
+                    format!("Exported {}", out_zip.display())
+                };
                 return Ok(Json(PluginEvent {
                     status: "ok".to_string(),
-                    message: format!("Exported {}", out_zip.display()),
+                    message: msg,
                     data: Some(serde_json::to_value(summary).unwrap_or_default()),
                 }));
             }
             _ => {
+                if tile_id == "__all__" {
+                    let out_glb = export_dir.join(format!("{id}_world.glb"));
+                    let out_clone = out_glb.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let (glb, attribution) = export_stitched_world_glb_bytes(
+                            &ir_root,
+                            GlbExportOptions {
+                                lod: LodLevel::Lod0,
+                            },
+                        )?;
+                        if let Some(parent) = out_clone.parent() {
+                            std::fs::create_dir_all(parent)?;
+                            std::fs::write(parent.join("ATTRIBUTION.txt"), attribution)?;
+                        }
+                        std::fs::write(&out_clone, glb)?;
+                        Ok::<(), anyhow::Error>(())
+                    })
+                    .await
+                    .map_err(|_| {
+                        json_err(StatusCode::INTERNAL_SERVER_ERROR, "glTF worker panicked")
+                    })?
+                    .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?;
+                    return Ok(Json(PluginEvent {
+                        status: "ok".to_string(),
+                        message: format!("Exported {}", out_glb.display()),
+                        data: Some(serde_json::json!({ "path": out_glb })),
+                    }));
+                }
                 let out_glb = export_dir.join(format!("{}.glb", req.tile_id));
                 let out_clone = out_glb.clone();
                 let tile_clone = tile_id.clone();
@@ -1849,8 +2571,10 @@ fn verify_scs_artifact_for_game(
 fn resolve_documents_dir() -> Result<PathBuf, (StatusCode, Json<PluginEvent>)> {
     #[cfg(target_os = "windows")]
     {
+        use std::os::windows::process::CommandExt;
         // Prefer Windows Shell Folders Registry (handles OneDrive redirection)
         if let Ok(out) = std::process::Command::new("reg")
+            .creation_flags(CREATE_NO_WINDOW)
             .args([
                 "query",
                 r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders",
@@ -1945,7 +2669,9 @@ fn find_steam_game_exe(game: &str) -> Option<PathBuf> {
     let mut steam_roots: Vec<PathBuf> = Vec::new();
     #[cfg(target_os = "windows")]
     {
+        use std::os::windows::process::CommandExt;
         if let Ok(out) = std::process::Command::new("reg")
+            .creation_flags(CREATE_NO_WINDOW)
             .args(["query", r"HKCU\Software\Valve\Steam", "/v", "SteamPath"])
             .output()
             && out.status.success()
@@ -2184,6 +2910,159 @@ async fn launch_ets2_editor(
     }))
 }
 
+async fn export_haulpack(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<GameTargetQuery>,
+) -> Result<Json<PluginEvent>, (StatusCode, Json<PluginEvent>)> {
+    if !is_safe_segment(&id) {
+        return Err(json_err(StatusCode::BAD_REQUEST, "Invalid project id"));
+    }
+    let game = parse_game_target(&q.game)?;
+    let proj_dir = state.workspace_root.join("projects").join(&id);
+    let export_dir = proj_dir.join("export");
+    let meta_path = export_dir.join(format!("{id}_{game}.scs.meta.json"));
+    if !meta_path.is_file() {
+        return Err(json_err(
+            StatusCode::NOT_FOUND,
+            format!(
+                "No {} export receipt found for '{}'. Export for {} first.",
+                game.to_uppercase(),
+                id,
+                game.to_uppercase()
+            ),
+        ));
+    }
+    let meta_text = std::fs::read_to_string(&meta_path)
+        .map_err(|e| json_err(StatusCode::CONFLICT, format!("Failed to read meta: {e}")))?;
+    let meta_val: serde_json::Value = serde_json::from_str(&meta_text)
+        .map_err(|e| json_err(StatusCode::CONFLICT, format!("Invalid meta JSON: {e}")))?;
+    let sha = meta_val
+        .get("sha256")
+        .and_then(|v| v.as_str())
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(|| json_err(StatusCode::CONFLICT, "Missing valid sha256 in export meta"))?
+        .to_ascii_lowercase();
+
+    let display_name = std::fs::read_to_string(proj_dir.join("project.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|v| {
+            v.get("selection_name")
+                .and_then(|s| s.as_str())
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| id.clone());
+    let package_id = format!("{id}_{game}");
+    let exporter_version = meta_val
+        .get("exporter_version")
+        .and_then(|v| v.as_str())
+        .unwrap_or("0.4.0");
+    let fingerprint = format!("sha256:{sha}");
+    let pack_title = format!("WorldForge ({}): {display_name}", game.to_uppercase());
+    let haulpack = serde_json::json!({
+        "name": pack_title,
+        "game": game,
+        "description": format!("Generated by WorldForge Studio v{exporter_version}"),
+        "items": [
+            {
+                "packageId": package_id,
+                "displayName": pack_title,
+                "enabled": true,
+                "source": "local",
+                "version": exporter_version,
+                "contentFingerprint": fingerprint,
+                "mpOptional": false
+            }
+        ]
+    });
+    let json_text = serde_json::to_string_pretty(&haulpack).unwrap_or_default();
+    let out_path = export_dir.join(format!("{package_id}.haulpack.json"));
+    std::fs::create_dir_all(&export_dir)
+        .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?;
+    std::fs::write(&out_path, &json_text)
+        .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?;
+
+    Ok(Json(PluginEvent {
+        status: "ok".to_string(),
+        message: format!("Generated HaulPack manifest at {}", out_path.display()),
+        data: Some(serde_json::json!({
+            "path": out_path.to_string_lossy().to_string(),
+            "package_id": package_id,
+            "json": json_text,
+            "manifest": haulpack
+        })),
+    }))
+}
+
+async fn preview_world_glb(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, StatusCode> {
+    if !is_safe_segment(&id) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let ir_root = state
+        .workspace_root
+        .join("projects")
+        .join(&id)
+        .join("ir/v1");
+    let preview_dir = state
+        .workspace_root
+        .join("projects")
+        .join(&id)
+        .join("preview");
+    let out_glb = preview_dir.join("world.glb");
+
+    let bytes = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<u8>> {
+        std::fs::create_dir_all(&preview_dir)?;
+        let manifest = read_manifest(&ir_root)?;
+        let mut h = Sha256::new();
+        h.update(b"world-glb-v0.4.0");
+        for tid in &manifest.tiles {
+            h.update(tid.as_bytes());
+            if let Ok(th) =
+                std::fs::read_to_string(ir_root.join("tiles").join(tid).join(".tile_hash"))
+            {
+                h.update(th.as_bytes());
+            }
+        }
+        let combined_hash = hex::encode(h.finalize());
+        let hash_out = preview_dir.join("world.glb.hash");
+        if out_glb.is_file()
+            && std::fs::read_to_string(&hash_out).ok().as_deref() == Some(combined_hash.as_str())
+        {
+            return Ok(std::fs::read(&out_glb)?);
+        }
+
+        let (glb, attribution) = export_stitched_world_glb_bytes(
+            &ir_root,
+            GlbExportOptions {
+                lod: LodLevel::Lod0,
+            },
+        )?;
+        let mut rand_bytes = [0u8; 6];
+        let _ = getrandom::fill(&mut rand_bytes);
+        let tmp_glb = preview_dir.join(format!("world.{}.tmp.glb", hex::encode(rand_bytes)));
+        std::fs::write(&tmp_glb, &glb)?;
+        std::fs::rename(&tmp_glb, &out_glb)?;
+        let _ = std::fs::write(preview_dir.join("ATTRIBUTION.txt"), attribution);
+        let _ = std::fs::write(&hash_out, combined_hash);
+        Ok(glb)
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    Ok((
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("model/gltf-binary"),
+        )],
+        bytes,
+    ))
+}
+
 async fn preview_glb(
     State(state): State<AppState>,
     Path((id, tile_id)): Path<(String, String)>,
@@ -2249,6 +3128,7 @@ async fn preview_glb(
 
 async fn job_ws(
     State(state): State<AppState>,
+    Path(job_id): Path<String>,
     Query(auth): Query<WsAuthQuery>,
     ws: WebSocketUpgrade,
 ) -> Response {
@@ -2263,13 +3143,25 @@ async fn job_ws(
         let _ = socket
             .send(axum::extract::ws::Message::Text("connected".into()))
             .await;
-        while let Ok(msg) = rx.recv().await {
-            if socket
-                .send(axum::extract::ws::Message::Text(msg.into()))
-                .await
-                .is_err()
-            {
-                break;
+        loop {
+            match rx.recv().await {
+                Ok(msg) => {
+                    if job_id != "default"
+                        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&msg)
+                        && val.get("project_id").and_then(|v| v.as_str()) != Some(job_id.as_str())
+                    {
+                        continue;
+                    }
+                    if socket
+                        .send(axum::extract::ws::Message::Text(msg.into()))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => break,
             }
         }
     })
@@ -2329,5 +3221,50 @@ mod tests {
         assert_eq!(compute_grid_slice(8, 1, 4), (4, 1));
         assert_eq!(compute_grid_slice(10, 10, 4), (2, 2));
         assert_eq!(compute_grid_slice(2, 3, 16), (2, 3));
+    }
+
+    #[test]
+    fn validate_pbf_path_rejects_unc_and_wrong_extension() {
+        use super::validate_pbf_path;
+        assert!(validate_pbf_path(r"\\evil-server\share\map.osm.pbf").is_err());
+        assert!(validate_pbf_path(r"\\?\UNC\evil-server\share\map.osm.pbf").is_err());
+        assert!(validate_pbf_path("//evil-server/share/map.osm.pbf").is_err());
+        assert!(validate_pbf_path(r"\??\C:\map.osm.pbf").is_err());
+        let dir = tempfile::tempdir().unwrap();
+        let bad_ext = dir.path().join("notes.txt");
+        std::fs::write(&bad_ext, "hi").unwrap();
+        assert!(validate_pbf_path(&bad_ext.to_string_lossy()).is_err());
+        let good = dir.path().join("region.osm.pbf");
+        std::fs::write(&good, b"pbf").unwrap();
+        assert!(validate_pbf_path(&good.to_string_lossy()).is_ok());
+
+        #[cfg(windows)]
+        {
+            let link = dir.path().join("alias.osm.pbf");
+            if std::os::windows::fs::symlink_file(&bad_ext, &link).is_ok() {
+                assert!(
+                    validate_pbf_path(&link.to_string_lossy()).is_err(),
+                    "symlink pointing to non-pbf file must be rejected"
+                );
+            }
+        }
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("alias.osm.pbf");
+            std::os::unix::fs::symlink(&bad_ext, &link).unwrap();
+            assert!(
+                validate_pbf_path(&link.to_string_lossy()).is_err(),
+                "symlink pointing to non-pbf file must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn active_build_key_normalizes_case_on_windows() {
+        use super::active_build_key;
+        #[cfg(windows)]
+        assert_eq!(active_build_key("Demo"), active_build_key("demo"));
+        #[cfg(not(windows))]
+        assert_ne!(active_build_key("Demo"), active_build_key("demo"));
     }
 }

@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import maplibregl from "maplibre-gl";
-import { Crosshair, Minus, Plus } from "@phosphor-icons/react";
+import { BoundingBox, Crosshair, Minus, Plus } from "@phosphor-icons/react";
 import type { ScaleMode } from "../api";
 import { computeSectorGrid, scaleDivisor } from "../data/atlas";
-import { computeGridSlice } from "../utils";
+import { computeGridSlice, normalizeBbox } from "../utils";
 
 export type BasemapStyleId = "fiord" | "dark" | "positron" | "liberty";
 
@@ -17,6 +17,7 @@ interface MapPickerProps {
   leftHudOpen: boolean;
   rightHudOpen: boolean;
   onMapClick: (lat: number, lon: number) => void;
+  onDrawBbox: (bbox: [number, number, number, number]) => void;
 }
 
 const BASEMAP_OPTIONS: { id: BasemapStyleId; label: string; url: string }[] = [
@@ -25,6 +26,15 @@ const BASEMAP_OPTIONS: { id: BasemapStyleId; label: string; url: string }[] = [
   { id: "positron", label: "Light", url: "https://tiles.openfreemap.org/styles/positron" },
   { id: "liberty", label: "Atlas", url: "https://tiles.openfreemap.org/styles/liberty" },
 ];
+
+const EMPTY_FC = {
+  type: "FeatureCollection" as const,
+  features: [] as Array<{
+    type: "Feature";
+    properties: Record<string, never>;
+    geometry: { type: "Polygon"; coordinates: number[][][] };
+  }>,
+};
 
 function makeOfflineFallbackStyle(theme: "dark" | "light"): maplibregl.StyleSpecification {
   return {
@@ -151,6 +161,7 @@ function getOverlayColors(styleId: BasemapStyleId) {
     accent: isLightMap ? "#0f766e" : "#2dd4bf",
     glow: isLightMap ? "#14b8a6" : "#5eead4",
     gridLine: isLightMap ? "#0f172a" : "#e2e8f0",
+    drawColor: isLightMap ? "#d97706" : "#fbbf24",
     fillOpacity: isLightMap ? 0.14 : 0.11,
     gridFillOpacity: isLightMap ? 0.08 : 0.09,
   };
@@ -166,6 +177,7 @@ export default function MapPicker({
   leftHudOpen,
   rightHudOpen,
   onMapClick,
+  onDrawBbox,
 }: MapPickerProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const coordsPillRef = useRef<HTMLDivElement | null>(null);
@@ -176,7 +188,10 @@ export default function MapPicker({
   const [basemap, setBasemap] = useState<BasemapStyleId>(
     theme === "dark" ? "fiord" : "positron"
   );
+  const [drawMode, setDrawMode] = useState(false);
   const userPickedBasemapRef = useRef(false);
+  const dragStartRef = useRef<[number, number] | null>(null);
+  const suppressNextClickRef = useRef(false);
 
   const latestPropsRef = useRef({
     bbox,
@@ -185,9 +200,11 @@ export default function MapPicker({
     geojson,
     basemap,
     theme,
+    drawMode,
     leftHudOpen,
     rightHudOpen,
     onMapClick,
+    onDrawBbox,
   });
   latestPropsRef.current = {
     bbox,
@@ -196,9 +213,11 @@ export default function MapPicker({
     geojson,
     basemap,
     theme,
+    drawMode,
     leftHudOpen,
     rightHudOpen,
     onMapClick,
+    onDrawBbox,
   };
 
   // Sync default basemap when switching app theme unless user explicitly chose one
@@ -207,6 +226,24 @@ export default function MapPicker({
       setBasemap(theme === "dark" ? "fiord" : "positron");
     }
   }, [theme]);
+
+  // Toggle map pan interaction & cursor when Draw Box mode changes
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+    if (drawMode) {
+      map.dragPan.disable();
+      map.doubleClickZoom.disable();
+      map.getCanvas().style.cursor = "crosshair";
+    } else {
+      map.dragPan.enable();
+      map.doubleClickZoom.enable();
+      map.getCanvas().style.cursor = "";
+      dragStartRef.current = null;
+      const dSrc = map.getSource("wf-draw-box") as maplibregl.GeoJSONSource | undefined;
+      if (dSrc) dSrc.setData(EMPTY_FC as never);
+    }
+  }, [drawMode]);
 
   const computePadding = () => ({
     top: 76,
@@ -287,6 +324,32 @@ export default function MapPicker({
         },
       });
     }
+
+    if (!map.getSource("wf-draw-box")) {
+      map.addSource("wf-draw-box", {
+        type: "geojson",
+        data: EMPTY_FC as never,
+      });
+      map.addLayer({
+        id: "wf-draw-box-fill",
+        type: "fill",
+        source: "wf-draw-box",
+        paint: {
+          "fill-color": palette.drawColor,
+          "fill-opacity": 0.16,
+        },
+      });
+      map.addLayer({
+        id: "wf-draw-box-line",
+        type: "line",
+        source: "wf-draw-box",
+        paint: {
+          "line-color": palette.drawColor,
+          "line-width": 2.5,
+          "line-dasharray": [4, 3],
+        },
+      });
+    }
   };
 
   useEffect(() => {
@@ -303,6 +366,33 @@ export default function MapPicker({
       zoom: 5,
       attributionControl: { compact: true },
     });
+
+    const updateDrawSource = (start: [number, number], end: [number, number]) => {
+      const dSrc = map.getSource("wf-draw-box") as maplibregl.GeoJSONSource | undefined;
+      if (!dSrc) return;
+      const [south, west, north, east] = normalizeBbox(start, end);
+      dSrc.setData({
+        type: "FeatureCollection",
+        features: [
+          {
+            type: "Feature",
+            properties: {},
+            geometry: {
+              type: "Polygon",
+              coordinates: [
+                [
+                  [west, south],
+                  [east, south],
+                  [east, north],
+                  [west, north],
+                  [west, south],
+                ],
+              ],
+            },
+          },
+        ],
+      } as never);
+    };
 
     map.on("style.load", () => {
       loadedRef.current = true;
@@ -327,17 +417,73 @@ export default function MapPicker({
       }
     });
 
-    map.on("mousemove", (e) => {
-      const el = coordsPillRef.current;
-      if (!el) return;
-      const lat = e.lngLat.lat;
-      const lon = e.lngLat.lng;
-      const latDir = lat >= 0 ? "N" : "S";
-      const lonDir = lon >= 0 ? "E" : "W";
-      el.textContent = `${Math.abs(lat).toFixed(4)}°${latDir}  ·  ${Math.abs(lon).toFixed(4)}°${lonDir}  ·  Click map to pick 4×4 km`;
+    map.on("mousedown", (e) => {
+      if (!latestPropsRef.current.drawMode) return;
+      if (e.originalEvent.button !== 0) return;
+      e.preventDefault();
+      const start: [number, number] = [e.lngLat.lat, e.lngLat.lng];
+      dragStartRef.current = start;
+      updateDrawSource(start, start);
     });
 
+    map.on("mousemove", (e) => {
+      const el = coordsPillRef.current;
+      const lat = e.lngLat.lat;
+      const lon = e.lngLat.lng;
+      if (el) {
+        const latDir = lat >= 0 ? "N" : "S";
+        const lonDir = lon >= 0 ? "E" : "W";
+        const sectorKm = 4 * scaleDivisor(latestPropsRef.current.scale);
+        const hint = latestPropsRef.current.drawMode
+          ? "Drag to draw custom bounding box"
+          : `Click map to pick ${sectorKm}×${sectorKm} km`;
+        el.textContent = `${Math.abs(lat).toFixed(4)}°${latDir}  ·  ${Math.abs(lon).toFixed(4)}°${lonDir}  ·  ${hint}`;
+      }
+      if (latestPropsRef.current.drawMode && dragStartRef.current) {
+        updateDrawSource(dragStartRef.current, [lat, lon]);
+      }
+    });
+
+    const finishDrag = (endPoint: [number, number] | null) => {
+      const start = dragStartRef.current;
+      if (!start) return;
+      dragStartRef.current = null;
+      const dSrc = map.getSource("wf-draw-box") as maplibregl.GeoJSONSource | undefined;
+      if (dSrc) dSrc.setData(EMPTY_FC as never);
+
+      if (endPoint) {
+        const [south, west, north, east] = normalizeBbox(start, endPoint);
+        if (Math.abs(north - south) > 0.0005 && Math.abs(east - west) > 0.0005) {
+          suppressNextClickRef.current = true;
+          setDrawMode(false);
+          latestPropsRef.current.onDrawBbox([
+            Number(south.toFixed(5)),
+            Number(west.toFixed(5)),
+            Number(north.toFixed(5)),
+            Number(east.toFixed(5)),
+          ]);
+        }
+      }
+    };
+
+    map.on("mouseup", (e) => {
+      if (!latestPropsRef.current.drawMode || !dragStartRef.current) return;
+      finishDrag([e.lngLat.lat, e.lngLat.lng]);
+    });
+
+    const onWindowMouseUp = () => {
+      if (dragStartRef.current) {
+        finishDrag(null);
+      }
+    };
+    window.addEventListener("mouseup", onWindowMouseUp);
+
     map.on("click", (e) => {
+      if (suppressNextClickRef.current) {
+        suppressNextClickRef.current = false;
+        return;
+      }
+      if (latestPropsRef.current.drawMode) return;
       latestPropsRef.current.onMapClick(
         Number(e.lngLat.lat.toFixed(5)),
         Number(e.lngLat.lng.toFixed(5))
@@ -347,6 +493,7 @@ export default function MapPicker({
     mapRef.current = map;
 
     return () => {
+      window.removeEventListener("mouseup", onWindowMouseUp);
       loadedRef.current = false;
       map.remove();
       mapRef.current = null;
@@ -405,8 +552,10 @@ export default function MapPicker({
     );
   };
 
+  const sectorKm = 4 * scaleDivisor(scale);
+
   return (
-    <div className="viewport">
+    <div className={`viewport ${drawMode ? "draw-mode-active" : ""}`}>
       <div className="viewport-controls" role="toolbar" aria-label="Map controls">
         {BASEMAP_OPTIONS.map((opt) => (
           <button
@@ -422,6 +571,17 @@ export default function MapPicker({
             {opt.label}
           </button>
         ))}
+        <span className="ctrl-divider" aria-hidden="true" />
+        <button
+          type="button"
+          aria-pressed={drawMode}
+          className={`ctrl-btn ${drawMode ? "active" : ""}`}
+          title="Drag on the map to draw a custom bounding box"
+          onClick={() => setDrawMode((d) => !d)}
+        >
+          <BoundingBox size={14} weight={drawMode ? "fill" : "regular"} />
+          Draw Box
+        </button>
         <span className="ctrl-divider" aria-hidden="true" />
         <button
           type="button"
@@ -456,7 +616,11 @@ export default function MapPicker({
       <div ref={containerRef} className="viewport" />
 
       <div ref={coordsPillRef} className="map-coords-pill">
-        {`${Math.abs(center[0]).toFixed(4)}°${center[0] >= 0 ? "N" : "S"}  ·  ${Math.abs(center[1]).toFixed(4)}°${center[1] >= 0 ? "E" : "W"}  ·  Click map to pick 4×4 km`}
+        {`${Math.abs(center[0]).toFixed(4)}°${center[0] >= 0 ? "N" : "S"}  ·  ${Math.abs(center[1]).toFixed(4)}°${center[1] >= 0 ? "E" : "W"}  ·  ${
+          drawMode
+            ? "Drag to draw custom bounding box"
+            : `Click map to pick ${sectorKm}×${sectorKm} km`
+        }`}
       </div>
     </div>
   );

@@ -1,4 +1,4 @@
-import type { ScaleMode } from "./api";
+import type { ProgressFrame, ScaleMode } from "./api";
 
 /** Short deterministic FNV-1a 32-bit hex hash to prevent project slug collisions. */
 export function shortHash(input: string): string {
@@ -47,6 +47,97 @@ export function formatScale(s: ScaleMode): string {
     case "OneToNineteen":
       return "1:19";
   }
+}
+
+/** Scale divisor matching `src/data/atlas.ts` (kept inline for standalone node test compatibility). */
+function getScaleFactor(scale: ScaleMode): number {
+  switch (scale) {
+    case "OneToOne":
+      return 1;
+    case "OneToFive":
+      return 5;
+    case "OneToTen":
+      return 10;
+    case "OneToNineteen":
+      return 19;
+  }
+}
+
+/**
+ * Returns a [south, west, north, east] bbox centered at (lat, lon) covering
+ * exactly one scaled 4×4 km sector: 4 km at 1:1, 20 km at 1:5, 40 km at 1:10, 76 km at 1:19.
+ */
+export function scaleAwareClickBbox(
+  lat: number,
+  lon: number,
+  scale: ScaleMode
+): [number, number, number, number] {
+  const div = getScaleFactor(scale);
+  const dLat = (4 * div) / 111.32;
+  const dLon = dLat / Math.max(Math.cos((lat * Math.PI) / 180), 0.1);
+  return [
+    Math.max(-89.9, lat - dLat / 2),
+    Math.max(-179.9, lon - dLon / 2),
+    Math.min(89.9, lat + dLat / 2),
+    Math.min(179.9, lon + dLon / 2),
+  ];
+}
+
+/** Normalizes two arbitrary corner points [lat, lon] into [south, west, north, east]. */
+export function normalizeBbox(
+  a: [number, number],
+  b: [number, number]
+): [number, number, number, number] {
+  const south = Math.min(a[0], b[0]);
+  const north = Math.max(a[0], b[0]);
+  const west = Math.min(a[1], b[1]);
+  const east = Math.max(a[1], b[1]);
+  return [south, west, north, east];
+}
+
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+/** Parses WebSocket job frames that may be either plain strings or structured JSON progress objects. */
+export function parseWsMessage(raw: string): {
+  text: string;
+  progress?: ProgressFrame;
+} {
+  const trimmed = raw.trim();
+  if (trimmed.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(trimmed) as Partial<ProgressFrame>;
+      if (
+        parsed &&
+        parsed.type === "progress" &&
+        typeof parsed.message === "string"
+      ) {
+        return {
+          text: parsed.message,
+          progress: {
+            type: "progress",
+            project_id: parsed.project_id,
+            stage: parsed.stage,
+            current: typeof parsed.current === "number" ? parsed.current : undefined,
+            total: typeof parsed.total === "number" ? parsed.total : undefined,
+            pct:
+              typeof parsed.pct === "number"
+                ? Math.max(0, Math.min(100, parsed.pct))
+                : undefined,
+            message: parsed.message,
+          },
+        };
+      }
+    } catch {
+      // fall through to plain text
+    }
+  }
+  return { text: raw };
 }
 
 /** Matches backend `compute_grid_slice` so 2D Atlas grid previews built sectors faithfully. */

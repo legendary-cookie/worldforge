@@ -123,6 +123,18 @@ pub fn synthesize_sparse_buildings(
     h: u32,
     tile_size_m: f64,
 ) {
+    synthesize_sparse_buildings_with_seed(roads, buildings, landcover, w, h, tile_size_m, 0);
+}
+
+pub fn synthesize_sparse_buildings_with_seed(
+    roads: &[RoadFeature],
+    buildings: &mut Vec<BuildingFeature>,
+    landcover: &[u8],
+    w: u32,
+    h: u32,
+    tile_size_m: f64,
+    tile_seed: u64,
+) {
     if roads.is_empty() || buildings.len() >= 40 {
         return;
     }
@@ -157,7 +169,7 @@ pub fn synthesize_sparse_buildings(
     let spacing_m = 75.0 * offset_scale;
     let lateral_offset = 22.0 * offset_scale;
 
-    let mut next_id = 900_000_000u64;
+    let mut next_id = 900_000_000u64.saturating_add(tile_seed.wrapping_mul(1_000));
     let mut added = 0usize;
 
     let sample_lc = |cx: f64, cz: f64| -> u8 {

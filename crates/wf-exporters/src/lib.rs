@@ -12,7 +12,7 @@ pub mod minecraft;
 
 pub use beamng::{BeamNgSummary, export_beamng_zip};
 pub use fs25::{Fs25Summary, export_fs25_zip};
-pub use minecraft::{MinecraftSummary, export_minecraft_zip};
+pub use minecraft::{MinecraftSummary, export_minecraft_zip, export_minecraft_zip_with_scale};
 
 pub(crate) fn encode_16bit_gray_png(
     rasters: &TileRasters,
@@ -183,6 +183,7 @@ pub(crate) fn load_stitched_world(ir_root: &Path) -> Result<StitchedWorld> {
     let mut elevation_m = vec![0.0f32; full_w * full_h];
     let mut landcover = vec![1u8; full_w * full_h];
     let mut merged = wf_ir::schema::TileVectors::default();
+    let mut seen_buildings = std::collections::HashSet::new();
 
     for (tx, ty, r, v) in parsed {
         let gx = (tx - min_tx) as usize;
@@ -209,6 +210,9 @@ pub(crate) fn load_stitched_world(ir_root: &Path) -> Result<StitchedWorld> {
             merged.roads.push(road);
         }
         for mut b in v.buildings {
+            if !seen_buildings.insert(b.id) {
+                continue;
+            }
             for pt in &mut b.footprint_xy {
                 pt[0] += off_x;
                 pt[1] += off_z;
@@ -353,7 +357,7 @@ mod tests {
             u32::from_le_bytes([ter_bytes[1], ter_bytes[2], ter_bytes[3], ter_bytes[4]]),
             512u32
         );
-        // Verify MissionGroup + Sun + road_asphalt_2lane + forest managedItemData
+        // Verify MissionGroup + Sun + ScatterSky + Forest + TSStatic buildings + WaterPlane/dae
         let mut items_str = String::new();
         z1.by_name("levels/demo/main/items.level.json")
             .unwrap()
@@ -361,7 +365,26 @@ mod tests {
             .unwrap();
         assert!(items_str.contains("MissionGroup"));
         assert!(items_str.contains("\"class\":\"Sun\""));
+        assert!(items_str.contains("\"class\":\"ScatterSky\""));
+        assert!(items_str.contains("\"class\":\"Forest\""));
+        assert!(items_str.contains("\"class\":\"TSStatic\""));
+        assert!(items_str.contains("/levels/demo/art/shapes/buildings.dae"));
         assert!(items_str.contains("/levels/demo/demo.ter"));
+        // Verify squareSize aligns 1:1 with TER_SIZE - 1 (511)
+        let ter_line = items_str
+            .lines()
+            .find(|l| l.contains("\"class\":\"TerrainBlock\""))
+            .unwrap();
+        let ter_val: serde_json::Value = serde_json::from_str(ter_line).unwrap();
+        assert!((ter_val["squareSize"].as_f64().unwrap() - 4000.0 / 511.0).abs() < 1e-6);
+        // Verify buildings.dae exists and is valid Collada XML
+        let mut dae_str = String::new();
+        z1.by_name("levels/demo/art/shapes/buildings.dae")
+            .unwrap()
+            .read_to_string(&mut dae_str)
+            .unwrap();
+        assert!(dae_str.contains("<COLLADA"));
+        assert!(dae_str.contains("<up_axis>Z_UP</up_axis>"));
         // Verify north-south orientation: northern road point (z=100 < half_d=2000) maps to positive BeamNG Y=+1900
         let road_line = items_str
             .lines()
@@ -386,10 +409,13 @@ mod tests {
             .read_to_string(&mut mats_str)
             .unwrap();
         assert!(mats_str.contains("road_asphalt_2lane"));
-        assert!(
-            z1.by_name("levels/demo/art/forest/managedItemData.json")
-                .is_ok()
-        );
+        assert!(mats_str.contains("baseColorBaseTex"));
+        let mut managed_str = String::new();
+        z1.by_name("levels/demo/art/forest/managedItemData.json")
+            .unwrap()
+            .read_to_string(&mut managed_str)
+            .unwrap();
+        assert!(managed_str.contains("east_coast_usa/art/shapes/trees/trees_spruce/spruce_01.dae"));
         assert!(
             z1.by_name("levels/demo/forest/pine_tree.forest4.json")
                 .is_ok()
@@ -398,9 +424,17 @@ mod tests {
 
         let fs25_zip = dir.path().join("fs25.zip");
         let f_res = export_fs25_zip(&ir_root, &fs25_zip, "demo").unwrap();
-        assert_eq!(f_res.dem_size, 513);
+        assert_eq!(f_res.dem_size, 1025);
         let mut z2 = zip::ZipArchive::new(std::fs::File::open(&fs25_zip).unwrap()).unwrap();
-        assert!(z2.by_name("modDesc.xml").is_ok());
+        let mut desc_str = String::new();
+        z2.by_name("modDesc.xml")
+            .unwrap()
+            .read_to_string(&mut desc_str)
+            .unwrap();
+        assert!(desc_str.contains("descVersion=\"95\""));
+        assert!(desc_str.contains("className=\"FSBaseMission\""));
+        assert!(desc_str.contains("icon.png"));
+        assert!(z2.by_name("icon.png").is_ok());
         assert!(z2.by_name("maps/map_dem.png").is_ok());
         let mut i3d_str = String::new();
         z2.by_name("maps/map.i3d")
@@ -408,7 +442,10 @@ mod tests {
             .read_to_string(&mut i3d_str)
             .unwrap();
         assert!(i3d_str.contains("TerrainTransformGroup"));
-        assert!(i3d_str.contains("maps/map_dem.png"));
+        assert!(i3d_str.contains("filename=\"map_dem.png\""));
+        assert!(!i3d_str.contains("filename=\"maps/map_dem.png\""));
+        assert!(i3d_str.contains("filename=\"data/forest01_weight.png\""));
+        assert!(i3d_str.contains("filename=\"data/farmland01_weight.png\""));
         let mut map_xml_str = String::new();
         z2.by_name("maps/map.xml")
             .unwrap()
@@ -416,13 +453,20 @@ mod tests {
             .unwrap();
         assert!(map_xml_str.contains("<base>"));
         assert!(map_xml_str.contains("<hotspots/>"));
-        assert!(map_xml_str.contains("<farmlands/>"));
+        assert!(map_xml_str.contains("farmlands.xml"));
+        assert!(z2.by_name("maps/farmlands.xml").is_ok());
         assert!(z2.by_name("maps/data/grass01_weight.png").is_ok());
+        assert!(z2.by_name("maps/data/forest01_weight.png").is_ok());
+        assert!(z2.by_name("maps/data/farmland01_weight.png").is_ok());
+        assert!(z2.by_name("maps/data/infoLayer_farmland.png").is_ok());
 
         let mc_zip = dir.path().join("minecraft.zip");
         let m_res = export_minecraft_zip(&ir_root, &mc_zip, "demo").unwrap();
-        assert_eq!(m_res.chunk_count, 1024);
+        assert_eq!(m_res.size_blocks, 1024);
+        assert_eq!(m_res.region_count, 4);
+        assert_eq!(m_res.chunk_count, 4096);
         let mut z3 = zip::ZipArchive::new(std::fs::File::open(&mc_zip).unwrap()).unwrap();
+        assert!(z3.by_name("demo/region/r.1.1.mca").is_ok());
         let mut lvl_gz = Vec::new();
         z3.by_name("demo/level.dat")
             .unwrap()
@@ -434,6 +478,9 @@ mod tests {
         let lvl_lossy = String::from_utf8_lossy(&lvl_nbt);
         assert!(lvl_lossy.contains("Version"));
         assert!(lvl_lossy.contains("WorldGenSettings"));
+        assert!(lvl_lossy.contains("structure_overrides"));
+        assert!(lvl_lossy.contains("minecraft:the_nether"));
+        assert!(lvl_lossy.contains("minecraft:the_end"));
         assert!(lvl_lossy.contains("GameType"));
         assert!(lvl_lossy.contains("allowCommands"));
 
@@ -450,10 +497,20 @@ mod tests {
         assert!(nbt_lossy.contains("block_states"));
         assert!(nbt_lossy.contains("minecraft:grass_block"));
         assert!(nbt_lossy.contains("snowy"));
+        assert!(nbt_lossy.contains("isLightOn"));
         assert!(nbt_lossy.contains("WORLD_SURFACE"));
         assert!(nbt_lossy.contains("MOTION_BLOCKING"));
+        assert!(nbt_lossy.contains("MOTION_BLOCKING_NO_LEAVES"));
+        assert!(nbt_lossy.contains("OCEAN_FLOOR"));
         assert!(nbt_lossy.contains("LastUpdate"));
         assert!(nbt_lossy.contains("InhabitedTime"));
+
+        // Verify scale 8 produces compact 1x1 region (512x512 blocks = 1024 chunks)
+        let mc_zip_8 = dir.path().join("minecraft_8.zip");
+        let m_res_8 = export_minecraft_zip_with_scale(&ir_root, &mc_zip_8, "demo8", 8).unwrap();
+        assert_eq!(m_res_8.size_blocks, 512);
+        assert_eq!(m_res_8.region_count, 1);
+        assert_eq!(m_res_8.chunk_count, 1024);
     }
 
     #[test]
@@ -521,5 +578,263 @@ mod tests {
         assert!((stitched.world_width_m - 8000.0).abs() < 1e-6);
         assert!((stitched.world_depth_m - 4000.0).abs() < 1e-6);
         assert_eq!(stitched.vectors.rails.len(), 2);
+    }
+
+    #[test]
+    fn stitched_world_deduplicates_buildings_by_id() {
+        let dir = tempdir().unwrap();
+        let ir_root = dir.path().join("ir/v1");
+        let manifest = WorldManifest {
+            schema_version: "1.0.0".to_string(),
+            origin_lat: 47.16,
+            origin_lon: 9.555,
+            origin_sw_lat: None,
+            origin_sw_lon: None,
+            scale: ScaleMode::OneToOne,
+            preset: DataPreset::Balanced,
+            tile_size_m: 4000.0,
+            tiles: vec!["t+0000+0000".to_string(), "t+0001+0000".to_string()],
+            attribution: vec![],
+        };
+        write_manifest(&ir_root, &manifest).unwrap();
+        let shared = BuildingFeature {
+            id: 777,
+            height_m: 12.0,
+            ground_y: 0.0,
+            floors: 3,
+            roof_shape: "flat".to_string(),
+            roof_color: "#888888".to_string(),
+            material: "brick".to_string(),
+            use_kind: "residential".to_string(),
+            landmark: false,
+            footprint_xy: vec![[10.0, 10.0], [20.0, 10.0], [20.0, 20.0], [10.0, 20.0]],
+        };
+        for tid in &manifest.tiles {
+            let td = ir_root.join("tiles").join(tid);
+            write_tile_rasters(
+                &td,
+                &TileRasters {
+                    width: 4,
+                    height: 4,
+                    elevation_m: vec![10.0; 16],
+                    landcover: vec![1; 16],
+                    canopy_m: vec![4; 16],
+                    environment_rgba: vec![128; 64],
+                },
+            )
+            .unwrap();
+            write_tile_vectors(
+                &td,
+                &TileVectors {
+                    buildings: vec![shared.clone()],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+        let stitched = load_stitched_world(&ir_root).unwrap();
+        assert_eq!(
+            stitched.vectors.buildings.len(),
+            1,
+            "duplicate building id across tiles must be deduplicated"
+        );
+    }
+
+    #[test]
+    fn beamng_concave_building_uses_ccw_winding_and_earcut_roof() {
+        let dir = tempdir().unwrap();
+        let ir_root = dir.path().join("ir/v1");
+        let manifest = WorldManifest {
+            schema_version: "1.0.0".to_string(),
+            origin_lat: 47.16,
+            origin_lon: 9.555,
+            origin_sw_lat: None,
+            origin_sw_lon: None,
+            scale: ScaleMode::OneToOne,
+            preset: DataPreset::Balanced,
+            tile_size_m: 4000.0,
+            tiles: vec!["t+0000+0000".to_string()],
+            attribution: vec![],
+        };
+        write_manifest(&ir_root, &manifest).unwrap();
+        let td = ir_root.join("tiles/t+0000+0000");
+        write_tile_rasters(
+            &td,
+            &TileRasters {
+                width: 4,
+                height: 4,
+                elevation_m: vec![10.0; 16],
+                landcover: vec![1; 16],
+                canopy_m: vec![4; 16],
+                environment_rgba: vec![128; 64],
+            },
+        )
+        .unwrap();
+        // L-shaped concave footprint (6 vertices) in clockwise order
+        let l_shape = vec![
+            [100.0, 100.0],
+            [140.0, 100.0],
+            [140.0, 115.0],
+            [115.0, 115.0],
+            [115.0, 140.0],
+            [100.0, 140.0],
+        ];
+        write_tile_vectors(
+            &td,
+            &TileVectors {
+                buildings: vec![BuildingFeature {
+                    id: 9,
+                    height_m: 10.0,
+                    ground_y: 0.0,
+                    floors: 3,
+                    roof_shape: "flat".to_string(),
+                    roof_color: "#888888".to_string(),
+                    material: "concrete".to_string(),
+                    use_kind: "commercial".to_string(),
+                    landmark: false,
+                    footprint_xy: l_shape,
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let zip_path = dir.path().join("beamng_l.zip");
+        let summary = export_beamng_zip(&ir_root, &zip_path, "ltest").unwrap();
+        assert_eq!(summary.building_count, 1);
+        let mut z = zip::ZipArchive::new(std::fs::File::open(&zip_path).unwrap()).unwrap();
+        let mut dae = String::new();
+        z.by_name("levels/ltest/art/shapes/buildings.dae")
+            .unwrap()
+            .read_to_string(&mut dae)
+            .unwrap();
+        // Extract position array and triangle indices, verify no roof triangle lies in the concave notch
+        let pos_start = dae.find("id=\"buildings_pos_arr\"").unwrap();
+        let pos_gt = dae[pos_start..].find('>').unwrap() + pos_start + 1;
+        let pos_end = dae[pos_gt..].find("</float_array>").unwrap() + pos_gt;
+        let pos_vals: Vec<f32> = dae[pos_gt..pos_end]
+            .split_whitespace()
+            .map(|s| s.parse().unwrap())
+            .collect();
+        let p_start = dae.find("<p>").unwrap() + 3;
+        let p_end = dae.find("</p>").unwrap();
+        let idx_vals: Vec<usize> = dae[p_start..p_end]
+            .split_whitespace()
+            .map(|s| s.parse().unwrap())
+            .collect();
+        let n_start = dae.find("id=\"buildings_norm_arr\"").unwrap();
+        let n_gt = dae[n_start..].find('>').unwrap() + n_start + 1;
+        let n_end = dae[n_gt..].find("</float_array>").unwrap() + n_gt;
+        let n_vals: Vec<f32> = dae[n_gt..n_end]
+            .split_whitespace()
+            .map(|s| s.parse().unwrap())
+            .collect();
+        let mut roof_tri_count = 0usize;
+        for tri in idx_vals.chunks_exact(6) {
+            let ni = tri[1];
+            let nz = n_vals[ni * 3 + 2];
+            if nz > 0.9 {
+                roof_tri_count += 1;
+                let (v0, v1, v2) = (tri[0], tri[2], tri[4]);
+                let p0 = [pos_vals[v0 * 3], pos_vals[v0 * 3 + 1]];
+                let p1 = [pos_vals[v1 * 3], pos_vals[v1 * 3 + 1]];
+                let p2 = [pos_vals[v2 * 3], pos_vals[v2 * 3 + 1]];
+                let cross = (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p1[1] - p0[1]) * (p2[0] - p0[0]);
+                assert!(
+                    cross >= -1e-4,
+                    "roof triangle must be CCW (+Z), got cross={cross}"
+                );
+                // Centroid must not land inside concave notch: wx in (115,140), wz in (115,140)
+                // BeamNG: x = wx - 2000, y = 2000 - wz => x > -1885 && y < 1885
+                let cx = (p0[0] + p1[0] + p2[0]) / 3.0;
+                let cy = (p0[1] + p1[1] + p2[1]) / 3.0;
+                assert!(
+                    !(cx > -1884.0 && cy < 1884.0),
+                    "earcut roof triangle centroid ({cx}, {cy}) must not fill concave notch"
+                );
+            }
+        }
+        assert_eq!(
+            roof_tri_count, 4,
+            "6-vertex L-shape must yield 4 roof triangles"
+        );
+    }
+
+    #[test]
+    fn minecraft_ocean_floor_is_below_world_surface_on_water_cells() {
+        let dir = tempdir().unwrap();
+        let ir_root = dir.path().join("ir/v1");
+        let manifest = WorldManifest {
+            schema_version: "1.0.0".to_string(),
+            origin_lat: 47.16,
+            origin_lon: 9.555,
+            origin_sw_lat: None,
+            origin_sw_lon: None,
+            scale: ScaleMode::OneToOne,
+            preset: DataPreset::Balanced,
+            tile_size_m: 4000.0,
+            tiles: vec!["t+0000+0000".to_string()],
+            attribution: vec![],
+        };
+        write_manifest(&ir_root, &manifest).unwrap();
+        let td = ir_root.join("tiles/t+0000+0000");
+        write_tile_rasters(
+            &td,
+            &TileRasters {
+                width: 4,
+                height: 4,
+                elevation_m: vec![20.0; 16],
+                landcover: vec![5; 16], // all water
+                canopy_m: vec![0; 16],
+                environment_rgba: vec![128; 64],
+            },
+        )
+        .unwrap();
+        write_tile_vectors(&td, &TileVectors::default()).unwrap();
+
+        let mc_zip = dir.path().join("mc_water.zip");
+        let summary = export_minecraft_zip_with_scale(&ir_root, &mc_zip, "watertest", 8).unwrap();
+        assert_eq!(summary.requested_meters_per_block, 8);
+        assert!(summary.effective_meters_per_block > 0.0);
+
+        let mut z = zip::ZipArchive::new(std::fs::File::open(&mc_zip).unwrap()).unwrap();
+        let mut mca_bytes = Vec::new();
+        z.by_name("watertest/region/r.0.0.mca")
+            .unwrap()
+            .read_to_end(&mut mca_bytes)
+            .unwrap();
+        let mut dec = flate2::read::ZlibDecoder::new(&mca_bytes[8192 + 5..]);
+        let mut nbt = Vec::new();
+        dec.read_to_end(&mut nbt).unwrap();
+
+        fn find_long_array(nbt: &[u8], name: &str) -> Vec<i64> {
+            let mut key = vec![12u8];
+            key.extend_from_slice(&(name.len() as u16).to_be_bytes());
+            key.extend_from_slice(name.as_bytes());
+            let pos = nbt
+                .windows(key.len())
+                .position(|w| w == key.as_slice())
+                .unwrap()
+                + key.len();
+            let len = i32::from_be_bytes(nbt[pos..pos + 4].try_into().unwrap()) as usize;
+            let mut out = Vec::with_capacity(len);
+            for i in 0..len {
+                let off = pos + 4 + i * 8;
+                out.push(i64::from_be_bytes(nbt[off..off + 8].try_into().unwrap()));
+            }
+            out
+        }
+        let unpack = |arr: &[i64], idx: usize| -> i32 {
+            let li = idx / 7;
+            let bo = (idx % 7) * 9;
+            (((arr[li] as u64) >> bo) & 0x1ff) as i32
+        };
+        let ws = find_long_array(&nbt, "WORLD_SURFACE");
+        let of = find_long_array(&nbt, "OCEAN_FLOOR");
+        assert!(
+            unpack(&of, 0) < unpack(&ws, 0),
+            "OCEAN_FLOOR ({}) must be below WORLD_SURFACE ({}) on water cells",
+            unpack(&of, 0),
+            unpack(&ws, 0)
+        );
     }
 }

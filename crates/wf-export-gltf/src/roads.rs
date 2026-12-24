@@ -42,7 +42,7 @@ pub fn build_road_and_water_meshes(roads: &[RoadFeature]) -> (Vec<[f32; 3]>, Vec
             positions.push([a[0] as f32 - nx, a[1] as f32 + 0.05, a[2] as f32 - nz]);
             positions.push([b[0] as f32 + nx, b[1] as f32 + 0.05, b[2] as f32 + nz]);
             positions.push([b[0] as f32 - nx, b[1] as f32 + 0.05, b[2] as f32 - nz]);
-            indices.extend_from_slice(&[base, base + 1, base + 2, base + 2, base + 1, base + 3]);
+            indices.extend_from_slice(&[base, base + 2, base + 1, base + 2, base + 3, base + 1]);
         }
     }
     (positions, indices)
@@ -93,11 +93,11 @@ pub fn build_water_meshes(
                 positions.push([b[0] as f32 - nx, yb, b[1] as f32 - nz]);
                 indices.extend_from_slice(&[
                     base,
-                    base + 1,
-                    base + 2,
                     base + 2,
                     base + 1,
+                    base + 2,
                     base + 3,
+                    base + 1,
                 ]);
             }
         }
@@ -123,7 +123,7 @@ pub fn build_rail_meshes(rails: &[RailFeature]) -> (Vec<[f32; 3]>, Vec<u32>) {
             positions.push([a[0] as f32 - nx, a[1] as f32 + 0.18, a[2] as f32 - nz]);
             positions.push([b[0] as f32 + nx, b[1] as f32 + 0.18, b[2] as f32 + nz]);
             positions.push([b[0] as f32 - nx, b[1] as f32 + 0.18, b[2] as f32 - nz]);
-            indices.extend_from_slice(&[base, base + 1, base + 2, base + 2, base + 1, base + 3]);
+            indices.extend_from_slice(&[base, base + 2, base + 1, base + 2, base + 3, base + 1]);
         }
     }
     (positions, indices)
