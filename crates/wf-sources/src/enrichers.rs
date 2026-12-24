@@ -12,10 +12,12 @@ pub struct AttributionCollector {
 }
 
 impl AttributionCollector {
+    /// Records only datasets actually fetched during the build.
+    /// Optional non-commercial sources should be recorded via `add_optional` only when fetched.
     pub fn for_actual_sources(
         used_osm: bool,
         used_terrarium: bool,
-        include_non_commercial: bool,
+        _include_non_commercial: bool,
     ) -> Self {
         let mut c = Self::default();
         if used_osm {
@@ -27,10 +29,6 @@ impl AttributionCollector {
                 "Open / CC-BY 4.0",
                 false,
             );
-        }
-        if include_non_commercial {
-            c.add_optional("FABDEM", "CC BY-NC-SA 4.0", true);
-            c.add_optional("EOX Sentinel-2 Cloudless", "CC BY-NC-SA 4.0", true);
         }
         c
     }

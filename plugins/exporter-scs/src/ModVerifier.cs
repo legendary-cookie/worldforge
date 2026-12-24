@@ -18,12 +18,14 @@ public static class ModVerifier
         var entries = archive.Entries.Select(e => e.FullName.Replace('\\', '/')).ToList();
         var hasManifest = entries.Contains("manifest.sii");
         var hasAttr = entries.Contains("ATTRIBUTION.txt");
+        var hasMapData = entries.Contains("def/map_data.sii");
+        var hasCity = entries.Any(e => e.StartsWith("def/city/", StringComparison.OrdinalIgnoreCase) && e.EndsWith(".sui", StringComparison.OrdinalIgnoreCase));
         var hasMbd = entries.Contains($"map/{modName}.mbd");
         var hasBase = entries.Any(e => e.StartsWith($"map/{modName}/", StringComparison.OrdinalIgnoreCase) && e.EndsWith(".base", StringComparison.OrdinalIgnoreCase));
 
-        if (!hasManifest || !hasAttr || !hasMbd || !hasBase)
+        if (!hasManifest || !hasAttr || !hasMapData || !hasCity || !hasMbd || !hasBase)
         {
-            return new VerifyResult(false, "Archive missing required manifest.sii, ATTRIBUTION.txt, .mbd, or .base sector", entries);
+            return new VerifyResult(false, "Archive missing required manifest.sii, ATTRIBUTION.txt, def/map_data.sii, def/city/*.sui, .mbd, or .base sector", entries);
         }
 
         var stagingMbd = Path.Combine(outDir, $"{modName}_staging", "map", $"{modName}.mbd");

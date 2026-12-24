@@ -22,7 +22,8 @@ public static class ScsMapBuilder
         string outDir,
         string modName,
         string dlcMode,
-        string perfTier)
+        string perfTier,
+        string gameTarget = "ets2")
     {
         var stagingDir = Path.Combine(outDir, $"{modName}_staging");
         if (Directory.Exists(stagingDir))
@@ -43,7 +44,7 @@ public static class ScsMapBuilder
             CityScale = 1,
         };
 
-        var assets = AssetCatalog.Inspect(null, dlcMode);
+        var assets = AssetCatalog.Inspect(null, dlcMode, gameTarget);
         var motorwayLook = assets.RoadMotorway ?? "un22_2m";
         var primaryLook = assets.RoadPrimary ?? "un11_2m";
         var urbanLook = assets.RoadUrban ?? primaryLook;
@@ -57,7 +58,10 @@ public static class ScsMapBuilder
         var guardrailTok = assets.RailingGuardrail;
         var bridgeRailTok = assets.RailingBridge;
         var bridgeLook = assets.RoadBridge ?? primaryLook;
-        var ets2Country = ResolveEts2Country(ir.Manifest.OriginLat, ir.Manifest.OriginLon);
+        var ets2Country = assets.IsAts
+            ? "california"
+            : ResolveEts2Country(ir.Manifest.OriginLat, ir.Manifest.OriginLon);
+        var scaleDiv = Math.Max(1.0, map.NormalScale);
 
         var buildingCapPerTile = perfTier switch
         {
@@ -152,6 +156,19 @@ public static class ScsMapBuilder
                         seg = seg.Append(pts[i + 1]);
                     }
                     ConfigureRoadSegment(seg, road.Class, road.ZLayer > 0, grassMat, forestVeg, guardrailTok, bridgeRailTok, tileRoadSegs);
+                    if (!assets.IsAts && assets.CountryIds is not null && assets.CountryIds.Count > 0)
+                    {
+                        var (lat0, lon0) = ApproxLatLon(ir.Manifest.OriginLat, ir.Manifest.OriginLon, pts[i].X * scaleDiv, -pts[i].Z * scaleDiv);
+                        var (lat1, lon1) = ApproxLatLon(ir.Manifest.OriginLat, ir.Manifest.OriginLon, pts[i + 1].X * scaleDiv, -pts[i + 1].Z * scaleDiv);
+                        var c0 = ResolveEts2Country(lat0, lon0);
+                        var c1 = ResolveEts2Country(lat1, lon1);
+                        if (c0 != c1 && assets.CountryIds.TryGetValue(c0, out var id0) && assets.CountryIds.TryGetValue(c1, out var id1))
+                        {
+                            seg.Node.IsCountryBorder = true;
+                            seg.Node.BackwardCountry = id0;
+                            seg.Node.ForwardCountry = id1;
+                        }
+                    }
                     roadCount++;
                     tileRoadSegs++;
                 }
@@ -176,6 +193,7 @@ public static class ScsMapBuilder
                     var chosen = PickBuildingModel(assets.Buildings, b);
                     var model = TruckLib.ScsMap.Model.Add(map, new Vector3(cx, b.GroundY, cz), chosen.Token, chosen.Variant, chosen.Look);
                     model.Node.Rotation = Quaternion.CreateFromAxisAngle(Vector3.UnitY, yaw);
+                    model.ViewDistance = b.HeightM >= 14f ? (ushort)1000 : (ushort)500;
                     buildingCenters2D.Add(center2D);
                     tileBuildings++;
                     buildingCount++;
@@ -245,12 +263,59 @@ public static class ScsMapBuilder
             CityArea.Add(map, new Vector3(city.X, city.Y, city.Z), city.Token, 350f, 350f);
         }
 
-        // Playable Starter Hub (Crossroad + Garage + Service) at the primary city
+        // Playable Starter Hub (Crossroad + Garage + Service + Company Depots + Ferry Ports)
         PlaceStarterHub(map, assets, firstCity.Token, new Vector3(firstCity.X, firstCity.Y, firstCity.Z), primaryLook);
+        var companyToken = assets.IsAts ? "walbert" : "tradeaux";
+        var companyCities = PlaceCompanyDepots(map, assets, citiesToPlace, companyToken);
+        var ferryPorts = PlaceFerryPorts(map, assets, citiesToPlace, new Vector3(avgX, avgY, avgZ));
 
         var mapDir = Path.Combine(stagingDir, "map");
         Directory.CreateDirectory(mapDir);
         map.Save(mapDir, modName);
+
+        // Mandatory standalone def/map_data.sii for world map & GPS
+        Directory.CreateDirectory(Path.Combine(stagingDir, "def"));
+        File.WriteAllText(
+            Path.Combine(stagingDir, "def", "map_data.sii"),
+            "SiiNunit\n{\nmap_data : .map.data\n{\n\tcamera_limits_min: (-500000.0, -500000.0)\n\tcamera_limits_max: (500000.0, 500000.0)\n\tui_map_center: (0.0, 0.0)\n\tui_map_size: (100000.0, 100000.0)\n\tui_map_camera_min: (-50000.0, -50000.0)\n\tui_map_camera_max: (50000.0, 50000.0)\n}\n}\n",
+            Encoding.UTF8);
+
+        foreach (var cityTok in companyCities)
+        {
+            var compEditorDir = Path.Combine(stagingDir, "def", "company", companyToken, "editor");
+            Directory.CreateDirectory(compEditorDir);
+            File.WriteAllText(
+                Path.Combine(compEditorDir, $"{cityTok}.sii"),
+                $"SiiNunit\n{{\ncompany_def : .{(cityTok.Length > 8 ? cityTok[..8] : cityTok)}\n{{\n\tcity: {cityTok}\n\tprefab: {assets.PrefabCompany?.Token ?? "31"}\n}}\n}}\n",
+                Encoding.UTF8);
+        }
+
+        if (ferryPorts.Count == 2)
+        {
+            var defFerryDir = Path.Combine(stagingDir, "def", "ferry");
+            var defConnDir = Path.Combine(defFerryDir, "connection");
+            Directory.CreateDirectory(defConnDir);
+            foreach (var fp in ferryPorts)
+            {
+                File.WriteAllText(
+                    Path.Combine(stagingDir, "def", $"ferry.{fp.Token}.sii"),
+                    $"SiiNunit\n{{\n@include \"ferry/{fp.Token}.sui\"\n}}\n",
+                    Encoding.UTF8);
+                File.WriteAllText(
+                    Path.Combine(defFerryDir, $"{fp.Token}.sui"),
+                    $"ferry_data: ferry.{fp.Token}\n{{\n\tferry_name: \"{fp.DisplayName}\"\n\tferry_name_localized: \"{fp.DisplayName}\"\n}}\n",
+                    Encoding.UTF8);
+            }
+            var (pa, pb) = (ferryPorts[0], ferryPorts[1]);
+            File.WriteAllText(
+                Path.Combine(defConnDir, $"{pa.Token}_{pb.Token}.sii"),
+                $"SiiNunit\n{{\nferry_connection : ferry.conn.{pa.Token}.{pb.Token}\n{{\n\tprice: 250\n\ttime: 120\n\tdistance: 40\n}}\n}}\n",
+                Encoding.UTF8);
+            File.WriteAllText(
+                Path.Combine(defConnDir, $"{pb.Token}_{pa.Token}.sii"),
+                $"SiiNunit\n{{\nferry_connection : ferry.conn.{pb.Token}.{pa.Token}\n{{\n\tprice: 250\n\ttime: 120\n\tdistance: 40\n}}\n}}\n",
+                Encoding.UTF8);
+        }
 
         var defCityDir = Path.Combine(stagingDir, "def", "city");
         Directory.CreateDirectory(defCityDir);
@@ -453,6 +518,7 @@ public static class ScsMapBuilder
         var garPrefab = Prefab.Add(map, garPos, assets.PrefabGarage.Token, garPpd, garPmd, null);
         var garage = Garage.Add(map, garPrefab, garPos);
         garage.CityName = cityToken;
+        garage.IsBuyPoint = true;
 
         var srvPos = center + new Vector3(-95f, 0f, 0f);
         var srvPrefab = Prefab.Add(map, srvPos, assets.PrefabService.Token, srvPpd, srvPmd, null);
@@ -548,6 +614,65 @@ public static class ScsMapBuilder
         return len;
     }
 
+    private static List<string> PlaceCompanyDepots(
+        Map map,
+        AssetCatalogInfo assets,
+        List<(string Token, string DisplayName, float X, float Y, float Z, int Priority)> cities,
+        string companyToken)
+    {
+        var placed = new List<string>();
+        if (assets.PrefabCompany is null) return placed;
+        if (!AssetCatalog.TryLoadPrefabFiles(null, assets.PrefabCompany, out var ppd, out var pmd) || ppd is null || pmd is null)
+            return placed;
+
+        foreach (var city in cities.Take(4))
+        {
+            var pos = new Vector3(city.X + 180f, city.Y, city.Z + 120f);
+            var prefab = Prefab.Add(map, pos, assets.PrefabCompany.Token, ppd, pmd, null);
+            var comp = Company.Add(map, prefab, pos);
+            comp.CompanyName = companyToken;
+            comp.CityName = city.Token;
+            placed.Add(city.Token);
+        }
+        return placed;
+    }
+
+    private static List<(string Token, string DisplayName)> PlaceFerryPorts(
+        Map map,
+        AssetCatalogInfo assets,
+        List<(string Token, string DisplayName, float X, float Y, float Z, int Priority)> cities,
+        Vector3 fallbackCenter)
+    {
+        var ports = new List<(string Token, string DisplayName)>();
+        if (assets.PrefabPort is null) return ports;
+        if (!AssetCatalog.TryLoadPrefabFiles(null, assets.PrefabPort, out var ppd, out var pmd) || ppd is null || pmd is null)
+            return ports;
+
+        var p0Pos = cities.Count > 0 ? new Vector3(cities[0].X - 240f, cities[0].Y, cities[0].Z - 240f) : fallbackCenter + new Vector3(-240f, 0f, -240f);
+        var p1Pos = cities.Count > 1 ? new Vector3(cities[^1].X + 240f, cities[^1].Y, cities[^1].Z + 240f) : fallbackCenter + new Vector3(240f, 0f, 240f);
+
+        var tok0 = cities.Count > 0 ? $"p_{cities[0].Token}" : "p_north";
+        var tok1 = cities.Count > 1 ? $"p_{cities[^1].Token}" : "p_south";
+        if (tok0.Length > 12) tok0 = tok0[..12];
+        if (tok1.Length > 12) tok1 = tok1[..12];
+        if (tok0 == tok1) tok1 = "p_south";
+
+        _ = Prefab.Add(map, p0Pos, assets.PrefabPort.Token, ppd, pmd, null);
+        ports.Add((tok0, cities.Count > 0 ? $"{cities[0].DisplayName} Port" : "North Port"));
+
+        _ = Prefab.Add(map, p1Pos, assets.PrefabPort.Token, ppd, pmd, null);
+        ports.Add((tok1, cities.Count > 1 ? $"{cities[^1].DisplayName} Port" : "South Port"));
+
+        return ports;
+    }
+
+    private static (double Lat, double Lon) ApproxLatLon(double originLat, double originLon, double eastM, double northM)
+    {
+        var lat = originLat + northM / 111_320.0;
+        var lon = originLon + eastM / (111_320.0 * Math.Max(0.1, Math.Cos(originLat * Math.PI / 180.0)));
+        return (lat, lon);
+    }
+
     private static string ResolveEts2Country(double lat, double lon)
     {
         if (lat is >= 45.8 and <= 47.9 && lon is >= 5.9 and <= 10.6) return "switzerland";
@@ -579,6 +704,7 @@ public static class ScsMapBuilder
         int segIdx)
     {
         seg.ShowInUiMap = true;
+        seg.ViewDistance = 1200;
         var isHighway = roadClass is "motorway" or "motorway_link" or "trunk" or "trunk_link";
         var isMajor = isHighway || roadClass is "primary" or "primary_link" or "secondary" or "secondary_link";
         var terrainSize = isMajor ? 40 : 10;

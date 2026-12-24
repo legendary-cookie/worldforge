@@ -94,6 +94,7 @@ export async function exportProject(
     tile_id: string;
     dlc_mode: string;
     perf_tier: string;
+    game_target?: string;
   }
 ): Promise<PluginEvent> {
   const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/export`, {
@@ -113,19 +114,27 @@ export async function openExportFolder(projectId: string): Promise<PluginEvent> 
   return res.json();
 }
 
-export async function installEts2Mod(projectId: string): Promise<PluginEvent> {
-  const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/install-ets2`, {
-    method: "POST",
-  });
-  if (!res.ok) throw new Error(`Install to ETS2 failed (export .scs first): ${res.status}`);
+export async function installEts2Mod(
+  projectId: string,
+  gameTarget = "ets2"
+): Promise<PluginEvent> {
+  const res = await fetch(
+    `/api/projects/${encodeURIComponent(projectId)}/install-ets2?game=${encodeURIComponent(gameTarget)}`,
+    { method: "POST" }
+  );
+  if (!res.ok) throw new Error(`Install to ${gameTarget.toUpperCase()} failed (export .scs first): ${res.status}`);
   return res.json();
 }
 
-export async function launchEts2Editor(projectId: string): Promise<PluginEvent> {
-  const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/launch-ets2-editor`, {
-    method: "POST",
-  });
-  if (!res.ok) throw new Error(`Launch ETS2 Editor failed (export .scs first): ${res.status}`);
+export async function launchEts2Editor(
+  projectId: string,
+  gameTarget = "ets2"
+): Promise<PluginEvent> {
+  const res = await fetch(
+    `/api/projects/${encodeURIComponent(projectId)}/launch-ets2-editor?game=${encodeURIComponent(gameTarget)}`,
+    { method: "POST" }
+  );
+  if (!res.ok) throw new Error(`Launch ${gameTarget.toUpperCase()} Editor failed (export .scs first): ${res.status}`);
   return res.json();
 }
 

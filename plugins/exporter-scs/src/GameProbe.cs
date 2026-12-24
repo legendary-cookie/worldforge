@@ -18,7 +18,7 @@ public static class GameProbe
         @"C:\Program Files (x86)\Steam\steamapps\common\American Truck Simulator",
     ];
 
-    public static GameProbeResult Probe(string? explicitPath)
+    public static GameProbeResult Probe(string? explicitPath, string preferredGame = "ets2")
     {
         string? detected = null;
         if (!string.IsNullOrWhiteSpace(explicitPath))
@@ -30,7 +30,10 @@ public static class GameProbe
         }
         else
         {
-            foreach (var candidate in DefaultPaths)
+            var ordered = preferredGame.Equals("ats", StringComparison.OrdinalIgnoreCase)
+                ? DefaultPaths.Reverse().ToArray()
+                : DefaultPaths;
+            foreach (var candidate in ordered)
             {
                 if (Directory.Exists(candidate))
                 {

@@ -1,9 +1,10 @@
 use crate::buildings::{clear_and_align_buildings, synthesize_sparse_buildings};
 use crate::junctions::cluster_junctions;
 use crate::scale::apply_scale_and_prune;
-use crate::smoothing::{carve_roadbeds_into_dem, smooth_and_clamp_roads};
+use crate::smoothing::{carve_roadbeds_into_dem, simplify_roads_rdp, smooth_and_clamp_roads};
 use anyhow::Result;
 use rayon::prelude::*;
+use sha2::{Digest, Sha256};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use wf_ir::io::{write_manifest, write_tile_rasters, write_tile_vectors};
@@ -22,6 +23,51 @@ pub struct CompileSummary {
     pub skipped_count: usize,
 }
 
+fn compute_tile_input_hash(manifest: &WorldManifest, input: &TileInput) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"wf-compiler-v0.3.0");
+    hasher.update(format!("{:?}", manifest.scale).as_bytes());
+    hasher.update(manifest.origin_lat.to_le_bytes());
+    hasher.update(manifest.origin_lon.to_le_bytes());
+    hasher.update(manifest.tile_size_m.to_le_bytes());
+    hasher.update(input.tile_id.as_bytes());
+    hasher.update(input.rasters.width.to_le_bytes());
+    hasher.update(input.rasters.height.to_le_bytes());
+    for &e in &input.rasters.elevation_m {
+        hasher.update(e.to_le_bytes());
+    }
+    hasher.update(&input.rasters.landcover);
+    hasher.update((input.vectors.roads.len() as u64).to_le_bytes());
+    for r in &input.vectors.roads {
+        hasher.update(r.id.to_le_bytes());
+        hasher.update(r.class.as_bytes());
+        hasher.update((r.points_xyz.len() as u64).to_le_bytes());
+        if let Some(first) = r.points_xyz.first() {
+            for c in first {
+                hasher.update(c.to_le_bytes());
+            }
+        }
+        if let Some(last) = r.points_xyz.last() {
+            for c in last {
+                hasher.update(c.to_le_bytes());
+            }
+        }
+    }
+    hasher.update((input.vectors.buildings.len() as u64).to_le_bytes());
+    for b in &input.vectors.buildings {
+        hasher.update(b.id.to_le_bytes());
+        hasher.update((b.footprint_xy.len() as u64).to_le_bytes());
+        if let Some(first) = b.footprint_xy.first() {
+            hasher.update(first[0].to_le_bytes());
+            hasher.update(first[1].to_le_bytes());
+        }
+    }
+    hasher.update((input.vectors.rails.len() as u64).to_le_bytes());
+    hasher.update((input.vectors.water.len() as u64).to_le_bytes());
+    hasher.update((input.vectors.economy_admin.len() as u64).to_le_bytes());
+    hex::encode(hasher.finalize())
+}
+
 pub fn compile_tiles_parallel(
     ir_root: &Path,
     manifest: &WorldManifest,
@@ -36,16 +82,7 @@ pub fn compile_tiles_parallel(
         .try_for_each(|mut input| -> Result<()> {
             let tile_dir = ir_root.join("tiles").join(&input.tile_id);
             let hash_path = tile_dir.join(".tile_hash");
-            let elev_sum: f32 = input.rasters.elevation_m.iter().take(64).sum();
-            let input_hash = format!(
-                "v0.2.0:{:?}:{:.4}:{:.4}:{}:{}:{:.2}",
-                manifest.scale,
-                manifest.origin_lat,
-                manifest.origin_lon,
-                input.vectors.roads.len(),
-                input.vectors.buildings.len(),
-                elev_sum
-            );
+            let input_hash = compute_tile_input_hash(manifest, &input);
             if tile_dir.join("elevation.tif").exists()
                 && tile_dir.join("roads.parquet").exists()
                 && std::fs::read_to_string(&hash_path).ok().as_deref() == Some(input_hash.as_str())
@@ -54,6 +91,13 @@ pub fn compile_tiles_parallel(
                 return Ok(());
             }
             apply_scale_and_prune(&mut input.vectors, manifest.scale);
+            let rdp_eps = match manifest.scale {
+                wf_ir::schema::ScaleMode::OneToOne => 1.5,
+                wf_ir::schema::ScaleMode::OneToFive => 4.0,
+                wf_ir::schema::ScaleMode::OneToTen => 8.0,
+                wf_ir::schema::ScaleMode::OneToNineteen => 14.0,
+            };
+            simplify_roads_rdp(&mut input.vectors.roads, rdp_eps);
             smooth_and_clamp_roads(&mut input.vectors.roads, 0.08);
             carve_roadbeds_into_dem(
                 &mut input.rasters,

@@ -43,7 +43,11 @@ public sealed record AssetCatalogInfo(
     VerifiedPrefabAsset? PrefabService = null,
     VerifiedPrefabAsset? PrefabCross4 = null,
     VerifiedPrefabAsset? PrefabRound4 = null,
-    VerifiedPrefabAsset? PrefabRound3 = null);
+    VerifiedPrefabAsset? PrefabRound3 = null,
+    VerifiedPrefabAsset? PrefabCompany = null,
+    VerifiedPrefabAsset? PrefabPort = null,
+    Dictionary<string, byte>? CountryIds = null,
+    bool IsAts = false);
 
 public static class AssetCatalog
 {
@@ -69,12 +73,13 @@ public static class AssetCatalog
         "dust_collector", "chemical_processing", "grain_elevator", "logistic_add"
     ];
 
-    public static AssetCatalogInfo Inspect(string? gameDir, string dlcMode = "owned")
+    public static AssetCatalogInfo Inspect(string? gameDir, string dlcMode = "owned", string preferredGame = "ets2")
     {
-        var probe = GameProbe.Probe(gameDir);
+        var probe = GameProbe.Probe(gameDir, preferredGame);
+        var isAts = probe.GameName.Contains("American", StringComparison.OrdinalIgnoreCase);
         if (!probe.Found || probe.InstallPath is null)
         {
-            return new AssetCatalogInfo(null, null, null, null, null, null, [], [], []);
+            return new AssetCatalogInfo(null, null, null, null, null, null, [], [], [], IsAts: isAts);
         }
 
         var defPath = Path.Combine(probe.InstallPath, "def.scs");
@@ -85,12 +90,27 @@ public static class AssetCatalog
 
         var roadLooks = new List<string>();
         var candidateModels = new List<(string Token, string ModelDesc)>();
+        var countryIds = new Dictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
         string? terrainGrass = null;
         string? vegetationForest = null;
 
         try
         {
             using var defReader = HashFsReader.Open(defPath);
+            if (defReader.EntryExists("def/country") == EntryType.Directory)
+            {
+                var cDir = defReader.GetDirectoryListing("def/country");
+                foreach (var cf in cDir.Files.Where(f => f.EndsWith(".sui", StringComparison.OrdinalIgnoreCase)))
+                {
+                    var cText = Encoding.UTF8.GetString(defReader.Extract(cf)[0]);
+                    var idMatch = Regex.Match(cText, @"country_id\s*:\s*(\d+)");
+                    var cName = Path.GetFileNameWithoutExtension(cf);
+                    if (idMatch.Success && byte.TryParse(idMatch.Groups[1].Value, out var cid) && !string.IsNullOrWhiteSpace(cName))
+                    {
+                        countryIds[cName] = cid;
+                    }
+                }
+            }
             if (defReader.EntryExists("def/world") == EntryType.Directory)
             {
                 var dir = defReader.GetDirectoryListing("def/world");
@@ -274,7 +294,11 @@ public static class AssetCatalog
             PrefabService: new VerifiedPrefabAsset("39", "/prefab/service/service.ppd", "/prefab/service/service.pmd", "default", "grass_green", 2),
             PrefabCross4: new VerifiedPrefabAsset("un_14004", "/prefab2/cross_temp/un/un_cross_1-1_x_1-1.ppd", "/prefab2/cross_temp/un/un_cross_1-1_x_1-1.pmd", "default", "asph_new_01", 4),
             PrefabRound4: new VerifiedPrefabAsset("un_14001", "/prefab2/round_temp/un/un_round_1-1_x_1-1_40m.ppd", "/prefab2/round_temp/un/un_round_1-1_x_1-1_40m.pmd", "default", "asph_new_01", 4),
-            PrefabRound3: new VerifiedPrefabAsset("un_14002", "/prefab2/round_temp/un/un_round_1-1_t_1-1_40m.ppd", "/prefab2/round_temp/un/un_round_1-1_t_1-1_40m.pmd", "default", "asph_new_01", 3));
+            PrefabRound3: new VerifiedPrefabAsset("un_14002", "/prefab2/round_temp/un/un_round_1-1_t_1-1_40m.ppd", "/prefab2/round_temp/un/un_round_1-1_t_1-1_40m.pmd", "default", "asph_new_01", 3),
+            PrefabCompany: new VerifiedPrefabAsset("31", "/prefab/tradeaux_warehouse/tradeaux.ppd", "/prefab/tradeaux_warehouse/tradeaux.pmd", "default", "tradeaux", 2),
+            PrefabPort: new VerifiedPrefabAsset("191", "/prefab/amsterdam_port/amsterdam_port.ppd", "/prefab/amsterdam_port/amsterdam_port.pmd", "default", "default", 2),
+            CountryIds: countryIds,
+            IsAts: isAts);
     }
 
     public static bool TryLoadPrefabFiles(

@@ -326,6 +326,7 @@ pub fn read_osm_pbf_bbox(
                 .collect();
             if tags.contains_key("highway")
                 || tags.contains_key("building")
+                || tags.contains_key("railway")
                 || tags.contains_key("waterway")
                 || tags.get("natural").map(|v| v == "water").unwrap_or(false)
             {
@@ -408,6 +409,16 @@ pub fn read_osm_pbf_bbox(
                     .unwrap_or_else(|| "yes".to_string()),
                 landmark: tags.contains_key("wikidata"),
                 footprint_xy: pts_xy,
+            });
+        } else if tags.contains_key("railway") {
+            vectors.rails.push(RailFeature {
+                id,
+                electrified: tags.get("electrified").map(|v| v != "no").unwrap_or(false),
+                z_layer: tags
+                    .get("layer")
+                    .and_then(|v| v.parse::<i8>().ok())
+                    .unwrap_or(0),
+                points_xyz: pts_xy.into_iter().map(|[x, y]| [x, 0.0, y]).collect(),
             });
         } else if tags.contains_key("waterway")
             || tags.get("natural").map(|v| v == "water").unwrap_or(false)
@@ -504,7 +515,7 @@ pub async fn fetch_osm_bbox(
         )
     } else {
         format!(
-            "[out:json][timeout:35];(way[\"highway\"~\"motorway|motorway_link|trunk|trunk_link|primary|primary_link|secondary|secondary_link|tertiary|tertiary_link|residential|unclassified|living_street\"]({south},{west},{north},{east});way[\"building\"]({south},{west},{north},{east});way[\"railway\"]({south},{west},{north},{east});way[\"waterway\"]({south},{west},{north},{east});way[\"natural\"=\"water\"]({south},{west},{north},{east});node[\"place\"~\"city|town|village|suburb\"]({south},{west},{north},{east}););(._;>;);out body;"
+            "[out:json][timeout:35];(way[\"highway\"~\"motorway|motorway_link|trunk|trunk_link|primary|primary_link|secondary|secondary_link|tertiary|tertiary_link|residential|unclassified|living_street\"]({south},{west},{north},{east});way[\"building\"]({south},{west},{north},{east});relation[\"building\"]({south},{west},{north},{east});way[\"railway\"]({south},{west},{north},{east});way[\"waterway\"]({south},{west},{north},{east});way[\"natural\"=\"water\"]({south},{west},{north},{east});relation[\"natural\"=\"water\"]({south},{west},{north},{east});node[\"place\"~\"city|town|village|suburb\"]({south},{west},{north},{east}););(._;>;);out body;"
         )
     };
     let client = reqwest::Client::builder()

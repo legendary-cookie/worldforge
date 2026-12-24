@@ -127,6 +127,18 @@ pub struct ExportRequest {
     pub dlc_mode: String,
     #[serde(default = "default_perf_tier")]
     pub perf_tier: String,
+    #[serde(default = "default_game_target")]
+    pub game_target: String,
+}
+
+fn default_game_target() -> String {
+    "ets2".to_string()
+}
+
+#[derive(Deserialize)]
+pub struct GameTargetQuery {
+    #[serde(default = "default_game_target")]
+    pub game: String,
 }
 
 fn default_dlc_mode() -> String {
@@ -142,6 +154,26 @@ fn is_safe_segment(s: &str) -> bool {
         && !s.contains("..")
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'+'))
+}
+
+fn is_allowed_local_origin(origin: &str) -> bool {
+    if matches!(
+        origin,
+        "tauri://localhost"
+            | "http://tauri.localhost"
+            | "https://tauri.localhost"
+            | "http://localhost"
+            | "http://127.0.0.1"
+    ) {
+        return true;
+    }
+    if let Some(port_str) = origin
+        .strip_prefix("http://localhost:")
+        .or_else(|| origin.strip_prefix("http://127.0.0.1:"))
+    {
+        return !port_str.is_empty() && port_str.parse::<u16>().is_ok();
+    }
+    false
 }
 
 pub fn build_router(state: AppState) -> Router {
@@ -170,12 +202,7 @@ pub fn build_router(state: AppState) -> Router {
         .layer(
             CorsLayer::new()
                 .allow_origin(AllowOrigin::predicate(|origin: &HeaderValue, _| {
-                    let s = origin.to_str().unwrap_or("");
-                    s.starts_with("http://127.0.0.1")
-                        || s.starts_with("http://localhost")
-                        || s == "tauri://localhost"
-                        || s == "http://tauri.localhost"
-                        || s == "https://tauri.localhost"
+                    is_allowed_local_origin(origin.to_str().unwrap_or(""))
                 }))
                 .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
                 .allow_headers([header::CONTENT_TYPE]),
@@ -470,30 +497,38 @@ async fn build_project(
             .unwrap_or(0)
             + 1;
 
-        let total_span_lat = ((f64::from(side_rows) * tile_span_m) / 111_320.0).min(1.0);
-        let total_span_lon = ((f64::from(side_cols) * tile_span_m)
-            / (111_320.0 * req.origin_lat.to_radians().cos().max(0.1)))
-        .min(1.0);
-        let (south, north, west, east) = if let Some([bs, bw, bn, be]) = req.bbox
+        let total_span_lat = (f64::from(side_rows) * tile_span_m) / 111_320.0;
+        let total_span_lon = (f64::from(side_cols) * tile_span_m)
+            / (111_320.0 * req.origin_lat.to_radians().cos().max(0.1));
+        let (south, west) = if let Some([bs, bw, bn, be]) = req.bbox
             && (bn - bs).abs() <= total_span_lat * 1.15
             && (be - bw).abs() <= total_span_lon * 1.15
         {
-            (
-                bs,
-                bn.min(bs + total_span_lat),
-                bw,
-                be.min(bw + total_span_lon),
-            )
+            (bs.clamp(-85.0, 85.0), bw.clamp(-180.0, 180.0))
         } else {
             (
-                req.origin_lat - total_span_lat * 0.5,
-                req.origin_lat + total_span_lat * 0.5,
-                req.origin_lon - total_span_lon * 0.5,
-                req.origin_lon + total_span_lon * 0.5,
+                (req.origin_lat - total_span_lat * 0.5).clamp(-85.0, 85.0),
+                (req.origin_lon - total_span_lon * 0.5).clamp(-180.0, 180.0),
             )
         };
 
         let proj = LocalProjector::new(south, west);
+        let (proj_north, proj_east) = proj.unproject(
+            f64::from(side_cols) * tile_span_m,
+            f64::from(side_rows) * tile_span_m,
+        );
+        let (north, east) = if let Some([_bs, _bw, bn, be]) = req.bbox {
+            (
+                proj_north.min(bn).clamp(south + 1e-4, 85.0),
+                proj_east.min(be).clamp(west + 1e-4, 180.0),
+            )
+        } else {
+            (
+                proj_north.clamp(south + 1e-4, 85.0),
+                proj_east.clamp(west + 1e-4, 180.0),
+            )
+        };
+
         let span_deg = (north - south).abs().max((east - west).abs());
         let raw_vectors = if let Some(pbf_str) =
             req.pbf_path.as_deref().filter(|s| !s.trim().is_empty())
@@ -523,8 +558,6 @@ async fn build_project(
             }
         } else if span_deg > 0.35 {
             let mut merged = TileVectors::default();
-            let dlat_tile = tile_span_m / 111_320.0;
-            let dlon_tile = dlat_tile / south.to_radians().cos().max(0.1);
             for tid in &tile_ids {
                 let tx = tid
                     .get(1..6)
@@ -534,10 +567,14 @@ async fn build_project(
                     .get(6..11)
                     .and_then(|s| s.parse::<i32>().ok())
                     .unwrap_or(0);
-                let ts = south + f64::from(ty) * dlat_tile;
-                let tw = west + f64::from(tx) * dlon_tile;
-                let tn = (ts + dlat_tile).min(north);
-                let te = (tw + dlon_tile).min(east);
+                let min_x = f64::from(tx) * tile_span_m;
+                let min_y = f64::from(ty) * tile_span_m;
+                let (ts, tw) = proj.unproject(min_x, min_y);
+                let (tn_raw, te_raw) = proj.unproject(min_x + tile_span_m, min_y + tile_span_m);
+                let ts = ts.clamp(-85.0, 85.0);
+                let tw = tw.clamp(-180.0, 180.0);
+                let tn = tn_raw.min(north).clamp(-85.0, 85.0);
+                let te = te_raw.min(east).clamp(-180.0, 180.0);
                 if tn <= ts || te <= tw {
                     continue;
                 }
@@ -549,6 +586,7 @@ async fn build_project(
                         used_live_osm = true;
                         merged.roads.extend(v.roads);
                         merged.buildings.extend(v.buildings);
+                        merged.rails.extend(v.rails);
                         merged.water.extend(v.water);
                         merged.economy_admin.extend(v.economy_admin);
                     }
@@ -582,8 +620,6 @@ async fn build_project(
         };
 
         let mut tile_dems: Vec<(String, i32, i32, Vec<f32>)> = Vec::with_capacity(tile_ids.len());
-        let dlat_tile = tile_span_m / 111_320.0;
-        let dlon_tile = dlat_tile / south.to_radians().cos().max(0.1);
         for tid in &tile_ids {
             let tx = tid
                 .get(1..6)
@@ -593,8 +629,8 @@ async fn build_project(
                 .get(6..11)
                 .and_then(|s| s.parse::<i32>().ok())
                 .unwrap_or(0);
-            let tile_south = south + f64::from(ty) * dlat_tile;
-            let tile_west = west + f64::from(tx) * dlon_tile;
+            let (tile_south, tile_west) =
+                proj.unproject(f64::from(tx) * tile_span_m, f64::from(ty) * tile_span_m);
             let cache_clone = cache.clone();
             let elev = tokio::task::spawn_blocking(move || {
                 let cascade = ElevationCascade::new(vec![
@@ -714,6 +750,45 @@ async fn build_project(
                 e.x -= min_x;
                 e.y = tile_span_m - (e.y - min_y);
                 tv.economy_admin.push(e);
+            }
+
+            for rail in &raw_vectors.rails {
+                if rail.points_xyz.len() < 2 {
+                    continue;
+                }
+                let mut current_pts: Vec<[f64; 3]> = Vec::new();
+                for win in rail.points_xyz.windows(2) {
+                    if let Some(((x0, y0), (x1, y1))) = clip_segment_to_box(
+                        (win[0][0], win[0][2]),
+                        (win[1][0], win[1][2]),
+                        min_x,
+                        max_x,
+                        min_y,
+                        max_y,
+                    ) {
+                        let lx0 = x0 - min_x;
+                        let lz0 = tile_span_m - (y0 - min_y);
+                        let lx1 = x1 - min_x;
+                        let lz1 = tile_span_m - (y1 - min_y);
+                        if current_pts.is_empty() {
+                            let e0 = sample_grid_elev(&elev, 96, 96, tile_span_m, lx0, lz0);
+                            current_pts.push([lx0, e0, lz0]);
+                        }
+                        let e1 = sample_grid_elev(&elev, 96, 96, tile_span_m, lx1, lz1);
+                        current_pts.push([lx1, e1, lz1]);
+                    } else if current_pts.len() >= 2 {
+                        let mut seg_rail = rail.clone();
+                        seg_rail.points_xyz = std::mem::take(&mut current_pts);
+                        tv.rails.push(seg_rail);
+                    } else {
+                        current_pts.clear();
+                    }
+                }
+                if current_pts.len() >= 2 {
+                    let mut seg_rail = rail.clone();
+                    seg_rail.points_xyz = current_pts;
+                    tv.rails.push(seg_rail);
+                }
             }
 
             for w in &raw_vectors.water {
@@ -1010,6 +1085,11 @@ async fn export_project(
 
     let ir_str = ir_root.to_string_lossy().to_string();
     let out_str = export_dir.to_string_lossy().to_string();
+    let game_target = if req.game_target == "ats" {
+        "ats"
+    } else {
+        "ets2"
+    };
     let ev = run_plugin_command(
         plugin,
         "export",
@@ -1024,6 +1104,8 @@ async fn export_project(
             &req.dlc_mode,
             "--perf",
             &req.perf_tier,
+            "--game",
+            game_target,
         ],
     )
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -1075,6 +1157,7 @@ async fn open_export_folder(
 async fn install_ets2_mod(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    Query(q): Query<GameTargetQuery>,
 ) -> Result<Json<PluginEvent>, StatusCode> {
     if !is_safe_segment(&id) {
         return Err(StatusCode::BAD_REQUEST);
@@ -1091,10 +1174,12 @@ async fn install_ets2_mod(
     let user_profile = std::env::var_os("USERPROFILE")
         .map(PathBuf::from)
         .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
-    let mod_dir = user_profile
-        .join("Documents")
-        .join("Euro Truck Simulator 2")
-        .join("mod");
+    let game_folder = if q.game == "ats" {
+        "American Truck Simulator"
+    } else {
+        "Euro Truck Simulator 2"
+    };
+    let mod_dir = user_profile.join("Documents").join(game_folder).join("mod");
     std::fs::create_dir_all(&mod_dir).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let dst_scs = mod_dir.join(format!("{id}.scs"));
     std::fs::copy(&src_scs, &dst_scs).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -1108,6 +1193,7 @@ async fn install_ets2_mod(
 async fn launch_ets2_editor(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    Query(q): Query<GameTargetQuery>,
 ) -> Result<Json<PluginEvent>, StatusCode> {
     if !is_safe_segment(&id) {
         return Err(StatusCode::BAD_REQUEST);
@@ -1124,17 +1210,26 @@ async fn launch_ets2_editor(
     let user_profile = std::env::var_os("USERPROFILE")
         .map(PathBuf::from)
         .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
-    let mod_dir = user_profile
-        .join("Documents")
-        .join("Euro Truck Simulator 2")
-        .join("mod");
+    let is_ats = q.game == "ats";
+    let game_folder = if is_ats {
+        "American Truck Simulator"
+    } else {
+        "Euro Truck Simulator 2"
+    };
+    let mod_dir = user_profile.join("Documents").join(game_folder).join("mod");
     std::fs::create_dir_all(&mod_dir).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let dst_scs = mod_dir.join(format!("{id}.scs"));
     std::fs::copy(&src_scs, &dst_scs).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
-    let ets2_exe = PathBuf::from(
-        r"C:\Program Files (x86)\Steam\steamapps\common\Euro Truck Simulator 2\bin\win_x64\eurotrucks2.exe",
-    );
+    let ets2_exe = if is_ats {
+        PathBuf::from(
+            r"C:\Program Files (x86)\Steam\steamapps\common\American Truck Simulator\bin\win_x64\amtrucks.exe",
+        )
+    } else {
+        PathBuf::from(
+            r"C:\Program Files (x86)\Steam\steamapps\common\Euro Truck Simulator 2\bin\win_x64\eurotrucks2.exe",
+        )
+    };
     if !ets2_exe.exists() {
         return Err(StatusCode::NOT_FOUND);
     }
@@ -1206,4 +1301,26 @@ async fn job_ws(State(state): State<AppState>, ws: WebSocketUpgrade) -> impl Int
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_allowed_local_origin;
+
+    #[test]
+    fn cors_allows_only_exact_local_origins() {
+        assert!(is_allowed_local_origin("http://localhost:4173"));
+        assert!(is_allowed_local_origin("http://127.0.0.1:5173"));
+        assert!(is_allowed_local_origin("http://localhost"));
+        assert!(is_allowed_local_origin("http://127.0.0.1"));
+        assert!(is_allowed_local_origin("tauri://localhost"));
+        assert!(is_allowed_local_origin("http://tauri.localhost"));
+        assert!(is_allowed_local_origin("https://tauri.localhost"));
+
+        assert!(!is_allowed_local_origin("http://localhost.evil.com"));
+        assert!(!is_allowed_local_origin("http://127.0.0.1.attacker.tld"));
+        assert!(!is_allowed_local_origin("http://localhost:notaport"));
+        assert!(!is_allowed_local_origin("https://example.com"));
+        assert!(!is_allowed_local_origin(""));
+    }
 }

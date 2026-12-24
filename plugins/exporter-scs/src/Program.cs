@@ -49,9 +49,10 @@ public static class Program
                     var modName = GetArg(args, "--name") ?? "worldforge_region";
                     var dlcMode = GetArg(args, "--dlc-mode") ?? "base";
                     var perfTier = GetArg(args, "--perf") ?? "balanced";
+                    var gameTarget = GetArg(args, "--game") ?? "ets2";
 
                     var irData = await IrReader.ReadAllAsync(irRoot);
-                    var exportResult = ScsMapBuilder.Export(irData, outDir, modName, dlcMode, perfTier);
+                    var exportResult = ScsMapBuilder.Export(irData, outDir, modName, dlcMode, perfTier, gameTarget);
                     Emit(new PluginEvent("ok", $"Exported {exportResult.ScsArchivePath}", exportResult));
                     return 0;
                 }

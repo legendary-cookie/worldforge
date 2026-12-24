@@ -26,7 +26,13 @@ import {
   probePlugin,
   searchAtlas,
 } from "./api";
-import { ATLAS_PLACES, AtlasPlace, AtlasScope, computeSectorGrid } from "./data/atlas";
+import {
+  ATLAS_PLACES,
+  AtlasPlace,
+  AtlasScope,
+  computeSectorGrid,
+  mergePlaceBboxes,
+} from "./data/atlas";
 import MapPicker from "./components/MapPicker";
 import Viewport3D from "./components/Viewport3D";
 
@@ -65,8 +71,28 @@ export default function App() {
   const [scopeTab, setScopeTab] = useState<AtlasScope>("city");
   const [searchQuery, setSearchQuery] = useState("");
   const [remoteResults, setRemoteResults] = useState<AtlasPlace[]>([]);
-  const [selectedPlace, setSelectedPlace] = useState<AtlasPlace>(
-    ATLAS_PLACES.find((p) => p.id === "zurich") ?? ATLAS_PLACES[0]
+  const [selectedPlaces, setSelectedPlaces] = useState<AtlasPlace[]>([
+    ATLAS_PLACES.find((p) => p.id === "zurich") ?? ATLAS_PLACES[0],
+  ]);
+
+  const mergedSelection = useMemo(
+    () => mergePlaceBboxes(selectedPlaces),
+    [selectedPlaces]
+  );
+  const selectedPlace = useMemo<AtlasPlace>(
+    () => ({
+      id: selectedPlaces.map((p) => p.id).join("_") || "zurich",
+      name: mergedSelection.name,
+      scope: selectedPlaces.length > 1 ? "region" : (selectedPlaces[0]?.scope ?? "city"),
+      countryCode: mergedSelection.countryCodes[0],
+      areaKm2: selectedPlaces.reduce((acc, p) => acc + p.areaKm2, 0),
+      recommendedScale:
+        selectedPlaces.length > 1 ? "OneToTen" : (selectedPlaces[0]?.recommendedScale ?? "OneToOne"),
+      bbox: mergedSelection.bbox,
+      center: mergedSelection.center,
+      geojson: selectedPlaces.length === 1 ? selectedPlaces[0]?.geojson : undefined,
+    }),
+    [selectedPlaces, mergedSelection]
   );
 
   const [scale, setScale] = useState<ScaleMode>(selectedPlace.recommendedScale);
@@ -80,6 +106,7 @@ export default function App() {
   const [selectedPlugin, setSelectedPlugin] = useState("gltf");
   const [dlcMode, setDlcMode] = useState("base");
   const [perfTier, setPerfTier] = useState("balanced");
+  const [gameTarget, setGameTarget] = useState<"ets2" | "ats">("ets2");
 
   const [busy, setBusy] = useState(false);
   const [builtTiles, setBuiltTiles] = useState<string[]>([]);
@@ -169,9 +196,19 @@ export default function App() {
   }, [scopeTab, searchQuery, remoteResults]);
 
   const selectPlace = (place: AtlasPlace) => {
-    setSelectedPlace(place);
+    setSelectedPlaces([place]);
     setScale(place.recommendedScale);
     setStatusLine(`Selected ${place.name} (${place.scope}) · ${formatScale(place.recommendedScale)}`);
+  };
+
+  const togglePlace = (place: AtlasPlace) => {
+    setSelectedPlaces((prev) => {
+      const exists = prev.some((p) => p.id === place.id);
+      const next = exists
+        ? prev.filter((p) => p.id !== place.id)
+        : [...prev, place];
+      return next.length > 0 ? next : [place];
+    });
   };
 
   const handleMapClick = (lat: number, lon: number) => {
@@ -246,6 +283,7 @@ export default function App() {
         tile_id: activeTile,
         dlc_mode: dlcMode,
         perf_tier: perfTier,
+        game_target: gameTarget,
       });
       setStatusLine(`Export (${selectedPlugin}): ${ev.message}`);
     } catch (err) {
@@ -341,25 +379,57 @@ export default function App() {
             </div>
           )}
 
+          {selectedPlaces.length > 1 && (
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 4, marginBottom: 8 }}>
+              {selectedPlaces.map((p) => (
+                <button
+                  key={p.id}
+                  type="button"
+                  className="scope-pill active"
+                  onClick={() => togglePlace(p)}
+                  title="Remove from selection"
+                >
+                  {p.name} ×
+                </button>
+              ))}
+            </div>
+          )}
+
           <div className="place-list">
-            {visiblePlaces.map((place) => (
-              <button
-                key={place.id}
-                className={`place-item ${selectedPlace.id === place.id ? "active" : ""}`}
-                onClick={() => selectPlace(place)}
-              >
-                <div>
-                  <div className="place-name">{place.name}</div>
-                  <div className="place-sub">
-                    {place.areaKm2 > 0
-                      ? `${place.areaKm2.toLocaleString()} km²`
-                      : place.scope}
-                    {place.parent ? ` · ${place.parent}` : ""}
-                  </div>
+            {visiblePlaces.map((place) => {
+              const isSelected = selectedPlaces.some((p) => p.id === place.id);
+              return (
+                <div
+                  key={place.id}
+                  className={`place-item ${isSelected ? "active" : ""}`}
+                  style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}
+                >
+                  <button
+                    type="button"
+                    style={{ all: "unset", flex: 1, cursor: "pointer" }}
+                    onClick={() => selectPlace(place)}
+                  >
+                    <div className="place-name">{place.name}</div>
+                    <div className="place-sub">
+                      {place.areaKm2 > 0
+                        ? `${place.areaKm2.toLocaleString()} km²`
+                        : place.scope}
+                      {place.parent ? ` · ${place.parent}` : ""}
+                    </div>
+                  </button>
+                  <button
+                    type="button"
+                    className="scope-pill"
+                    style={{ padding: "2px 6px", fontSize: 11 }}
+                    onClick={() => togglePlace(place)}
+                    title="Add/remove in multi-country selection"
+                  >
+                    {isSelected ? "✓" : "+"}
+                  </button>
+                  <span className="scale-badge">{formatScale(place.recommendedScale)}</span>
                 </div>
-                <span className="scale-badge">{formatScale(place.recommendedScale)}</span>
-              </button>
-            ))}
+              );
+            })}
           </div>
         </div>
       </aside>
@@ -509,6 +579,13 @@ export default function App() {
           {selectedPlugin === "scs" && (
             <>
               <label className="field">
+                Truck Sim Target
+                <select value={gameTarget} onChange={(e) => setGameTarget(e.target.value as "ets2" | "ats")}>
+                  <option value="ets2">Euro Truck Simulator 2 (ETS2)</option>
+                  <option value="ats">American Truck Simulator (ATS)</option>
+                </select>
+              </label>
+              <label className="field">
                 Asset Compatibility
                 <select value={dlcMode} onChange={(e) => setDlcMode(e.target.value)}>
                   <option value="base">Base-Game Only (Zero DLCs)</option>
@@ -550,26 +627,26 @@ export default function App() {
             <button
               className="btn secondary"
               onClick={() =>
-                installEts2Mod(projectId)
+                installEts2Mod(projectId, gameTarget)
                   .then((ev) => setStatusLine(ev.message))
                   .catch((err) => setStatusLine(`Install error: ${String(err)}`))
               }
               disabled={busy || selectedPlugin !== "scs"}
             >
-              Copy to ETS2
+              Copy to {gameTarget.toUpperCase()}
             </button>
           </div>
 
           <button
             className="btn secondary"
             onClick={() =>
-              launchEts2Editor(projectId)
+              launchEts2Editor(projectId, gameTarget)
                 .then((ev) => setStatusLine(ev.message))
-                .catch((err) => setStatusLine(`Launch ETS2 error: ${String(err)}`))
+                .catch((err) => setStatusLine(`Launch ${gameTarget.toUpperCase()} error: ${String(err)}`))
             }
             disabled={busy || selectedPlugin !== "scs"}
           >
-            Launch ETS2 Editor
+            Launch {gameTarget.toUpperCase()} Editor
           </button>
 
           {attribution.length > 0 && (

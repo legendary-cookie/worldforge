@@ -355,7 +355,7 @@ mod tests {
 
         let mc_zip = dir.path().join("minecraft.zip");
         let m_res = export_minecraft_zip(&ir_root, &mc_zip, "demo").unwrap();
-        assert_eq!(m_res.chunk_count, 256);
+        assert_eq!(m_res.chunk_count, 1024);
         let mut z3 = zip::ZipArchive::new(std::fs::File::open(&mc_zip).unwrap()).unwrap();
         assert!(z3.by_name("demo/level.dat").is_ok());
         let mut mca = z3.by_name("demo/region/r.0.0.mca").unwrap();

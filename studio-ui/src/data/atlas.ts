@@ -18,7 +18,8 @@ export interface AtlasPlace {
 }
 
 export const ATLAS_PLACES: AtlasPlace[] = [
-  // Continents
+  // Continents & Planet
+  { id: "earth", name: "Planet Earth", scope: "continent", areaKm2: 148940000, recommendedScale: "OneToNineteen", bbox: [-56.0, -179.9, 72.0, 179.9], center: [20.0, 10.0] },
   { id: "europe", name: "Europe", scope: "continent", areaKm2: 10180000, recommendedScale: "OneToNineteen", bbox: [35.0, -10.5, 71.0, 40.0], center: [51.0, 14.0] },
   { id: "north_america", name: "North America", scope: "continent", areaKm2: 24709000, recommendedScale: "OneToNineteen", bbox: [15.0, -168.0, 72.0, -52.0], center: [44.0, -100.0] },
   { id: "asia", name: "Asia", scope: "continent", areaKm2: 44579000, recommendedScale: "OneToNineteen", bbox: [1.0, 26.0, 77.0, 170.0], center: [36.0, 98.0] },
@@ -77,6 +78,49 @@ export const ATLAS_PLACES: AtlasPlace[] = [
   { id: "shanghai", name: "Shanghai", parent: "China", scope: "city", areaKm2: 6340, recommendedScale: "OneToOne", bbox: [31.21, 121.45, 31.26, 121.51], center: [31.2304, 121.4737] },
   { id: "hong_kong", name: "Hong Kong", parent: "China", scope: "city", areaKm2: 1114, recommendedScale: "OneToOne", bbox: [22.26, 114.13, 22.34, 114.21], center: [22.3193, 114.1694] },
 ];
+
+export function mergePlaceBboxes(places: AtlasPlace[]): {
+  bbox: [number, number, number, number];
+  center: [number, number];
+  name: string;
+  countryCodes: string[];
+} {
+  if (places.length === 0) {
+    return {
+      bbox: [47.32, 8.45, 47.43, 8.63],
+      center: [47.3769, 8.5417],
+      name: "Zurich",
+      countryCodes: ["CH"],
+    };
+  }
+  if (places.length === 1) {
+    const p = places[0];
+    return {
+      bbox: p.bbox,
+      center: p.center,
+      name: p.name,
+      countryCodes: p.countryCode ? [p.countryCode] : [],
+    };
+  }
+  let south = 90;
+  let west = 180;
+  let north = -90;
+  let east = -180;
+  const codes = new Set<string>();
+  for (const p of places) {
+    south = Math.min(south, p.bbox[0]);
+    west = Math.min(west, p.bbox[1]);
+    north = Math.max(north, p.bbox[2]);
+    east = Math.max(east, p.bbox[3]);
+    if (p.countryCode) codes.add(p.countryCode);
+  }
+  return {
+    bbox: [south, west, north, east],
+    center: [(south + north) * 0.5, (west + east) * 0.5],
+    name: places.map((p) => p.name).join(" + "),
+    countryCodes: Array.from(codes),
+  };
+}
 
 export function scaleDivisor(scale: ScaleMode): number {
   switch (scale) {

@@ -30,8 +30,8 @@ pub fn export_minecraft_zip(
 
     let attr = build_attribution_txt(ir_root)?;
 
-    // Build 256x256 block surface height & block-type map (16x16 chunks)
-    const SIZE: usize = 256;
+    // Build 512x512 block surface height & block-type map (32x32 chunks = 1 full Anvil region r.0.0.mca)
+    const SIZE: usize = 512;
     let mut heights = vec![64i32; SIZE * SIZE];
     let mut surface_kind = vec![0u8; SIZE * SIZE]; // 0=grass, 1=road(gray_concrete), 2=building(bricks), 3=water
 
@@ -63,7 +63,7 @@ pub fn export_minecraft_zip(
         }
     }
 
-    for road in vectors.roads.iter().take(600) {
+    for road in vectors.roads.iter().take(2000) {
         for win in road.points_xyz.windows(2) {
             let x0 = ((win[0][0] / world_size) * (SIZE - 1) as f64).clamp(0.0, (SIZE - 1) as f64);
             let z0 = ((win[0][2] / world_size) * (SIZE - 1) as f64).clamp(0.0, (SIZE - 1) as f64);
@@ -81,7 +81,7 @@ pub fn export_minecraft_zip(
         }
     }
 
-    for b in vectors.buildings.iter().take(400) {
+    for b in vectors.buildings.iter().take(1500) {
         if b.footprint_xy.len() < 3 {
             continue;
         }
@@ -132,7 +132,13 @@ pub fn export_minecraft_zip(
         }
     }
 
-    let level_dat = build_level_dat(mod_name, 128, heights[128 * SIZE + 128] + 2, 128)?;
+    let spawn_c = SIZE / 2;
+    let level_dat = build_level_dat(
+        mod_name,
+        spawn_c as i32,
+        heights[spawn_c * SIZE + spawn_c] + 2,
+        spawn_c as i32,
+    )?;
     let mca_bytes = build_anvil_region(&heights, &surface_kind, SIZE)?;
 
     let file = std::fs::File::create(out_zip)?;
@@ -148,7 +154,7 @@ pub fn export_minecraft_zip(
 
     Ok(MinecraftSummary {
         zip_path: out_zip.to_string_lossy().to_string(),
-        chunk_count: 256,
+        chunk_count: 1024,
     })
 }
 
@@ -176,8 +182,8 @@ fn build_anvil_region(heights: &[i32], surface_kind: &[u8], size: usize) -> Resu
     let mut body = Vec::new();
     let mut sector_offset = 2u32;
 
-    for cz in 0..16 {
-        for cx in 0..16 {
+    for cz in 0..32 {
+        for cx in 0..32 {
             let chunk_nbt = build_chunk_nbt(cx, cz, heights, surface_kind, size);
             let mut zl = ZlibEncoder::new(Vec::new(), Compression::fast());
             zl.write_all(&chunk_nbt)?;

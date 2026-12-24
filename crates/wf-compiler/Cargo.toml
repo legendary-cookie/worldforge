@@ -9,6 +9,8 @@ wf-ir = { path = "../wf-ir" }
 anyhow.workspace = true
 rstar.workspace = true
 rayon.workspace = true
+sha2.workspace = true
+hex.workspace = true
 
 [dev-dependencies]
 tempfile = "3.15"
