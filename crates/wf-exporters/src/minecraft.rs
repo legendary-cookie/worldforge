@@ -23,7 +23,8 @@ pub fn export_minecraft_zip(
     let world = load_stitched_world(ir_root)?;
     let rasters = world.rasters;
     let vectors = world.vectors;
-    let world_size = world.world_size_m.max(1.0);
+    let world_w = world.world_width_m.max(1.0);
+    let world_d = world.world_depth_m.max(1.0);
     if let Some(parent) = out_zip.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -65,10 +66,10 @@ pub fn export_minecraft_zip(
 
     for road in vectors.roads.iter().take(2000) {
         for win in road.points_xyz.windows(2) {
-            let x0 = ((win[0][0] / world_size) * (SIZE - 1) as f64).clamp(0.0, (SIZE - 1) as f64);
-            let z0 = ((win[0][2] / world_size) * (SIZE - 1) as f64).clamp(0.0, (SIZE - 1) as f64);
-            let x1 = ((win[1][0] / world_size) * (SIZE - 1) as f64).clamp(0.0, (SIZE - 1) as f64);
-            let z1 = ((win[1][2] / world_size) * (SIZE - 1) as f64).clamp(0.0, (SIZE - 1) as f64);
+            let x0 = ((win[0][0] / world_w) * (SIZE - 1) as f64).clamp(0.0, (SIZE - 1) as f64);
+            let z0 = ((win[0][2] / world_d) * (SIZE - 1) as f64).clamp(0.0, (SIZE - 1) as f64);
+            let x1 = ((win[1][0] / world_w) * (SIZE - 1) as f64).clamp(0.0, (SIZE - 1) as f64);
+            let z1 = ((win[1][2] / world_d) * (SIZE - 1) as f64).clamp(0.0, (SIZE - 1) as f64);
             let steps = ((x1 - x0).abs().max((z1 - z0).abs()).ceil() as usize).max(1);
             for s in 0..=steps {
                 let t = s as f64 / steps as f64;
@@ -90,7 +91,7 @@ pub fn export_minecraft_zip(
             .iter()
             .map(|p| p[0])
             .fold(f64::INFINITY, f64::min)
-            / world_size)
+            / world_w)
             * (SIZE - 1) as f64)
             .floor()
             .clamp(0.0, (SIZE - 1) as f64) as usize;
@@ -99,7 +100,7 @@ pub fn export_minecraft_zip(
             .iter()
             .map(|p| p[0])
             .fold(f64::NEG_INFINITY, f64::max)
-            / world_size)
+            / world_w)
             * (SIZE - 1) as f64)
             .ceil()
             .clamp(0.0, (SIZE - 1) as f64) as usize;
@@ -108,7 +109,7 @@ pub fn export_minecraft_zip(
             .iter()
             .map(|p| p[1])
             .fold(f64::INFINITY, f64::min)
-            / world_size)
+            / world_d)
             * (SIZE - 1) as f64)
             .floor()
             .clamp(0.0, (SIZE - 1) as f64) as usize;
@@ -117,14 +118,14 @@ pub fn export_minecraft_zip(
             .iter()
             .map(|p| p[1])
             .fold(f64::NEG_INFINITY, f64::max)
-            / world_size)
+            / world_d)
             * (SIZE - 1) as f64)
             .ceil()
             .clamp(0.0, (SIZE - 1) as f64) as usize;
         for bz in min_bz..=max_bz {
             for bx in min_bx..=max_bx {
-                let wx = (bx as f64 / (SIZE - 1) as f64) * world_size;
-                let wz = (bz as f64 / (SIZE - 1) as f64) * world_size;
+                let wx = (bx as f64 / (SIZE - 1) as f64) * world_w;
+                let wz = (bz as f64 / (SIZE - 1) as f64) * world_d;
                 if point_in_poly(wx, wz, &b.footprint_xy) {
                     surface_kind[bz * SIZE + bx] = 2;
                 }

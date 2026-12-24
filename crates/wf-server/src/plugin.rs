@@ -98,7 +98,7 @@ pub fn run_plugin_command(
     if plugin.executable == "builtin" {
         return Ok(PluginEvent {
             status: "ok".to_string(),
-            message: format!("builtin gltf {subcmd} ready"),
+            message: format!("{} ({subcmd}) ready", plugin.name),
             data: None,
         });
     }
@@ -108,14 +108,17 @@ pub fn run_plugin_command(
         .args(args)
         .output()
         .with_context(|| format!("running {:?}", exe))?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
     if !output.status.success() {
+        if let Ok(event) = serde_json::from_str::<PluginEvent>(stdout.trim()) {
+            anyhow::bail!("{}", event.message);
+        }
         anyhow::bail!(
             "plugin {} failed: {}",
             plugin.id,
-            String::from_utf8_lossy(&output.stderr)
+            String::from_utf8_lossy(&output.stderr).trim()
         );
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
     let event: PluginEvent = serde_json::from_str(stdout.trim())?;
     Ok(event)
 }

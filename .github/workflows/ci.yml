@@ -6,28 +6,51 @@ on:
   pull_request:
 
 jobs:
-  rust:
+  linux-full:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Tauri Linux system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libglib2.0-dev \
+            libgtk-3-dev \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            pkg-config
+      - uses: pnpm/action-setup@v4
         with:
-          components: rustfmt, clippy
-      - run: cargo fmt --all -- --check
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace
-
-  dotnet:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: studio-ui/pnpm-lock.yaml
+      - name: Build & typecheck UI
+        run: |
+          pnpm --dir studio-ui install --frozen-lockfile
+          pnpm --dir studio-ui exec tsc --noEmit
+          pnpm --dir studio-ui build
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: "10.0.x"
-      - run: dotnet test plugins/exporter-scs/tests/WorldForge.ExporterScs.Tests.csproj
+      - name: Test & build SCS exporter plugin
+        run: |
+          dotnet test plugins/exporter-scs/tests/WorldForge.ExporterScs.Tests.csproj
+          dotnet build plugins/exporter-scs/src/WorldForge.ExporterScs.csproj -c Release -o plugins/exporter-scs/dist
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Format, Clippy & Test Rust workspace
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
 
-  ui:
-    runs-on: ubuntu-latest
+  windows-desktop:
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -38,6 +61,32 @@ jobs:
           node-version: 22
           cache: pnpm
           cache-dependency-path: studio-ui/pnpm-lock.yaml
-      - run: pnpm --dir studio-ui install --frozen-lockfile
-      - run: pnpm --dir studio-ui exec tsc --noEmit
-      - run: pnpm --dir studio-ui build
+      - name: Build UI
+        run: |
+          pnpm --dir studio-ui install --frozen-lockfile
+          pnpm --dir studio-ui exec tsc --noEmit
+          pnpm --dir studio-ui build
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+      - name: Test & publish win-x64 SCS exporter plugin
+        run: |
+          dotnet test plugins/exporter-scs/tests/WorldForge.ExporterScs.Tests.csproj
+          dotnet publish plugins/exporter-scs/src/WorldForge.ExporterScs.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -o plugins/exporter-scs/dist
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Test Rust workspace & verify desktop asset hierarchy
+        shell: pwsh
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
+          cargo build -p wf-desktop
+          $indexPath = "target/debug/studio-ui/dist/index.html"
+          $assetsDir = "target/debug/studio-ui/dist/assets"
+          if (-not (Test-Path $indexPath)) { throw "Missing $indexPath in desktop build output" }
+          if (-not (Test-Path $assetsDir)) { throw "Missing $assetsDir in desktop build output (flattened resource regression)" }
+          $jsFiles = Get-ChildItem $assetsDir -Filter "*.js"
+          if ($jsFiles.Count -eq 0) { throw "No JS bundles found under $assetsDir" }
+          Write-Host "Verified packaged desktop assets: $($jsFiles.Name -join ', ')"

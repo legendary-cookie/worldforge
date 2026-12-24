@@ -122,24 +122,79 @@ async fn live_server_serves_compiled_tile_glb_and_attribution() {
         .unwrap();
     assert_eq!(bad.status(), reqwest::StatusCode::BAD_REQUEST);
 
-    // Live build + gltf export via HTTP API
-    let build_resp = client
-        .post(format!("http://{addr}/api/projects/demo_http/build"))
+    // Offline demo build + gltf export via HTTP API (Fast vs Ultra produce distinct rasters)
+    let export_before_build = client
+        .post(format!("http://{addr}/api/projects/unbuilt_proj/export"))
+        .json(&serde_json::json!({
+            "plugin_id": "gltf",
+            "tile_id": "t+0000+0000"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(export_before_build.status(), reqwest::StatusCode::CONFLICT);
+
+    let beamng_probe: serde_json::Value = client
+        .post(format!("http://{addr}/api/plugins/beamng/probe"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        beamng_probe["message"]
+            .as_str()
+            .unwrap()
+            .contains("BeamNG.drive")
+    );
+
+    let build_fast: serde_json::Value = client
+        .post(format!("http://{addr}/api/projects/demo_fast/build"))
         .json(&serde_json::json!({
             "origin_lat": 52.52,
             "origin_lon": 13.405,
             "scale": "OneToOne",
-            "preset": "Balanced",
+            "preset": "Fast",
             "include_non_commercial": false,
             "offline_demo": true
         }))
         .send()
         .await
+        .unwrap()
+        .json()
+        .await
         .unwrap();
-    assert!(build_resp.status().is_success());
+    let build_ultra: serde_json::Value = client
+        .post(format!("http://{addr}/api/projects/demo_ultra/build"))
+        .json(&serde_json::json!({
+            "origin_lat": 52.52,
+            "origin_lon": 13.405,
+            "scale": "OneToOne",
+            "preset": "Ultra",
+            "include_non_commercial": false,
+            "offline_demo": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(build_ultra["dem_resolution"].as_u64() > build_fast["dem_resolution"].as_u64());
+
+    // Installing ATS without an ATS export MUST return 404 (never copy ETS2)
+    let ats_missing = client
+        .post(format!(
+            "http://{addr}/api/projects/demo_fast/install-ets2?game=ats"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ats_missing.status(), reqwest::StatusCode::NOT_FOUND);
 
     let export_resp = client
-        .post(format!("http://{addr}/api/projects/demo_http/export"))
+        .post(format!("http://{addr}/api/projects/demo_fast/export"))
         .json(&serde_json::json!({
             "plugin_id": "gltf",
             "tile_id": "t+0000+0000"
@@ -150,7 +205,7 @@ async fn live_server_serves_compiled_tile_glb_and_attribution() {
     assert!(export_resp.status().is_success());
     assert!(
         ws_root
-            .join("projects/demo_http/export/t+0000+0000.glb")
+            .join("projects/demo_fast/export/t+0000+0000.glb")
             .exists()
     );
 }

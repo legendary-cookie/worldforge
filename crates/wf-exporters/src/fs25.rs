@@ -16,7 +16,8 @@ pub fn export_fs25_zip(ir_root: &Path, out_zip: &Path, mod_name: &str) -> Result
     let world = load_stitched_world(ir_root)?;
     let rasters = world.rasters;
     let vectors = world.vectors;
-    let world_size = world.world_size_m.max(1.0);
+    let world_w = world.world_width_m.max(1.0);
+    let world_d = world.world_depth_m.max(1.0);
     if let Some(parent) = out_zip.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -66,9 +67,9 @@ pub fn export_fs25_zip(ir_root: &Path, out_zip: &Path, mod_name: &str) -> Result
             "    <TransformGroup name=\"bldg_{}\" nodeId=\"{}\" translation=\"{:.2} {:.2} {:.2}\"/>\n",
             b.id,
             node_id,
-            cx - 2000.0,
+            cx - world_w * 0.5,
             b.ground_y,
-            cz - 2000.0
+            cz - world_d * 0.5
         ));
         node_id += 1;
     }
@@ -87,10 +88,10 @@ pub fn export_fs25_zip(ir_root: &Path, out_zip: &Path, mod_name: &str) -> Result
     let mut grass_grid = vec![255u8; WSIZE * WSIZE];
     for road in vectors.roads.iter().take(600) {
         for win in road.points_xyz.windows(2) {
-            let x0 = ((win[0][0] / world_size) * (WSIZE - 1) as f64).clamp(0.0, (WSIZE - 1) as f64);
-            let z0 = ((win[0][2] / world_size) * (WSIZE - 1) as f64).clamp(0.0, (WSIZE - 1) as f64);
-            let x1 = ((win[1][0] / world_size) * (WSIZE - 1) as f64).clamp(0.0, (WSIZE - 1) as f64);
-            let z1 = ((win[1][2] / world_size) * (WSIZE - 1) as f64).clamp(0.0, (WSIZE - 1) as f64);
+            let x0 = ((win[0][0] / world_w) * (WSIZE - 1) as f64).clamp(0.0, (WSIZE - 1) as f64);
+            let z0 = ((win[0][2] / world_d) * (WSIZE - 1) as f64).clamp(0.0, (WSIZE - 1) as f64);
+            let x1 = ((win[1][0] / world_w) * (WSIZE - 1) as f64).clamp(0.0, (WSIZE - 1) as f64);
+            let z1 = ((win[1][2] / world_d) * (WSIZE - 1) as f64).clamp(0.0, (WSIZE - 1) as f64);
             let steps = ((x1 - x0).abs().max((z1 - z0).abs()).ceil() as usize).max(1);
             for s in 0..=steps {
                 let t = s as f64 / steps as f64;

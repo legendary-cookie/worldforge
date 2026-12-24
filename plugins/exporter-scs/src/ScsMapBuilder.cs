@@ -1,6 +1,8 @@
 using System.IO.Compression;
 using System.Numerics;
+using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using TruckLib;
 using TruckLib.Models;
 using TruckLib.Models.Ppd;
@@ -13,7 +15,10 @@ public sealed record ExportResult(
     string StagingDir,
     int RoadCount,
     int BuildingCount,
-    int CutPlaneCount);
+    int CutPlaneCount,
+    string GameTarget = "ets2",
+    string Sha256 = "",
+    string MetadataPath = "");
 
 public static class ScsMapBuilder
 {
@@ -23,9 +28,24 @@ public static class ScsMapBuilder
         string modName,
         string dlcMode,
         string perfTier,
-        string gameTarget = "ets2")
+        string gameTarget = "ets2",
+        string? gameDir = null,
+        bool requireInstalledGame = true)
     {
-        var stagingDir = Path.Combine(outDir, $"{modName}_staging");
+        var target = GameProbe.NormalizeGameTarget(gameTarget);
+        var assets = AssetCatalog.Inspect(gameDir, dlcMode, target);
+        if (!assets.GameFound)
+        {
+            if (requireInstalledGame)
+            {
+                var expectedName = target == "ats" ? "American Truck Simulator" : "Euro Truck Simulator 2";
+                throw new InvalidOperationException(
+                    $"{expectedName} installation was not found on this PC. Install {target.ToUpperInvariant()} or switch the Truck Sim Target.");
+            }
+            assets = AssetCatalog.MockForTarget(target);
+        }
+
+        var stagingDir = Path.Combine(outDir, $"{modName}_{target}_staging");
         if (Directory.Exists(stagingDir))
         {
             Directory.Delete(stagingDir, recursive: true);
@@ -44,7 +64,6 @@ public static class ScsMapBuilder
             CityScale = 1,
         };
 
-        var assets = AssetCatalog.Inspect(null, dlcMode, gameTarget);
         var motorwayLook = assets.RoadMotorway ?? "un22_2m";
         var primaryLook = assets.RoadPrimary ?? "un11_2m";
         var urbanLook = assets.RoadUrban ?? primaryLook;
@@ -58,9 +77,10 @@ public static class ScsMapBuilder
         var guardrailTok = assets.RailingGuardrail;
         var bridgeRailTok = assets.RailingBridge;
         var bridgeLook = assets.RoadBridge ?? primaryLook;
+        var resolvedCountry = ResolveEts2Country(ir.Manifest.OriginLat, ir.Manifest.OriginLon);
         var ets2Country = assets.IsAts
             ? "california"
-            : ResolveEts2Country(ir.Manifest.OriginLat, ir.Manifest.OriginLon);
+            : (resolvedCountry == "unknown" ? "germany" : resolvedCountry);
         var scaleDiv = Math.Max(1.0, map.NormalScale);
 
         var buildingCapPerTile = perfTier switch
@@ -98,7 +118,7 @@ public static class ScsMapBuilder
 
             // Place junction prefabs first so road splines clear their 20m footprint
             var junctionCenters = tile.Junctions is not null
-                ? PlaceJunctionPrefabs(map, assets, tile.Junctions, tile.Elevation, offX, offZ)
+                ? PlaceJunctionPrefabs(map, assets, tile.Junctions, tile.Elevation, offX, offZ, gameDir, target)
                 : new List<Vector2>();
 
             var roadSegments2D = new List<(Vector2 A, Vector2 B)>();
@@ -162,7 +182,9 @@ public static class ScsMapBuilder
                         var (lat1, lon1) = ApproxLatLon(ir.Manifest.OriginLat, ir.Manifest.OriginLon, pts[i + 1].X * scaleDiv, -pts[i + 1].Z * scaleDiv);
                         var c0 = ResolveEts2Country(lat0, lon0);
                         var c1 = ResolveEts2Country(lat1, lon1);
-                        if (c0 != c1 && assets.CountryIds.TryGetValue(c0, out var id0) && assets.CountryIds.TryGetValue(c1, out var id1))
+                        if (c0 != "unknown" && c1 != "unknown" && c0 != c1
+                            && assets.CountryIds.TryGetValue(c0, out var id0)
+                            && assets.CountryIds.TryGetValue(c1, out var id1))
                         {
                             seg.Node.IsCountryBorder = true;
                             seg.Node.BackwardCountry = id0;
@@ -264,10 +286,10 @@ public static class ScsMapBuilder
         }
 
         // Playable Starter Hub (Crossroad + Garage + Service + Company Depots + Ferry Ports)
-        PlaceStarterHub(map, assets, firstCity.Token, new Vector3(firstCity.X, firstCity.Y, firstCity.Z), primaryLook);
+        PlaceStarterHub(map, assets, firstCity.Token, new Vector3(firstCity.X, firstCity.Y, firstCity.Z), primaryLook, gameDir, target);
         var companyToken = assets.IsAts ? "walbert" : "tradeaux";
-        var companyCities = PlaceCompanyDepots(map, assets, citiesToPlace, companyToken);
-        var ferryPorts = PlaceFerryPorts(map, assets, citiesToPlace, new Vector3(avgX, avgY, avgZ));
+        var companyCities = PlaceCompanyDepots(map, assets, citiesToPlace, companyToken, gameDir, target);
+        var ferryPorts = PlaceFerryPorts(map, assets, citiesToPlace, new Vector3(avgX, avgY, avgZ), gameDir, target);
 
         var mapDir = Path.Combine(stagingDir, "map");
         Directory.CreateDirectory(mapDir);
@@ -334,12 +356,12 @@ public static class ScsMapBuilder
 
         File.WriteAllText(
             Path.Combine(stagingDir, "manifest.sii"),
-            $"SiiNunit\n{{\nmod_package : .package_name\n{{\n\tpackage_version: \"1.0.0\"\n\tdisplay_name: \"WorldForge: {modName}\"\n\tauthor: \"WorldForge\"\n\tcategory[]: \"map\"\n\tdescription_file: \"description.txt\"\n}}\n}}\n",
+            $"SiiNunit\n{{\nmod_package : .package_name\n{{\n\tpackage_version: \"0.3.1\"\n\tdisplay_name: \"WorldForge ({target.ToUpperInvariant()}): {modName}\"\n\tauthor: \"WorldForge\"\n\tcategory[]: \"map\"\n\tdescription_file: \"description.txt\"\n}}\n}}\n",
             Encoding.UTF8);
 
         File.WriteAllText(
             Path.Combine(stagingDir, "description.txt"),
-            $"Generated by WorldForge (DLC mode: {dlcMode}, Perf tier: {perfTier}).\nIncludes sculpted terrain, prefabs, starter garage/service, and real-world roads.\n",
+            $"Target Game: {target.ToUpperInvariant()}\nGenerated by WorldForge v0.3.1 (DLC mode: {dlcMode}, Perf tier: {perfTier}).\nIncludes sculpted terrain, prefabs, starter garage/service, and real-world roads.\n",
             Encoding.UTF8);
 
         var attr = new StringBuilder();
@@ -356,12 +378,13 @@ public static class ScsMapBuilder
         File.WriteAllText(Path.Combine(stagingDir, "ATTRIBUTION.txt"), attr.ToString(), Encoding.UTF8);
 
         Directory.CreateDirectory(outDir);
-        var scsPath = Path.Combine(outDir, $"{modName}.scs");
-        if (File.Exists(scsPath))
+        var scsPath = Path.Combine(outDir, $"{modName}_{target}.scs");
+        var tmpScsPath = Path.Combine(outDir, $"{modName}_{target}.scs.tmp");
+        if (File.Exists(tmpScsPath))
         {
-            File.Delete(scsPath);
+            File.Delete(tmpScsPath);
         }
-        using (var zipStream = new FileStream(scsPath, FileMode.Create))
+        using (var zipStream = new FileStream(tmpScsPath, FileMode.Create))
         using (var archive = new ZipArchive(zipStream, ZipArchiveMode.Create))
         {
             foreach (var filePath in Directory.GetFiles(stagingDir, "*", SearchOption.AllDirectories))
@@ -370,8 +393,33 @@ public static class ScsMapBuilder
                 archive.CreateEntryFromFile(filePath, relPath, CompressionLevel.NoCompression);
             }
         }
+        if (File.Exists(scsPath))
+        {
+            File.Delete(scsPath);
+        }
+        File.Move(tmpScsPath, scsPath);
 
-        return new ExportResult(scsPath, stagingDir, roadCount, buildingCount, cutPlaneCount);
+        string sha256Hex;
+        using (var fs = File.OpenRead(scsPath))
+        {
+            sha256Hex = Convert.ToHexString(SHA256.HashData(fs)).ToLowerInvariant();
+        }
+        var metaPath = Path.Combine(outDir, $"{modName}_{target}.scs.meta.json");
+        var metaJson = JsonSerializer.Serialize(new
+        {
+            project_id = modName,
+            game_target = target,
+            exporter_version = "0.3.1",
+            dlc_mode = dlcMode,
+            perf_tier = perfTier,
+            road_count = roadCount,
+            building_count = buildingCount,
+            sha256 = sha256Hex,
+            generated_at_utc = DateTime.UtcNow.ToString("O"),
+        }, new JsonSerializerOptions { WriteIndented = true });
+        File.WriteAllText(metaPath, metaJson, Encoding.UTF8);
+
+        return new ExportResult(scsPath, stagingDir, roadCount, buildingCount, cutPlaneCount, target, sha256Hex, metaPath);
     }
 
     private static void BuildTerrainPatches(
@@ -501,12 +549,14 @@ public static class ScsMapBuilder
         AssetCatalogInfo assets,
         string cityToken,
         Vector3 center,
-        string roadLook)
+        string roadLook,
+        string? gameDir,
+        string gameTarget)
     {
         if (assets.PrefabCross4 is null || assets.PrefabGarage is null || assets.PrefabService is null) return;
-        if (!AssetCatalog.TryLoadPrefabFiles(null, assets.PrefabCross4, out var crossPpd, out var crossPmd) || crossPpd is null || crossPmd is null) return;
-        if (!AssetCatalog.TryLoadPrefabFiles(null, assets.PrefabGarage, out var garPpd, out var garPmd) || garPpd is null || garPmd is null) return;
-        if (!AssetCatalog.TryLoadPrefabFiles(null, assets.PrefabService, out var srvPpd, out var srvPmd) || srvPpd is null || srvPmd is null) return;
+        if (!AssetCatalog.TryLoadPrefabFiles(gameDir, assets.PrefabCross4, gameTarget, out var crossPpd, out var crossPmd) || crossPpd is null || crossPmd is null) return;
+        if (!AssetCatalog.TryLoadPrefabFiles(gameDir, assets.PrefabGarage, gameTarget, out var garPpd, out var garPmd) || garPpd is null || garPmd is null) return;
+        if (!AssetCatalog.TryLoadPrefabFiles(gameDir, assets.PrefabService, gameTarget, out var srvPpd, out var srvPmd) || srvPpd is null || srvPmd is null) return;
 
         var cross = Prefab.Add(map, center, assets.PrefabCross4.Token, crossPpd, crossPmd, null);
         if (cross.Nodes.Count > 0)
@@ -531,7 +581,9 @@ public static class ScsMapBuilder
         List<JunctionDto> junctions,
         ElevationGridDto? elev,
         float offX,
-        float offZ)
+        float offZ,
+        string? gameDir,
+        string gameTarget)
     {
         var placedPts = new List<Vector2>();
         var count = 0;
@@ -548,7 +600,7 @@ public static class ScsMapBuilder
                 _ => assets.PrefabCross4,
             };
             if (asset is null) continue;
-            if (!AssetCatalog.TryLoadPrefabFiles(null, asset, out var ppd, out var pmd) || ppd is null || pmd is null) continue;
+            if (!AssetCatalog.TryLoadPrefabFiles(gameDir, asset, gameTarget, out var ppd, out var pmd) || ppd is null || pmd is null) continue;
 
             var jy = elev?.Sample((float)j.X, (float)j.Z, 4000f) ?? (float)j.Y;
             var yaw = j.EdgeAnglesRad.Count > 0 ? (float)j.EdgeAnglesRad[0] : 0f;
@@ -618,11 +670,13 @@ public static class ScsMapBuilder
         Map map,
         AssetCatalogInfo assets,
         List<(string Token, string DisplayName, float X, float Y, float Z, int Priority)> cities,
-        string companyToken)
+        string companyToken,
+        string? gameDir,
+        string gameTarget)
     {
         var placed = new List<string>();
         if (assets.PrefabCompany is null) return placed;
-        if (!AssetCatalog.TryLoadPrefabFiles(null, assets.PrefabCompany, out var ppd, out var pmd) || ppd is null || pmd is null)
+        if (!AssetCatalog.TryLoadPrefabFiles(gameDir, assets.PrefabCompany, gameTarget, out var ppd, out var pmd) || ppd is null || pmd is null)
             return placed;
 
         foreach (var city in cities.Take(4))
@@ -641,11 +695,13 @@ public static class ScsMapBuilder
         Map map,
         AssetCatalogInfo assets,
         List<(string Token, string DisplayName, float X, float Y, float Z, int Priority)> cities,
-        Vector3 fallbackCenter)
+        Vector3 fallbackCenter,
+        string? gameDir,
+        string gameTarget)
     {
         var ports = new List<(string Token, string DisplayName)>();
         if (assets.PrefabPort is null) return ports;
-        if (!AssetCatalog.TryLoadPrefabFiles(null, assets.PrefabPort, out var ppd, out var pmd) || ppd is null || pmd is null)
+        if (!AssetCatalog.TryLoadPrefabFiles(gameDir, assets.PrefabPort, gameTarget, out var ppd, out var pmd) || ppd is null || pmd is null)
             return ports;
 
         var p0Pos = cities.Count > 0 ? new Vector3(cities[0].X - 240f, cities[0].Y, cities[0].Z - 240f) : fallbackCenter + new Vector3(-240f, 0f, -240f);
@@ -673,24 +729,30 @@ public static class ScsMapBuilder
         return (lat, lon);
     }
 
-    private static string ResolveEts2Country(double lat, double lon)
+    /// <summary>
+    /// Coarse European country resolver ordered from smaller enclaves/countries to larger neighbors
+    /// so cities like Brussels or Luxembourg are not swallowed by neighboring bounding boxes.
+    /// Returns "unknown" outside covered European bounds.
+    /// </summary>
+    public static string ResolveEts2Country(double lat, double lon)
     {
-        if (lat is >= 45.8 and <= 47.9 && lon is >= 5.9 and <= 10.6) return "switzerland";
-        if (lat is >= 49.4 and <= 50.2 && lon is >= 5.7 and <= 6.6) return "luxembourg";
-        if (lat is >= 46.3 and <= 49.1 && lon is >= 9.5 and <= 17.2) return "austria";
-        if (lat is >= 41.3 and <= 51.1 && lon is >= -5.2 and <= 8.3) return "france";
-        if (lat is >= 36.6 and <= 47.1 && lon is >= 6.6 and <= 18.6) return "italy";
-        if (lat is >= 49.9 and <= 60.9 && lon is >= -8.2 and <= 1.8) return "uk";
-        if (lat is >= 36.0 and <= 43.8 && lon is >= -9.4 and <= 3.4) return "spain";
-        if (lat is >= 50.7 and <= 53.6 && lon is >= 3.3 and <= 7.3) return "netherlands";
-        if (lat is >= 49.4 and <= 51.6 && lon is >= 2.5 and <= 6.5) return "belgium";
-        if (lat is >= 49.0 and <= 54.9 && lon is >= 14.1 and <= 24.2) return "poland";
-        if (lat is >= 48.5 and <= 51.1 && lon is >= 12.0 and <= 18.9) return "czech";
-        if (lat is >= 57.9 and <= 71.2 && lon is >= 4.5 and <= 31.2) return "norway";
-        if (lat is >= 55.3 and <= 69.1 && lon is >= 11.1 and <= 24.2) return "sweden";
-        if (lat is >= 59.8 and <= 70.1 && lon is >= 20.5 and <= 31.6) return "finland";
-        if (lat is >= 54.5 and <= 57.8 && lon is >= 8.0 and <= 15.2) return "denmark";
-        return "germany";
+        if (lat is >= 49.44 and <= 50.19 && lon is >= 5.73 and <= 6.54) return "luxembourg";
+        if (lat is >= 49.50 and <= 51.51 && lon is >= 2.54 and <= 6.41) return "belgium";
+        if (lat is >= 50.75 and <= 53.56 && lon is >= 3.35 and <= 7.23) return "netherlands";
+        if (lat is >= 45.82 and <= 47.81 && lon is >= 5.95 and <= 10.50) return "switzerland";
+        if (lat is >= 46.37 and <= 49.02 && lon is >= 9.53 and <= 17.16) return "austria";
+        if (lat is >= 54.56 and <= 57.75 && lon is >= 8.07 and <= 15.19) return "denmark";
+        if (lat is >= 48.55 and <= 51.06 && lon is >= 12.09 and <= 18.86) return "czech";
+        if (lat is >= 41.33 and <= 51.09 && lon is >= -5.14 and <= 8.23) return "france";
+        if (lat is >= 47.27 and <= 55.06 && lon is >= 5.87 and <= 15.04) return "germany";
+        if (lat is >= 36.65 and <= 47.09 && lon is >= 6.63 and <= 18.52) return "italy";
+        if (lat is >= 49.96 and <= 60.85 && lon is >= -8.18 and <= 1.76) return "uk";
+        if (lat is >= 36.00 and <= 43.79 && lon is >= -9.30 and <= 3.33) return "spain";
+        if (lat is >= 49.00 and <= 54.84 && lon is >= 14.12 and <= 24.15) return "poland";
+        if (lat is >= 57.96 and <= 71.18 && lon is >= 4.50 and <= 31.17) return "norway";
+        if (lat is >= 55.34 and <= 69.06 && lon is >= 11.11 and <= 24.17) return "sweden";
+        if (lat is >= 59.81 and <= 70.09 && lon is >= 20.55 and <= 31.59) return "finland";
+        return "unknown";
     }
 
     private static void ConfigureRoadSegment(

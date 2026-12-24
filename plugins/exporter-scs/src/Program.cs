@@ -26,20 +26,22 @@ public static class Program
                 case "probe":
                 {
                     var gameDir = GetArg(args, "--game-dir");
-                    var result = GameProbe.Probe(gameDir);
+                    var gameTarget = GameProbe.NormalizeGameTarget(GetArg(args, "--game"));
+                    var result = GameProbe.Probe(gameDir, gameTarget);
                     Emit(new PluginEvent(
                         result.Found ? "ok" : "warn",
                         result.Found
                             ? $"Detected {result.GameName} with {result.Dlcs.Count} DLCs"
-                            : "No local ETS2/ATS installation detected",
+                            : $"{result.GameName} installation not found on this PC",
                         result));
                     return 0;
                 }
                 case "inspect-assets":
                 {
                     var gameDir = GetArg(args, "--game-dir");
-                    var info = AssetCatalog.Inspect(gameDir);
-                    Emit(new PluginEvent("ok", $"Found {info.SampleRoadLooks.Count} road looks, {info.SampleModels.Count} models", info));
+                    var gameTarget = GameProbe.NormalizeGameTarget(GetArg(args, "--game"));
+                    var info = AssetCatalog.Inspect(gameDir, "owned", gameTarget);
+                    Emit(new PluginEvent("ok", $"Found {info.SampleRoadLooks.Count} road looks, {info.SampleModels.Count} models ({gameTarget.ToUpperInvariant()})", info));
                     return 0;
                 }
                 case "export":
@@ -49,18 +51,24 @@ public static class Program
                     var modName = GetArg(args, "--name") ?? "worldforge_region";
                     var dlcMode = GetArg(args, "--dlc-mode") ?? "base";
                     var perfTier = GetArg(args, "--perf") ?? "balanced";
-                    var gameTarget = GetArg(args, "--game") ?? "ets2";
+                    var gameTarget = GameProbe.NormalizeGameTarget(GetArg(args, "--game"));
+                    var gameDir = GetArg(args, "--game-dir");
+                    var allowSynthetic = args.Contains("--allow-synthetic-catalog");
 
                     var irData = await IrReader.ReadAllAsync(irRoot);
-                    var exportResult = ScsMapBuilder.Export(irData, outDir, modName, dlcMode, perfTier, gameTarget);
-                    Emit(new PluginEvent("ok", $"Exported {exportResult.ScsArchivePath}", exportResult));
+                    var exportResult = ScsMapBuilder.Export(
+                        irData, outDir, modName, dlcMode, perfTier, gameTarget,
+                        gameDir: gameDir,
+                        requireInstalledGame: !allowSynthetic);
+                    Emit(new PluginEvent("ok", $"Exported {exportResult.ScsArchivePath} ({gameTarget.ToUpperInvariant()})", exportResult));
                     return 0;
                 }
                 case "verify":
                 {
                     var outDir = GetArg(args, "--out") ?? throw new ArgumentException("missing --out");
                     var modName = GetArg(args, "--name") ?? "worldforge_region";
-                    var verifyResult = ModVerifier.Verify(outDir, modName);
+                    var gameTarget = GameProbe.NormalizeGameTarget(GetArg(args, "--game"));
+                    var verifyResult = ModVerifier.Verify(outDir, modName, gameTarget);
                     Emit(new PluginEvent(
                         verifyResult.Valid ? "ok" : "error",
                         verifyResult.Message,

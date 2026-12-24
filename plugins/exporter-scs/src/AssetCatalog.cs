@@ -47,7 +47,8 @@ public sealed record AssetCatalogInfo(
     VerifiedPrefabAsset? PrefabCompany = null,
     VerifiedPrefabAsset? PrefabPort = null,
     Dictionary<string, byte>? CountryIds = null,
-    bool IsAts = false);
+    bool IsAts = false,
+    bool GameFound = false);
 
 public static class AssetCatalog
 {
@@ -73,19 +74,60 @@ public static class AssetCatalog
         "dust_collector", "chemical_processing", "grain_elevator", "logistic_add"
     ];
 
+    public static AssetCatalogInfo MockForTarget(string preferredGame = "ets2")
+    {
+        var isAts = GameProbe.NormalizeGameTarget(preferredGame) == "ats";
+        var mockBuildings = new List<VerifiedModelAsset>
+        {
+            new("bld_mock_h1", "/model/building/house_mock_01.pmd", "default", "default", "house"),
+            new("bld_mock_a1", "/model/building/apart_mock_01.pmd", "default", "default", "apartment"),
+            new("bld_mock_c1", "/model/building/office_mock_01.pmd", "default", "default", "commercial"),
+            new("bld_mock_i1", "/model/building/factory_mock_01.pmd", "default", "default", "industrial"),
+        };
+        return new AssetCatalogInfo(
+            "un22_2m",
+            "un11_2m",
+            "un11_1m",
+            "share_5",
+            "nm_35",
+            mockBuildings[0].Token,
+            mockBuildings,
+            ["un22_2m", "un11_2m", "un11_1m"],
+            mockBuildings.Select(b => b.Token).ToList(),
+            TerrainMeadow: "share_716",
+            TerrainFarmland: "share_744",
+            TerrainRock: "share_16",
+            TerrainUrban: "share_28",
+            TerrainWater: "wtr_tran_15",
+            RailingGuardrail: "3",
+            RailingBridge: "13",
+            RoadBridge: "un11_bridge",
+            CountryIds: new Dictionary<string, byte>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["belgium"] = 2,
+                ["france"] = 4,
+                ["germany"] = 5,
+                ["switzerland"] = 10,
+                ["california"] = 1,
+            },
+            IsAts: isAts,
+            GameFound: false);
+    }
+
     public static AssetCatalogInfo Inspect(string? gameDir, string dlcMode = "owned", string preferredGame = "ets2")
     {
-        var probe = GameProbe.Probe(gameDir, preferredGame);
-        var isAts = probe.GameName.Contains("American", StringComparison.OrdinalIgnoreCase);
+        var target = GameProbe.NormalizeGameTarget(preferredGame);
+        var probe = GameProbe.Probe(gameDir, target);
+        var isAts = target == "ats";
         if (!probe.Found || probe.InstallPath is null)
         {
-            return new AssetCatalogInfo(null, null, null, null, null, null, [], [], [], IsAts: isAts);
+            return new AssetCatalogInfo(null, null, null, null, null, null, [], [], [], IsAts: isAts, GameFound: false);
         }
 
         var defPath = Path.Combine(probe.InstallPath, "def.scs");
         if (!File.Exists(defPath))
         {
-            return new AssetCatalogInfo(null, null, null, null, null, null, [], [], []);
+            return new AssetCatalogInfo(null, null, null, null, null, null, [], [], [], IsAts: isAts, GameFound: false);
         }
 
         var roadLooks = new List<string>();
@@ -295,21 +337,27 @@ public static class AssetCatalog
             PrefabCross4: new VerifiedPrefabAsset("un_14004", "/prefab2/cross_temp/un/un_cross_1-1_x_1-1.ppd", "/prefab2/cross_temp/un/un_cross_1-1_x_1-1.pmd", "default", "asph_new_01", 4),
             PrefabRound4: new VerifiedPrefabAsset("un_14001", "/prefab2/round_temp/un/un_round_1-1_x_1-1_40m.ppd", "/prefab2/round_temp/un/un_round_1-1_x_1-1_40m.pmd", "default", "asph_new_01", 4),
             PrefabRound3: new VerifiedPrefabAsset("un_14002", "/prefab2/round_temp/un/un_round_1-1_t_1-1_40m.ppd", "/prefab2/round_temp/un/un_round_1-1_t_1-1_40m.pmd", "default", "asph_new_01", 3),
-            PrefabCompany: new VerifiedPrefabAsset("31", "/prefab/tradeaux_warehouse/tradeaux.ppd", "/prefab/tradeaux_warehouse/tradeaux.pmd", "default", "tradeaux", 2),
-            PrefabPort: new VerifiedPrefabAsset("191", "/prefab/amsterdam_port/amsterdam_port.ppd", "/prefab/amsterdam_port/amsterdam_port.pmd", "default", "default", 2),
+            PrefabCompany: isAts
+                ? new VerifiedPrefabAsset("wh_01", "/prefab/walbert_warehouse/walbert_warehouse.ppd", "/prefab/walbert_warehouse/walbert_warehouse.pmd", "default", "default", 2)
+                : new VerifiedPrefabAsset("31", "/prefab/tradeaux_warehouse/tradeaux.ppd", "/prefab/tradeaux_warehouse/tradeaux.pmd", "default", "tradeaux", 2),
+            PrefabPort: isAts
+                ? null
+                : new VerifiedPrefabAsset("191", "/prefab/amsterdam_port/amsterdam_port.ppd", "/prefab/amsterdam_port/amsterdam_port.pmd", "default", "default", 2),
             CountryIds: countryIds,
-            IsAts: isAts);
+            IsAts: isAts,
+            GameFound: true);
     }
 
     public static bool TryLoadPrefabFiles(
         string? gameDir,
         VerifiedPrefabAsset asset,
+        string preferredGame,
         out PrefabDescriptor? ppd,
         out Model? pmd)
     {
         ppd = null;
         pmd = null;
-        var probe = GameProbe.Probe(gameDir);
+        var probe = GameProbe.Probe(gameDir, preferredGame);
         if (!probe.Found || probe.InstallPath is null) return false;
 
         var relPpd = asset.PpdPath.TrimStart('/');

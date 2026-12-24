@@ -18,8 +18,8 @@ export interface AtlasPlace {
 }
 
 export const ATLAS_PLACES: AtlasPlace[] = [
-  // Continents & Planet
-  { id: "earth", name: "Planet Earth", scope: "continent", areaKm2: 148940000, recommendedScale: "OneToNineteen", bbox: [-56.0, -179.9, 72.0, 179.9], center: [20.0, 10.0] },
+  // Continents & Regional Earth Preview
+  { id: "earth", name: "Earth — Regional Preview", scope: "continent", areaKm2: 148940000, recommendedScale: "OneToNineteen", bbox: [-56.0, -179.9, 72.0, 179.9], center: [20.0, 10.0] },
   { id: "europe", name: "Europe", scope: "continent", areaKm2: 10180000, recommendedScale: "OneToNineteen", bbox: [35.0, -10.5, 71.0, 40.0], center: [51.0, 14.0] },
   { id: "north_america", name: "North America", scope: "continent", areaKm2: 24709000, recommendedScale: "OneToNineteen", bbox: [15.0, -168.0, 72.0, -52.0], center: [44.0, -100.0] },
   { id: "asia", name: "Asia", scope: "continent", areaKm2: 44579000, recommendedScale: "OneToNineteen", bbox: [1.0, 26.0, 77.0, 170.0], center: [36.0, 98.0] },

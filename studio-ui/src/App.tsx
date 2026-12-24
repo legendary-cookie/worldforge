@@ -97,7 +97,6 @@ export default function App() {
 
   const [scale, setScale] = useState<ScaleMode>(selectedPlace.recommendedScale);
   const [preset, setPreset] = useState<DataPreset>("Balanced");
-  const [includeNc, setIncludeNc] = useState(false);
   const [offlineDemo, setOfflineDemo] = useState(false);
   const [pbfPath, setPbfPath] = useState("");
   const [maxTiles, setMaxTiles] = useState(4);
@@ -112,6 +111,8 @@ export default function App() {
   const [builtTiles, setBuiltTiles] = useState<string[]>([]);
   const [activeTile, setActiveTile] = useState("t+0000+0000");
   const [glbVersion, setGlbVersion] = useState(0);
+  const [lastBuildKey, setLastBuildKey] = useState<string | null>(null);
+  const [exportedGames, setExportedGames] = useState<string[]>([]);
   const [attribution, setAttribution] = useState<AttributionEntry[]>([]);
   const [hasNc, setHasNc] = useState(false);
   const [probeInfo, setProbeInfo] = useState<PluginEvent | null>(null);
@@ -122,6 +123,32 @@ export default function App() {
     () => computeSectorGrid(selectedPlace.bbox, scale),
     [selectedPlace.bbox, scale]
   );
+  const desiredBuildKey = useMemo(
+    () =>
+      JSON.stringify([
+        projectId,
+        selectedPlace.bbox,
+        scale,
+        preset,
+        maxTiles,
+        offlineDemo,
+        pbfPath.trim(),
+      ]),
+    [projectId, selectedPlace.bbox, scale, preset, maxTiles, offlineDemo, pbfPath]
+  );
+  const hasFreshBuild = lastBuildKey !== null && lastBuildKey === desiredBuildKey;
+  const hasExportedCurrentGame =
+    hasFreshBuild && exportedGames.includes(gameTarget);
+  const plannedSectors = Math.min(gridStats.totalSectors, maxTiles);
+  const coveragePct =
+    gridStats.totalSectors > 0
+      ? Math.min(100, (plannedSectors / gridStats.totalSectors) * 100)
+      : 100;
+  const activeSourceLabel = offlineDemo
+    ? "Offline Synthetic Demo"
+    : pbfPath.trim()
+      ? `Local PBF (${pbfPath.trim().split(/[/\\]/).pop() ?? pbfPath.trim()})`
+      : "Live Overpass + Terrarium DEM";
 
   useEffect(() => {
     listPlugins()
@@ -198,10 +225,14 @@ export default function App() {
   const selectPlace = (place: AtlasPlace) => {
     setSelectedPlaces([place]);
     setScale(place.recommendedScale);
+    setPbfPath("");
+    setExportedGames([]);
     setStatusLine(`Selected ${place.name} (${place.scope}) · ${formatScale(place.recommendedScale)}`);
   };
 
   const togglePlace = (place: AtlasPlace) => {
+    setPbfPath("");
+    setExportedGames([]);
     setSelectedPlaces((prev) => {
       const exists = prev.some((p) => p.id === place.id);
       const next = exists
@@ -229,12 +260,13 @@ export default function App() {
   const handleBuild = async () => {
     setBusy(true);
     try {
+      const buildKeySnapshot = desiredBuildKey;
       const res = await buildProject(projectId, {
         origin_lat: selectedPlace.center[0],
         origin_lon: selectedPlace.center[1],
         scale,
         preset,
-        include_non_commercial: includeNc,
+        include_non_commercial: false,
         offline_demo: offlineDemo,
         selection_name: selectedPlace.name,
         selection_scope: selectedPlace.scope,
@@ -245,14 +277,15 @@ export default function App() {
       setBuiltTiles(res.tiles);
       setActiveTile(res.tiles[0] ?? "t+0000+0000");
       setGlbVersion(Date.now());
+      setLastBuildKey(buildKeySnapshot);
+      setExportedGames([]);
       setAttribution(res.attribution);
       setHasNc(res.has_non_commercial);
       setViewMode("3d");
+      const demTag = res.dem_resolution ? `${res.dem_resolution}×${res.dem_resolution} DEM` : "DEM";
       setStatusLine(
-        `Built ${res.tiles.length} sector(s) for ${res.selection_name} (${res.road_count} roads, ${res.building_count} buildings) · ${
-          res.used_live_osm
-            ? "Live OSM + Terrarium DEM"
-            : `Offline Demo Fallback${res.fallback_reason ? `: ${res.fallback_reason}` : ""}`
+        `Built ${res.tiles.length}/${res.total_estimated_tiles} sector(s) for ${res.selection_name} (${res.road_count} roads, ${res.building_count} buildings, ${demTag}) · ${
+          res.used_live_osm ? "Live OSM + Terrarium DEM" : "Offline Synthetic Demo"
         }`
       );
     } catch (err) {
@@ -265,9 +298,9 @@ export default function App() {
   const handleProbe = async () => {
     setBusy(true);
     try {
-      const ev = await probePlugin(selectedPlugin);
+      const ev = await probePlugin(selectedPlugin, gameTarget);
       setProbeInfo(ev);
-      setStatusLine(`Probe (${selectedPlugin}): ${ev.message}`);
+      setStatusLine(`Probe (${selectedPlugin}${selectedPlugin === "scs" ? `/${gameTarget.toUpperCase()}` : ""}): ${ev.message}`);
     } catch (err) {
       setStatusLine(`Probe error: ${String(err)}`);
     } finally {
@@ -285,6 +318,11 @@ export default function App() {
         perf_tier: perfTier,
         game_target: gameTarget,
       });
+      if (selectedPlugin === "scs") {
+        setExportedGames((prev) =>
+          prev.includes(gameTarget) ? prev : [...prev, gameTarget]
+        );
+      }
       setStatusLine(`Export (${selectedPlugin}): ${ev.message}`);
     } catch (err) {
       setStatusLine(`Export error: ${String(err)}`);
@@ -448,10 +486,27 @@ export default function App() {
               </span>
             </div>
             <div className="summary-row">
-              <span>ETS2 Sectors (4 km)</span>
+              <span>Estimated Sectors</span>
               <span className="mono">{gridStats.totalSectors.toLocaleString()}</span>
             </div>
+            <div className="summary-row">
+              <span>Build Coverage</span>
+              <span className="mono">
+                {plannedSectors} / {gridStats.totalSectors.toLocaleString()} (
+                {coveragePct >= 1 ? `${coveragePct.toFixed(1)}%` : `${coveragePct.toFixed(3)}%`})
+              </span>
+            </div>
+            <div className="summary-row">
+              <span>Active Source</span>
+              <span className="mono" style={{ fontSize: 11 }}>{activeSourceLabel}</span>
+            </div>
           </div>
+
+          {gridStats.totalSectors > maxTiles && (
+            <div className="warn-box">
+              Regional sample: building {plannedSectors} of {gridStats.totalSectors.toLocaleString()} sectors ({coveragePct >= 1 ? `${coveragePct.toFixed(1)}%` : `${coveragePct.toFixed(3)}%`}). Increase Max Sectors or choose a smaller region for full coverage.
+            </div>
+          )}
 
           <label className="field">
             Map Scale
@@ -464,11 +519,11 @@ export default function App() {
           </label>
 
           <label className="field">
-            Free Data Preset
+            Terrain & Vector Detail Preset
             <select value={preset} onChange={(e) => setPreset(e.target.value as DataPreset)}>
-              <option value="Fast">Fast (OSM + 30m DEM + WorldCover)</option>
-              <option value="Balanced">Balanced (+ Overture + Canopy + Climate)</option>
-              <option value="Ultra">Ultra (+ National LiDAR + 3D/Signs)</option>
+              <option value="Fast">Fast (64×64 DEM · Major Roads)</option>
+              <option value="Balanced">Balanced (96×96 DEM · Full OSM Vectors)</option>
+              <option value="Ultra">Ultra (128×128 DEM · High-Res Terrain + Full Vectors)</option>
             </select>
           </label>
 
@@ -482,15 +537,6 @@ export default function App() {
               <option value={36}>36 Sectors (6 × 6)</option>
               <option value={64}>64 Sectors (8 × 8)</option>
             </select>
-          </label>
-
-          <label className="checkbox-row">
-            <input
-              type="checkbox"
-              checked={includeNc}
-              onChange={(e) => setIncludeNc(e.target.checked)}
-            />
-            Include Non-Commercial (FABDEM / EOX)
           </label>
 
           <label className="checkbox-row">
@@ -603,11 +649,24 @@ export default function App() {
             </>
           )}
 
+          {!hasFreshBuild && (
+            <div style={{ fontSize: 11, color: "#d6a45c", marginBottom: 6 }}>
+              {lastBuildKey
+                ? "Selection or settings changed — rebuild world before exporting."
+                : "Build a world before exporting or installing mods."}
+            </div>
+          )}
+
           <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
             <button className="btn secondary" onClick={handleProbe} disabled={busy}>
               Probe
             </button>
-            <button className="btn" onClick={handleExport} disabled={busy}>
+            <button
+              className="btn"
+              onClick={handleExport}
+              disabled={busy || !hasFreshBuild}
+              title={hasFreshBuild ? "Export built world" : "Click Build World first"}
+            >
               <Play size={14} /> Export Mod
             </button>
           </div>
@@ -631,7 +690,12 @@ export default function App() {
                   .then((ev) => setStatusLine(ev.message))
                   .catch((err) => setStatusLine(`Install error: ${String(err)}`))
               }
-              disabled={busy || selectedPlugin !== "scs"}
+              disabled={busy || selectedPlugin !== "scs" || !hasExportedCurrentGame}
+              title={
+                hasExportedCurrentGame
+                  ? `Install verified ${gameTarget.toUpperCase()} archive`
+                  : `Export for ${gameTarget.toUpperCase()} first`
+              }
             >
               Copy to {gameTarget.toUpperCase()}
             </button>
@@ -644,7 +708,7 @@ export default function App() {
                 .then((ev) => setStatusLine(ev.message))
                 .catch((err) => setStatusLine(`Launch ${gameTarget.toUpperCase()} error: ${String(err)}`))
             }
-            disabled={busy || selectedPlugin !== "scs"}
+            disabled={busy || selectedPlugin !== "scs" || !hasExportedCurrentGame}
           >
             Launch {gameTarget.toUpperCase()} Editor
           </button>

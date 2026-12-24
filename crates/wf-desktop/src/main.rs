@@ -2,7 +2,7 @@
 
 mod paths;
 
-use paths::resolve_asset_dir;
+use paths::{is_valid_ui_dist, resolve_asset_dir, resolve_ui_dist_dir};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tauri::Manager;
@@ -38,8 +38,14 @@ fn main() {
             ui_candidates.push(cwd.join("studio-ui/dist"));
             plugin_candidates.push(cwd.join("plugins"));
 
-            let ui_dist_dir = resolve_asset_dir(&ui_candidates);
+            let ui_dist_dir = resolve_ui_dist_dir(&ui_candidates);
             let plugins_dir = resolve_asset_dir(&plugin_candidates);
+            if !is_valid_ui_dist(&ui_dist_dir) {
+                eprintln!(
+                    "WorldForge warning: UI dist directory {:?} is missing index.html or referenced /assets/* bundles",
+                    ui_dist_dir
+                );
+            }
 
             let registry = Arc::new(PluginRegistry::discover(&plugins_dir)?);
             let (progress_tx, _) = broadcast::channel(64);

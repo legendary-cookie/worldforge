@@ -40,6 +40,18 @@ export interface BuildProjectResponse {
   fallback_reason?: string | null;
   attribution: AttributionEntry[];
   has_non_commercial: boolean;
+  dem_resolution?: number;
+  built_bbox?: [number, number, number, number] | null;
+}
+
+async function readApiError(res: Response, fallback: string): Promise<string> {
+  try {
+    const body = (await res.json()) as { message?: string };
+    if (body?.message) return body.message;
+  } catch {
+    // ignore non-JSON body
+  }
+  return `${fallback} (HTTP ${res.status})`;
 }
 
 export async function searchAtlas(query: string): Promise<AtlasSearchResult[]> {
@@ -54,11 +66,12 @@ export async function listPlugins(): Promise<PluginManifest[]> {
   return res.json();
 }
 
-export async function probePlugin(id: string): Promise<PluginEvent> {
-  const res = await fetch(`/api/plugins/${encodeURIComponent(id)}/probe`, {
-    method: "POST",
-  });
-  if (!res.ok) throw new Error(`Probe failed: ${res.status}`);
+export async function probePlugin(id: string, gameTarget = "ets2"): Promise<PluginEvent> {
+  const res = await fetch(
+    `/api/plugins/${encodeURIComponent(id)}/probe?game=${encodeURIComponent(gameTarget)}`,
+    { method: "POST" }
+  );
+  if (!res.ok) throw new Error(await readApiError(res, "Probe failed"));
   return res.json();
 }
 
@@ -83,7 +96,7 @@ export async function buildProject(
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   });
-  if (!res.ok) throw new Error(`Build failed: ${res.status}`);
+  if (!res.ok) throw new Error(await readApiError(res, "Build failed"));
   return res.json();
 }
 
@@ -102,7 +115,7 @@ export async function exportProject(
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   });
-  if (!res.ok) throw new Error(`Export failed: ${res.status}`);
+  if (!res.ok) throw new Error(await readApiError(res, "Export failed"));
   return res.json();
 }
 
@@ -110,7 +123,7 @@ export async function openExportFolder(projectId: string): Promise<PluginEvent> 
   const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/open-export`, {
     method: "POST",
   });
-  if (!res.ok) throw new Error(`Open export folder failed: ${res.status}`);
+  if (!res.ok) throw new Error(await readApiError(res, "Open export folder failed"));
   return res.json();
 }
 
@@ -122,7 +135,10 @@ export async function installEts2Mod(
     `/api/projects/${encodeURIComponent(projectId)}/install-ets2?game=${encodeURIComponent(gameTarget)}`,
     { method: "POST" }
   );
-  if (!res.ok) throw new Error(`Install to ${gameTarget.toUpperCase()} failed (export .scs first): ${res.status}`);
+  if (!res.ok)
+    throw new Error(
+      await readApiError(res, `Install to ${gameTarget.toUpperCase()} failed`)
+    );
   return res.json();
 }
 
@@ -134,7 +150,10 @@ export async function launchEts2Editor(
     `/api/projects/${encodeURIComponent(projectId)}/launch-ets2-editor?game=${encodeURIComponent(gameTarget)}`,
     { method: "POST" }
   );
-  if (!res.ok) throw new Error(`Launch ${gameTarget.toUpperCase()} Editor failed (export .scs first): ${res.status}`);
+  if (!res.ok)
+    throw new Error(
+      await readApiError(res, `Launch ${gameTarget.toUpperCase()} Editor failed`)
+    );
   return res.json();
 }
 

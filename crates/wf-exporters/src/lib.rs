@@ -129,7 +129,8 @@ pub(crate) struct StitchedWorld {
     pub first_tile_id: String,
     pub rasters: TileRasters,
     pub vectors: wf_ir::schema::TileVectors,
-    pub world_size_m: f64,
+    pub world_width_m: f64,
+    pub world_depth_m: f64,
 }
 
 fn parse_tile_xy(tile_id: &str) -> (i32, i32) {
@@ -154,7 +155,8 @@ pub(crate) fn load_stitched_world(ir_root: &Path) -> Result<StitchedWorld> {
             first_tile_id,
             rasters,
             vectors,
-            world_size_m: manifest.tile_size_m,
+            world_width_m: manifest.tile_size_m,
+            world_depth_m: manifest.tile_size_m,
         });
     }
 
@@ -216,9 +218,29 @@ pub(crate) fn load_stitched_world(ir_root: &Path) -> Result<StitchedWorld> {
             }
             merged.buildings.push(b);
         }
+        for mut rail in v.rails {
+            for pt in &mut rail.points_xyz {
+                pt[0] += off_x;
+                pt[2] += off_z;
+            }
+            merged.rails.push(rail);
+        }
+        for mut w in v.water {
+            for pt in &mut w.points_xy {
+                pt[0] += off_x;
+                pt[1] += off_z;
+            }
+            merged.water.push(w);
+        }
+        for mut ea in v.economy_admin {
+            ea.x += off_x;
+            ea.y += off_z;
+            merged.economy_admin.push(ea);
+        }
     }
 
-    let world_size_m = (cols.max(rows) as f64) * manifest.tile_size_m;
+    let world_width_m = (cols as f64) * manifest.tile_size_m;
+    let world_depth_m = (rows as f64) * manifest.tile_size_m;
     Ok(StitchedWorld {
         first_tile_id,
         rasters: TileRasters {
@@ -230,7 +252,8 @@ pub(crate) fn load_stitched_world(ir_root: &Path) -> Result<StitchedWorld> {
             environment_rgba: vec![128; full_w * full_h * 4],
         },
         vectors: merged,
-        world_size_m,
+        world_width_m,
+        world_depth_m,
     })
 }
 
@@ -370,5 +393,54 @@ mod tests {
         assert!(nbt_lossy.contains("sections"));
         assert!(nbt_lossy.contains("block_states"));
         assert!(nbt_lossy.contains("minecraft:grass_block"));
+    }
+
+    #[test]
+    fn stitched_rectangular_world_preserves_independent_width_and_depth() {
+        let dir = tempdir().unwrap();
+        let ir_root = dir.path().join("ir/v1");
+        let manifest = WorldManifest {
+            schema_version: "1.0.0".to_string(),
+            origin_lat: 47.16,
+            origin_lon: 9.555,
+            scale: ScaleMode::OneToOne,
+            preset: DataPreset::Balanced,
+            tile_size_m: 4000.0,
+            tiles: vec!["t+0000+0000".to_string(), "t+0001+0000".to_string()],
+            attribution: vec![],
+        };
+        write_manifest(&ir_root, &manifest).unwrap();
+        for tid in &manifest.tiles {
+            let td = ir_root.join("tiles").join(tid);
+            write_tile_rasters(
+                &td,
+                &TileRasters {
+                    width: 4,
+                    height: 4,
+                    elevation_m: vec![10.0; 16],
+                    landcover: vec![1; 16],
+                    canopy_m: vec![4; 16],
+                    environment_rgba: vec![128; 64],
+                },
+            )
+            .unwrap();
+            write_tile_vectors(
+                &td,
+                &TileVectors {
+                    rails: vec![wf_ir::schema::RailFeature {
+                        id: 1,
+                        electrified: true,
+                        z_layer: 0,
+                        points_xyz: vec![[100.0, 10.0, 2000.0], [500.0, 10.0, 2000.0]],
+                    }],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+        let stitched = load_stitched_world(&ir_root).unwrap();
+        assert!((stitched.world_width_m - 8000.0).abs() < 1e-6);
+        assert!((stitched.world_depth_m - 4000.0).abs() < 1e-6);
+        assert_eq!(stitched.vectors.rails.len(), 2);
     }
 }

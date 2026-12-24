@@ -5,6 +5,7 @@ namespace WorldForge.ExporterScs;
 public sealed record GameProbeResult(
     bool Found,
     string GameName,
+    string GameTarget,
     string? InstallPath,
     int BaseArchiveCount,
     List<string> Dlcs,
@@ -12,14 +13,26 @@ public sealed record GameProbeResult(
 
 public static class GameProbe
 {
-    private static readonly string[] DefaultPaths =
+    private static readonly string[] Ets2Paths =
     [
         @"C:\Program Files (x86)\Steam\steamapps\common\Euro Truck Simulator 2",
-        @"C:\Program Files (x86)\Steam\steamapps\common\American Truck Simulator",
+        @"C:\Program Files\Steam\steamapps\common\Euro Truck Simulator 2",
     ];
+
+    private static readonly string[] AtsPaths =
+    [
+        @"C:\Program Files (x86)\Steam\steamapps\common\American Truck Simulator",
+        @"C:\Program Files\Steam\steamapps\common\American Truck Simulator",
+    ];
+
+    public static string NormalizeGameTarget(string? preferredGame) =>
+        string.Equals(preferredGame?.Trim(), "ats", StringComparison.OrdinalIgnoreCase) ? "ats" : "ets2";
 
     public static GameProbeResult Probe(string? explicitPath, string preferredGame = "ets2")
     {
+        var target = NormalizeGameTarget(preferredGame);
+        var expectedName = target == "ats" ? "American Truck Simulator" : "Euro Truck Simulator 2";
+
         string? detected = null;
         if (!string.IsNullOrWhiteSpace(explicitPath))
         {
@@ -30,10 +43,8 @@ public static class GameProbe
         }
         else
         {
-            var ordered = preferredGame.Equals("ats", StringComparison.OrdinalIgnoreCase)
-                ? DefaultPaths.Reverse().ToArray()
-                : DefaultPaths;
-            foreach (var candidate in ordered)
+            var candidates = target == "ats" ? AtsPaths : Ets2Paths;
+            foreach (var candidate in candidates)
             {
                 if (Directory.Exists(candidate))
                 {
@@ -45,12 +56,14 @@ public static class GameProbe
 
         if (detected is null)
         {
-            return new GameProbeResult(false, "None", null, 0, [], false);
+            return new GameProbeResult(false, expectedName, target, null, 0, [], false);
         }
 
         var gameName = detected.Contains("American Truck Simulator", StringComparison.OrdinalIgnoreCase)
             ? "American Truck Simulator"
-            : "Euro Truck Simulator 2";
+            : detected.Contains("Euro Truck Simulator 2", StringComparison.OrdinalIgnoreCase)
+                ? "Euro Truck Simulator 2"
+                : expectedName;
 
         var scsFiles = Directory.GetFiles(detected, "*.scs", SearchOption.TopDirectoryOnly)
             .Select(Path.GetFileName)
@@ -83,6 +96,6 @@ public static class GameProbe
             }
         }
 
-        return new GameProbeResult(true, gameName, detected, baseCount, dlcs, hashFsReadable);
+        return new GameProbeResult(true, gameName, target, detected, baseCount, dlcs, hashFsReadable);
     }
 }

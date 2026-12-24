@@ -6,6 +6,27 @@ Convert any real-world city, region, country, multi-country combo, continent, or
 
 ---
 
+## What's New in v0.3.1 (Stability & Integrity Release)
+
+- **Fixed Packaged Desktop White Screen**: Corrected Tauri v2 `resources` directory mapping in `crates/wf-desktop/tauri.conf.json` so `studio-ui/dist/assets/*` preserves its exact directory hierarchy, and added startup bundle validation (`is_valid_ui_dist`) in `paths.rs`.
+- **Fixed GitHub Actions CI & Security Vulnerability**:
+  - Installed Tauri v2 Linux system dependencies (`libglib2.0-dev`, `libwebkit2gtk-4.1-dev`, etc.) and added a Windows desktop CI matrix verifying packaged `studio-ui/dist/assets/*.js` output.
+  - Pinned `Snappier 1.3.1` in `WorldForge.ExporterScs.csproj` to resolve `GHSA-pggp-6c3x-2xmx` (`NU1903`).
+  - Added headless mock catalog support for `.NET` unit tests while keeping strict game-installation verification enabled by default in CLI exports.
+- **Strict ETS2 / ATS Target Isolation**:
+  - `GameProbe`, `AssetCatalog`, `ScsMapBuilder`, and `ModVerifier` now propagate `--game ets2|ats` end-to-end without falling back to the opposite game.
+  - Exported archives are stored separately as `<project>_ets2.scs` and `<project>_ats.scs` with SHA-256 `.meta.json` receipts, and `ModVerifier` round-trip validates directly from the packaged `.scs` archive.
+  - Pre-existing mods in `Documents/<Game>/mod/` are backed up to `.bak` before replacement.
+- **Complete SHA-256 Content Cache & Atomic Tile Staging**:
+  - `wf-compiler` now hashes every raster pixel and every vector attribute/vertex (building heights, middle road vertices, rails, water, economy) and verifies the complete 10-file tile inventory before skipping.
+  - Tiles stage to `.tmp` directories and `manifest.json` is written only after compilation succeeds.
+- **Source Integrity, Honest Presets & UX Guards**:
+  - Switching geographic selections automatically clears stale `.osm.pbf` paths; empty PBF intersections return `HTTP 422` instead of silently reporting an empty live build.
+  - Live Overpass failures return `HTTP 502` instead of silently substituting synthetic demo data.
+  - `Fast` (`64×64` DEM + major roads), `Balanced` (`96×96` DEM + full OSM), and `Ultra` (`128×128` DEM + full OSM) now produce genuinely distinct builds; unimplemented providers and the non-commercial placeholder toggle were removed from the UI.
+  - Renamed `Planet Earth` to `Earth — Regional Preview`, added explicit coverage % warnings, fixed strip-grid sector budgeting (`1×8` with budget 4 uses 4 tiles), and preserved independent width/depth extents in rectangular multi-tile BeamNG/Minecraft exports.
+  - Export/Install/Launch buttons are disabled until a fresh matching build/export exists, and plugin probes report each exporter's actual name.
+
 ## What's New in v0.3.0
 
 - **ETS2 + ATS Full Standalone Mod Pipeline**:

@@ -58,4 +58,10 @@ pub fn apply_scale_and_prune(vectors: &mut TileVectors, scale: ScaleMode) {
             pt[1] /= div;
         }
     }
+    for rail in &mut vectors.rails {
+        for pt in &mut rail.points_xyz {
+            pt[0] /= div;
+            pt[2] /= div;
+        }
+    }
 }

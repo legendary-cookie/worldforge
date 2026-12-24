@@ -84,6 +84,8 @@ pub struct BuildProjectResponse {
     pub fallback_reason: Option<String>,
     pub attribution: Vec<AttributionEntry>,
     pub has_non_commercial: bool,
+    pub dem_resolution: u32,
+    pub built_bbox: Option<[f64; 4]>,
 }
 
 #[derive(Deserialize)]
@@ -147,6 +149,44 @@ fn default_dlc_mode() -> String {
 
 fn default_perf_tier() -> String {
     "balanced".to_string()
+}
+
+fn json_err(status: StatusCode, msg: impl Into<String>) -> (StatusCode, Json<PluginEvent>) {
+    (
+        status,
+        Json(PluginEvent {
+            status: "error".to_string(),
+            message: msg.into(),
+            data: None,
+        }),
+    )
+}
+
+fn normalize_game_target(raw: &str) -> &'static str {
+    if raw.eq_ignore_ascii_case("ats") {
+        "ats"
+    } else {
+        "ets2"
+    }
+}
+
+fn compute_grid_slice(cols: usize, rows: usize, max_tiles: usize) -> (usize, usize) {
+    let cols = cols.max(1);
+    let rows = rows.max(1);
+    let budget = max_tiles.max(1);
+    if cols.saturating_mul(rows) <= budget {
+        return (cols, rows);
+    }
+    let aspect = (cols as f64) / (rows as f64);
+    let mut tc = ((budget as f64 * aspect).sqrt().round() as usize).clamp(1, cols.min(budget));
+    let mut tr = (budget / tc).clamp(1, rows);
+    if tc < cols && (tc + 1).saturating_mul(tr) <= budget {
+        tc = (budget / tr).min(cols);
+    }
+    if tr < rows && tc.saturating_mul(tr + 1) <= budget {
+        tr = (budget / tc).min(rows);
+    }
+    (tc.max(1), tr.max(1))
 }
 
 fn is_safe_segment(s: &str) -> bool {
@@ -381,13 +421,23 @@ async fn list_plugins(State(state): State<AppState>) -> Json<Vec<PluginManifest>
 async fn probe_plugin(
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> Result<Json<PluginEvent>, StatusCode> {
+    Query(q): Query<GameTargetQuery>,
+) -> Result<Json<PluginEvent>, (StatusCode, Json<PluginEvent>)> {
     if !is_safe_segment(&id) {
-        return Err(StatusCode::BAD_REQUEST);
+        return Err(json_err(StatusCode::BAD_REQUEST, "Invalid plugin id"));
     }
-    let plugin = state.registry.get(&id).ok_or(StatusCode::NOT_FOUND)?;
-    let ev =
-        run_plugin_command(plugin, "probe", &[]).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let plugin = state
+        .registry
+        .get(&id)
+        .ok_or_else(|| json_err(StatusCode::NOT_FOUND, format!("Unknown plugin: {id}")))?;
+    let game_target = normalize_game_target(&q.game);
+    let args: Vec<&str> = if id == "scs" {
+        vec!["--game", game_target]
+    } else {
+        vec![]
+    };
+    let ev = run_plugin_command(plugin, "probe", &args)
+        .map_err(|e| json_err(StatusCode::BAD_GATEWAY, format!("{e}")))?;
     Ok(Json(ev))
 }
 
@@ -407,9 +457,9 @@ async fn build_project(
     State(state): State<AppState>,
     Path(id): Path<String>,
     Json(req): Json<BuildProjectRequest>,
-) -> Result<Json<BuildProjectResponse>, StatusCode> {
+) -> Result<Json<BuildProjectResponse>, (StatusCode, Json<PluginEvent>)> {
     if !is_safe_segment(&id) {
-        return Err(StatusCode::BAD_REQUEST);
+        return Err(json_err(StatusCode::BAD_REQUEST, "Invalid project id"));
     }
     let _ = state.progress_tx.send(format!("Starting build for {id}"));
 
@@ -430,12 +480,10 @@ async fn build_project(
         let rows = ((height_m / 4000.0).ceil() as usize).max(1);
         let total = cols.saturating_mul(rows);
 
-        let side = (max_tiles as f64).sqrt().ceil() as i32;
-        let take_cols = cols.min(side as usize).max(1) as i32;
-        let take_rows = rows.min(side as usize).max(1) as i32;
+        let (take_cols, take_rows) = compute_grid_slice(cols, rows, max_tiles);
         let mut ids = Vec::new();
-        for ty in 0..take_rows {
-            for tx in 0..take_cols {
+        for ty in 0..(take_rows as i32) {
+            for tx in 0..(take_cols as i32) {
                 if ids.len() < max_tiles {
                     ids.push(TileCoord { tx, ty }.to_id());
                 }
@@ -446,29 +494,29 @@ async fn build_project(
         (vec!["t+0000+0000".to_string()], 1)
     };
 
-    if tiles_root.exists()
-        && let Ok(entries) = std::fs::read_dir(&tiles_root)
-    {
-        for entry in entries.flatten() {
-            if let Some(name) = entry.file_name().to_str()
-                && !tile_ids.iter().any(|t| t == name)
-            {
-                let _ = std::fs::remove_dir_all(entry.path());
-            }
-        }
-    }
-
     let selection_name = req.selection_name.clone().unwrap_or_else(|| id.clone());
+    let dem_res: u32 = match req.preset {
+        DataPreset::Fast => 64,
+        DataPreset::Balanced => 96,
+        DataPreset::Ultra => 128,
+    };
 
     let mut used_live_osm = false;
     let mut fallback_reason: Option<String> = None;
+    let mut built_bbox: Option<[f64; 4]> = req.bbox;
     let inputs: Vec<TileInput> = if req.offline_demo {
         let _ = state.progress_tx.send(format!(
-            "Generating {} ({} tile(s), offline demo)...",
+            "Generating {} ({} tile(s), offline demo, {:?} preset)...",
             selection_name,
-            tile_ids.len()
+            tile_ids.len(),
+            req.preset
         ));
-        let (base_rasters, base_vectors) = build_demo_tile_data();
+        let demo_grid = match req.preset {
+            DataPreset::Fast => 12,
+            DataPreset::Balanced => 16,
+            DataPreset::Ultra => 24,
+        };
+        let (base_rasters, base_vectors) = build_demo_tile_data(demo_grid);
         tile_ids
             .iter()
             .map(|tid| TileInput {
@@ -479,7 +527,7 @@ async fn build_project(
             .collect()
     } else {
         let _ = state.progress_tx.send(format!(
-            "Fetching OSM + Terrarium DEM for {}...",
+            "Fetching OSM + Terrarium DEM ({dem_res}×{dem_res}) for {}...",
             selection_name
         ));
         let cache = DiskCache::new(state.workspace_root.join("http_cache"));
@@ -528,13 +576,19 @@ async fn build_project(
                 proj_east.clamp(west + 1e-4, 180.0),
             )
         };
+        built_bbox = Some([south, west, north, east]);
 
         let span_deg = (north - south).abs().max((east - west).abs());
-        let raw_vectors = if let Some(pbf_str) =
+        let mut raw_vectors = if let Some(pbf_str) =
             req.pbf_path.as_deref().filter(|s| !s.trim().is_empty())
-            && PathBuf::from(pbf_str).exists()
         {
             let pbf_file = PathBuf::from(pbf_str);
+            if !pbf_file.exists() {
+                return Err(json_err(
+                    StatusCode::BAD_REQUEST,
+                    format!("Local .osm.pbf file not found: {pbf_str}"),
+                ));
+            }
             let proj_copy = proj;
             let _ = state
                 .progress_tx
@@ -543,17 +597,26 @@ async fn build_project(
                 read_osm_pbf_bbox(&pbf_file, &proj_copy, south, west, north, east)
             })
             .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .map_err(|_| json_err(StatusCode::INTERNAL_SERVER_ERROR, "PBF worker panicked"))?
             {
                 Ok(v) => {
+                    if v.roads.is_empty() && v.buildings.is_empty() {
+                        return Err(json_err(
+                            StatusCode::UNPROCESSABLE_ENTITY,
+                            format!(
+                                "Local PBF '{}' contains 0 roads and 0 buildings for '{}'. It likely covers a different region — clear the PBF path or download the matching country extract.",
+                                pbf_str, selection_name
+                            ),
+                        ));
+                    }
                     used_live_osm = true;
                     v
                 }
                 Err(e) => {
-                    let msg = format!("PBF read failed: {e}");
-                    let _ = state.progress_tx.send(msg.clone());
-                    fallback_reason = Some(msg);
-                    build_demo_tile_data().1
+                    return Err(json_err(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        format!("Failed to read local .osm.pbf '{pbf_str}': {e}"),
+                    ));
                 }
             }
         } else if span_deg > 0.35 {
@@ -602,7 +665,13 @@ async fn build_project(
             if used_live_osm {
                 merged
             } else {
-                build_demo_tile_data().1
+                return Err(json_err(
+                    StatusCode::BAD_GATEWAY,
+                    format!(
+                        "Live OpenStreetMap download failed ({}). Retry, select a local .osm.pbf, or enable Offline Demo Mode.",
+                        fallback_reason.unwrap_or_else(|| "all endpoints unreachable".into())
+                    ),
+                ));
             }
         } else {
             match fetch_osm_bbox(south, west, north, east, &cache, &proj).await {
@@ -611,13 +680,31 @@ async fn build_project(
                     v
                 }
                 Err(e) => {
-                    let msg = format!("Overpass fetch failed: {e}");
-                    let _ = state.progress_tx.send(msg.clone());
-                    fallback_reason = Some(msg);
-                    build_demo_tile_data().1
+                    return Err(json_err(
+                        StatusCode::BAD_GATEWAY,
+                        format!(
+                            "Live OpenStreetMap download failed ({e}). Retry, select a local .osm.pbf, or enable Offline Demo Mode."
+                        ),
+                    ));
                 }
             }
         };
+
+        if req.preset == DataPreset::Fast {
+            raw_vectors.roads.retain(|r| {
+                matches!(
+                    r.class.as_str(),
+                    "motorway"
+                        | "motorway_link"
+                        | "trunk"
+                        | "trunk_link"
+                        | "primary"
+                        | "primary_link"
+                        | "secondary"
+                        | "secondary_link"
+                )
+            });
+        }
 
         let mut tile_dems: Vec<(String, i32, i32, Vec<f32>)> = Vec::with_capacity(tile_ids.len());
         for tid in &tile_ids {
@@ -637,10 +724,17 @@ async fn build_project(
                     Box::new(TerrariumHttpProvider::new(cache_clone, 12)),
                     Box::new(FlatZeroProvider),
                 ]);
-                sample_elevation_grid(&cascade, tile_south, tile_west, 96, 96, tile_span_m)
+                sample_elevation_grid(
+                    &cascade,
+                    tile_south,
+                    tile_west,
+                    dem_res,
+                    dem_res,
+                    tile_span_m,
+                )
             })
             .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            .map_err(|_| json_err(StatusCode::INTERNAL_SERVER_ERROR, "DEM worker panicked"))?;
             tile_dems.push((tid.clone(), tx, ty, elev));
         }
 
@@ -651,12 +745,12 @@ async fn build_project(
         let base_elev = if min_elev.is_finite() { min_elev } else { 0.0 };
 
         let mut built_inputs = Vec::with_capacity(tile_dems.len());
+        let grid_w = dem_res as usize;
+        let grid_h = dem_res as usize;
         for (tid, tx, ty, mut elev) in tile_dems {
             for v in &mut elev {
                 *v -= base_elev;
             }
-            let grid_w = 96usize;
-            let grid_h = 96usize;
             for r in 0..(grid_h / 2) {
                 let top = r * grid_w;
                 let bot = (grid_h - 1 - r) * grid_w;
@@ -689,7 +783,8 @@ async fn build_project(
                         let lx1 = x1 - min_x;
                         let lz1 = tile_span_m - (y1 - min_y);
                         if current_pts.is_empty() {
-                            let e0 = sample_grid_elev(&elev, 96, 96, tile_span_m, lx0, lz0);
+                            let e0 =
+                                sample_grid_elev(&elev, dem_res, dem_res, tile_span_m, lx0, lz0);
                             current_pts.push([lx0, e0, lz0]);
                         } else {
                             let last = current_pts[current_pts.len() - 1];
@@ -697,11 +792,18 @@ async fn build_project(
                                 let mut seg_road = road.clone();
                                 seg_road.points_xyz = std::mem::take(&mut current_pts);
                                 tv.roads.push(seg_road);
-                                let e0 = sample_grid_elev(&elev, 96, 96, tile_span_m, lx0, lz0);
+                                let e0 = sample_grid_elev(
+                                    &elev,
+                                    dem_res,
+                                    dem_res,
+                                    tile_span_m,
+                                    lx0,
+                                    lz0,
+                                );
                                 current_pts.push([lx0, e0, lz0]);
                             }
                         }
-                        let e1 = sample_grid_elev(&elev, 96, 96, tile_span_m, lx1, lz1);
+                        let e1 = sample_grid_elev(&elev, dem_res, dem_res, tile_span_m, lx1, lz1);
                         current_pts.push([lx1, e1, lz1]);
                     } else if current_pts.len() >= 2 {
                         let mut seg_road = road.clone();
@@ -736,7 +838,7 @@ async fn build_project(
                     / (bf.footprint_xy.len().max(1) as f64);
                 let cz = bf.footprint_xy.iter().map(|p| p[1]).sum::<f64>()
                     / (bf.footprint_xy.len().max(1) as f64);
-                bf.ground_y = sample_grid_elev(&elev, 96, 96, tile_span_m, cx, cz) as f32;
+                bf.ground_y = sample_grid_elev(&elev, dem_res, dem_res, tile_span_m, cx, cz) as f32;
                 tv.buildings.push(bf);
             }
 
@@ -771,10 +873,11 @@ async fn build_project(
                         let lx1 = x1 - min_x;
                         let lz1 = tile_span_m - (y1 - min_y);
                         if current_pts.is_empty() {
-                            let e0 = sample_grid_elev(&elev, 96, 96, tile_span_m, lx0, lz0);
+                            let e0 =
+                                sample_grid_elev(&elev, dem_res, dem_res, tile_span_m, lx0, lz0);
                             current_pts.push([lx0, e0, lz0]);
                         }
-                        let e1 = sample_grid_elev(&elev, 96, 96, tile_span_m, lx1, lz1);
+                        let e1 = sample_grid_elev(&elev, dem_res, dem_res, tile_span_m, lx1, lz1);
                         current_pts.push([lx1, e1, lz1]);
                     } else if current_pts.len() >= 2 {
                         let mut seg_rail = rail.clone();
@@ -808,14 +911,15 @@ async fn build_project(
                 tv.water.push(wf);
             }
 
-            let landcover = rasterize_landcover_from_vectors(&tv, &elev, 96, 96, tile_span_m);
+            let landcover =
+                rasterize_landcover_from_vectors(&tv, &elev, dem_res, dem_res, tile_span_m);
             let rasters = TileRasters {
-                width: 96,
-                height: 96,
+                width: dem_res,
+                height: dem_res,
                 elevation_m: elev,
                 landcover,
-                canopy_m: vec![6; 96 * 96],
-                environment_rgba: vec![128; 96 * 96 * 4],
+                canopy_m: vec![6; grid_w * grid_h],
+                environment_rgba: vec![128; grid_w * grid_h * 4],
             };
             built_inputs.push(TileInput {
                 tile_id: tid,
@@ -851,8 +955,25 @@ async fn build_project(
     let _ = state
         .progress_tx
         .send("Compiling World IR (smoothing, junctions, buildings)...".to_string());
-    compile_tiles_parallel(&ir_root, &manifest, inputs)
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    compile_tiles_parallel(&ir_root, &manifest, inputs).map_err(|e| {
+        json_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Compile failed: {e}"),
+        )
+    })?;
+
+    // Prune stale tiles only AFTER compilation succeeds cleanly
+    if tiles_root.exists()
+        && let Ok(entries) = std::fs::read_dir(&tiles_root)
+    {
+        for entry in entries.flatten() {
+            if let Some(name) = entry.file_name().to_str()
+                && !tile_ids.iter().any(|t| t == name)
+            {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+        }
+    }
 
     let _ = state.progress_tx.send(format!("Build complete for {id}"));
     Ok(Json(BuildProjectResponse {
@@ -866,6 +987,16 @@ async fn build_project(
         fallback_reason,
         attribution,
         has_non_commercial,
+        dem_resolution: if req.offline_demo {
+            match req.preset {
+                DataPreset::Fast => 12,
+                DataPreset::Balanced => 16,
+                DataPreset::Ultra => 24,
+            }
+        } else {
+            dem_res
+        },
+        built_bbox,
     }))
 }
 
@@ -925,9 +1056,9 @@ fn sample_grid_elev(elev: &[f32], w: u32, h: u32, tile_size_m: f64, x: f64, z: f
     f64::from(elev[py * (w as usize) + px])
 }
 
-fn build_demo_tile_data() -> (TileRasters, TileVectors) {
-    let w = 16u32;
-    let h = 16u32;
+fn build_demo_tile_data(grid_size: u32) -> (TileRasters, TileVectors) {
+    let w = grid_size.max(4);
+    let h = grid_size.max(4);
     let mut elevation_m = Vec::with_capacity((w * h) as usize);
     for y in 0..h {
         for x in 0..w {
@@ -1007,24 +1138,35 @@ async fn export_project(
     State(state): State<AppState>,
     Path(id): Path<String>,
     Json(req): Json<ExportRequest>,
-) -> Result<Json<PluginEvent>, StatusCode> {
+) -> Result<Json<PluginEvent>, (StatusCode, Json<PluginEvent>)> {
     if !is_safe_segment(&id)
         || !is_safe_segment(&req.plugin_id)
         || !is_safe_segment(&req.tile_id)
         || !is_safe_segment(&req.dlc_mode)
         || !is_safe_segment(&req.perf_tier)
     {
-        return Err(StatusCode::BAD_REQUEST);
+        return Err(json_err(
+            StatusCode::BAD_REQUEST,
+            "Invalid export parameters",
+        ));
     }
-    let plugin = state
-        .registry
-        .get(&req.plugin_id)
-        .ok_or(StatusCode::NOT_FOUND)?;
+    let plugin = state.registry.get(&req.plugin_id).ok_or_else(|| {
+        json_err(
+            StatusCode::NOT_FOUND,
+            format!("Unknown exporter plugin: {}", req.plugin_id),
+        )
+    })?;
     let ir_root = state
         .workspace_root
         .join("projects")
         .join(&id)
         .join("ir/v1");
+    if !ir_root.join("manifest.json").is_file() {
+        return Err(json_err(
+            StatusCode::CONFLICT,
+            format!("No compiled world found for '{id}'. Click Build World before exporting."),
+        ));
+    }
     let export_dir = state
         .workspace_root
         .join("projects")
@@ -1036,7 +1178,7 @@ async fn export_project(
             "beamng" => {
                 let out_zip = export_dir.join(format!("{id}_beamng.zip"));
                 let summary = export_beamng_zip(&ir_root, &out_zip, &id)
-                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                    .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?;
                 return Ok(Json(PluginEvent {
                     status: "ok".to_string(),
                     message: format!("Exported {}", out_zip.display()),
@@ -1046,7 +1188,7 @@ async fn export_project(
             "fs25" => {
                 let out_zip = export_dir.join(format!("{id}_fs25.zip"));
                 let summary = export_fs25_zip(&ir_root, &out_zip, &id)
-                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                    .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?;
                 return Ok(Json(PluginEvent {
                     status: "ok".to_string(),
                     message: format!("Exported {}", out_zip.display()),
@@ -1056,7 +1198,7 @@ async fn export_project(
             "minecraft" => {
                 let out_zip = export_dir.join(format!("{id}_minecraft.zip"));
                 let summary = export_minecraft_zip(&ir_root, &out_zip, &id)
-                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                    .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?;
                 return Ok(Json(PluginEvent {
                     status: "ok".to_string(),
                     message: format!("Exported {}", out_zip.display()),
@@ -1073,7 +1215,7 @@ async fn export_project(
                         lod: LodLevel::Lod0,
                     },
                 )
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?;
                 return Ok(Json(PluginEvent {
                     status: "ok".to_string(),
                     message: format!("exported {}", req.tile_id),
@@ -1085,11 +1227,7 @@ async fn export_project(
 
     let ir_str = ir_root.to_string_lossy().to_string();
     let out_str = export_dir.to_string_lossy().to_string();
-    let game_target = if req.game_target == "ats" {
-        "ats"
-    } else {
-        "ets2"
-    };
+    let game_target = normalize_game_target(&req.game_target);
     let ev = run_plugin_command(
         plugin,
         "export",
@@ -1108,9 +1246,18 @@ async fn export_project(
             game_target,
         ],
     )
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let _ = run_plugin_command(plugin, "verify", &["--out", &out_str, "--name", &id])
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    .map_err(|e| json_err(StatusCode::BAD_REQUEST, format!("{e}")))?;
+    let _ = run_plugin_command(
+        plugin,
+        "verify",
+        &["--out", &out_str, "--name", &id, "--game", game_target],
+    )
+    .map_err(|e| {
+        json_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Verify failed: {e}"),
+        )
+    })?;
     Ok(Json(ev))
 }
 
@@ -1154,38 +1301,82 @@ async fn open_export_folder(
     }))
 }
 
+fn verify_scs_artifact_for_game(
+    export_dir: &std::path::Path,
+    id: &str,
+    game: &str,
+) -> Result<PathBuf, (StatusCode, Json<PluginEvent>)> {
+    let scs_path = export_dir.join(format!("{id}_{game}.scs"));
+    if !scs_path.is_file() {
+        return Err(json_err(
+            StatusCode::NOT_FOUND,
+            format!(
+                "No {} archive found for '{}'. Export for {} first.",
+                game.to_uppercase(),
+                id,
+                game.to_uppercase()
+            ),
+        ));
+    }
+    let meta_path = export_dir.join(format!("{id}_{game}.scs.meta.json"));
+    if meta_path.is_file()
+        && let Ok(text) = std::fs::read_to_string(&meta_path)
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&text)
+        && let Some(meta_game) = val.get("game_target").and_then(|v| v.as_str())
+        && !meta_game.eq_ignore_ascii_case(game)
+    {
+        return Err(json_err(
+            StatusCode::CONFLICT,
+            format!(
+                "Archive metadata targets '{}', refusing to install into '{}'.",
+                meta_game, game
+            ),
+        ));
+    }
+    Ok(scs_path)
+}
+
 async fn install_ets2_mod(
     State(state): State<AppState>,
     Path(id): Path<String>,
     Query(q): Query<GameTargetQuery>,
-) -> Result<Json<PluginEvent>, StatusCode> {
+) -> Result<Json<PluginEvent>, (StatusCode, Json<PluginEvent>)> {
     if !is_safe_segment(&id) {
-        return Err(StatusCode::BAD_REQUEST);
+        return Err(json_err(StatusCode::BAD_REQUEST, "Invalid project id"));
     }
-    let src_scs = state
+    let game = normalize_game_target(&q.game);
+    let export_dir = state
         .workspace_root
         .join("projects")
         .join(&id)
-        .join("export")
-        .join(format!("{id}.scs"));
-    if !src_scs.exists() {
-        return Err(StatusCode::NOT_FOUND);
-    }
+        .join("export");
+    let src_scs = verify_scs_artifact_for_game(&export_dir, &id, game)?;
+
     let user_profile = std::env::var_os("USERPROFILE")
         .map(PathBuf::from)
-        .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
-    let game_folder = if q.game == "ats" {
+        .ok_or_else(|| json_err(StatusCode::INTERNAL_SERVER_ERROR, "USERPROFILE not set"))?;
+    let game_folder = if game == "ats" {
         "American Truck Simulator"
     } else {
         "Euro Truck Simulator 2"
     };
     let mod_dir = user_profile.join("Documents").join(game_folder).join("mod");
-    std::fs::create_dir_all(&mod_dir).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let dst_scs = mod_dir.join(format!("{id}.scs"));
-    std::fs::copy(&src_scs, &dst_scs).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    std::fs::create_dir_all(&mod_dir)
+        .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?;
+    let dst_scs = mod_dir.join(format!("{id}_{game}.scs"));
+    if dst_scs.exists() {
+        let backup = mod_dir.join(format!("{id}_{game}.scs.bak"));
+        let _ = std::fs::copy(&dst_scs, &backup);
+    }
+    std::fs::copy(&src_scs, &dst_scs)
+        .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?;
     Ok(Json(PluginEvent {
         status: "ok".to_string(),
-        message: format!("Installed to {}", dst_scs.display()),
+        message: format!(
+            "Installed {} mod to {}",
+            game.to_uppercase(),
+            dst_scs.display()
+        ),
         data: None,
     }))
 }
@@ -1194,32 +1385,37 @@ async fn launch_ets2_editor(
     State(state): State<AppState>,
     Path(id): Path<String>,
     Query(q): Query<GameTargetQuery>,
-) -> Result<Json<PluginEvent>, StatusCode> {
+) -> Result<Json<PluginEvent>, (StatusCode, Json<PluginEvent>)> {
     if !is_safe_segment(&id) {
-        return Err(StatusCode::BAD_REQUEST);
+        return Err(json_err(StatusCode::BAD_REQUEST, "Invalid project id"));
     }
-    let src_scs = state
+    let game = normalize_game_target(&q.game);
+    let export_dir = state
         .workspace_root
         .join("projects")
         .join(&id)
-        .join("export")
-        .join(format!("{id}.scs"));
-    if !src_scs.exists() {
-        return Err(StatusCode::NOT_FOUND);
-    }
+        .join("export");
+    let src_scs = verify_scs_artifact_for_game(&export_dir, &id, game)?;
+
     let user_profile = std::env::var_os("USERPROFILE")
         .map(PathBuf::from)
-        .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
-    let is_ats = q.game == "ats";
+        .ok_or_else(|| json_err(StatusCode::INTERNAL_SERVER_ERROR, "USERPROFILE not set"))?;
+    let is_ats = game == "ats";
     let game_folder = if is_ats {
         "American Truck Simulator"
     } else {
         "Euro Truck Simulator 2"
     };
     let mod_dir = user_profile.join("Documents").join(game_folder).join("mod");
-    std::fs::create_dir_all(&mod_dir).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let dst_scs = mod_dir.join(format!("{id}.scs"));
-    std::fs::copy(&src_scs, &dst_scs).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    std::fs::create_dir_all(&mod_dir)
+        .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?;
+    let dst_scs = mod_dir.join(format!("{id}_{game}.scs"));
+    if dst_scs.exists() {
+        let backup = mod_dir.join(format!("{id}_{game}.scs.bak"));
+        let _ = std::fs::copy(&dst_scs, &backup);
+    }
+    std::fs::copy(&src_scs, &dst_scs)
+        .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?;
 
     let ets2_exe = if is_ats {
         PathBuf::from(
@@ -1231,7 +1427,14 @@ async fn launch_ets2_editor(
         )
     };
     if !ets2_exe.exists() {
-        return Err(StatusCode::NOT_FOUND);
+        return Err(json_err(
+            StatusCode::NOT_FOUND,
+            format!(
+                "{} executable not found at {}",
+                game.to_uppercase(),
+                ets2_exe.display()
+            ),
+        ));
     }
     let mut cmd = std::process::Command::new(&ets2_exe);
     if let Some(parent) = ets2_exe.parent() {
@@ -1239,11 +1442,11 @@ async fn launch_ets2_editor(
     }
     cmd.args(["-noworkshop", "-nointro", "-edit", &id])
         .spawn()
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?;
 
     Ok(Json(PluginEvent {
         status: "ok".to_string(),
-        message: format!("Launched ETS2 Editor for {id}"),
+        message: format!("Launched {} Editor for {id}", game.to_uppercase()),
         data: None,
     }))
 }
@@ -1305,7 +1508,7 @@ async fn job_ws(State(state): State<AppState>, ws: WebSocketUpgrade) -> impl Int
 
 #[cfg(test)]
 mod tests {
-    use super::is_allowed_local_origin;
+    use super::{compute_grid_slice, is_allowed_local_origin};
 
     #[test]
     fn cors_allows_only_exact_local_origins() {
@@ -1322,5 +1525,13 @@ mod tests {
         assert!(!is_allowed_local_origin("http://localhost:notaport"));
         assert!(!is_allowed_local_origin("https://example.com"));
         assert!(!is_allowed_local_origin(""));
+    }
+
+    #[test]
+    fn grid_slice_uses_full_budget_on_strip_selections() {
+        assert_eq!(compute_grid_slice(1, 8, 4), (1, 4));
+        assert_eq!(compute_grid_slice(8, 1, 4), (4, 1));
+        assert_eq!(compute_grid_slice(10, 10, 4), (2, 2));
+        assert_eq!(compute_grid_slice(2, 3, 16), (2, 3));
     }
 }
