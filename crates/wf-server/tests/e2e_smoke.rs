@@ -19,6 +19,8 @@ async fn live_server_serves_compiled_tile_glb_and_attribution() {
         schema_version: "1.0.0".to_string(),
         origin_lat: 52.52,
         origin_lon: 13.405,
+        origin_sw_lat: Some(52.50),
+        origin_sw_lon: Some(13.38),
         scale: ScaleMode::OneToOne,
         preset: DataPreset::Balanced,
         tile_size_m: 4000.0,
@@ -62,6 +64,9 @@ async fn live_server_serves_compiled_tile_glb_and_attribution() {
         ui_dist_dir: ws_root.join("studio-ui/dist"),
         registry: Arc::new(PluginRegistry::discover(&ws_root.join("plugins")).unwrap()),
         progress_tx,
+        auth_token: None,
+        allowed_origin: None,
+        ui_error_html: None,
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -246,4 +251,167 @@ async fn live_server_serves_compiled_tile_glb_and_attribution() {
             .join("projects/demo_fast/export/t+0000+0000.glb")
             .exists()
     );
+
+    // Invalid game_target must be rejected with 400 Bad Request
+    let bad_game = client
+        .post(format!(
+            "http://{addr}/api/projects/demo_fast/install-ets2?game=invalid_sim"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_game.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // Supported Geofabrik countries endpoint returns valid array
+    let supported: Vec<String> = client
+        .get(format!("http://{addr}/api/sources/geofabrik/supported"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(supported.contains(&"CH".to_string()));
+    assert!(supported.contains(&"US".to_string()));
+}
+
+#[tokio::test]
+async fn auth_token_protects_post_and_ws_and_injects_meta() {
+    let dir = tempdir().unwrap();
+    let ws_root = dir.path().to_path_buf();
+    let ui_dir = ws_root.join("studio-ui/dist");
+    std::fs::create_dir_all(&ui_dir).unwrap();
+    std::fs::write(
+        ui_dir.join("index.html"),
+        "<!doctype html><html><head><title>WF</title></head><body>ok</body></html>",
+    )
+    .unwrap();
+
+    let token = wf_server::api::generate_session_token();
+    assert_eq!(token.len(), 64);
+
+    let (progress_tx, _) = broadcast::channel(16);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let state = AppState {
+        workspace_root: ws_root.clone(),
+        ui_dist_dir: ui_dir,
+        registry: Arc::new(PluginRegistry::discover(&ws_root.join("plugins")).unwrap()),
+        progress_tx,
+        auth_token: Some(token.clone()),
+        allowed_origin: Some(format!("http://{addr}")),
+        ui_error_html: None,
+    };
+    tokio::spawn(async move {
+        axum::serve(listener, build_router(state)).await.unwrap();
+    });
+
+    let client = reqwest::Client::new();
+    // DNS rebinding defense: Host header evil.example.com MUST be rejected with 403 Forbidden
+    let rebind = client
+        .get(format!("http://{addr}/"))
+        .header("Host", "evil.example.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rebind.status(), reqwest::StatusCode::FORBIDDEN);
+    let rebind_body = rebind.text().await.unwrap();
+    assert!(!rebind_body.contains(&token));
+
+    // Index HTML must inject session token meta tag AND emit real HTTP CSP header
+    let html_resp = client.get(format!("http://{addr}/")).send().await.unwrap();
+    assert!(html_resp.status().is_success());
+    let csp = html_resp
+        .headers()
+        .get("content-security-policy")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        csp.contains("default-src 'self'"),
+        "missing CSP header: {csp}"
+    );
+    assert!(
+        csp.contains("script-src 'self'"),
+        "CSP script-src wrong: {csp}"
+    );
+    let html = html_resp.text().await.unwrap();
+    assert!(html.contains(&format!(r#"<meta name="wf-token" content="{token}" />"#)));
+
+    // POST from disallowed Origin header -> 403 Forbidden
+    let bad_origin = client
+        .post(format!("http://{addr}/api/plugins/gltf/probe"))
+        .header("Origin", "https://attacker.example")
+        .header("X-WF-Token", &token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_origin.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // preview.glb without token -> 401 Unauthorized
+    let glb_unauth = client
+        .get(format!(
+            "http://{addr}/api/projects/demo/tiles/t+0000+0000/preview.glb"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(glb_unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // POST without token -> 401
+    let no_tok = client
+        .post(format!("http://{addr}/api/plugins/gltf/probe"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_tok.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // POST with wrong token -> 401
+    let bad_tok = client
+        .post(format!("http://{addr}/api/plugins/gltf/probe"))
+        .header("X-WF-Token", "deadbeef")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_tok.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // POST with valid token -> 200
+    let ok_tok = client
+        .post(format!("http://{addr}/api/plugins/gltf/probe"))
+        .header("X-WF-Token", &token)
+        .send()
+        .await
+        .unwrap();
+    assert!(ok_tok.status().is_success());
+
+    // WS upgrade without valid token -> 401
+    let ws_unauth = client
+        .get(format!("http://{addr}/api/jobs/default/ws"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ws_unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn diagnostic_html_served_when_ui_error_set() {
+    let dir = tempdir().unwrap();
+    let ws_root = dir.path().to_path_buf();
+    let (progress_tx, _) = broadcast::channel(8);
+    let state = AppState {
+        workspace_root: ws_root.clone(),
+        ui_dist_dir: ws_root.join("missing"),
+        registry: Arc::new(PluginRegistry::discover(&ws_root.join("plugins")).unwrap()),
+        progress_tx,
+        auth_token: None,
+        allowed_origin: None,
+        ui_error_html: Some("<h1>UI Missing Diagnostic</h1>".to_string()),
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, build_router(state)).await.unwrap();
+    });
+    let resp = reqwest::get(format!("http://{addr}/")).await.unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+    assert!(resp.text().await.unwrap().contains("UI Missing Diagnostic"));
 }

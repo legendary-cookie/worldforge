@@ -49,6 +49,10 @@ pub struct WorldManifest {
     pub schema_version: String,
     pub origin_lat: f64,
     pub origin_lon: f64,
+    #[serde(default)]
+    pub origin_sw_lat: Option<f64>,
+    #[serde(default)]
+    pub origin_sw_lon: Option<f64>,
     pub scale: ScaleMode,
     pub preset: DataPreset,
     pub tile_size_m: f64,

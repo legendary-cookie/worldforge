@@ -3,7 +3,7 @@ pub mod glb;
 pub mod roads;
 pub mod terrain;
 
-pub use glb::{GlbExportOptions, LodLevel, export_tile_glb};
+pub use glb::{GlbExportOptions, LodLevel, export_tile_glb, export_tile_glb_bytes};
 
 #[cfg(test)]
 mod tests {
@@ -25,6 +25,8 @@ mod tests {
             schema_version: "1.0.0".to_string(),
             origin_lat: 52.52,
             origin_lon: 13.405,
+            origin_sw_lat: None,
+            origin_sw_lon: None,
             scale: ScaleMode::OneToOne,
             preset: DataPreset::Balanced,
             tile_size_m: 4000.0,
@@ -60,6 +62,18 @@ mod tests {
                     oneway: false,
                     points_xyz: vec![[0.0, 5.0, 0.0], [100.0, 5.0, 0.0]],
                 }],
+                rails: vec![wf_ir::schema::RailFeature {
+                    id: 3,
+                    electrified: true,
+                    z_layer: 0,
+                    points_xyz: vec![[0.0, 5.0, 50.0], [100.0, 5.0, 50.0]],
+                }],
+                water: vec![wf_ir::schema::WaterFeature {
+                    id: 4,
+                    is_polygon: true,
+                    width_m: 10.0,
+                    points_xy: vec![[50.0, 50.0], [90.0, 50.0], [90.0, 90.0], [50.0, 90.0]],
+                }],
                 buildings: vec![BuildingFeature {
                     id: 2,
                     height_m: 12.0,
@@ -94,8 +108,20 @@ mod tests {
 
         let bytes = std::fs::read(&out_glb).unwrap();
         let parsed = Gltf::from_slice(&bytes).unwrap();
-        assert!(!parsed.meshes().collect::<Vec<_>>().is_empty());
+        let meshes: Vec<_> = parsed.meshes().collect();
+        assert!(!meshes.is_empty());
+        // terrain + water + roads + rails + buildings = 5 primitives
+        assert_eq!(meshes[0].primitives().count(), 5);
         assert!(parsed.default_scene().is_some());
         assert!(dir.path().join("out/ATTRIBUTION.txt").exists());
+        let (mem_bytes, _) = super::export_tile_glb_bytes(
+            &ir_root,
+            "t+0000+0000",
+            GlbExportOptions {
+                lod: LodLevel::Lod0,
+            },
+        )
+        .unwrap();
+        assert_eq!(mem_bytes, bytes);
     }
 }

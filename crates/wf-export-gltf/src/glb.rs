@@ -1,5 +1,5 @@
 use crate::buildings::build_building_meshes;
-use crate::roads::build_road_and_water_meshes;
+use crate::roads::{build_rail_meshes, build_road_and_water_meshes, build_water_meshes};
 use crate::terrain::build_terrain_mesh;
 use anyhow::Result;
 use gltf_json as json;
@@ -27,12 +27,11 @@ struct LayerMesh {
     roughness: f32,
 }
 
-pub fn export_tile_glb(
+pub fn export_tile_glb_bytes(
     ir_root: &Path,
     tile_id: &str,
-    out_glb: &Path,
     options: GlbExportOptions,
-) -> Result<()> {
+) -> Result<(Vec<u8>, String)> {
     let manifest = read_manifest(ir_root)?;
     let tile_dir = ir_root.join("tiles").join(tile_id);
     let rasters = read_tile_rasters(&tile_dir)?;
@@ -40,6 +39,8 @@ pub fn export_tile_glb(
 
     let (t_pos, t_idx) = build_terrain_mesh(&rasters, manifest.tile_size_m, options.lod);
     let (r_pos, r_idx) = build_road_and_water_meshes(&vectors.roads);
+    let (w_pos, w_idx) = build_water_meshes(&vectors.water, &rasters, manifest.tile_size_m);
+    let (rail_pos, rail_idx) = build_rail_meshes(&vectors.rails);
     let (b_pos, b_idx) = build_building_meshes(&vectors.buildings, &rasters, manifest.tile_size_m);
 
     let layers = [
@@ -50,10 +51,22 @@ pub fn export_tile_glb(
             roughness: 0.92,
         },
         LayerMesh {
+            positions: w_pos,
+            indices: w_idx,
+            base_color: [0.16, 0.42, 0.68, 0.85], // Water surface
+            roughness: 0.18,
+        },
+        LayerMesh {
             positions: r_pos,
             indices: r_idx,
             base_color: [0.15, 0.17, 0.19, 1.0], // Asphalt roads
             roughness: 0.78,
+        },
+        LayerMesh {
+            positions: rail_pos,
+            indices: rail_idx,
+            base_color: [0.42, 0.36, 0.30, 1.0], // Rail ballast/track
+            roughness: 0.82,
         },
         LayerMesh {
             positions: b_pos,
@@ -146,6 +159,11 @@ pub fn export_tile_glb(
         });
 
         let mat = root.push(json::Material {
+            alpha_mode: if layer.base_color[3] < 0.99 {
+                Valid(json::material::AlphaMode::Blend)
+            } else {
+                Valid(json::material::AlphaMode::Opaque)
+            },
             pbr_metallic_roughness: json::material::PbrMetallicRoughness {
                 base_color_factor: json::material::PbrBaseColorFactor(layer.base_color),
                 metallic_factor: json::material::StrengthFactor(0.05),
@@ -215,12 +233,20 @@ pub fn export_tile_glb(
     glb.extend_from_slice(&0x004E4942u32.to_le_bytes());
     glb.extend_from_slice(&bin);
 
+    let attribution = render_attribution_txt(&manifest.attribution);
+    Ok((glb, attribution))
+}
+
+pub fn export_tile_glb(
+    ir_root: &Path,
+    tile_id: &str,
+    out_glb: &Path,
+    options: GlbExportOptions,
+) -> Result<()> {
+    let (glb, attribution) = export_tile_glb_bytes(ir_root, tile_id, options)?;
     if let Some(parent) = out_glb.parent() {
         fs::create_dir_all(parent)?;
-        fs::write(
-            parent.join("ATTRIBUTION.txt"),
-            render_attribution_txt(&manifest.attribution),
-        )?;
+        fs::write(parent.join("ATTRIBUTION.txt"), attribution)?;
     }
     fs::write(out_glb, glb)?;
     Ok(())

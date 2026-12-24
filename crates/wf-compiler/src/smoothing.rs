@@ -1,4 +1,44 @@
+use std::collections::HashMap;
 use wf_ir::schema::{RoadFeature, TileRasters};
+
+pub fn sample_elevation_bilinear(rasters: &TileRasters, tile_size_m: f64, x: f64, z: f64) -> f32 {
+    let w = rasters.width as usize;
+    let h = rasters.height as usize;
+    if w == 0 || h == 0 || rasters.elevation_m.is_empty() || tile_size_m <= 0.0 {
+        return 0.0;
+    }
+    let fx = ((x / tile_size_m) * (w.saturating_sub(1) as f64)).clamp(0.0, (w - 1) as f64);
+    let fz = ((z / tile_size_m) * (h.saturating_sub(1) as f64)).clamp(0.0, (h - 1) as f64);
+    let x0 = fx.floor() as usize;
+    let z0 = fz.floor() as usize;
+    let x1 = (x0 + 1).min(w - 1);
+    let z1 = (z0 + 1).min(h - 1);
+    let tx = (fx - x0 as f64) as f32;
+    let tz = (fz - z0 as f64) as f32;
+    let e00 = rasters.elevation_m.get(z0 * w + x0).copied().unwrap_or(0.0);
+    let e10 = rasters.elevation_m.get(z0 * w + x1).copied().unwrap_or(e00);
+    let e01 = rasters.elevation_m.get(z1 * w + x0).copied().unwrap_or(e00);
+    let e11 = rasters.elevation_m.get(z1 * w + x1).copied().unwrap_or(e00);
+    let top = e00 + (e10 - e00) * tx;
+    let bot = e01 + (e11 - e01) * tx;
+    top + (bot - top) * tz
+}
+
+pub fn resample_roads_from_dem(roads: &mut [RoadFeature], rasters: &TileRasters, tile_size_m: f64) {
+    if rasters.elevation_m.is_empty() || rasters.width == 0 || rasters.height == 0 {
+        return;
+    }
+    for road in roads.iter_mut() {
+        for pt in &mut road.points_xyz {
+            pt[1] = f64::from(sample_elevation_bilinear(
+                rasters,
+                tile_size_m,
+                pt[0],
+                pt[2],
+            ));
+        }
+    }
+}
 
 pub fn simplify_roads_rdp(roads: &mut [RoadFeature], epsilon_m: f64) {
     if epsilon_m <= 0.0 {
@@ -57,6 +97,7 @@ pub fn smooth_and_clamp_roads(roads: &mut [RoadFeature], max_grade: f64) {
                 pt[1] += bridge_offset;
             }
         }
+        // Forward clamp pass
         for i in 1..road.points_xyz.len() {
             let prev = road.points_xyz[i - 1];
             let curr = &mut road.points_xyz[i];
@@ -67,6 +108,74 @@ pub fn smooth_and_clamp_roads(roads: &mut [RoadFeature], max_grade: f64) {
             let dy = curr[1] - prev[1];
             if dy.abs() > max_dy {
                 curr[1] = prev[1] + dy.signum() * max_dy;
+            }
+        }
+        // Backward clamp pass for smooth bidirectional slope symmetry
+        for i in (0..road.points_xyz.len().saturating_sub(1)).rev() {
+            let next = road.points_xyz[i + 1];
+            let curr = &mut road.points_xyz[i];
+            let horiz = ((next[0] - curr[0]).powi(2) + (next[2] - curr[2]).powi(2))
+                .sqrt()
+                .max(1.0);
+            let max_dy = horiz * max_grade;
+            let dy = curr[1] - next[1];
+            if dy.abs() > max_dy {
+                curr[1] = next[1] + dy.signum() * max_dy;
+            }
+        }
+    }
+
+    // Reconcile shared endpoint elevations across same-layer intersecting roads
+    let mut bucket: HashMap<(i64, i64, i8), (f64, usize)> = HashMap::new();
+    for road in roads.iter() {
+        if let Some(first) = road.points_xyz.first() {
+            let k = (
+                (first[0] * 0.5).round() as i64,
+                (first[2] * 0.5).round() as i64,
+                road.z_layer,
+            );
+            let entry = bucket.entry(k).or_insert((0.0, 0));
+            entry.0 += first[1];
+            entry.1 += 1;
+        }
+        if road.points_xyz.len() > 1
+            && let Some(last) = road.points_xyz.last()
+        {
+            let k = (
+                (last[0] * 0.5).round() as i64,
+                (last[2] * 0.5).round() as i64,
+                road.z_layer,
+            );
+            let entry = bucket.entry(k).or_insert((0.0, 0));
+            entry.0 += last[1];
+            entry.1 += 1;
+        }
+    }
+    for road in roads.iter_mut() {
+        if let Some(first) = road.points_xyz.first_mut() {
+            let k = (
+                (first[0] * 0.5).round() as i64,
+                (first[2] * 0.5).round() as i64,
+                road.z_layer,
+            );
+            if let Some(&(sum, count)) = bucket.get(&k)
+                && count > 1
+            {
+                first[1] = sum / (count as f64);
+            }
+        }
+        if road.points_xyz.len() > 1
+            && let Some(last) = road.points_xyz.last_mut()
+        {
+            let k = (
+                (last[0] * 0.5).round() as i64,
+                (last[2] * 0.5).round() as i64,
+                road.z_layer,
+            );
+            if let Some(&(sum, count)) = bucket.get(&k)
+                && count > 1
+            {
+                last[1] = sum / (count as f64);
             }
         }
     }
@@ -119,21 +228,51 @@ pub fn smooth_terrain_dem(rasters: &mut TileRasters, tile_size_m: f64, max_slope
 }
 
 pub fn carve_roadbeds_into_dem(rasters: &mut TileRasters, roads: &[RoadFeature], tile_size_m: f64) {
-    if rasters.width == 0 || rasters.height == 0 {
+    let w = rasters.width as usize;
+    let h = rasters.height as usize;
+    if w < 2 || h < 2 || tile_size_m <= 0.0 || rasters.elevation_m.is_empty() {
         return;
     }
+    let scale_x = (w - 1) as f64 / tile_size_m;
+    let scale_z = (h - 1) as f64 / tile_size_m;
+    let cell_m = (tile_size_m / (w - 1) as f64).max(1.0);
+
     for road in roads {
         if road.z_layer != 0 {
             continue;
         }
-        for pt in &road.points_xyz {
-            let px = ((pt[0] / tile_size_m) * f64::from(rasters.width))
-                .clamp(0.0, f64::from(rasters.width - 1)) as usize;
-            let py = ((pt[2] / tile_size_m) * f64::from(rasters.height))
-                .clamp(0.0, f64::from(rasters.height - 1)) as usize;
-            let idx = py * (rasters.width as usize) + px;
-            if let Some(cell) = rasters.elevation_m.get_mut(idx) {
-                *cell = pt[1] as f32;
+        let brush_r = ((f64::from(road.width_m) * 0.5) / cell_m).ceil() as isize;
+        for win in road.points_xyz.windows(2) {
+            let x0 = win[0][0] * scale_x;
+            let y0 = win[0][1];
+            let z0 = win[0][2] * scale_z;
+            let x1 = win[1][0] * scale_x;
+            let y1 = win[1][1];
+            let z1 = win[1][2] * scale_z;
+            let steps = ((x1 - x0).abs().max((z1 - z0).abs()).ceil() as usize).max(1);
+            for s in 0..=steps {
+                let t = s as f64 / steps as f64;
+                let cx = (x0 + (x1 - x0) * t).round().clamp(0.0, (w - 1) as f64) as isize;
+                let cz = (z0 + (z1 - z0) * t).round().clamp(0.0, (h - 1) as f64) as isize;
+                let elev = (y0 + (y1 - y0) * t) as f32;
+                for dz in -brush_r..=brush_r {
+                    let pz = cz + dz;
+                    if pz < 0 || pz >= h as isize {
+                        continue;
+                    }
+                    for dx in -brush_r..=brush_r {
+                        let px = cx + dx;
+                        if px < 0 || px >= w as isize {
+                            continue;
+                        }
+                        if (dx * dx + dz * dz) as f64 <= (brush_r as f64 + 0.5).powi(2) {
+                            let idx = (pz as usize) * w + (px as usize);
+                            if let Some(cell) = rasters.elevation_m.get_mut(idx) {
+                                *cell = elev;
+                            }
+                        }
+                    }
+                }
             }
         }
     }

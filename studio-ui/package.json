@@ -1,12 +1,13 @@
 {
   "name": "worldforge-studio-ui",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.3.3",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "test": "node --experimental-strip-types --test tests/atlas.test.ts"
   },
   "dependencies": {
     "@fontsource/ibm-plex-mono": "^5.3.2",

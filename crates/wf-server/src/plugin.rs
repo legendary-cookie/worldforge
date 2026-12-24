@@ -102,7 +102,17 @@ pub fn run_plugin_command(
             data: None,
         });
     }
-    let exe = plugin.dir.join(&plugin.executable);
+    #[cfg_attr(target_os = "windows", allow(unused_mut))]
+    let mut exe = plugin.dir.join(&plugin.executable);
+    #[cfg(not(target_os = "windows"))]
+    if !exe.exists()
+        && let Some(stripped) = plugin.executable.strip_suffix(".exe")
+    {
+        let unix_exe = plugin.dir.join(stripped);
+        if unix_exe.exists() {
+            exe = unix_exe;
+        }
+    }
     let output = Command::new(&exe)
         .arg(subcmd)
         .args(args)

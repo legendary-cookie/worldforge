@@ -42,6 +42,8 @@ mod tests {
             schema_version: "1.0.0".to_string(),
             origin_lat: 52.52,
             origin_lon: 13.405,
+            origin_sw_lat: Some(52.50),
+            origin_sw_lon: Some(13.38),
             scale: ScaleMode::OneToOne,
             preset: DataPreset::Balanced,
             tile_size_m: 4000.0,
@@ -118,5 +120,43 @@ mod tests {
         let loaded_vectors = read_tile_vectors(&tile_dir).unwrap();
         assert_eq!(loaded_vectors.roads.len(), 1);
         assert_eq!(loaded_vectors.buildings[0].roof_shape, "gabled");
+    }
+
+    #[test]
+    fn wide_span_projector_round_trips_globally_without_divergence() {
+        let proj = LocalProjector::new_for_span(20.0, 10.0, 359.8);
+        assert_eq!(
+            proj.kind,
+            super::projection::ProjectionKind::WebMercatorLocal
+        );
+        for (lat, lon) in [
+            (-56.0, -170.0),
+            (0.0, 0.0),
+            (47.3769, 8.5417),
+            (35.6762, 139.6503),
+            (71.0, 160.0),
+        ] {
+            let (x, y) = proj.project(lat, lon);
+            assert!(x.is_finite() && y.is_finite());
+            let (rlat, rlon) = proj.unproject(x, y);
+            assert!((rlat - lat).abs() < 1e-6, "lat mismatch: {rlat} vs {lat}");
+            assert!((rlon - lon).abs() < 1e-6, "lon mismatch: {rlon} vs {lon}");
+        }
+    }
+
+    #[test]
+    fn tm_projector_wraps_longitude_across_antimeridian() {
+        let proj = LocalProjector::new(0.0, 179.5);
+        let (x, y) = proj.project(0.0, -179.5); // 1.0 deg east across antimeridian
+        assert!(
+            x > 0.0,
+            "expected positive easting across antimeridian, got {x}"
+        );
+        let (rlat, rlon) = proj.unproject(x, y);
+        assert!(rlat.abs() < 1e-5, "lat mismatch: {rlat}");
+        assert!(
+            (rlon - (-179.5)).abs() < 1e-4,
+            "expected wrapped lon -179.5, got {rlon}"
+        );
     }
 }

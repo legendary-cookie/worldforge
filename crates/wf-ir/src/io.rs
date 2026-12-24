@@ -36,13 +36,18 @@ pub const TILE_OUTPUT_FILES: &[&str] = &[
 
 pub fn write_manifest(ir_root: &Path, manifest: &WorldManifest) -> Result<()> {
     fs::create_dir_all(ir_root)?;
-    let tmp_path = ir_root.join("manifest.json.tmp");
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = ir_root.join(format!(
+        "manifest.json.{}.{}.tmp",
+        std::process::id(),
+        unique
+    ));
     let path = ir_root.join("manifest.json");
     let json = serde_json::to_string_pretty(manifest)?;
     fs::write(&tmp_path, json)?;
-    if path.exists() {
-        fs::remove_file(&path)?;
-    }
     fs::rename(&tmp_path, &path)?;
     Ok(())
 }

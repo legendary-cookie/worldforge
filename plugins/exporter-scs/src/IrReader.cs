@@ -17,7 +17,9 @@ public sealed record ManifestDto(
     [property: JsonPropertyName("preset")] string Preset,
     [property: JsonPropertyName("tile_size_m")] double TileSizeM,
     [property: JsonPropertyName("tiles")] List<string> Tiles,
-    [property: JsonPropertyName("attribution")] List<AttributionDto> Attribution);
+    [property: JsonPropertyName("attribution")] List<AttributionDto> Attribution,
+    [property: JsonPropertyName("origin_sw_lat")] double? OriginSwLat = null,
+    [property: JsonPropertyName("origin_sw_lon")] double? OriginSwLon = null);
 
 public sealed record RoadDto(
     [property: JsonPropertyName("id")] ulong Id,
@@ -26,6 +28,12 @@ public sealed record RoadDto(
     [property: JsonPropertyName("width_m")] float WidthM,
     [property: JsonPropertyName("points_xyz")] List<double[]> PointsXyz,
     [property: JsonPropertyName("z_layer")] sbyte ZLayer = 0);
+
+public sealed record RailDto(
+    [property: JsonPropertyName("id")] ulong Id,
+    [property: JsonPropertyName("electrified")] bool Electrified,
+    [property: JsonPropertyName("z_layer")] sbyte ZLayer,
+    [property: JsonPropertyName("points_xyz")] List<double[]> PointsXyz);
 
 public sealed record BuildingDto(
     [property: JsonPropertyName("id")] ulong Id,
@@ -105,7 +113,8 @@ public sealed record TileVectorsDto(
     ElevationGridDto? Elevation = null,
     List<JunctionDto>? Junctions = null,
     List<WaterDto>? Water = null,
-    LandcoverGridDto? Landcover = null);
+    LandcoverGridDto? Landcover = null,
+    List<RailDto>? Rails = null);
 
 public sealed record IrDataset(ManifestDto Manifest, List<TileVectorsDto> Tiles);
 
@@ -128,9 +137,10 @@ public static class IrReader
             var economyAdmin = await ReadJsonParquetAsync<EconomyAdminDto>(Path.Combine(tileDir, "economy_admin.parquet"));
             var junctions = await ReadJsonParquetAsync<JunctionDto>(Path.Combine(tileDir, "junctions.parquet"));
             var water = await ReadJsonParquetAsync<WaterDto>(Path.Combine(tileDir, "water.parquet"));
+            var rails = await ReadJsonParquetAsync<RailDto>(Path.Combine(tileDir, "rails.parquet"));
             var elevation = ReadElevationBin(Path.Combine(tileDir, "elevation.f32"));
             var landcover = ReadLandcoverBin(Path.Combine(tileDir, "landcover.u8"));
-            tiles.Add(new TileVectorsDto(tileId, roads, buildings, props, economyAdmin, elevation, junctions, water, landcover));
+            tiles.Add(new TileVectorsDto(tileId, roads, buildings, props, economyAdmin, elevation, junctions, water, landcover, rails));
         }
         return new IrDataset(manifest, tiles);
     }

@@ -3,7 +3,7 @@ use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::broadcast;
-use wf_server::api::{AppState, build_router};
+use wf_server::api::{AppState, build_router, generate_session_token};
 use wf_server::plugin::{PluginRegistry, run_plugin_command};
 
 #[derive(Parser)]
@@ -39,16 +39,22 @@ async fn main() -> Result<()> {
 
     match cli.command {
         Commands::Serve { addr } => {
+            let listener = tokio::net::TcpListener::bind(&addr).await?;
+            let local_addr = listener.local_addr()?;
+            let origin = format!("http://{local_addr}");
+            let token = generate_session_token();
             let (progress_tx, _) = broadcast::channel(64);
             let state = AppState {
                 workspace_root: PathBuf::from(".wf-cache"),
                 ui_dist_dir: PathBuf::from("studio-ui/dist"),
                 registry,
                 progress_tx,
+                auth_token: Some(token),
+                allowed_origin: Some(origin.clone()),
+                ui_error_html: None,
             };
             let app = build_router(state);
-            let listener = tokio::net::TcpListener::bind(&addr).await?;
-            println!("WorldForge server listening on http://{addr}");
+            println!("WorldForge server listening on {origin}");
             axum::serve(listener, app).await?;
         }
         Commands::Plugin { action } => match action {

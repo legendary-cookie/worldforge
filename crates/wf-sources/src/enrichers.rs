@@ -25,8 +25,8 @@ impl AttributionCollector {
         }
         if used_terrarium {
             c.add_optional(
-                "AWS Mapzen Terrarium / Copernicus GLO-30",
-                "Open / CC-BY 4.0",
+                "AWS Mapzen Terrarium DEM (SRTM / NED / ETOPO1 / GMTED)",
+                "Open / Public Domain",
                 false,
             );
         }
@@ -37,8 +37,8 @@ impl AttributionCollector {
         let mut c = Self::default();
         c.add_optional("OpenStreetMap", "ODbL", false);
         c.add_optional(
-            "AWS Mapzen Terrarium / Copernicus GLO-30",
-            "Open / CC-BY 4.0",
+            "AWS Mapzen Terrarium DEM (SRTM / NED / ETOPO1 / GMTED)",
+            "Open / Public Domain",
             false,
         );
         c.add_optional("ESA WorldCover 10m", "CC-BY 4.0", false);

@@ -52,17 +52,26 @@ public sealed record AssetCatalogInfo(
 
 public static class AssetCatalog
 {
+    private static readonly string[] ArchiveSearchOrder = ["base_map.scs", "base_share.scs", "base.scs"];
+
     private static readonly Regex RoadLookRegex = new(@"road_look\s*:\s*road\.([a-zA-Z0-9_]+)", RegexOptions.Compiled);
     private static readonly Regex LegacyLookRegex = new(@"^look\d+$", RegexOptions.Compiled | RegexOptions.IgnoreCase);
     private static readonly Regex ModelDefBlockRegex = new(
         @"model_def\s*:\s*model\.([a-zA-Z0-9_]+)\s*\{([^}]*)\}",
         RegexOptions.Compiled | RegexOptions.Singleline);
+    private static readonly Regex PrefabModelBlockRegex = new(
+        @"prefab_model\s*:\s*prefab\.([a-zA-Z0-9_]+)\s*\{([^}]*)\}",
+        RegexOptions.Compiled | RegexOptions.Singleline);
     private static readonly Regex ModelDescRegex = new(@"model_desc\s*:\s*""([^""]+)""", RegexOptions.Compiled);
+    private static readonly Regex PrefabDescRegex = new(@"prefab_desc\s*:\s*""([^""]+)""", RegexOptions.Compiled);
     private static readonly Regex TerrainMatBlockRegex = new(
         @"material_def\s*:\s*terrain_mat\.([a-zA-Z0-9_]+)\s*\{([^}]*)\}",
         RegexOptions.Compiled | RegexOptions.Singleline);
     private static readonly Regex VegDataBlockRegex = new(
         @"vegetation_data\s*:\s*veg\.([a-zA-Z0-9_]+)\s*\{([^}]*)\}",
+        RegexOptions.Compiled | RegexOptions.Singleline);
+    private static readonly Regex RailingBlockRegex = new(
+        @"railing_model\s*:\s*railing\.([a-zA-Z0-9_]+)\s*\{([^}]*)\}",
         RegexOptions.Compiled | RegexOptions.Singleline);
     private static readonly Regex NameFieldRegex = new(@"name\s*:\s*""([^""]+)""", RegexOptions.Compiled);
 
@@ -85,23 +94,23 @@ public static class AssetCatalog
             new("bld_mock_i1", "/model/building/factory_mock_01.pmd", "default", "default", "industrial"),
         };
         return new AssetCatalogInfo(
-            "un22_2m",
-            "un11_2m",
-            "un11_1m",
-            "share_5",
-            "nm_35",
+            isAts ? "us_hw_2" : "un22_2m",
+            isAts ? "us_pri_2" : "un11_2m",
+            isAts ? "us_urb_1" : "un11_1m",
+            isAts ? "grass_01" : "share_5",
+            isAts ? "pine_01" : "nm_35",
             mockBuildings[0].Token,
             mockBuildings,
-            ["un22_2m", "un11_2m", "un11_1m"],
+            isAts ? ["us_hw_2", "us_pri_2", "us_urb_1"] : ["un22_2m", "un11_2m", "un11_1m"],
             mockBuildings.Select(b => b.Token).ToList(),
-            TerrainMeadow: "share_716",
-            TerrainFarmland: "share_744",
-            TerrainRock: "share_16",
-            TerrainUrban: "share_28",
+            TerrainMeadow: isAts ? "grass_01" : "share_716",
+            TerrainFarmland: isAts ? "grass_01" : "share_744",
+            TerrainRock: isAts ? "rock_01" : "share_16",
+            TerrainUrban: isAts ? "asph_01" : "share_28",
             TerrainWater: "wtr_tran_15",
-            RailingGuardrail: "3",
-            RailingBridge: "13",
-            RoadBridge: "un11_bridge",
+            RailingGuardrail: isAts ? null : "3",
+            RailingBridge: isAts ? null : "13",
+            RoadBridge: isAts ? "us_pri_2" : "un11_bridge",
             CountryIds: new Dictionary<string, byte>(StringComparer.OrdinalIgnoreCase)
             {
                 ["belgium"] = 2,
@@ -109,10 +118,26 @@ public static class AssetCatalog
                 ["germany"] = 5,
                 ["switzerland"] = 10,
                 ["california"] = 1,
+                ["nevada"] = 2,
+                ["arizona"] = 3,
+                ["texas"] = 11,
             },
             IsAts: isAts,
             GameFound: false);
     }
+
+    private static bool IsDlcToken(string tok) =>
+        tok.StartsWith("ibe_", StringComparison.OrdinalIgnoreCase)
+        || tok.StartsWith("greece_", StringComparison.OrdinalIgnoreCase)
+        || tok.StartsWith("blkw_", StringComparison.OrdinalIgnoreCase)
+        || tok.StartsWith("rus_", StringComparison.OrdinalIgnoreCase)
+        || tok.StartsWith("poc_", StringComparison.OrdinalIgnoreCase)
+        || tok.StartsWith("lux_", StringComparison.OrdinalIgnoreCase)
+        || tok.StartsWith("tex_", StringComparison.OrdinalIgnoreCase)
+        || tok.StartsWith("wa_", StringComparison.OrdinalIgnoreCase)
+        || tok.StartsWith("or_", StringComparison.OrdinalIgnoreCase)
+        || tok.StartsWith("co_", StringComparison.OrdinalIgnoreCase)
+        || tok.StartsWith("mt_", StringComparison.OrdinalIgnoreCase);
 
     public static AssetCatalogInfo Inspect(string? gameDir, string dlcMode = "owned", string preferredGame = "ets2")
     {
@@ -132,9 +157,18 @@ public static class AssetCatalog
 
         var roadLooks = new List<string>();
         var candidateModels = new List<(string Token, string ModelDesc)>();
+        var candidatePrefabs = new List<(string Token, string PpdPath, string PmdPath)>();
         var countryIds = new Dictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
+
         string? terrainGrass = null;
+        string? terrainMeadow = null;
+        string? terrainFarmland = null;
+        string? terrainRock = null;
+        string? terrainUrban = null;
+        string? terrainWater = null;
         string? vegetationForest = null;
+        string? railingGuardrail = null;
+        string? railingBridge = null;
 
         try
         {
@@ -153,6 +187,7 @@ public static class AssetCatalog
                     }
                 }
             }
+
             if (defReader.EntryExists("def/world") == EntryType.Directory)
             {
                 var dir = defReader.GetDirectoryListing("def/world");
@@ -171,15 +206,7 @@ public static class AssetCatalog
                     foreach (Match m in RoadLookRegex.Matches(text))
                     {
                         var tok = m.Groups[1].Value;
-                        if (dlcMode == "base" && (tok.StartsWith("ibe_", StringComparison.OrdinalIgnoreCase)
-                            || tok.StartsWith("greece_", StringComparison.OrdinalIgnoreCase)
-                            || tok.StartsWith("blkw_", StringComparison.OrdinalIgnoreCase)
-                            || tok.StartsWith("rus_", StringComparison.OrdinalIgnoreCase)
-                            || tok.StartsWith("poc_", StringComparison.OrdinalIgnoreCase)
-                            || tok.StartsWith("lux_", StringComparison.OrdinalIgnoreCase)))
-                        {
-                            continue;
-                        }
+                        if (dlcMode == "base" && IsDlcToken(tok)) continue;
                         if (!LegacyLookRegex.IsMatch(tok) && !roadLooks.Contains(tok))
                         {
                             roadLooks.Add(tok);
@@ -187,7 +214,7 @@ public static class AssetCatalog
                     }
                 }
 
-                // 2. Terrain grass material (prefer base_share)
+                // 2. Terrain materials discovered dynamically for BOTH ETS2 & ATS
                 var matFiles = files
                     .Where(f => Path.GetFileName(f).StartsWith("terrain_material", StringComparison.OrdinalIgnoreCase)
                              && f.EndsWith(".sii", StringComparison.OrdinalIgnoreCase))
@@ -196,35 +223,45 @@ public static class AssetCatalog
 
                 foreach (var file in matFiles)
                 {
-                    if (terrainGrass is not null) break;
                     var text = Encoding.UTF8.GetString(defReader.Extract(file)[0]);
                     foreach (Match m in TerrainMatBlockRegex.Matches(text))
                     {
                         var tok = m.Groups[1].Value;
-                        if (dlcMode == "base" && (tok.StartsWith("ibe_", StringComparison.OrdinalIgnoreCase)
-                            || tok.StartsWith("greece_", StringComparison.OrdinalIgnoreCase)
-                            || tok.StartsWith("blkw_", StringComparison.OrdinalIgnoreCase)
-                            || tok.StartsWith("rus_", StringComparison.OrdinalIgnoreCase)
-                            || tok.StartsWith("poc_", StringComparison.OrdinalIgnoreCase)
-                            || tok.StartsWith("lux_", StringComparison.OrdinalIgnoreCase)))
-                        {
-                            continue;
-                        }
-                        var body = m.Groups[2].Value;
-                        var nm = NameFieldRegex.Match(body).Groups[1].Value;
-                        if ((nm.Contains("grass", StringComparison.OrdinalIgnoreCase) || nm.Contains("meadow", StringComparison.OrdinalIgnoreCase))
-                            && !nm.Contains("DNU", StringComparison.OrdinalIgnoreCase)
+                        if (dlcMode == "base" && IsDlcToken(tok)) continue;
+                        var nm = NameFieldRegex.Match(m.Groups[2].Value).Groups[1].Value;
+                        if (nm.Contains("DNU", StringComparison.OrdinalIgnoreCase)) continue;
+
+                        if (terrainGrass is null && nm.Contains("grass", StringComparison.OrdinalIgnoreCase)
                             && !nm.Contains("sand", StringComparison.OrdinalIgnoreCase)
                             && !nm.Contains("rock", StringComparison.OrdinalIgnoreCase)
                             && !nm.Contains("snow", StringComparison.OrdinalIgnoreCase))
                         {
                             terrainGrass = tok;
-                            break;
+                        }
+                        if (terrainMeadow is null && nm.Contains("meadow", StringComparison.OrdinalIgnoreCase))
+                        {
+                            terrainMeadow = tok;
+                        }
+                        if (terrainFarmland is null && (nm.Contains("field", StringComparison.OrdinalIgnoreCase) || nm.Contains("farm", StringComparison.OrdinalIgnoreCase) || nm.Contains("dirt", StringComparison.OrdinalIgnoreCase)))
+                        {
+                            terrainFarmland = tok;
+                        }
+                        if (terrainRock is null && (nm.Contains("rock", StringComparison.OrdinalIgnoreCase) || nm.Contains("cliff", StringComparison.OrdinalIgnoreCase) || nm.Contains("mountain", StringComparison.OrdinalIgnoreCase)))
+                        {
+                            terrainRock = tok;
+                        }
+                        if (terrainUrban is null && (nm.Contains("asphalt", StringComparison.OrdinalIgnoreCase) || nm.Contains("concrete", StringComparison.OrdinalIgnoreCase) || nm.Contains("city", StringComparison.OrdinalIgnoreCase)))
+                        {
+                            terrainUrban = tok;
+                        }
+                        if (terrainWater is null && nm.Contains("water", StringComparison.OrdinalIgnoreCase))
+                        {
+                            terrainWater = tok;
                         }
                     }
                 }
 
-                // 3. Vegetation (prefer base_share)
+                // 3. Vegetation discovered dynamically
                 var vegFiles = files
                     .Where(f => Path.GetFileName(f).StartsWith("vegetation.", StringComparison.OrdinalIgnoreCase)
                              && f.EndsWith(".sii", StringComparison.OrdinalIgnoreCase))
@@ -238,17 +275,8 @@ public static class AssetCatalog
                     foreach (Match m in VegDataBlockRegex.Matches(text))
                     {
                         var tok = m.Groups[1].Value;
-                        if (dlcMode == "base" && (tok.StartsWith("ibe_", StringComparison.OrdinalIgnoreCase)
-                            || tok.StartsWith("greece_", StringComparison.OrdinalIgnoreCase)
-                            || tok.StartsWith("blkw_", StringComparison.OrdinalIgnoreCase)
-                            || tok.StartsWith("rus_", StringComparison.OrdinalIgnoreCase)
-                            || tok.StartsWith("poc_", StringComparison.OrdinalIgnoreCase)
-                            || tok.StartsWith("lux_", StringComparison.OrdinalIgnoreCase)))
-                        {
-                            continue;
-                        }
-                        var body = m.Groups[2].Value;
-                        var nm = NameFieldRegex.Match(body).Groups[1].Value;
+                        if (dlcMode == "base" && IsDlcToken(tok)) continue;
+                        var nm = NameFieldRegex.Match(m.Groups[2].Value).Groups[1].Value;
                         if ((nm.Contains("forest", StringComparison.OrdinalIgnoreCase)
                              || nm.Contains("leaved", StringComparison.OrdinalIgnoreCase)
                              || nm.Contains("pine", StringComparison.OrdinalIgnoreCase))
@@ -262,7 +290,58 @@ public static class AssetCatalog
                     }
                 }
 
-                // 4. Candidate building models
+                // 4. Railings discovered dynamically (never hardcode ETS2-only IDs on ATS)
+                var railFiles = files
+                    .Where(f => Path.GetFileName(f).StartsWith("railing", StringComparison.OrdinalIgnoreCase)
+                             && f.EndsWith(".sii", StringComparison.OrdinalIgnoreCase))
+                    .OrderByDescending(f => f.Contains("base_share", StringComparison.OrdinalIgnoreCase))
+                    .ToList();
+
+                foreach (var file in railFiles)
+                {
+                    var text = Encoding.UTF8.GetString(defReader.Extract(file)[0]);
+                    foreach (Match m in RailingBlockRegex.Matches(text))
+                    {
+                        var tok = m.Groups[1].Value;
+                        if (dlcMode == "base" && IsDlcToken(tok)) continue;
+                        var nm = NameFieldRegex.Match(m.Groups[2].Value).Groups[1].Value;
+                        if (nm.Contains("DNU", StringComparison.OrdinalIgnoreCase)) continue;
+                        if (railingGuardrail is null && (nm.Contains("guard", StringComparison.OrdinalIgnoreCase) || nm.Contains("crash", StringComparison.OrdinalIgnoreCase) || nm.Contains("barrier", StringComparison.OrdinalIgnoreCase)))
+                        {
+                            railingGuardrail = tok;
+                        }
+                        if (railingBridge is null && nm.Contains("bridge", StringComparison.OrdinalIgnoreCase))
+                        {
+                            railingBridge = tok;
+                        }
+                    }
+                }
+
+                // 5. Prefabs discovered dynamically from def/world/prefab*.sii
+                var prefabFiles = files
+                    .Where(f => Path.GetFileName(f).StartsWith("prefab", StringComparison.OrdinalIgnoreCase)
+                             && f.EndsWith(".sii", StringComparison.OrdinalIgnoreCase))
+                    .OrderByDescending(f => f.Contains("base_share", StringComparison.OrdinalIgnoreCase))
+                    .ToList();
+
+                foreach (var file in prefabFiles)
+                {
+                    if (candidatePrefabs.Count >= 400) break;
+                    var text = Encoding.UTF8.GetString(defReader.Extract(file)[0]);
+                    foreach (Match m in PrefabModelBlockRegex.Matches(text))
+                    {
+                        var tok = m.Groups[1].Value;
+                        if (dlcMode == "base" && IsDlcToken(tok)) continue;
+                        var body = m.Groups[2].Value;
+                        var ppdM = PrefabDescRegex.Match(body);
+                        var pmdM = ModelDescRegex.Match(body);
+                        if (!ppdM.Success || !pmdM.Success) continue;
+                        candidatePrefabs.Add((tok, ppdM.Groups[1].Value, pmdM.Groups[1].Value));
+                        if (candidatePrefabs.Count >= 400) break;
+                    }
+                }
+
+                // 6. Candidate building models
                 var modelFiles = files
                     .Where(f => Path.GetFileName(f).StartsWith("model", StringComparison.OrdinalIgnoreCase)
                              && f.EndsWith(".sii", StringComparison.OrdinalIgnoreCase))
@@ -276,15 +355,7 @@ public static class AssetCatalog
                     foreach (Match m in ModelDefBlockRegex.Matches(text))
                     {
                         var tok = m.Groups[1].Value;
-                        if (dlcMode == "base" && (tok.StartsWith("ibe_", StringComparison.OrdinalIgnoreCase)
-                            || tok.StartsWith("greece_", StringComparison.OrdinalIgnoreCase)
-                            || tok.StartsWith("blkw_", StringComparison.OrdinalIgnoreCase)
-                            || tok.StartsWith("rus_", StringComparison.OrdinalIgnoreCase)
-                            || tok.StartsWith("poc_", StringComparison.OrdinalIgnoreCase)
-                            || tok.StartsWith("lux_", StringComparison.OrdinalIgnoreCase)))
-                        {
-                            continue;
-                        }
+                        if (dlcMode == "base" && IsDlcToken(tok)) continue;
                         var body = m.Groups[2].Value;
                         var descMatch = ModelDescRegex.Match(body);
                         if (!descMatch.Success) continue;
@@ -301,51 +372,179 @@ public static class AssetCatalog
             Console.Error.WriteLine($"AssetCatalog def.scs inspect warning: {ex.Message}");
         }
 
-        // Verify building .pmd variants & looks against base_share.scs / base.scs
-        var verifiedBuildings = VerifyBuildingModels(probe.InstallPath, candidateModels);
+        // Open base_map.scs, base_share.scs, and base.scs once to verify models AND prefabs
+        var readers = OpenGameArchives(probe.InstallPath);
+        List<VerifiedModelAsset> verifiedBuildings;
+        VerifiedPrefabAsset? prefabGarage;
+        VerifiedPrefabAsset? prefabService;
+        VerifiedPrefabAsset? prefabCross4;
+        VerifiedPrefabAsset? prefabRound4;
+        VerifiedPrefabAsset? prefabRound3;
+        VerifiedPrefabAsset? prefabCompany;
+        VerifiedPrefabAsset? prefabPort;
+
+        try
+        {
+            verifiedBuildings = VerifyBuildingModels(readers, candidateModels);
+
+            prefabGarage = FindAndVerifyPrefab(readers, candidatePrefabs,
+                isAts ? ["garage_player", "garage_small"] : ["garage_small_01", "garage_player"])
+                ?? VerifyKnownPrefab(readers, "43002", "/prefab/garage_player/garage_small_01.ppd", "/prefab/garage_player/garage_small_01.pmd", !isAts);
+
+            prefabService = FindAndVerifyPrefab(readers, candidatePrefabs, ["service/service", "service"])
+                ?? VerifyKnownPrefab(readers, "39", "/prefab/service/service.ppd", "/prefab/service/service.pmd", !isAts);
+
+            prefabCross4 = FindAndVerifyPrefab(readers, candidatePrefabs,
+                isAts ? ["cross_temp/us", "cross_1-1_x_1-1", "cross"] : ["un_cross_1-1_x_1-1", "cross_1-1_x_1-1", "cross"])
+                ?? VerifyKnownPrefab(readers, "un_14004", "/prefab2/cross_temp/un/un_cross_1-1_x_1-1.ppd", "/prefab2/cross_temp/un/un_cross_1-1_x_1-1.pmd", !isAts);
+
+            prefabRound4 = FindAndVerifyPrefab(readers, candidatePrefabs,
+                isAts ? ["round_1-1_x_1-1", "roundabout"] : ["un_round_1-1_x_1-1", "round_1-1_x_1-1"])
+                ?? VerifyKnownPrefab(readers, "un_14001", "/prefab2/round_temp/un/un_round_1-1_x_1-1_40m.ppd", "/prefab2/round_temp/un/un_round_1-1_x_1-1_40m.pmd", !isAts);
+
+            prefabRound3 = FindAndVerifyPrefab(readers, candidatePrefabs,
+                isAts ? ["round_1-1_t_1-1", "fork_1-1_t_1-1"] : ["un_round_1-1_t_1-1", "round_1-1_t_1-1"])
+                ?? VerifyKnownPrefab(readers, "un_14002", "/prefab2/round_temp/un/un_round_1-1_t_1-1_40m.ppd", "/prefab2/round_temp/un/un_round_1-1_t_1-1_40m.pmd", !isAts);
+
+            prefabCompany = FindAndVerifyPrefab(readers, candidatePrefabs,
+                isAts ? ["walbert_warehouse", "sellplan", "warehouse"] : ["tradeaux_warehouse", "tradeaux", "warehouse"])
+                ?? (isAts
+                    ? VerifyKnownPrefab(readers, "wh_01", "/prefab/walbert_warehouse/walbert_warehouse.ppd", "/prefab/walbert_warehouse/walbert_warehouse.pmd", true)
+                    : VerifyKnownPrefab(readers, "31", "/prefab/tradeaux_warehouse/tradeaux.ppd", "/prefab/tradeaux_warehouse/tradeaux.pmd", true));
+
+            prefabPort = isAts
+                ? FindAndVerifyPrefab(readers, candidatePrefabs, ["ferry", "port"])
+                : (FindAndVerifyPrefab(readers, candidatePrefabs, ["amsterdam_port", "ferry", "port"])
+                    ?? VerifyKnownPrefab(readers, "191", "/prefab/amsterdam_port/amsterdam_port.ppd", "/prefab/amsterdam_port/amsterdam_port.pmd", true));
+        }
+        finally
+        {
+            foreach (var r in readers) r.Dispose();
+        }
 
         var motorway = roadLooks.FirstOrDefault(r => r.Equals("un22_2m", StringComparison.OrdinalIgnoreCase))
-            ?? roadLooks.FirstOrDefault(r => r.Contains("22_2m", StringComparison.OrdinalIgnoreCase) || r.Contains("hw", StringComparison.OrdinalIgnoreCase))
+            ?? roadLooks.FirstOrDefault(r => r.Contains("22_2m", StringComparison.OrdinalIgnoreCase) || r.Contains("hw", StringComparison.OrdinalIgnoreCase) || r.Contains("frwy", StringComparison.OrdinalIgnoreCase))
             ?? roadLooks.FirstOrDefault();
         var primary = roadLooks.FirstOrDefault(r => r.Equals("un11_2m", StringComparison.OrdinalIgnoreCase))
-            ?? roadLooks.FirstOrDefault(r => r.Contains("11_2m", StringComparison.OrdinalIgnoreCase) || r.Contains("11", StringComparison.OrdinalIgnoreCase))
+            ?? roadLooks.FirstOrDefault(r => r.Contains("11_2m", StringComparison.OrdinalIgnoreCase) || r.Contains("11", StringComparison.OrdinalIgnoreCase) || r.Contains("us_2", StringComparison.OrdinalIgnoreCase))
             ?? motorway;
         var urban = roadLooks.FirstOrDefault(r => r.Equals("un11_1m", StringComparison.OrdinalIgnoreCase))
             ?? roadLooks.FirstOrDefault(r => r.Contains("11_1m", StringComparison.OrdinalIgnoreCase) || r.Contains("city", StringComparison.OrdinalIgnoreCase))
+            ?? primary;
+        var bridgeLook = roadLooks.FirstOrDefault(r => r.Equals("un11_bridge", StringComparison.OrdinalIgnoreCase))
+            ?? roadLooks.FirstOrDefault(r => r.Contains("bridge", StringComparison.OrdinalIgnoreCase))
             ?? primary;
 
         return new AssetCatalogInfo(
             motorway,
             primary,
             urban,
-            terrainGrass ?? "share_5",
-            vegetationForest ?? "nm_35",
+            terrainGrass ?? (isAts ? null : "share_5"),
+            vegetationForest,
             verifiedBuildings.FirstOrDefault()?.Token,
             verifiedBuildings,
             roadLooks.Take(20).ToList(),
             verifiedBuildings.Select(b => b.Token).Take(20).ToList(),
-            TerrainMeadow: "share_716",
-            TerrainFarmland: "share_744",
-            TerrainRock: "share_16",
-            TerrainUrban: "share_28",
-            TerrainWater: "wtr_tran_15",
-            RailingGuardrail: "3",
-            RailingBridge: "13",
-            RoadBridge: "un11_bridge",
-            PrefabGarage: new VerifiedPrefabAsset("43002", "/prefab/garage_player/garage_small_01.ppd", "/prefab/garage_player/garage_small_01.pmd", "default", "default", 2),
-            PrefabService: new VerifiedPrefabAsset("39", "/prefab/service/service.ppd", "/prefab/service/service.pmd", "default", "grass_green", 2),
-            PrefabCross4: new VerifiedPrefabAsset("un_14004", "/prefab2/cross_temp/un/un_cross_1-1_x_1-1.ppd", "/prefab2/cross_temp/un/un_cross_1-1_x_1-1.pmd", "default", "asph_new_01", 4),
-            PrefabRound4: new VerifiedPrefabAsset("un_14001", "/prefab2/round_temp/un/un_round_1-1_x_1-1_40m.ppd", "/prefab2/round_temp/un/un_round_1-1_x_1-1_40m.pmd", "default", "asph_new_01", 4),
-            PrefabRound3: new VerifiedPrefabAsset("un_14002", "/prefab2/round_temp/un/un_round_1-1_t_1-1_40m.ppd", "/prefab2/round_temp/un/un_round_1-1_t_1-1_40m.pmd", "default", "asph_new_01", 3),
-            PrefabCompany: isAts
-                ? new VerifiedPrefabAsset("wh_01", "/prefab/walbert_warehouse/walbert_warehouse.ppd", "/prefab/walbert_warehouse/walbert_warehouse.pmd", "default", "default", 2)
-                : new VerifiedPrefabAsset("31", "/prefab/tradeaux_warehouse/tradeaux.ppd", "/prefab/tradeaux_warehouse/tradeaux.pmd", "default", "tradeaux", 2),
-            PrefabPort: isAts
-                ? null
-                : new VerifiedPrefabAsset("191", "/prefab/amsterdam_port/amsterdam_port.ppd", "/prefab/amsterdam_port/amsterdam_port.pmd", "default", "default", 2),
+            TerrainMeadow: terrainMeadow ?? terrainGrass,
+            TerrainFarmland: terrainFarmland ?? terrainGrass,
+            TerrainRock: terrainRock ?? terrainGrass,
+            TerrainUrban: terrainUrban ?? terrainGrass,
+            TerrainWater: terrainWater,
+            RailingGuardrail: railingGuardrail ?? (isAts ? null : "3"),
+            RailingBridge: railingBridge ?? (isAts ? null : "13"),
+            RoadBridge: bridgeLook,
+            PrefabGarage: prefabGarage,
+            PrefabService: prefabService,
+            PrefabCross4: prefabCross4,
+            PrefabRound4: prefabRound4,
+            PrefabRound3: prefabRound3,
+            PrefabCompany: prefabCompany,
+            PrefabPort: prefabPort,
             CountryIds: countryIds,
             IsAts: isAts,
             GameFound: true);
+    }
+
+    private static List<IHashFsReader> OpenGameArchives(string installPath)
+    {
+        var readers = new List<IHashFsReader>();
+        foreach (var archiveName in ArchiveSearchOrder)
+        {
+            var ap = Path.Combine(installPath, archiveName);
+            if (!File.Exists(ap)) continue;
+            try
+            {
+                readers.Add(HashFsReader.Open(ap));
+            }
+            catch
+            {
+                // Skip unreadable archive
+            }
+        }
+        return readers;
+    }
+
+    private static VerifiedPrefabAsset? VerifyKnownPrefab(
+        List<IHashFsReader> readers,
+        string token,
+        string ppdPath,
+        string pmdPath,
+        bool allowed)
+    {
+        if (!allowed) return null;
+        return VerifyPrefabInReaders(readers, token, ppdPath, pmdPath);
+    }
+
+    private static VerifiedPrefabAsset? FindAndVerifyPrefab(
+        List<IHashFsReader> readers,
+        List<(string Token, string PpdPath, string PmdPath)> candidates,
+        string[] patterns)
+    {
+        foreach (var pat in patterns)
+        {
+            foreach (var (tok, ppd, pmd) in candidates)
+            {
+                if (!ppd.Contains(pat, StringComparison.OrdinalIgnoreCase)) continue;
+                var verified = VerifyPrefabInReaders(readers, tok, ppd, pmd);
+                if (verified is not null) return verified;
+            }
+        }
+        return null;
+    }
+
+    private static VerifiedPrefabAsset? VerifyPrefabInReaders(
+        List<IHashFsReader> readers,
+        string token,
+        string ppdPath,
+        string pmdPath)
+    {
+        var relPpd = ppdPath.TrimStart('/');
+        var relPmd = pmdPath.TrimStart('/');
+        PrefabDescriptor? ppd = null;
+        Model? pmd = null;
+
+        foreach (var reader in readers)
+        {
+            try
+            {
+                if (ppd is null && reader.EntryExists(relPpd) == EntryType.File)
+                    ppd = PrefabDescriptor.Load(reader.Extract(relPpd)[0]);
+                if (pmd is null && reader.EntryExists(relPmd) == EntryType.File)
+                    pmd = Model.Load(reader.Extract(relPmd)[0], Array.Empty<byte>());
+                if (ppd is not null && pmd is not null) break;
+            }
+            catch
+            {
+                // Continue probing remaining archives
+            }
+        }
+
+        if (ppd is null || pmd is null || pmd.Variants.Count == 0 || pmd.Looks.Count == 0)
+            return null;
+
+        var variant = pmd.Variants[0].Name.ToString();
+        var look = pmd.Looks[0].Name.ToString();
+        return new VerifiedPrefabAsset(token, ppdPath, pmdPath, variant, look, ppd.Nodes.Count);
     }
 
     public static bool TryLoadPrefabFiles(
@@ -362,7 +561,7 @@ public static class AssetCatalog
 
         var relPpd = asset.PpdPath.TrimStart('/');
         var relPmd = asset.PmdPath.TrimStart('/');
-        foreach (var archiveName in new[] { "base_share.scs", "base.scs" })
+        foreach (var archiveName in ArchiveSearchOrder)
         {
             var ap = Path.Combine(probe.InstallPath, archiveName);
             if (!File.Exists(ap)) continue;
@@ -400,26 +599,14 @@ public static class AssetCatalog
     }
 
     private static List<VerifiedModelAsset> VerifyBuildingModels(
-        string installPath,
+        List<IHashFsReader> readers,
         List<(string Token, string ModelDesc)> candidates)
     {
         var verified = new List<VerifiedModelAsset>();
         var categoryCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
 
-        var archivePaths = new[]
-        {
-            Path.Combine(installPath, "base_share.scs"),
-            Path.Combine(installPath, "base.scs"),
-        }.Where(File.Exists).ToList();
-
-        var readers = new List<IHashFsReader>();
         try
         {
-            foreach (var ap in archivePaths)
-            {
-                readers.Add(HashFsReader.Open(ap));
-            }
-
             foreach (var (token, desc) in candidates)
             {
                 var cat = CategorizeBuilding(desc);
@@ -459,10 +646,6 @@ public static class AssetCatalog
         catch (Exception ex)
         {
             Console.Error.WriteLine($"AssetCatalog .pmd verify warning: {ex.Message}");
-        }
-        finally
-        {
-            foreach (var r in readers) r.Dispose();
         }
 
         return verified;

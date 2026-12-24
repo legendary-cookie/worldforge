@@ -1,16 +1,19 @@
 use crate::plugin::{PluginEvent, PluginManifest, PluginRegistry, run_plugin_command};
-use axum::extract::{Path, Query, State, ws::WebSocketUpgrade};
-use axum::http::{HeaderValue, Method, StatusCode, header};
-use axum::response::IntoResponse;
+use axum::extract::{Path, Query, Request, State, ws::WebSocketUpgrade};
+use axum::http::{HeaderName, HeaderValue, Method, StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
+use std::io::{BufReader, Read};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::broadcast;
 use tower_http::cors::{AllowOrigin, CorsLayer};
-use tower_http::services::{ServeDir, ServeFile};
+use tower_http::services::ServeDir;
 use wf_compiler::pipeline::{TileInput, compile_tiles_parallel};
 use wf_export_gltf::{GlbExportOptions, LodLevel, export_tile_glb};
 use wf_exporters::{export_beamng_zip, export_fs25_zip, export_minecraft_zip};
@@ -21,11 +24,12 @@ use wf_ir::schema::{
 };
 use wf_sources::cache::DiskCache;
 use wf_sources::elevation::{
-    ElevationCascade, FlatZeroProvider, TerrariumHttpProvider, sample_elevation_grid_tracked,
+    ElevationCascade, FlatZeroProvider, TerrariumHttpProvider, sample_elevation_grid_with_projector,
 };
 use wf_sources::enrichers::AttributionCollector;
 use wf_sources::osm::{
     download_geofabrik_pbf, fetch_osm_bbox, rasterize_landcover_from_vectors, read_osm_pbf_bbox,
+    supported_geofabrik_countries,
 };
 
 #[derive(Clone)]
@@ -34,6 +38,34 @@ pub struct AppState {
     pub ui_dist_dir: PathBuf,
     pub registry: Arc<PluginRegistry>,
     pub progress_tx: broadcast::Sender<String>,
+    pub auth_token: Option<String>,
+    pub allowed_origin: Option<String>,
+    pub ui_error_html: Option<String>,
+}
+
+pub fn generate_session_token() -> String {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).expect("OS CSPRNG unavailable for session token");
+    hex::encode(bytes)
+}
+
+fn ct_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+#[derive(Deserialize)]
+pub struct WsAuthQuery {
+    #[serde(default)]
+    pub token: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -170,11 +202,16 @@ fn json_err(status: StatusCode, msg: impl Into<String>) -> (StatusCode, Json<Plu
     )
 }
 
-fn normalize_game_target(raw: &str) -> &'static str {
-    if raw.eq_ignore_ascii_case("ats") {
-        "ats"
+fn parse_game_target(raw: &str) -> Result<&'static str, (StatusCode, Json<PluginEvent>)> {
+    if raw.eq_ignore_ascii_case("ets2") {
+        Ok("ets2")
+    } else if raw.eq_ignore_ascii_case("ats") {
+        Ok("ats")
     } else {
-        "ets2"
+        Err(json_err(
+            StatusCode::BAD_REQUEST,
+            format!("Invalid game target '{raw}': expected 'ets2' or 'ats'"),
+        ))
     }
 }
 
@@ -204,31 +241,190 @@ fn is_safe_segment(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'+'))
 }
 
-fn is_allowed_local_origin(origin: &str) -> bool {
+fn is_allowed_local_origin(origin: &str, allowed_origin: Option<&str>) -> bool {
     if matches!(
         origin,
-        "tauri://localhost"
-            | "http://tauri.localhost"
-            | "https://tauri.localhost"
-            | "http://localhost"
-            | "http://127.0.0.1"
+        "tauri://localhost" | "http://tauri.localhost" | "https://tauri.localhost"
     ) {
         return true;
     }
-    if let Some(port_str) = origin
-        .strip_prefix("http://localhost:")
-        .or_else(|| origin.strip_prefix("http://127.0.0.1:"))
-    {
-        return !port_str.is_empty() && port_str.parse::<u16>().is_ok();
+    if let Some(allowed) = allowed_origin {
+        return origin.eq_ignore_ascii_case(allowed);
     }
     false
 }
 
+fn is_allowed_host(host: &str, allowed_origin: Option<&str>) -> bool {
+    let host = host.trim().to_ascii_lowercase();
+    if host.is_empty() {
+        return false;
+    }
+    let (hostname, port) = if let Some(rest) = host.strip_prefix('[') {
+        let Some((h, after)) = rest.split_once(']') else {
+            return false;
+        };
+        let p = after.strip_prefix(':');
+        (format!("[{h}]"), p)
+    } else if let Some((h, p)) = host.split_once(':') {
+        (h.to_string(), Some(p))
+    } else {
+        (host.clone(), None)
+    };
+    if !matches!(hostname.as_str(), "127.0.0.1" | "localhost" | "[::1]") {
+        return false;
+    }
+    if let Some(allowed) = allowed_origin
+        && let Some(allowed_host) = allowed
+            .strip_prefix("http://")
+            .or_else(|| allowed.strip_prefix("https://"))
+    {
+        let expected_port = allowed_host
+            .rsplit_once(':')
+            .map(|(_, p)| p)
+            .filter(|p| p.chars().all(|c| c.is_ascii_digit()));
+        if let Some(exp_p) = expected_port {
+            return port == Some(exp_p);
+        }
+    }
+    port.is_none_or(|p| !p.is_empty() && p.parse::<u16>().is_ok())
+}
+
+const STUDIO_CSP_HEADER: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://tiles.openfreemap.org; connect-src 'self' http://127.0.0.1:* ws://127.0.0.1:* https://tiles.openfreemap.org; worker-src 'self' blob:; font-src 'self' data:;";
+
+async fn require_session_token(
+    State(state): State<AppState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if let Some(expected) = state.auth_token.as_deref() {
+        // 1. DNS-rebinding defense: validate Host header on every request
+        let host = req
+            .headers()
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if !is_allowed_host(host, state.allowed_origin.as_deref()) {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(PluginEvent {
+                    status: "error".to_string(),
+                    message: "Forbidden Host header".to_string(),
+                    data: None,
+                }),
+            )
+                .into_response();
+        }
+
+        // 2. Origin check on POST requests when Origin header is present
+        if req.method() == Method::POST
+            && let Some(origin) = req
+                .headers()
+                .get(header::ORIGIN)
+                .and_then(|v| v.to_str().ok())
+            && !is_allowed_local_origin(origin, state.allowed_origin.as_deref())
+        {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(PluginEvent {
+                    status: "error".to_string(),
+                    message: "Forbidden Origin header".to_string(),
+                    data: None,
+                }),
+            )
+                .into_response();
+        }
+
+        // 3. Session token enforcement on POST, WS, and preview.glb
+        let path = req.uri().path();
+        if req.method() == Method::POST {
+            let provided = req
+                .headers()
+                .get("x-wf-token")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            if !ct_eq(provided, expected) {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    Json(PluginEvent {
+                        status: "error".to_string(),
+                        message: "Missing or invalid X-WF-Token header".to_string(),
+                        data: None,
+                    }),
+                )
+                    .into_response();
+            }
+        } else if (path.starts_with("/api/jobs/") && path.ends_with("/ws"))
+            || path.ends_with("/preview.glb")
+        {
+            let header_tok = req
+                .headers()
+                .get("x-wf-token")
+                .and_then(|v| v.to_str().ok());
+            let query_tok = req
+                .uri()
+                .query()
+                .and_then(|q| q.split('&').find_map(|pair| pair.strip_prefix("token=")));
+            let provided = header_tok.or(query_tok).unwrap_or("");
+            if !ct_eq(provided, expected) {
+                return (StatusCode::UNAUTHORIZED, "Missing or invalid session token")
+                    .into_response();
+            }
+        }
+    }
+    let mut resp = next.run(req).await;
+    resp.headers_mut().insert(
+        HeaderName::from_static("content-security-policy"),
+        HeaderValue::from_static(STUDIO_CSP_HEADER),
+    );
+    resp
+}
+
+fn inject_token_meta(html: &str, token: Option<&str>) -> String {
+    let Some(tok) = token else {
+        return html.to_string();
+    };
+    let meta = format!(r#"<meta name="wf-token" content="{tok}" />"#);
+    if let Some(pos) = html.find("</head>") {
+        let mut out = String::with_capacity(html.len() + meta.len() + 2);
+        out.push_str(&html[..pos]);
+        out.push_str(&meta);
+        out.push_str(&html[pos..]);
+        out
+    } else {
+        format!("{meta}{html}")
+    }
+}
+
+async fn serve_index_html(State(state): State<AppState>) -> Response {
+    if let Some(err_html) = &state.ui_error_html {
+        return (StatusCode::SERVICE_UNAVAILABLE, Html(err_html.clone())).into_response();
+    }
+    let index_path = state.ui_dist_dir.join("index.html");
+    match tokio::fs::read_to_string(&index_path).await {
+        Ok(html) => Html(inject_token_meta(&html, state.auth_token.as_deref())).into_response(),
+        Err(_) => (
+            StatusCode::NOT_FOUND,
+            Html("<h1>WorldForge Studio</h1><p>UI bundle missing index.html</p>".to_string()),
+        )
+            .into_response(),
+    }
+}
+
+async fn list_supported_geofabrik() -> Json<Vec<&'static str>> {
+    Json(supported_geofabrik_countries().to_vec())
+}
+
 pub fn build_router(state: AppState) -> Router {
     let ui_dist = state.ui_dist_dir.clone();
+    let allowed_origin = state.allowed_origin.clone();
+    let has_ui_error = state.ui_error_html.is_some();
     let mut router = Router::new()
         .route("/api/health", get(health))
         .route("/api/atlas/search", get(atlas_search))
+        .route(
+            "/api/sources/geofabrik/supported",
+            get(list_supported_geofabrik),
+        )
         .route("/api/sources/geofabrik", post(fetch_geofabrik))
         .route("/api/dialog/pick-pbf", post(pick_pbf_dialog))
         .route("/api/plugins", get(list_plugins))
@@ -246,23 +442,40 @@ pub fn build_router(state: AppState) -> Router {
             "/api/projects/{id}/tiles/{tile_id}/preview.glb",
             get(preview_glb),
         )
-        .route("/api/jobs/{job_id}/ws", get(job_ws))
+        .route("/api/jobs/{job_id}/ws", get(job_ws));
+
+    if has_ui_error {
+        router = router
+            .route("/", get(serve_index_html))
+            .route("/index.html", get(serve_index_html))
+            .fallback(get(serve_index_html));
+    } else if ui_dist.exists() {
+        router = router
+            .route("/", get(serve_index_html))
+            .route("/index.html", get(serve_index_html))
+            .fallback_service(
+                ServeDir::new(ui_dist)
+                    .not_found_service(get(serve_index_html).with_state(state.clone())),
+            );
+    }
+
+    router
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_session_token,
+        ))
         .layer(
             CorsLayer::new()
-                .allow_origin(AllowOrigin::predicate(|origin: &HeaderValue, _| {
-                    is_allowed_local_origin(origin.to_str().unwrap_or(""))
+                .allow_origin(AllowOrigin::predicate(move |origin: &HeaderValue, _| {
+                    is_allowed_local_origin(
+                        origin.to_str().unwrap_or(""),
+                        allowed_origin.as_deref(),
+                    )
                 }))
                 .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
-                .allow_headers([header::CONTENT_TYPE]),
+                .allow_headers([header::CONTENT_TYPE, HeaderName::from_static("x-wf-token")]),
         )
-        .with_state(state);
-
-    if ui_dist.exists() {
-        let index = ui_dist.join("index.html");
-        router = router
-            .fallback_service(ServeDir::new(ui_dist).not_found_service(ServeFile::new(index)));
-    }
-    router
+        .with_state(state)
 }
 
 async fn health() -> Json<HealthResponse> {
@@ -437,15 +650,21 @@ async fn probe_plugin(
     let plugin = state
         .registry
         .get(&id)
+        .cloned()
         .ok_or_else(|| json_err(StatusCode::NOT_FOUND, format!("Unknown plugin: {id}")))?;
-    let game_target = normalize_game_target(&q.game);
-    let args: Vec<&str> = if id == "scs" {
-        vec!["--game", game_target]
-    } else {
-        vec![]
-    };
-    let ev = run_plugin_command(plugin, "probe", &args)
-        .map_err(|e| json_err(StatusCode::BAD_GATEWAY, format!("{e}")))?;
+    let game_target = parse_game_target(&q.game)?;
+    let is_scs = id == "scs";
+    let ev = tokio::task::spawn_blocking(move || {
+        let args: Vec<&str> = if is_scs {
+            vec!["--game", game_target]
+        } else {
+            vec![]
+        };
+        run_plugin_command(&plugin, "probe", &args)
+    })
+    .await
+    .map_err(|_| json_err(StatusCode::INTERNAL_SERVER_ERROR, "Probe task panicked"))?
+    .map_err(|e| json_err(StatusCode::BAD_GATEWAY, format!("{e}")))?;
     Ok(Json(ev))
 }
 
@@ -570,7 +789,11 @@ async fn build_project(
             )
         };
 
-        let proj = LocalProjector::new(south, west);
+        let span_lon_deg = req
+            .bbox
+            .map(|[_, bw, _, be]| (be - bw).abs())
+            .unwrap_or(total_span_lon);
+        let proj = LocalProjector::new_for_span(south, west, span_lon_deg);
         let (proj_north, proj_east) = proj.unproject(
             f64::from(side_cols) * tile_span_m,
             f64::from(side_rows) * tile_span_m,
@@ -631,7 +854,15 @@ async fn build_project(
             }
         } else if span_deg > 0.35 {
             let mut merged = TileVectors::default();
-            for tid in &tile_ids {
+            let mut seen_roads: HashSet<u64> = HashSet::new();
+            let mut seen_buildings: HashSet<u64> = HashSet::new();
+            let mut seen_rails: HashSet<u64> = HashSet::new();
+            let mut seen_water: HashSet<u64> = HashSet::new();
+            let mut seen_admin: HashSet<u64> = HashSet::new();
+            for (idx, tid) in tile_ids.iter().enumerate() {
+                if idx > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                }
                 let tx = tid
                     .get(1..6)
                     .and_then(|s| s.parse::<i32>().ok())
@@ -657,11 +888,31 @@ async fn build_project(
                 match fetch_osm_bbox(ts, tw, tn, te, &cache, &proj).await {
                     Ok(v) => {
                         used_live_osm = true;
-                        merged.roads.extend(v.roads);
-                        merged.buildings.extend(v.buildings);
-                        merged.rails.extend(v.rails);
-                        merged.water.extend(v.water);
-                        merged.economy_admin.extend(v.economy_admin);
+                        for r in v.roads {
+                            if seen_roads.insert(r.id) {
+                                merged.roads.push(r);
+                            }
+                        }
+                        for b in v.buildings {
+                            if seen_buildings.insert(b.id) {
+                                merged.buildings.push(b);
+                            }
+                        }
+                        for rail in v.rails {
+                            if seen_rails.insert(rail.id) {
+                                merged.rails.push(rail);
+                            }
+                        }
+                        for w in v.water {
+                            if seen_water.insert(w.id) {
+                                merged.water.push(w);
+                            }
+                        }
+                        for ea in v.economy_admin {
+                            if seen_admin.insert(ea.id) {
+                                merged.economy_admin.push(ea);
+                            }
+                        }
                     }
                     Err(e) => {
                         let msg = format!("Overpass tile {tid} failed: {e}");
@@ -727,18 +978,20 @@ async fn build_project(
                 .get(6..11)
                 .and_then(|s| s.parse::<i32>().ok())
                 .unwrap_or(0);
-            let (tile_south, tile_west) =
-                proj.unproject(f64::from(tx) * tile_span_m, f64::from(ty) * tile_span_m);
+            let min_x = f64::from(tx) * tile_span_m;
+            let min_y = f64::from(ty) * tile_span_m;
+            let proj_copy = proj;
             let cache_clone = cache.clone();
             let (elev, tile_used_live_dem) = tokio::task::spawn_blocking(move || {
                 let cascade = ElevationCascade::new(vec![
                     Box::new(TerrariumHttpProvider::new(cache_clone, 12)),
                     Box::new(FlatZeroProvider),
                 ]);
-                sample_elevation_grid_tracked(
+                sample_elevation_grid_with_projector(
                     &cascade,
-                    tile_south,
-                    tile_west,
+                    &proj_copy,
+                    min_x,
+                    min_y,
                     dem_res,
                     dem_res,
                     tile_span_m,
@@ -971,6 +1224,8 @@ async fn build_project(
         schema_version: "1.0.0".to_string(),
         origin_lat: req.origin_lat,
         origin_lon: req.origin_lon,
+        origin_sw_lat: built_bbox.map(|b| b[0]),
+        origin_sw_lon: built_bbox.map(|b| b[1]),
         scale: req.scale,
         preset: req.preset,
         tile_size_m: 4000.0,
@@ -984,7 +1239,14 @@ async fn build_project(
     let _ = state
         .progress_tx
         .send("Compiling World IR (smoothing, junctions, buildings)...".to_string());
-    compile_tiles_parallel(&ir_root, &manifest, inputs).map_err(|e| {
+    let ir_root_compile = ir_root.clone();
+    let manifest_compile = manifest.clone();
+    tokio::task::spawn_blocking(move || {
+        compile_tiles_parallel(&ir_root_compile, &manifest_compile, inputs)
+    })
+    .await
+    .map_err(|_| json_err(StatusCode::INTERNAL_SERVER_ERROR, "Compile worker panicked"))?
+    .map_err(|e| {
         json_err(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("Compile failed: {e}"),
@@ -1080,12 +1342,26 @@ fn clip_segment_to_box(
 }
 
 fn sample_grid_elev(elev: &[f32], w: u32, h: u32, tile_size_m: f64, x: f64, z: f64) -> f64 {
-    if elev.is_empty() || w == 0 || h == 0 {
+    let wu = w as usize;
+    let hu = h as usize;
+    if elev.is_empty() || wu == 0 || hu == 0 || tile_size_m <= 0.0 {
         return 0.0;
     }
-    let px = ((x / tile_size_m) * f64::from(w - 1)).clamp(0.0, f64::from(w - 1)) as usize;
-    let py = ((z / tile_size_m) * f64::from(h - 1)).clamp(0.0, f64::from(h - 1)) as usize;
-    f64::from(elev[py * (w as usize) + px])
+    let fx = ((x / tile_size_m) * (wu.saturating_sub(1) as f64)).clamp(0.0, (wu - 1) as f64);
+    let fz = ((z / tile_size_m) * (hu.saturating_sub(1) as f64)).clamp(0.0, (hu - 1) as f64);
+    let x0 = fx.floor() as usize;
+    let z0 = fz.floor() as usize;
+    let x1 = (x0 + 1).min(wu - 1);
+    let z1 = (z0 + 1).min(hu - 1);
+    let tx = fx - x0 as f64;
+    let tz = fz - z0 as f64;
+    let e00 = f64::from(elev[z0 * wu + x0]);
+    let e10 = f64::from(elev[z0 * wu + x1]);
+    let e01 = f64::from(elev[z1 * wu + x0]);
+    let e11 = f64::from(elev[z1 * wu + x1]);
+    let top = e00 + (e10 - e00) * tx;
+    let bot = e01 + (e11 - e01) * tx;
+    top + (bot - top) * tz
 }
 
 fn build_demo_tile_data(grid_size: u32) -> (TileRasters, TileVectors) {
@@ -1182,12 +1458,13 @@ async fn export_project(
             "Invalid export parameters",
         ));
     }
-    let plugin = state.registry.get(&req.plugin_id).ok_or_else(|| {
+    let plugin = state.registry.get(&req.plugin_id).cloned().ok_or_else(|| {
         json_err(
             StatusCode::NOT_FOUND,
             format!("Unknown exporter plugin: {}", req.plugin_id),
         )
     })?;
+    let game_target = parse_game_target(&req.game_target)?;
     let ir_root = state
         .workspace_root
         .join("projects")
@@ -1206,11 +1483,18 @@ async fn export_project(
         .join("export");
 
     if plugin.executable == "builtin" {
+        let id_owned = id.clone();
+        let tile_id = req.tile_id.clone();
         match plugin.id.as_str() {
             "beamng" => {
                 let out_zip = export_dir.join(format!("{id}_beamng.zip"));
-                let summary = export_beamng_zip(&ir_root, &out_zip, &id)
-                    .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?;
+                let out_clone = out_zip.clone();
+                let summary = tokio::task::spawn_blocking(move || {
+                    export_beamng_zip(&ir_root, &out_clone, &id_owned)
+                })
+                .await
+                .map_err(|_| json_err(StatusCode::INTERNAL_SERVER_ERROR, "BeamNG worker panicked"))?
+                .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?;
                 return Ok(Json(PluginEvent {
                     status: "ok".to_string(),
                     message: format!("Exported {}", out_zip.display()),
@@ -1219,8 +1503,13 @@ async fn export_project(
             }
             "fs25" => {
                 let out_zip = export_dir.join(format!("{id}_fs25.zip"));
-                let summary = export_fs25_zip(&ir_root, &out_zip, &id)
-                    .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?;
+                let out_clone = out_zip.clone();
+                let summary = tokio::task::spawn_blocking(move || {
+                    export_fs25_zip(&ir_root, &out_clone, &id_owned)
+                })
+                .await
+                .map_err(|_| json_err(StatusCode::INTERNAL_SERVER_ERROR, "FS25 worker panicked"))?
+                .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?;
                 return Ok(Json(PluginEvent {
                     status: "ok".to_string(),
                     message: format!("Exported {}", out_zip.display()),
@@ -1229,8 +1518,18 @@ async fn export_project(
             }
             "minecraft" => {
                 let out_zip = export_dir.join(format!("{id}_minecraft.zip"));
-                let summary = export_minecraft_zip(&ir_root, &out_zip, &id)
-                    .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?;
+                let out_clone = out_zip.clone();
+                let summary = tokio::task::spawn_blocking(move || {
+                    export_minecraft_zip(&ir_root, &out_clone, &id_owned)
+                })
+                .await
+                .map_err(|_| {
+                    json_err(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "Minecraft worker panicked",
+                    )
+                })?
+                .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?;
                 return Ok(Json(PluginEvent {
                     status: "ok".to_string(),
                     message: format!("Exported {}", out_zip.display()),
@@ -1239,14 +1538,20 @@ async fn export_project(
             }
             _ => {
                 let out_glb = export_dir.join(format!("{}.glb", req.tile_id));
-                export_tile_glb(
-                    &ir_root,
-                    &req.tile_id,
-                    &out_glb,
-                    GlbExportOptions {
-                        lod: LodLevel::Lod0,
-                    },
-                )
+                let out_clone = out_glb.clone();
+                let tile_clone = tile_id.clone();
+                tokio::task::spawn_blocking(move || {
+                    export_tile_glb(
+                        &ir_root,
+                        &tile_clone,
+                        &out_clone,
+                        GlbExportOptions {
+                            lod: LodLevel::Lod0,
+                        },
+                    )
+                })
+                .await
+                .map_err(|_| json_err(StatusCode::INTERNAL_SERVER_ERROR, "glTF worker panicked"))?
                 .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?;
                 return Ok(Json(PluginEvent {
                     status: "ok".to_string(),
@@ -1259,38 +1564,59 @@ async fn export_project(
 
     let ir_str = ir_root.to_string_lossy().to_string();
     let out_str = export_dir.to_string_lossy().to_string();
-    let game_target = normalize_game_target(&req.game_target);
-    let ev = run_plugin_command(
-        plugin,
-        "export",
-        &[
-            "--ir",
-            &ir_str,
-            "--out",
-            &out_str,
-            "--name",
-            &id,
-            "--dlc-mode",
-            &req.dlc_mode,
-            "--perf",
-            &req.perf_tier,
-            "--game",
-            game_target,
-        ],
-    )
+    let id_clone = id.clone();
+    let dlc_clone = req.dlc_mode.clone();
+    let perf_clone = req.perf_tier.clone();
+    let plugin_export = plugin.clone();
+    let ev = tokio::task::spawn_blocking(move || {
+        let ev = run_plugin_command(
+            &plugin_export,
+            "export",
+            &[
+                "--ir",
+                &ir_str,
+                "--out",
+                &out_str,
+                "--name",
+                &id_clone,
+                "--dlc-mode",
+                &dlc_clone,
+                "--perf",
+                &perf_clone,
+                "--game",
+                game_target,
+            ],
+        )?;
+        Ok::<(PluginEvent, String, String), anyhow::Error>((ev, out_str, id_clone))
+    })
+    .await
+    .map_err(|_| json_err(StatusCode::INTERNAL_SERVER_ERROR, "Plugin export panicked"))?
     .map_err(|e| json_err(StatusCode::BAD_REQUEST, format!("{e}")))?;
-    let _ = run_plugin_command(
-        plugin,
-        "verify",
-        &["--out", &out_str, "--name", &id, "--game", game_target],
-    )
+
+    let (export_ev, out_str, id_clone) = ev;
+    tokio::task::spawn_blocking(move || {
+        run_plugin_command(
+            &plugin,
+            "verify",
+            &[
+                "--out",
+                &out_str,
+                "--name",
+                &id_clone,
+                "--game",
+                game_target,
+            ],
+        )
+    })
+    .await
+    .map_err(|_| json_err(StatusCode::INTERNAL_SERVER_ERROR, "Plugin verify panicked"))?
     .map_err(|e| {
         json_err(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("Verify failed: {e}"),
         )
     })?;
-    Ok(Json(ev))
+    Ok(Json(export_ev))
 }
 
 async fn open_export_folder(
@@ -1334,13 +1660,28 @@ async fn open_export_folder(
 }
 
 fn compute_file_sha256(path: &std::path::Path) -> Result<String, (StatusCode, Json<PluginEvent>)> {
-    let bytes = std::fs::read(path).map_err(|e| {
+    let file = std::fs::File::open(path).map_err(|e| {
         json_err(
             StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Failed to read {}: {e}", path.display()),
+            format!("Failed to open {}: {e}", path.display()),
         )
     })?;
-    Ok(hex::encode(Sha256::digest(&bytes)))
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = reader.read(&mut buf).map_err(|e| {
+            json_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to read {}: {e}", path.display()),
+            )
+        })?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
 }
 
 fn verify_scs_artifact_for_game(
@@ -1447,19 +1788,50 @@ fn verify_scs_artifact_for_game(
         })?
         .to_ascii_lowercase();
 
-    let raw_bytes = std::fs::read(&scs_path).map_err(|e| {
+    // Streaming header + SHA-256 check (never loads full multi-GB .scs into RAM)
+    let file = std::fs::File::open(&scs_path).map_err(|e| {
         json_err(
             StatusCode::CONFLICT,
             format!("Failed to read archive for verification: {e}"),
         )
     })?;
-    if raw_bytes.len() < 22 || !raw_bytes.starts_with(b"PK\x03\x04") {
+    let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    if file_len < 22 {
         return Err(json_err(
             StatusCode::CONFLICT,
             "Archive is truncated or not a valid ZIP/.scs package. Re-export before installing.",
         ));
     }
-    let actual_sha = hex::encode(Sha256::digest(&raw_bytes));
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut magic = [0u8; 4];
+    reader.read_exact(&mut magic).map_err(|e| {
+        json_err(
+            StatusCode::CONFLICT,
+            format!("Failed to read archive header: {e}"),
+        )
+    })?;
+    if &magic != b"PK\x03\x04" {
+        return Err(json_err(
+            StatusCode::CONFLICT,
+            "Archive is truncated or not a valid ZIP/.scs package. Re-export before installing.",
+        ));
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(magic);
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = reader.read(&mut buf).map_err(|e| {
+            json_err(
+                StatusCode::CONFLICT,
+                format!("Failed to stream archive for verification: {e}"),
+            )
+        })?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let actual_sha = hex::encode(hasher.finalize());
     if actual_sha != expected_sha {
         return Err(json_err(
             StatusCode::CONFLICT,
@@ -1474,6 +1846,165 @@ fn verify_scs_artifact_for_game(
     Ok((scs_path, actual_sha))
 }
 
+fn resolve_documents_dir() -> Result<PathBuf, (StatusCode, Json<PluginEvent>)> {
+    #[cfg(target_os = "windows")]
+    {
+        // Prefer Windows Shell Folders Registry (handles OneDrive redirection)
+        if let Ok(out) = std::process::Command::new("reg")
+            .args([
+                "query",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders",
+                "/v",
+                "Personal",
+            ])
+            .output()
+            && out.status.success()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            for line in text.lines() {
+                let trimmed = line.trim();
+                if let Some(rest) = trimmed.strip_prefix("Personal") {
+                    let parts: Vec<&str> = rest.split_whitespace().collect();
+                    if parts.len() >= 2 {
+                        let raw_val = rest
+                            .find(parts[0])
+                            .map(|i| rest[i + parts[0].len()..].trim())
+                            .unwrap_or("");
+                        let expanded = if let Ok(up) = std::env::var("USERPROFILE") {
+                            raw_val.replace("%USERPROFILE%", &up)
+                        } else {
+                            raw_val.to_string()
+                        };
+                        let candidate = PathBuf::from(expanded);
+                        if candidate.is_dir() {
+                            return Ok(candidate);
+                        }
+                    }
+                }
+            }
+        }
+        let user_profile = std::env::var_os("USERPROFILE")
+            .map(PathBuf::from)
+            .ok_or_else(|| json_err(StatusCode::INTERNAL_SERVER_ERROR, "USERPROFILE not set"))?;
+        let onedrive_docs = user_profile.join("OneDrive").join("Documents");
+        if onedrive_docs.is_dir() {
+            return Ok(onedrive_docs);
+        }
+        Ok(user_profile.join("Documents"))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .ok_or_else(|| json_err(StatusCode::INTERNAL_SERVER_ERROR, "HOME not set"))?;
+        Ok(home.join("Documents"))
+    }
+}
+
+fn parse_steam_library_folders_vdf(vdf_text: &str) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    let mut rest = vdf_text;
+    while let Some(pos) = rest.find("\"path\"") {
+        rest = &rest[pos + "\"path\"".len()..];
+        let trimmed = rest.trim_start();
+        if let Some(after_open) = trimmed.strip_prefix('"') {
+            let mut val = String::new();
+            let mut chars = after_open.chars();
+            let mut escaped = false;
+            let mut consumed = 0usize;
+            for ch in chars.by_ref() {
+                consumed += ch.len_utf8();
+                if escaped {
+                    val.push(ch);
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    break;
+                } else {
+                    val.push(ch);
+                }
+            }
+            if !val.is_empty() {
+                paths.push(PathBuf::from(val));
+            }
+            rest = &after_open[consumed..];
+        }
+    }
+    paths
+}
+
+fn find_steam_game_exe(game: &str) -> Option<PathBuf> {
+    let is_ats = game == "ats";
+    let (folder, rel_exe) = if is_ats {
+        ("American Truck Simulator", "bin/win_x64/amtrucks.exe")
+    } else {
+        ("Euro Truck Simulator 2", "bin/win_x64/eurotrucks2.exe")
+    };
+
+    let mut steam_roots: Vec<PathBuf> = Vec::new();
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(out) = std::process::Command::new("reg")
+            .args(["query", r"HKCU\Software\Valve\Steam", "/v", "SteamPath"])
+            .output()
+            && out.status.success()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            for line in text.lines() {
+                let trimmed = line.trim();
+                if let Some(rest) = trimmed.strip_prefix("SteamPath") {
+                    let parts: Vec<&str> = rest.split_whitespace().collect();
+                    if parts.len() >= 2 {
+                        let raw_val = rest
+                            .find(parts[0])
+                            .map(|i| rest[i + parts[0].len()..].trim())
+                            .unwrap_or("");
+                        if !raw_val.is_empty() {
+                            steam_roots.push(PathBuf::from(raw_val.replace('/', "\\")));
+                        }
+                    }
+                }
+            }
+        }
+        steam_roots.push(PathBuf::from(r"C:\Program Files (x86)\Steam"));
+        steam_roots.push(PathBuf::from(r"C:\Program Files\Steam"));
+    }
+    #[cfg(not(target_os = "windows"))]
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        steam_roots.push(home.join(".local/share/Steam"));
+        steam_roots.push(home.join(".steam/steam"));
+        steam_roots.push(home.join("Library/Application Support/Steam"));
+    }
+
+    let mut libraries: Vec<PathBuf> = Vec::new();
+    for root in steam_roots {
+        if !libraries.contains(&root) {
+            libraries.push(root.clone());
+        }
+        let vdf = root.join("steamapps").join("libraryfolders.vdf");
+        if let Ok(text) = std::fs::read_to_string(&vdf) {
+            for lib in parse_steam_library_folders_vdf(&text) {
+                if !libraries.contains(&lib) {
+                    libraries.push(lib);
+                }
+            }
+        }
+    }
+
+    for lib in libraries {
+        let candidate = lib
+            .join("steamapps")
+            .join("common")
+            .join(folder)
+            .join(rel_exe);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
 fn install_verified_scs_atomic(
     src_scs: &std::path::Path,
     expected_sha: &str,
@@ -1484,9 +2015,12 @@ fn install_verified_scs_atomic(
     std::fs::create_dir_all(mod_dir)
         .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?;
 
+    let mut rand_bytes = [0u8; 6];
+    let _ = getrandom::fill(&mut rand_bytes);
+    let nonce = hex::encode(rand_bytes);
     let dst_scs = mod_dir.join(format!("{id}_{game}.scs"));
-    let staged_scs = mod_dir.join(format!("{id}_{game}.scs.tmp"));
-    let backup_scs = mod_dir.join(format!("{id}_{game}.scs.bak"));
+    let staged_scs = mod_dir.join(format!("{id}_{game}.scs.{nonce}.tmp"));
+    let backup_scs = mod_dir.join(format!("{id}_{game}.scs.{nonce}.bak"));
 
     std::fs::copy(src_scs, &staged_scs).map_err(|e| {
         let _ = std::fs::remove_file(&staged_scs);
@@ -1514,24 +2048,21 @@ fn install_verified_scs_atomic(
                 format!("Failed to back up existing mod before replace: {e}"),
             )
         })?;
-        std::fs::remove_file(&dst_scs).map_err(|e| {
-            let _ = std::fs::remove_file(&staged_scs);
-            json_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Failed to replace existing mod: {e}"),
-            )
-        })?;
     }
 
     if let Err(e) = std::fs::rename(&staged_scs, &dst_scs) {
         let _ = std::fs::remove_file(&staged_scs);
         if had_existing && backup_scs.exists() {
-            let _ = std::fs::copy(&backup_scs, &dst_scs);
+            let _ = std::fs::rename(&backup_scs, &dst_scs);
         }
         return Err(json_err(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("Failed to finalize installed mod (restored backup): {e}"),
         ));
+    }
+
+    if backup_scs.exists() {
+        let _ = std::fs::remove_file(&backup_scs);
     }
 
     Ok(dst_scs)
@@ -1545,30 +2076,38 @@ async fn install_ets2_mod(
     if !is_safe_segment(&id) {
         return Err(json_err(StatusCode::BAD_REQUEST, "Invalid project id"));
     }
-    let game = normalize_game_target(&q.game);
+    let game = parse_game_target(&q.game)?;
     let export_dir = state
         .workspace_root
         .join("projects")
         .join(&id)
         .join("export");
-    let (src_scs, expected_sha) = verify_scs_artifact_for_game(
-        &export_dir,
-        &id,
-        game,
-        q.dlc_mode.as_deref(),
-        q.perf_tier.as_deref(),
-    )?;
+    let id_clone = id.clone();
+    let dlc_clone = q.dlc_mode.clone();
+    let perf_clone = q.perf_tier.clone();
 
-    let user_profile = std::env::var_os("USERPROFILE")
-        .map(PathBuf::from)
-        .ok_or_else(|| json_err(StatusCode::INTERNAL_SERVER_ERROR, "USERPROFILE not set"))?;
-    let game_folder = if game == "ats" {
-        "American Truck Simulator"
-    } else {
-        "Euro Truck Simulator 2"
-    };
-    let mod_dir = user_profile.join("Documents").join(game_folder).join("mod");
-    let dst_scs = install_verified_scs_atomic(&src_scs, &expected_sha, &mod_dir, &id, game)?;
+    let (dst_scs, expected_sha) = tokio::task::spawn_blocking(move || {
+        let (src_scs, expected_sha) = verify_scs_artifact_for_game(
+            &export_dir,
+            &id_clone,
+            game,
+            dlc_clone.as_deref(),
+            perf_clone.as_deref(),
+        )?;
+        let docs = resolve_documents_dir()?;
+        let game_folder = if game == "ats" {
+            "American Truck Simulator"
+        } else {
+            "Euro Truck Simulator 2"
+        };
+        let mod_dir = docs.join(game_folder).join("mod");
+        let dst_scs =
+            install_verified_scs_atomic(&src_scs, &expected_sha, &mod_dir, &id_clone, game)?;
+        Ok::<(PathBuf, String), (StatusCode, Json<PluginEvent>)>((dst_scs, expected_sha))
+    })
+    .await
+    .map_err(|_| json_err(StatusCode::INTERNAL_SERVER_ERROR, "Install worker panicked"))??;
+
     Ok(Json(PluginEvent {
         status: "ok".to_string(),
         message: format!(
@@ -1589,51 +2128,47 @@ async fn launch_ets2_editor(
     if !is_safe_segment(&id) {
         return Err(json_err(StatusCode::BAD_REQUEST, "Invalid project id"));
     }
-    let game = normalize_game_target(&q.game);
+    let game = parse_game_target(&q.game)?;
     let export_dir = state
         .workspace_root
         .join("projects")
         .join(&id)
         .join("export");
-    let (src_scs, expected_sha) = verify_scs_artifact_for_game(
-        &export_dir,
-        &id,
-        game,
-        q.dlc_mode.as_deref(),
-        q.perf_tier.as_deref(),
-    )?;
+    let id_clone = id.clone();
+    let dlc_clone = q.dlc_mode.clone();
+    let perf_clone = q.perf_tier.clone();
 
-    let user_profile = std::env::var_os("USERPROFILE")
-        .map(PathBuf::from)
-        .ok_or_else(|| json_err(StatusCode::INTERNAL_SERVER_ERROR, "USERPROFILE not set"))?;
-    let is_ats = game == "ats";
-    let game_folder = if is_ats {
-        "American Truck Simulator"
-    } else {
-        "Euro Truck Simulator 2"
-    };
-    let mod_dir = user_profile.join("Documents").join(game_folder).join("mod");
-    let _ = install_verified_scs_atomic(&src_scs, &expected_sha, &mod_dir, &id, game)?;
+    let ets2_exe = tokio::task::spawn_blocking(move || {
+        let (src_scs, expected_sha) = verify_scs_artifact_for_game(
+            &export_dir,
+            &id_clone,
+            game,
+            dlc_clone.as_deref(),
+            perf_clone.as_deref(),
+        )?;
+        let docs = resolve_documents_dir()?;
+        let game_folder = if game == "ats" {
+            "American Truck Simulator"
+        } else {
+            "Euro Truck Simulator 2"
+        };
+        let mod_dir = docs.join(game_folder).join("mod");
+        let _ = install_verified_scs_atomic(&src_scs, &expected_sha, &mod_dir, &id_clone, game)?;
 
-    let ets2_exe = if is_ats {
-        PathBuf::from(
-            r"C:\Program Files (x86)\Steam\steamapps\common\American Truck Simulator\bin\win_x64\amtrucks.exe",
-        )
-    } else {
-        PathBuf::from(
-            r"C:\Program Files (x86)\Steam\steamapps\common\Euro Truck Simulator 2\bin\win_x64\eurotrucks2.exe",
-        )
-    };
-    if !ets2_exe.exists() {
-        return Err(json_err(
-            StatusCode::NOT_FOUND,
-            format!(
-                "{} executable not found at {}",
-                game.to_uppercase(),
-                ets2_exe.display()
-            ),
-        ));
-    }
+        let exe = find_steam_game_exe(game).ok_or_else(|| {
+            json_err(
+                StatusCode::NOT_FOUND,
+                format!(
+                    "{} executable not found across Steam libraries",
+                    game.to_uppercase()
+                ),
+            )
+        })?;
+        Ok::<PathBuf, (StatusCode, Json<PluginEvent>)>(exe)
+    })
+    .await
+    .map_err(|_| json_err(StatusCode::INTERNAL_SERVER_ERROR, "Launch worker panicked"))??;
+
     let mut cmd = std::process::Command::new(&ets2_exe);
     if let Some(parent) = ets2_exe.parent() {
         cmd.current_dir(parent);
@@ -1661,22 +2196,48 @@ async fn preview_glb(
         .join("projects")
         .join(&id)
         .join("ir/v1");
-    let out_glb = state
+    let preview_dir = state
         .workspace_root
         .join("projects")
         .join(&id)
-        .join("preview")
-        .join(format!("{tile_id}.glb"));
-    export_tile_glb(
-        &ir_root,
-        &tile_id,
-        &out_glb,
-        GlbExportOptions {
-            lod: LodLevel::Lod0,
-        },
-    )
+        .join("preview");
+    let out_glb = preview_dir.join(format!("{tile_id}.glb"));
+
+    let bytes = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<u8>> {
+        std::fs::create_dir_all(&preview_dir)?;
+        let hash_out = preview_dir.join(format!("{tile_id}.glb.hash"));
+        let tile_hash_path = ir_root.join("tiles").join(&tile_id).join(".tile_hash");
+        let cur_hash = std::fs::read_to_string(&tile_hash_path).ok();
+        if let Some(ref ch) = cur_hash
+            && out_glb.is_file()
+            && std::fs::read_to_string(&hash_out).ok().as_deref() == Some(ch.as_str())
+        {
+            return Ok(std::fs::read(&out_glb)?);
+        }
+
+        let mut rand_bytes = [0u8; 6];
+        let _ = getrandom::fill(&mut rand_bytes);
+        let nonce = hex::encode(rand_bytes);
+        let tmp_glb = preview_dir.join(format!("{tile_id}.{nonce}.tmp.glb"));
+        export_tile_glb(
+            &ir_root,
+            &tile_id,
+            &tmp_glb,
+            GlbExportOptions {
+                lod: LodLevel::Lod0,
+            },
+        )?;
+        let data = std::fs::read(&tmp_glb)?;
+        std::fs::rename(&tmp_glb, &out_glb)?;
+        if let Some(ch) = cur_hash {
+            let _ = std::fs::write(&hash_out, ch);
+        }
+        Ok(data)
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let bytes = std::fs::read(&out_glb).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
     Ok((
         [(
             header::CONTENT_TYPE,
@@ -1686,7 +2247,17 @@ async fn preview_glb(
     ))
 }
 
-async fn job_ws(State(state): State<AppState>, ws: WebSocketUpgrade) -> impl IntoResponse {
+async fn job_ws(
+    State(state): State<AppState>,
+    Query(auth): Query<WsAuthQuery>,
+    ws: WebSocketUpgrade,
+) -> Response {
+    if let Some(expected) = state.auth_token.as_deref() {
+        let provided = auth.token.as_deref().unwrap_or("");
+        if !ct_eq(provided, expected) {
+            return (StatusCode::UNAUTHORIZED, "Missing or invalid WS token").into_response();
+        }
+    }
     let mut rx = state.progress_tx.subscribe();
     ws.on_upgrade(move |mut socket| async move {
         let _ = socket
@@ -1702,27 +2273,54 @@ async fn job_ws(State(state): State<AppState>, ws: WebSocketUpgrade) -> impl Int
             }
         }
     })
+    .into_response()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{compute_grid_slice, is_allowed_local_origin};
+    use super::{
+        compute_grid_slice, inject_token_meta, is_allowed_local_origin,
+        parse_steam_library_folders_vdf,
+    };
 
     #[test]
-    fn cors_allows_only_exact_local_origins() {
-        assert!(is_allowed_local_origin("http://localhost:4173"));
-        assert!(is_allowed_local_origin("http://127.0.0.1:5173"));
-        assert!(is_allowed_local_origin("http://localhost"));
-        assert!(is_allowed_local_origin("http://127.0.0.1"));
-        assert!(is_allowed_local_origin("tauri://localhost"));
-        assert!(is_allowed_local_origin("http://tauri.localhost"));
-        assert!(is_allowed_local_origin("https://tauri.localhost"));
+    fn cors_allows_only_exact_bound_origin_and_tauri() {
+        let bound = Some("http://127.0.0.1:4173");
+        assert!(is_allowed_local_origin("http://127.0.0.1:4173", bound));
+        assert!(is_allowed_local_origin("tauri://localhost", bound));
+        assert!(is_allowed_local_origin("http://tauri.localhost", bound));
+        assert!(is_allowed_local_origin("https://tauri.localhost", bound));
 
-        assert!(!is_allowed_local_origin("http://localhost.evil.com"));
-        assert!(!is_allowed_local_origin("http://127.0.0.1.attacker.tld"));
-        assert!(!is_allowed_local_origin("http://localhost:notaport"));
-        assert!(!is_allowed_local_origin("https://example.com"));
-        assert!(!is_allowed_local_origin(""));
+        // Rogue other localhost ports must be rejected!
+        assert!(!is_allowed_local_origin("http://127.0.0.1:9999", bound));
+        assert!(!is_allowed_local_origin("http://localhost:5173", bound));
+        assert!(!is_allowed_local_origin("http://localhost.evil.com", bound));
+        assert!(!is_allowed_local_origin(
+            "http://127.0.0.1.attacker.tld",
+            bound
+        ));
+        assert!(!is_allowed_local_origin("https://example.com", bound));
+        assert!(!is_allowed_local_origin("", bound));
+    }
+
+    #[test]
+    fn inject_token_meta_places_tag_inside_head() {
+        let html = "<!doctype html><html><head><title>WF</title></head><body></body></html>";
+        let out = inject_token_meta(html, Some("abc123"));
+        assert!(out.contains(r#"<meta name="wf-token" content="abc123" /></head>"#));
+    }
+
+    #[test]
+    fn parses_steam_libraryfolders_vdf() {
+        let vdf = r#"
+        "libraryfolders"
+        {
+            "0" { "path" "C:\\Program Files (x86)\\Steam" }
+            "1" { "path" "D:\\SteamLibrary" }
+        }"#;
+        let libs = parse_steam_library_folders_vdf(vdf);
+        assert_eq!(libs.len(), 2);
+        assert!(libs[1].to_string_lossy().contains("SteamLibrary"));
     }
 
     #[test]

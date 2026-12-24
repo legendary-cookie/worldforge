@@ -6,6 +6,23 @@ Convert any real-world city, region, country, multi-country combo, continent, or
 
 ---
 
+## What's New in v0.3.3 (Security, Geospatial, Compiler & Exporter Hardening)
+
+- **Dependency & Security Hardening**:
+  - Upgraded `zip` to `9.10`, `arrow`/`parquet` to `60.2`, `rstar` to `0.14`, and `osmpbf` to `0.3.8`; unified `wf-exporters` workspace metadata.
+  - Cleaned stale `.NET` build/dist outputs so only `Snappier 1.3.1` ships in `plugins/exporter-scs/dist`.
+  - Added per-session random 32-byte hex auth token (`X-WF-Token` on all `POST` endpoints, `?token=` on WebSocket), injected via `<meta name="wf-token">` / Tauri `initialization_script`.
+  - Tightened CORS to exact bound `http://127.0.0.1:<port>` + Tauri origins, enabled a strict Tauri Content Security Policy, rejected invalid `game_target` with `HTTP 400`, and served a diagnostic HTML page if bundled UI assets are missing.
+- **Geospatial, OSM, Elevation & Compiler Fixes**:
+  - Added `LocalProjector::new_for_span` switching smoothly to local scale-matched Web Mercator for wide continental/global spans (`> 12°`).
+  - Added `origin_sw_lat`/`origin_sw_lon` to `WorldManifest`; switched `TerrariumHttpProvider` to a reused timeout-bounded HTTP client with bilinear sampling, latitude/longitude clamping, and shared multi-tile projector sampling (`sample_elevation_grid_with_projector`).
+  - Added endpoint-chaining `assemble_multipolygon_rings`, bbox node pre-filtering & multipolygon relation parsing in `read_osm_pbf_bbox`, unit-aware `maxspeed`/`height`/`lanes`/`oneway=-1`/`driving_side` parsing, normalized slope & full polygon/river landcover rasterization, versioned Overpass cache keys, atomic disk writes, and `/api/sources/geofabrik/supported` covering `US`/`CA`/`AU`/`BR`/`CN`.
+  - Fixed perpendicular building clearance, landcover-aware sparse synthesis, mid-way T-junction detection, post-DEM-smooth road resampling, bidirectional road grading with endpoint reconciliation, segment-interpolated roadbed carving, multi-tile border edge synchronization, and unique concurrent staging directories.
+- **Server, Exporters & Studio UI**:
+  - Deduplicated multi-tile Overpass features with 250 ms pacing, offloaded blocking work to `spawn_blocking`, switched `.scs` SHA-256 verification to streaming 64 KiB reads, wrote `preview.glb` atomically, and added dynamic Windows Registry/VDF discovery for Documents & Steam libraries.
+  - Upgraded `wf-export-gltf` (water + rails layers, bilinear buildings, `export_tile_glb_bytes`), **BeamNG** (binary `.ter` v9, `MissionGroup`/`Sun`, `road_asphalt_2lane`, `forest/` NDJSON + `managedItemData.json`), **Minecraft 1.21** (`Version`/`WorldGenSettings`/`yPos: -4`/`Heightmaps`/`snowy: false`, per-cell building heights, recessed water), **FS25** (XML escaping + `TerrainTransformGroup` + `map.xml`), and **SCS** (dynamic ETS2/ATS catalog search across `base_map`/`base_share`/`base`, node snapping, coastal-only ferry ports with `Ferry.Add`, tightened EU borders + `ResolveAtsState`, unique `.wf_c{idx}` company units, `perfTier`-scaled BezierPatch grids `8/12/16`, rails/rivers).
+  - Hardened Studio UI with auth token wiring, collision-free `slugify`, separated `builtProjectId`, honest DEM fallback status, `AbortController` search, WS backoff reconnect, backend-matched `MapPicker` grid + offline fallback style, persistent `Viewport3D` with full GPU disposal, and Node unit tests.
+
 ## What's New in v0.3.2 (Playability & Integrity Hardening)
 
 - **Mandatory Pre-Install Archive Integrity Verification**:
@@ -80,7 +97,7 @@ Convert any real-world city, region, country, multi-country combo, continent, or
 | **glTF / GLB (`.glb`)** | **Beta** | Multi-material terrain mesh, road ribbons, extruded 3D buildings, LOD0/LOD1. | Exports per-tile `.glb`. |
 | **BeamNG.drive (`.zip`)** | **Alpha** | Multi-tile stitched 16-bit heightmap, aligned `DecalRoad` splines, terrain materials, landcover-driven forest items. | Experimental; not yet verified inside BeamNG.drive runtime. |
 | **Minecraft Java (`.zip`)** | **Alpha** | Full `512×512` (`32×32` chunks, `1024` chunks) Anvil `r.0.0.mca` + `level.dat` (DataVersion `3953`), polygon buildings, roads, water. | Fixed to single `r.0.0.mca` region; test in a separate world save first on newer Minecraft versions. |
-| **Farming Simulator 22/25 (`.zip`)** | **Experimental** | `modDesc.xml`, 513×513 DEM, companion XMLs, road/grass weight maps. | Minimal `.i3d` terrain node; does not yet generate full FS25 road meshes or placeable buildings. |
+| **Farming Simulator 22/25 (`.zip`)** | **Experimental** | `modDesc.xml`, 513×513 DEM (`1024×1024` @ 2m/px, `patchSize="64"`), companion XMLs, road/grass weight maps. | Experimental Giants Editor DEM/weight-map scaffold; does not yet generate full FS25 road meshes or placeable buildings. |
 
 **Active Data Sources:** OpenStreetMap (Overpass API / streaming Geofabrik `.osm.pbf`) + AWS Mapzen Terrarium DEM + procedural sparse-region roadside building synthesis. (`ATTRIBUTION.txt` lists **only** the datasets actually downloaded in each build.)
 

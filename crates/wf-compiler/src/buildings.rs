@@ -18,6 +18,17 @@ impl RTreeObject for RoadSeg {
     }
 }
 
+fn closest_point_on_segment(pt: [f64; 2], a: [f64; 2], b: [f64; 2]) -> [f64; 2] {
+    let abx = b[0] - a[0];
+    let aby = b[1] - a[1];
+    let len2 = abx * abx + aby * aby;
+    if len2 < 1e-9 {
+        return a;
+    }
+    let t = (((pt[0] - a[0]) * abx + (pt[1] - a[1]) * aby) / len2).clamp(0.0, 1.0);
+    [a[0] + abx * t, a[1] + aby * t]
+}
+
 pub fn clear_and_align_buildings(
     roads: &[RoadFeature],
     buildings: &mut [BuildingFeature],
@@ -61,17 +72,40 @@ pub fn clear_and_align_buildings(
             .map(|p| p[1])
             .fold(f64::NEG_INFINITY, f64::max);
         let env = AABB::from_corners([min_x, min_y], [max_x, max_y]);
-        for seg in tree.locate_in_envelope_intersecting(&env) {
-            let road_y = (seg.p0[1] + seg.p1[1]) * 0.5;
-            let cur_min_y = b
-                .footprint_xy
-                .iter()
-                .map(|p| p[1])
-                .fold(f64::INFINITY, f64::min);
-            let shift = (road_y + seg.half_width) - cur_min_y;
-            if shift > 0.0 {
+
+        for seg in tree.locate_in_envelope_intersecting(env) {
+            let n_pts = b.footprint_xy.len() as f64;
+            let cx = b.footprint_xy.iter().map(|p| p[0]).sum::<f64>() / n_pts;
+            let cy = b.footprint_xy.iter().map(|p| p[1]).sum::<f64>() / n_pts;
+
+            let closest = closest_point_on_segment([cx, cy], seg.p0, seg.p1);
+            let mut nx = cx - closest[0];
+            let mut ny = cy - closest[1];
+            let dist = nx.hypot(ny);
+            if dist > 1e-6 {
+                nx /= dist;
+                ny /= dist;
+            } else {
+                // Centroid sits directly on segment: push along perpendicular normal (+90 deg)
+                let dx = seg.p1[0] - seg.p0[0];
+                let dy = seg.p1[1] - seg.p0[1];
+                let len = dx.hypot(dy).max(1e-6);
+                nx = -dy / len;
+                ny = dx / len;
+            }
+
+            // Compute minimum signed projection of all footprint vertices along normal from closest point
+            let mut min_proj = f64::INFINITY;
+            for pt in &b.footprint_xy {
+                let c = closest_point_on_segment(*pt, seg.p0, seg.p1);
+                let proj = (pt[0] - c[0]) * nx + (pt[1] - c[1]) * ny;
+                min_proj = min_proj.min(proj);
+            }
+            if min_proj < seg.half_width {
+                let shift = seg.half_width - min_proj;
                 for pt in &mut b.footprint_xy {
-                    pt[1] += shift;
+                    pt[0] += nx * shift;
+                    pt[1] += ny * shift;
                 }
             }
         }
@@ -84,9 +118,9 @@ pub fn clear_and_align_buildings(
 pub fn synthesize_sparse_buildings(
     roads: &[RoadFeature],
     buildings: &mut Vec<BuildingFeature>,
-    _landcover: &[u8],
-    _w: u32,
-    _h: u32,
+    landcover: &[u8],
+    w: u32,
+    h: u32,
     tile_size_m: f64,
 ) {
     if roads.is_empty() || buildings.len() >= 40 {
@@ -118,8 +152,26 @@ pub fn synthesize_sparse_buildings(
         })
         .collect();
 
+    let avg_width = roads.iter().map(|r| f64::from(r.width_m)).sum::<f64>() / (roads.len() as f64);
+    let offset_scale = (avg_width / 7.0).clamp(0.75, 1.5);
+    let spacing_m = 75.0 * offset_scale;
+    let lateral_offset = 22.0 * offset_scale;
+
     let mut next_id = 900_000_000u64;
     let mut added = 0usize;
+
+    let sample_lc = |cx: f64, cz: f64| -> u8 {
+        if landcover.is_empty() || w == 0 || h == 0 || tile_size_m <= 0.0 {
+            return 1;
+        }
+        let px = ((cx / tile_size_m) * f64::from(w.saturating_sub(1)))
+            .round()
+            .clamp(0.0, f64::from(w.saturating_sub(1))) as usize;
+        let pz = ((cz / tile_size_m) * f64::from(h.saturating_sub(1)))
+            .round()
+            .clamp(0.0, f64::from(h.saturating_sub(1))) as usize;
+        landcover.get(pz * (w as usize) + px).copied().unwrap_or(1)
+    };
 
     for road in roads {
         if added >= 120 {
@@ -147,7 +199,7 @@ pub fn synthesize_sparse_buildings(
             let nx = -uz;
             let nz = ux;
 
-            let steps = ((len / 75.0).floor() as usize).max(1);
+            let steps = ((len / spacing_m).floor() as usize).max(1);
             for s in 0..steps {
                 if added >= 120 {
                     break;
@@ -158,25 +210,32 @@ pub fn synthesize_sparse_buildings(
                 } else {
                     -1.0
                 };
-                let cx = win[0][0] + dx * t + nx * (22.0 * side);
-                let cz = win[0][2] + dz * t + nz * (22.0 * side);
+                let cx = win[0][0] + dx * t + nx * (lateral_offset * side);
+                let cz = win[0][2] + dz * t + nz * (lateral_offset * side);
                 if cx < 20.0 || cz < 20.0 || cx > tile_size_m - 20.0 || cz > tile_size_m - 20.0 {
                     continue;
                 }
-
-                let env = AABB::from_corners([cx - 10.0, cz - 10.0], [cx + 10.0, cz + 10.0]);
-                if tree.locate_in_envelope_intersecting(&env).next().is_some() {
+                // Skip water (5) and steep alpine rock (6)
+                let lc = sample_lc(cx, cz);
+                if lc == 5 || lc == 6 {
                     continue;
                 }
+
+                let half_l = (if is_major { 12.0 } else { 8.0 }) * offset_scale.min(1.1);
+                let half_w = (if is_major { 7.0 } else { 6.0 }) * offset_scale.min(1.1);
+                let env =
+                    AABB::from_corners([cx - half_l, cz - half_w], [cx + half_l, cz + half_w]);
+                if tree.locate_in_envelope_intersecting(env).next().is_some() {
+                    continue;
+                }
+                let min_clear = (half_l * 2.2).max(20.0);
                 if existing_centers
                     .iter()
-                    .any(|c| (c[0] - cx).powi(2) + (c[1] - cz).powi(2) < 24.0 * 24.0)
+                    .any(|c| (c[0] - cx).powi(2) + (c[1] - cz).powi(2) < min_clear * min_clear)
                 {
                     continue;
                 }
 
-                let half_l = if is_major { 12.0 } else { 8.0 };
-                let half_w = if is_major { 7.0 } else { 6.0 };
                 let footprint = vec![
                     [
                         cx - ux * half_l - nx * half_w,

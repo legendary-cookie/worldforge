@@ -1,7 +1,6 @@
 use anyhow::{Context, Result};
 use std::io::{Cursor, Write};
 use std::path::Path;
-use wf_export_gltf::{GlbExportOptions, LodLevel, export_tile_glb};
 use wf_ir::io::{read_manifest, read_tile_rasters, read_tile_vectors};
 use wf_ir::schema::TileRasters;
 use zip::ZipWriter;
@@ -126,7 +125,6 @@ pub(crate) fn load_first_tile(
 }
 
 pub(crate) struct StitchedWorld {
-    pub first_tile_id: String,
     pub rasters: TileRasters,
     pub vectors: wf_ir::schema::TileVectors,
     pub world_width_m: f64,
@@ -152,7 +150,6 @@ pub(crate) fn load_stitched_world(ir_root: &Path) -> Result<StitchedWorld> {
     if manifest.tiles.len() <= 1 {
         let (_, rasters, vectors) = load_first_tile(ir_root)?;
         return Ok(StitchedWorld {
-            first_tile_id,
             rasters,
             vectors,
             world_width_m: manifest.tile_size_m,
@@ -241,8 +238,8 @@ pub(crate) fn load_stitched_world(ir_root: &Path) -> Result<StitchedWorld> {
 
     let world_width_m = (cols as f64) * manifest.tile_size_m;
     let world_depth_m = (rows as f64) * manifest.tile_size_m;
+    let _ = first_tile_id;
     Ok(StitchedWorld {
-        first_tile_id,
         rasters: TileRasters {
             width: full_w as u32,
             height: full_h as u32,
@@ -255,21 +252,6 @@ pub(crate) fn load_stitched_world(ir_root: &Path) -> Result<StitchedWorld> {
         world_width_m,
         world_depth_m,
     })
-}
-
-pub(crate) fn export_glb_bytes(ir_root: &Path, tile_id: &str) -> Result<Vec<u8>> {
-    let tmp = std::env::temp_dir().join(format!("wf_{tile_id}_tmp.glb"));
-    export_tile_glb(
-        ir_root,
-        tile_id,
-        &tmp,
-        GlbExportOptions {
-            lod: LodLevel::Lod0,
-        },
-    )?;
-    let bytes = std::fs::read(&tmp)?;
-    let _ = std::fs::remove_file(&tmp);
-    Ok(bytes)
 }
 
 #[cfg(test)]
@@ -289,6 +271,8 @@ mod tests {
             schema_version: "1.0.0".to_string(),
             origin_lat: 47.16,
             origin_lon: 9.555,
+            origin_sw_lat: None,
+            origin_sw_lon: None,
             scale: ScaleMode::OneToOne,
             preset: DataPreset::Balanced,
             tile_size_m: 4000.0,
@@ -358,13 +342,59 @@ mod tests {
         assert_eq!(b_res.road_count, 1);
         let mut z1 = zip::ZipArchive::new(std::fs::File::open(&beamng_zip).unwrap()).unwrap();
         assert!(z1.by_name("levels/demo/info.json").is_ok());
-        assert!(z1.by_name("levels/demo/demo.ter.png").is_ok());
-        assert!(z1.by_name("levels/demo/main/items.level.json").is_ok());
+        // Verify genuine binary .ter v9 header
+        let mut ter_bytes = Vec::new();
+        z1.by_name("levels/demo/demo.ter")
+            .unwrap()
+            .read_to_end(&mut ter_bytes)
+            .unwrap();
+        assert_eq!(ter_bytes[0], 9u8, "BeamNG .ter must be version 9");
+        assert_eq!(
+            u32::from_le_bytes([ter_bytes[1], ter_bytes[2], ter_bytes[3], ter_bytes[4]]),
+            512u32
+        );
+        // Verify MissionGroup + Sun + road_asphalt_2lane + forest managedItemData
+        let mut items_str = String::new();
+        z1.by_name("levels/demo/main/items.level.json")
+            .unwrap()
+            .read_to_string(&mut items_str)
+            .unwrap();
+        assert!(items_str.contains("MissionGroup"));
+        assert!(items_str.contains("\"class\":\"Sun\""));
+        assert!(items_str.contains("/levels/demo/demo.ter"));
+        // Verify north-south orientation: northern road point (z=100 < half_d=2000) maps to positive BeamNG Y=+1900
+        let road_line = items_str
+            .lines()
+            .find(|l| l.contains("\"class\":\"DecalRoad\""))
+            .unwrap();
+        let road_val: serde_json::Value = serde_json::from_str(road_line).unwrap();
         assert!(
-            z1.by_name("levels/demo/art/terrains/main.materials.json")
+            road_val["nodes"][0][1].as_f64().unwrap() > 0.0,
+            "northern road node must map to positive BeamNG Y"
+        );
+        // Verify .ter row 511 (NORTH) has lower elevation than row 0 (SOUTH) for make_test_ir (row 0=0.0, row 7=84.0)
+        let south_sample = u16::from_le_bytes([ter_bytes[5], ter_bytes[6]]);
+        let north_off = 5 + (511 * 512) * 2;
+        let north_sample = u16::from_le_bytes([ter_bytes[north_off], ter_bytes[north_off + 1]]);
+        assert!(
+            south_sample > north_sample,
+            "flipped .ter must place higher southern raster row at row 0 (south={south_sample}, north={north_sample})"
+        );
+        let mut mats_str = String::new();
+        z1.by_name("levels/demo/art/terrains/main.materials.json")
+            .unwrap()
+            .read_to_string(&mut mats_str)
+            .unwrap();
+        assert!(mats_str.contains("road_asphalt_2lane"));
+        assert!(
+            z1.by_name("levels/demo/art/forest/managedItemData.json")
                 .is_ok()
         );
-        assert!(z1.by_name("levels/demo/main.forest4.json").is_ok());
+        assert!(
+            z1.by_name("levels/demo/forest/pine_tree.forest4.json")
+                .is_ok()
+        );
+        assert!(z1.by_name("levels/demo/art/shapes/tile.glb").is_err());
 
         let fs25_zip = dir.path().join("fs25.zip");
         let f_res = export_fs25_zip(&ir_root, &fs25_zip, "demo").unwrap();
@@ -372,15 +402,41 @@ mod tests {
         let mut z2 = zip::ZipArchive::new(std::fs::File::open(&fs25_zip).unwrap()).unwrap();
         assert!(z2.by_name("modDesc.xml").is_ok());
         assert!(z2.by_name("maps/map_dem.png").is_ok());
-        assert!(z2.by_name("maps/map.i3d").is_ok());
-        assert!(z2.by_name("maps/map.xml").is_ok());
+        let mut i3d_str = String::new();
+        z2.by_name("maps/map.i3d")
+            .unwrap()
+            .read_to_string(&mut i3d_str)
+            .unwrap();
+        assert!(i3d_str.contains("TerrainTransformGroup"));
+        assert!(i3d_str.contains("maps/map_dem.png"));
+        let mut map_xml_str = String::new();
+        z2.by_name("maps/map.xml")
+            .unwrap()
+            .read_to_string(&mut map_xml_str)
+            .unwrap();
+        assert!(map_xml_str.contains("<base>"));
+        assert!(map_xml_str.contains("<hotspots/>"));
+        assert!(map_xml_str.contains("<farmlands/>"));
         assert!(z2.by_name("maps/data/grass01_weight.png").is_ok());
 
         let mc_zip = dir.path().join("minecraft.zip");
         let m_res = export_minecraft_zip(&ir_root, &mc_zip, "demo").unwrap();
         assert_eq!(m_res.chunk_count, 1024);
         let mut z3 = zip::ZipArchive::new(std::fs::File::open(&mc_zip).unwrap()).unwrap();
-        assert!(z3.by_name("demo/level.dat").is_ok());
+        let mut lvl_gz = Vec::new();
+        z3.by_name("demo/level.dat")
+            .unwrap()
+            .read_to_end(&mut lvl_gz)
+            .unwrap();
+        let mut lvl_dec = flate2::read::GzDecoder::new(&lvl_gz[..]);
+        let mut lvl_nbt = Vec::new();
+        lvl_dec.read_to_end(&mut lvl_nbt).unwrap();
+        let lvl_lossy = String::from_utf8_lossy(&lvl_nbt);
+        assert!(lvl_lossy.contains("Version"));
+        assert!(lvl_lossy.contains("WorldGenSettings"));
+        assert!(lvl_lossy.contains("GameType"));
+        assert!(lvl_lossy.contains("allowCommands"));
+
         let mut mca = z3.by_name("demo/region/r.0.0.mca").unwrap();
         let mut mca_bytes = Vec::new();
         mca.read_to_end(&mut mca_bytes).unwrap();
@@ -393,6 +449,27 @@ mod tests {
         assert!(nbt_lossy.contains("sections"));
         assert!(nbt_lossy.contains("block_states"));
         assert!(nbt_lossy.contains("minecraft:grass_block"));
+        assert!(nbt_lossy.contains("snowy"));
+        assert!(nbt_lossy.contains("WORLD_SURFACE"));
+        assert!(nbt_lossy.contains("MOTION_BLOCKING"));
+        assert!(nbt_lossy.contains("LastUpdate"));
+        assert!(nbt_lossy.contains("InhabitedTime"));
+    }
+
+    #[test]
+    fn fs25_escapes_xml_mod_name() {
+        let dir = tempdir().unwrap();
+        let ir_root = make_test_ir(dir.path());
+        let fs25_zip = dir.path().join("fs25_esc.zip");
+        export_fs25_zip(&ir_root, &fs25_zip, "Alps & <Test>").unwrap();
+        let mut z = zip::ZipArchive::new(std::fs::File::open(&fs25_zip).unwrap()).unwrap();
+        let mut desc = String::new();
+        z.by_name("modDesc.xml")
+            .unwrap()
+            .read_to_string(&mut desc)
+            .unwrap();
+        assert!(desc.contains("Alps &amp; &lt;Test&gt;"));
+        assert!(!desc.contains("Alps & <Test>"));
     }
 
     #[test]
@@ -403,6 +480,8 @@ mod tests {
             schema_version: "1.0.0".to_string(),
             origin_lat: 47.16,
             origin_lon: 9.555,
+            origin_sw_lat: None,
+            origin_sw_lon: None,
             scale: ScaleMode::OneToOne,
             preset: DataPreset::Balanced,
             tile_size_m: 4000.0,

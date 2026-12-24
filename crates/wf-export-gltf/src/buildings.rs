@@ -2,14 +2,26 @@ use earcutr::earcut;
 use wf_ir::schema::{BuildingFeature, TileRasters};
 
 fn sample_ground(rasters: &TileRasters, tile_size_m: f64, x: f64, z: f64) -> f32 {
-    if rasters.elevation_m.is_empty() || rasters.width == 0 || rasters.height == 0 {
+    let w = rasters.width as usize;
+    let h = rasters.height as usize;
+    if rasters.elevation_m.is_empty() || w == 0 || h == 0 || tile_size_m <= 0.0 {
         return 0.0;
     }
-    let px = ((x / tile_size_m) * f64::from(rasters.width - 1))
-        .clamp(0.0, f64::from(rasters.width - 1)) as usize;
-    let pz = ((z / tile_size_m) * f64::from(rasters.height - 1))
-        .clamp(0.0, f64::from(rasters.height - 1)) as usize;
-    rasters.elevation_m[pz * (rasters.width as usize) + px]
+    let fx = ((x / tile_size_m) * (w.saturating_sub(1) as f64)).clamp(0.0, (w - 1) as f64);
+    let fz = ((z / tile_size_m) * (h.saturating_sub(1) as f64)).clamp(0.0, (h - 1) as f64);
+    let x0 = fx.floor() as usize;
+    let z0 = fz.floor() as usize;
+    let x1 = (x0 + 1).min(w - 1);
+    let z1 = (z0 + 1).min(h - 1);
+    let tx = (fx - x0 as f64) as f32;
+    let tz = (fz - z0 as f64) as f32;
+    let e00 = rasters.elevation_m[z0 * w + x0];
+    let e10 = rasters.elevation_m[z0 * w + x1];
+    let e01 = rasters.elevation_m[z1 * w + x0];
+    let e11 = rasters.elevation_m[z1 * w + x1];
+    let top = e00 + (e10 - e00) * tx;
+    let bot = e01 + (e11 - e01) * tx;
+    top + (bot - top) * tz
 }
 
 pub fn build_building_meshes(

@@ -159,6 +159,8 @@ mod tests {
             schema_version: "1.0.0".to_string(),
             origin_lat: 52.52,
             origin_lon: 13.405,
+            origin_sw_lat: None,
+            origin_sw_lon: None,
             scale: ScaleMode::OneToOne,
             preset: DataPreset::Balanced,
             tile_size_m: 4000.0,
@@ -191,6 +193,8 @@ mod tests {
             schema_version: "1.0.0".to_string(),
             origin_lat: 47.37,
             origin_lon: 8.54,
+            origin_sw_lat: None,
+            origin_sw_lon: None,
             scale: ScaleMode::OneToOne,
             preset: DataPreset::Balanced,
             tile_size_m: 4000.0,
@@ -290,6 +294,8 @@ mod tests {
             schema_version: "1.0.0".to_string(),
             origin_lat: 47.37,
             origin_lon: 8.54,
+            origin_sw_lat: None,
+            origin_sw_lon: None,
             scale: ScaleMode::OneToOne,
             preset: DataPreset::Balanced,
             tile_size_m: 4000.0,
@@ -352,6 +358,8 @@ mod tests {
             schema_version: "1.0.0".to_string(),
             origin_lat: 47.16,
             origin_lon: 9.555,
+            origin_sw_lat: None,
+            origin_sw_lon: None,
             scale: ScaleMode::OneToFive,
             preset: DataPreset::Ultra,
             tile_size_m: 4000.0,
@@ -432,5 +440,215 @@ mod tests {
         let horiz = (rpts[1][0] - rpts[0][0]).hypot(rpts[1][2] - rpts[0][2]);
         let grade = (rpts[1][1] - rpts[0][1]).abs() / horiz.max(1.0);
         assert!(grade <= 0.081, "road grade must stay <= 8%, got {grade}");
+    }
+
+    #[test]
+    fn building_clearance_pushes_perpendicular_on_vertical_road() {
+        // Vertical road along X = 50; building overlaps slightly on the -X side (x = 40..52)
+        let roads = vec![RoadFeature {
+            id: 1,
+            class: "primary".to_string(),
+            lanes: 2,
+            width_m: 10.0,
+            surface: "asphalt".to_string(),
+            speed_kph: 50,
+            z_layer: 0,
+            oneway: false,
+            points_xyz: vec![[50.0, 0.0, 0.0], [50.0, 0.0, 100.0]],
+        }];
+        let mut buildings = vec![BuildingFeature {
+            id: 1,
+            height_m: 10.0,
+            ground_y: 0.0,
+            floors: 3,
+            roof_shape: "flat".to_string(),
+            roof_color: "#555555".to_string(),
+            material: "concrete".to_string(),
+            use_kind: "yes".to_string(),
+            landmark: false,
+            footprint_xy: vec![[40.0, 40.0], [52.0, 40.0], [52.0, 50.0], [40.0, 50.0]],
+        }];
+        clear_and_align_buildings(&roads, &mut buildings, 2.0);
+        let max_x = buildings[0]
+            .footprint_xy
+            .iter()
+            .map(|p| p[0])
+            .fold(f64::NEG_INFINITY, f64::max);
+        assert!(
+            max_x <= 43.0 + 1e-6,
+            "building should be pushed left (-X) away from road X=50, got max_x={max_x}"
+        );
+    }
+
+    #[test]
+    fn junction_clustering_detects_midway_t_junction() {
+        let roads = vec![
+            RoadFeature {
+                id: 1,
+                class: "primary".to_string(),
+                lanes: 2,
+                width_m: 7.0,
+                surface: "asphalt".to_string(),
+                speed_kph: 50,
+                z_layer: 0,
+                oneway: false,
+                points_xyz: vec![[0.0, 0.0, 0.0], [100.0, 0.0, 0.0], [200.0, 0.0, 0.0]],
+            },
+            RoadFeature {
+                id: 2,
+                class: "secondary".to_string(),
+                lanes: 2,
+                width_m: 6.0,
+                surface: "asphalt".to_string(),
+                speed_kph: 50,
+                z_layer: 0,
+                oneway: false,
+                points_xyz: vec![[100.0, 0.0, 0.0], [100.0, 0.0, 100.0]],
+            },
+        ];
+        let junctions = cluster_junctions(&roads, 18.0);
+        assert_eq!(junctions.len(), 1);
+        assert_eq!(junctions[0].kind, wf_ir::schema::JunctionKind::ThreeWay);
+    }
+
+    #[test]
+    fn junction_clustering_rejects_curved_road_and_parallel_dual_carriageway() {
+        // (a) Single curved road with closely spaced 5m vertices must yield 0 junctions
+        let curved = vec![RoadFeature {
+            id: 1,
+            class: "primary".to_string(),
+            lanes: 2,
+            width_m: 7.0,
+            surface: "asphalt".to_string(),
+            speed_kph: 60,
+            z_layer: 0,
+            oneway: false,
+            points_xyz: vec![
+                [0.0, 0.0, 0.0],
+                [5.0, 0.0, 1.0],
+                [10.0, 0.0, 3.0],
+                [15.0, 0.0, 6.0],
+                [20.0, 0.0, 10.0],
+            ],
+        }];
+        assert_eq!(
+            cluster_junctions(&curved, 18.0).len(),
+            0,
+            "curved single road must produce 0 junctions"
+        );
+
+        // (b) Parallel dual-carriageway lanes 10m apart must yield 0 junctions
+        let dual = vec![
+            RoadFeature {
+                id: 10,
+                class: "motorway".to_string(),
+                lanes: 2,
+                width_m: 8.0,
+                surface: "asphalt".to_string(),
+                speed_kph: 120,
+                z_layer: 0,
+                oneway: true,
+                points_xyz: vec![[0.0, 0.0, 0.0], [50.0, 0.0, 0.0], [100.0, 0.0, 0.0]],
+            },
+            RoadFeature {
+                id: 11,
+                class: "motorway".to_string(),
+                lanes: 2,
+                width_m: 8.0,
+                surface: "asphalt".to_string(),
+                speed_kph: 120,
+                z_layer: 0,
+                oneway: true,
+                points_xyz: vec![[100.0, 0.0, 10.0], [50.0, 0.0, 10.0], [0.0, 0.0, 10.0]],
+            },
+        ];
+        assert_eq!(
+            cluster_junctions(&dual, 18.0).len(),
+            0,
+            "parallel dual carriageway 10m apart must produce 0 junctions"
+        );
+
+        // (c) Genuine 4-way crossing produces FourWay (not Roundabout)
+        let cross = vec![
+            RoadFeature {
+                id: 20,
+                class: "primary".to_string(),
+                lanes: 2,
+                width_m: 7.0,
+                surface: "asphalt".to_string(),
+                speed_kph: 50,
+                z_layer: 0,
+                oneway: false,
+                points_xyz: vec![[0.0, 0.0, 50.0], [50.0, 0.0, 50.0], [100.0, 0.0, 50.0]],
+            },
+            RoadFeature {
+                id: 21,
+                class: "secondary".to_string(),
+                lanes: 2,
+                width_m: 6.0,
+                surface: "asphalt".to_string(),
+                speed_kph: 50,
+                z_layer: 0,
+                oneway: false,
+                points_xyz: vec![[50.0, 0.0, 0.0], [50.0, 0.0, 50.0], [50.0, 0.0, 100.0]],
+            },
+        ];
+        let j = cluster_junctions(&cross, 18.0);
+        assert_eq!(j.len(), 1);
+        assert_eq!(j[0].kind, wf_ir::schema::JunctionKind::FourWay);
+    }
+
+    #[test]
+    fn multi_tile_border_edges_synchronize_without_cliff_steps() {
+        let dir = tempfile::tempdir().unwrap();
+        let ir_root = dir.path().join("ir/v1");
+        let manifest = WorldManifest {
+            schema_version: "1.0.0".to_string(),
+            origin_lat: 52.52,
+            origin_lon: 13.405,
+            origin_sw_lat: None,
+            origin_sw_lon: None,
+            scale: ScaleMode::OneToOne,
+            preset: DataPreset::Balanced,
+            tile_size_m: 4000.0,
+            tiles: vec!["t+0000+0000".to_string(), "t+0001+0000".to_string()],
+            attribution: vec![],
+        };
+        let inputs = vec![
+            TileInput {
+                tile_id: "t+0000+0000".to_string(),
+                rasters: TileRasters {
+                    width: 4,
+                    height: 4,
+                    elevation_m: vec![10.0; 16],
+                    landcover: vec![1; 16],
+                    canopy_m: vec![4; 16],
+                    environment_rgba: vec![128; 64],
+                },
+                vectors: TileVectors::default(),
+            },
+            TileInput {
+                tile_id: "t+0001+0000".to_string(),
+                rasters: TileRasters {
+                    width: 4,
+                    height: 4,
+                    elevation_m: vec![30.0; 16],
+                    landcover: vec![1; 16],
+                    canopy_m: vec![4; 16],
+                    environment_rgba: vec![128; 64],
+                },
+                vectors: TileVectors::default(),
+            },
+        ];
+        compile_tiles_parallel(&ir_root, &manifest, inputs).unwrap();
+        let left = wf_ir::io::read_tile_rasters(&ir_root.join("tiles/t+0000+0000")).unwrap();
+        let right = wf_ir::io::read_tile_rasters(&ir_root.join("tiles/t+0001+0000")).unwrap();
+        for r in 0..4usize {
+            assert!(
+                (left.elevation_m[r * 4 + 3] - right.elevation_m[r * 4]).abs() < 1e-4,
+                "shared border seam mismatch at row {r}"
+            );
+            assert!((left.elevation_m[r * 4 + 3] - 20.0).abs() < 1e-4);
+        }
     }
 }

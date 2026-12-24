@@ -29,28 +29,88 @@ fn meridional_arc(phi: f64) -> f64 {
     WGS84_A * (c0 * phi - c2 * (2.0 * phi).sin() + c4 * (4.0 * phi).sin() - c6 * (6.0 * phi).sin())
 }
 
-/// Local WGS-84 Transverse Mercator projector centered at `(origin_lat_deg, origin_lon_deg)`.
+/// Projection mode: local WGS-84 Transverse Mercator for city/region spans, or
+/// origin-centered local scale-matched Web Mercator (EPSG:3857) for wide continental/global spans
+/// where 6th-order Transverse Mercator series diverge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProjectionKind {
+    TransverseMercator,
+    WebMercatorLocal,
+}
+
+/// Local projector centered at `(origin_lat_deg, origin_lon_deg)`.
 #[derive(Debug, Clone, Copy)]
 pub struct LocalProjector {
     pub origin_lat_rad: f64,
     pub origin_lon_rad: f64,
+    pub kind: ProjectionKind,
     m0: f64,
+    web_x0: f64,
+    web_y0: f64,
+    web_scale: f64,
+}
+
+const MAX_MERCATOR_LAT_DEG: f64 = 85.051_128;
+
+fn web_mercator_xy(lat_deg: f64, lon_deg: f64) -> (f64, f64) {
+    let lat = lat_deg.clamp(-MAX_MERCATOR_LAT_DEG, MAX_MERCATOR_LAT_DEG);
+    let lon = lon_deg.clamp(-180.0, 180.0);
+    let x = WGS84_A * lon.to_radians();
+    let lat_rad = lat.to_radians();
+    let y = WGS84_A * ((PI / 4.0 + lat_rad * 0.5).tan()).ln();
+    (x, y)
 }
 
 impl LocalProjector {
     pub fn new(origin_lat_deg: f64, origin_lon_deg: f64) -> Self {
-        let origin_lat_rad = origin_lat_deg * PI / 180.0;
+        let clamped_lat = origin_lat_deg.clamp(-84.0, 84.0);
+        let origin_lat_rad = clamped_lat * PI / 180.0;
         let origin_lon_rad = origin_lon_deg * PI / 180.0;
+        let (web_x0, web_y0) = web_mercator_xy(clamped_lat, origin_lon_deg);
         Self {
             origin_lat_rad,
             origin_lon_rad,
+            kind: ProjectionKind::TransverseMercator,
             m0: meridional_arc(origin_lat_rad),
+            web_x0,
+            web_y0,
+            web_scale: origin_lat_rad.cos().max(0.1),
+        }
+    }
+
+    /// Creates a projector automatically switching to local scale-matched Web Mercator
+    /// when `span_lon_deg > 12.0` so continental and global spans never diverge.
+    pub fn new_for_span(origin_lat_deg: f64, origin_lon_deg: f64, span_lon_deg: f64) -> Self {
+        if span_lon_deg.abs() > 12.0 {
+            let clamped_lat = origin_lat_deg.clamp(-MAX_MERCATOR_LAT_DEG, MAX_MERCATOR_LAT_DEG);
+            let origin_lat_rad = clamped_lat * PI / 180.0;
+            let origin_lon_rad = origin_lon_deg.clamp(-180.0, 180.0) * PI / 180.0;
+            let (web_x0, web_y0) = web_mercator_xy(clamped_lat, origin_lon_deg);
+            Self {
+                origin_lat_rad,
+                origin_lon_rad,
+                kind: ProjectionKind::WebMercatorLocal,
+                m0: meridional_arc(origin_lat_rad),
+                web_x0,
+                web_y0,
+                web_scale: origin_lat_rad.cos().max(0.1),
+            }
+        } else {
+            Self::new(origin_lat_deg, origin_lon_deg)
         }
     }
 
     pub fn project(&self, lat_deg: f64, lon_deg: f64) -> (f64, f64) {
-        let phi = lat_deg * PI / 180.0;
-        let lam = lon_deg * PI / 180.0;
+        if self.kind == ProjectionKind::WebMercatorLocal {
+            let (wx, wy) = web_mercator_xy(lat_deg, lon_deg);
+            return (
+                (wx - self.web_x0) * self.web_scale,
+                (wy - self.web_y0) * self.web_scale,
+            );
+        }
+
+        let phi = lat_deg.clamp(-84.0, 84.0) * PI / 180.0;
+        let lam = lon_deg.clamp(-180.0, 180.0) * PI / 180.0;
         let sin_phi = phi.sin();
         let cos_phi = phi.cos();
         let tan_phi = phi.tan();
@@ -58,7 +118,13 @@ impl LocalProjector {
         let n = WGS84_A / (1.0 - WGS84_E2 * sin_phi * sin_phi).sqrt();
         let t = tan_phi * tan_phi;
         let c = WGS84_EP2 * cos_phi * cos_phi;
-        let a = cos_phi * (lam - self.origin_lon_rad);
+        let mut dlam = lam - self.origin_lon_rad;
+        if dlam > PI {
+            dlam -= 2.0 * PI;
+        } else if dlam < -PI {
+            dlam += 2.0 * PI;
+        }
+        let a = cos_phi * dlam;
         let a2 = a * a;
         let a3 = a2 * a;
         let a4 = a2 * a2;
@@ -81,6 +147,16 @@ impl LocalProjector {
     }
 
     pub fn unproject(&self, x: f64, y: f64) -> (f64, f64) {
+        if self.kind == ProjectionKind::WebMercatorLocal {
+            let wx = self.web_x0 + x / self.web_scale;
+            let wy = self.web_y0 + y / self.web_scale;
+            let lon_deg = (wx / WGS84_A) * 180.0 / PI;
+            let lat_rad = 2.0 * (wy / WGS84_A).exp().atan() - PI * 0.5;
+            let lat_deg = (lat_rad * 180.0 / PI).clamp(-MAX_MERCATOR_LAT_DEG, MAX_MERCATOR_LAT_DEG);
+            let lon_wrapped = ((lon_deg + 180.0).rem_euclid(360.0)) - 180.0;
+            return (lat_deg, lon_wrapped);
+        }
+
         let m = self.m0 + y / TM_K0;
         let e1 = (1.0 - (1.0 - WGS84_E2).sqrt()) / (1.0 + (1.0 - WGS84_E2).sqrt());
         let mu = m
@@ -96,7 +172,7 @@ impl LocalProjector {
             + (1097.0 * e1.powi(4) / 512.0) * (8.0 * mu).sin();
 
         let sin_p1 = phi1.sin();
-        let cos_p1 = phi1.cos();
+        let cos_p1 = phi1.cos().max(1e-6);
         let tan_p1 = phi1.tan();
         let n1 = WGS84_A / (1.0 - WGS84_E2 * sin_p1 * sin_p1).sqrt();
         let t1 = tan_p1 * tan_p1;
@@ -126,7 +202,10 @@ impl LocalProjector {
                     / 120.0)
                 / cos_p1;
 
-        (lat_rad * 180.0 / PI, lon_rad * 180.0 / PI)
+        (
+            (lat_rad * 180.0 / PI).clamp(-MAX_MERCATOR_LAT_DEG, MAX_MERCATOR_LAT_DEG),
+            ((lon_rad * 180.0 / PI) + 180.0).rem_euclid(360.0) - 180.0,
+        )
     }
 }
 

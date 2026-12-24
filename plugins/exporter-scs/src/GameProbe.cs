@@ -1,3 +1,5 @@
+using System.Text.RegularExpressions;
+using Microsoft.Win32;
 using TruckLib.HashFs;
 
 namespace WorldForge.ExporterScs;
@@ -13,20 +15,85 @@ public sealed record GameProbeResult(
 
 public static class GameProbe
 {
-    private static readonly string[] Ets2Paths =
-    [
-        @"C:\Program Files (x86)\Steam\steamapps\common\Euro Truck Simulator 2",
-        @"C:\Program Files\Steam\steamapps\common\Euro Truck Simulator 2",
-    ];
-
-    private static readonly string[] AtsPaths =
-    [
-        @"C:\Program Files (x86)\Steam\steamapps\common\American Truck Simulator",
-        @"C:\Program Files\Steam\steamapps\common\American Truck Simulator",
-    ];
+    private static readonly Regex VdfPathRegex = new(@"""path""\s+""([^""]+)""", RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
     public static string NormalizeGameTarget(string? preferredGame) =>
         string.Equals(preferredGame?.Trim(), "ats", StringComparison.OrdinalIgnoreCase) ? "ats" : "ets2";
+
+    public static List<string> ParseSteamLibraryFoldersVdf(string vdfText)
+    {
+        var libs = new List<string>();
+        foreach (Match m in VdfPathRegex.Matches(vdfText))
+        {
+            var raw = m.Groups[1].Value.Replace(@"\\", @"\").Trim();
+            if (!string.IsNullOrEmpty(raw) && !libs.Contains(raw, StringComparer.OrdinalIgnoreCase))
+            {
+                libs.Add(raw);
+            }
+        }
+        return libs;
+    }
+
+    private static List<string> DiscoverSteamLibraries()
+    {
+        var roots = new List<string>();
+        if (OperatingSystem.IsWindows())
+        {
+            try
+            {
+                using var key = Registry.CurrentUser.OpenSubKey(@"Software\Valve\Steam");
+                var regPath = key?.GetValue("SteamPath") as string;
+                if (!string.IsNullOrWhiteSpace(regPath))
+                {
+                    roots.Add(regPath.Replace('/', '\\'));
+                }
+            }
+            catch
+            {
+                // Ignore registry access failures
+            }
+            roots.Add(@"C:\Program Files (x86)\Steam");
+            roots.Add(@"C:\Program Files\Steam");
+        }
+        else
+        {
+            var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            if (!string.IsNullOrWhiteSpace(home))
+            {
+                roots.Add(Path.Combine(home, ".local", "share", "Steam"));
+                roots.Add(Path.Combine(home, ".steam", "steam"));
+                roots.Add(Path.Combine(home, "Library", "Application Support", "Steam"));
+            }
+        }
+
+        var libraries = new List<string>();
+        foreach (var root in roots)
+        {
+            if (!libraries.Contains(root, StringComparer.OrdinalIgnoreCase))
+            {
+                libraries.Add(root);
+            }
+            var vdfPath = Path.Combine(root, "steamapps", "libraryfolders.vdf");
+            if (File.Exists(vdfPath))
+            {
+                try
+                {
+                    foreach (var lib in ParseSteamLibraryFoldersVdf(File.ReadAllText(vdfPath)))
+                    {
+                        if (!libraries.Contains(lib, StringComparer.OrdinalIgnoreCase))
+                        {
+                            libraries.Add(lib);
+                        }
+                    }
+                }
+                catch
+                {
+                    // Skip unreadable VDF
+                }
+            }
+        }
+        return libraries;
+    }
 
     public static GameProbeResult Probe(string? explicitPath, string preferredGame = "ets2")
     {
@@ -43,9 +110,9 @@ public static class GameProbe
         }
         else
         {
-            var candidates = target == "ats" ? AtsPaths : Ets2Paths;
-            foreach (var candidate in candidates)
+            foreach (var lib in DiscoverSteamLibraries())
             {
+                var candidate = Path.Combine(lib, "steamapps", "common", expectedName);
                 if (Directory.Exists(candidate))
                 {
                     detected = candidate;
@@ -88,7 +155,8 @@ public static class GameProbe
             {
                 using var reader = HashFsReader.Open(defPath);
                 hashFsReadable = reader.EntryExists("def/world/road_look.sii") != EntryType.NotFound
-                    || reader.EntryExists("def/city.sii") != EntryType.NotFound;
+                    || reader.EntryExists("def/city.sii") != EntryType.NotFound
+                    || reader.EntryExists("def/world") == EntryType.Directory;
             }
             catch
             {

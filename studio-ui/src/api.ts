@@ -47,6 +47,40 @@ export interface BuildProjectResponse {
   built_bbox?: [number, number, number, number] | null;
 }
 
+declare global {
+  interface Window {
+    __WF_TOKEN__?: string;
+  }
+}
+
+export function getSessionToken(): string | null {
+  if (typeof window !== "undefined" && typeof window.__WF_TOKEN__ === "string" && window.__WF_TOKEN__) {
+    return window.__WF_TOKEN__;
+  }
+  if (typeof document !== "undefined") {
+    const meta = document.querySelector('meta[name="wf-token"]');
+    const content = meta?.getAttribute("content")?.trim();
+    if (content) return content;
+  }
+  return null;
+}
+
+function authHeaders(extra?: Record<string, string>): Record<string, string> {
+  const headers: Record<string, string> = { ...(extra ?? {}) };
+  const token = getSessionToken();
+  if (token) {
+    headers["X-WF-Token"] = token;
+  }
+  return headers;
+}
+
+export function getJobWsUrl(jobId = "default"): string {
+  const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+  const token = getSessionToken();
+  const qs = token ? `?token=${encodeURIComponent(token)}` : "";
+  return `${proto}//${window.location.host}/api/jobs/${encodeURIComponent(jobId)}/ws${qs}`;
+}
+
 async function readApiError(res: Response, fallback: string): Promise<string> {
   try {
     const body = (await res.json()) as { message?: string };
@@ -57,10 +91,23 @@ async function readApiError(res: Response, fallback: string): Promise<string> {
   return `${fallback} (HTTP ${res.status})`;
 }
 
-export async function searchAtlas(query: string): Promise<AtlasSearchResult[]> {
-  const res = await fetch(`/api/atlas/search?q=${encodeURIComponent(query)}`);
+export async function searchAtlas(
+  query: string,
+  signal?: AbortSignal
+): Promise<AtlasSearchResult[]> {
+  const res = await fetch(`/api/atlas/search?q=${encodeURIComponent(query)}`, { signal });
   if (!res.ok) return [];
   return res.json();
+}
+
+export async function getSupportedGeofabrikCountries(): Promise<string[]> {
+  try {
+    const res = await fetch("/api/sources/geofabrik/supported");
+    if (!res.ok) return [];
+    return res.json();
+  } catch {
+    return [];
+  }
 }
 
 export async function listPlugins(): Promise<PluginManifest[]> {
@@ -72,7 +119,7 @@ export async function listPlugins(): Promise<PluginManifest[]> {
 export async function probePlugin(id: string, gameTarget = "ets2"): Promise<PluginEvent> {
   const res = await fetch(
     `/api/plugins/${encodeURIComponent(id)}/probe?game=${encodeURIComponent(gameTarget)}`,
-    { method: "POST" }
+    { method: "POST", headers: authHeaders() }
   );
   if (!res.ok) throw new Error(await readApiError(res, "Probe failed"));
   return res.json();
@@ -96,7 +143,7 @@ export async function buildProject(
 ): Promise<BuildProjectResponse> {
   const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/build`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: authHeaders({ "Content-Type": "application/json" }),
     body: JSON.stringify(payload),
   });
   if (!res.ok) throw new Error(await readApiError(res, "Build failed"));
@@ -115,7 +162,7 @@ export async function exportProject(
 ): Promise<PluginEvent> {
   const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/export`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: authHeaders({ "Content-Type": "application/json" }),
     body: JSON.stringify(payload),
   });
   if (!res.ok) throw new Error(await readApiError(res, "Export failed"));
@@ -125,6 +172,7 @@ export async function exportProject(
 export async function openExportFolder(projectId: string): Promise<PluginEvent> {
   const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/open-export`, {
     method: "POST",
+    headers: authHeaders(),
   });
   if (!res.ok) throw new Error(await readApiError(res, "Open export folder failed"));
   return res.json();
@@ -141,7 +189,7 @@ export async function installEts2Mod(
   if (perfTier) params.set("perf_tier", perfTier);
   const res = await fetch(
     `/api/projects/${encodeURIComponent(projectId)}/install-ets2?${params.toString()}`,
-    { method: "POST" }
+    { method: "POST", headers: authHeaders() }
   );
   if (!res.ok)
     throw new Error(
@@ -161,7 +209,7 @@ export async function launchEts2Editor(
   if (perfTier) params.set("perf_tier", perfTier);
   const res = await fetch(
     `/api/projects/${encodeURIComponent(projectId)}/launch-ets2-editor?${params.toString()}`,
-    { method: "POST" }
+    { method: "POST", headers: authHeaders() }
   );
   if (!res.ok)
     throw new Error(
@@ -175,7 +223,7 @@ export async function downloadGeofabrikPbf(
 ): Promise<{ path: string; bytes: number; cached: boolean }> {
   const res = await fetch("/api/sources/geofabrik", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: authHeaders({ "Content-Type": "application/json" }),
     body: JSON.stringify({ country_code: countryCode }),
   });
   if (!res.ok) throw new Error(`Geofabrik download failed: ${res.status}`);
@@ -183,7 +231,10 @@ export async function downloadGeofabrikPbf(
 }
 
 export async function pickPbfFile(): Promise<{ path: string | null }> {
-  const res = await fetch("/api/dialog/pick-pbf", { method: "POST" });
+  const res = await fetch("/api/dialog/pick-pbf", {
+    method: "POST",
+    headers: authHeaders(),
+  });
   if (!res.ok) return { path: null };
   return res.json();
 }

@@ -33,7 +33,12 @@ impl DiskCache {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::write(path, bytes)?;
+        let mut rand_bytes = [0u8; 8];
+        let _ = getrandom::fill(&mut rand_bytes);
+        let nonce = hex::encode(rand_bytes);
+        let tmp_path = path.with_extension(format!("bin.{}.{nonce}.tmp", std::process::id()));
+        fs::write(&tmp_path, bytes)?;
+        fs::rename(&tmp_path, &path)?;
         Ok(())
     }
 }

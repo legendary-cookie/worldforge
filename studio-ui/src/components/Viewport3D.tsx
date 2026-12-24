@@ -10,6 +10,18 @@ interface Viewport3DProps {
   onSelectTile: (tileId: string) => void;
 }
 
+function disposeObject3D(root: THREE.Object3D) {
+  root.traverse((obj) => {
+    if (obj instanceof THREE.Mesh) {
+      obj.geometry.dispose();
+      const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+      for (const m of mats) {
+        m.dispose();
+      }
+    }
+  });
+}
+
 export default function Viewport3D({
   glbUrl,
   tiles,
@@ -19,8 +31,16 @@ export default function Viewport3D({
   const hostRef = useRef<HTMLDivElement | null>(null);
   const [status, setStatus] = useState<string>("");
   const [wireframe, setWireframe] = useState(false);
-  const sceneRef = useRef<THREE.Scene | null>(null);
 
+  const rendererRef = useRef<THREE.WebGLRenderer | null>(null);
+  const sceneRef = useRef<THREE.Scene | null>(null);
+  const cameraRef = useRef<THREE.PerspectiveCamera | null>(null);
+  const controlsRef = useRef<OrbitControls | null>(null);
+  const currentModelRef = useRef<THREE.Object3D | null>(null);
+  const wireframeRef = useRef(wireframe);
+  wireframeRef.current = wireframe;
+
+  // Persistent WebGLRenderer, Scene, Camera, and OrbitControls across glbUrl swaps
   useEffect(() => {
     const host = hostRef.current;
     if (!host) return;
@@ -38,7 +58,6 @@ export default function Viewport3D({
 
     const scene = new THREE.Scene();
     scene.background = new THREE.Color("#0e1211");
-    sceneRef.current = scene;
 
     const camera = new THREE.PerspectiveCamera(50, width / height, 1, 50000);
     camera.position.set(1600, 1200, 2400);
@@ -60,46 +79,10 @@ export default function Viewport3D({
     grid.position.set(2000, 0, 2000);
     scene.add(grid);
 
-    if (glbUrl) {
-      setStatus("Loading 3D tile...");
-      const loader = new GLTFLoader();
-      loader.load(
-        glbUrl,
-        (gltf) => {
-          gltf.scene.traverse((obj) => {
-            if (obj instanceof THREE.Mesh) {
-              if (!obj.geometry.attributes.normal) {
-                obj.geometry.computeVertexNormals();
-              }
-              if (obj.material instanceof THREE.MeshStandardMaterial) {
-                obj.material.side = THREE.DoubleSide;
-                obj.material.wireframe = wireframe;
-              }
-            }
-          });
-          scene.add(gltf.scene);
-
-          const box = new THREE.Box3().setFromObject(gltf.scene);
-          const center = box.getCenter(new THREE.Vector3());
-          const size = box.getSize(new THREE.Vector3());
-          const maxDim = Math.max(size.x, size.y, size.z, 250);
-          controls.target.copy(center);
-          camera.position.set(
-            center.x + maxDim * 0.65,
-            center.y + maxDim * 0.45,
-            center.z + maxDim * 0.65
-          );
-          controls.update();
-          setStatus("");
-        },
-        undefined,
-        (err) => {
-          setStatus(`Failed to load 3D tile: ${String(err)}`);
-        }
-      );
-    } else {
-      setStatus("");
-    }
+    rendererRef.current = renderer;
+    sceneRef.current = scene;
+    cameraRef.current = camera;
+    controlsRef.current = controls;
 
     let rafId = 0;
     const animate = () => {
@@ -122,15 +105,96 @@ export default function Viewport3D({
     return () => {
       cancelAnimationFrame(rafId);
       window.removeEventListener("resize", onResize);
+      if (currentModelRef.current) {
+        scene.remove(currentModelRef.current);
+        disposeObject3D(currentModelRef.current);
+        currentModelRef.current = null;
+      }
       controls.dispose();
       renderer.dispose();
+      rendererRef.current = null;
       sceneRef.current = null;
+      cameraRef.current = null;
+      controlsRef.current = null;
+    };
+  }, []);
+
+  // Swap GLTF model in-place with cancellation guard & full GPU disposal
+  useEffect(() => {
+    const scene = sceneRef.current;
+    const camera = cameraRef.current;
+    const controls = controlsRef.current;
+    if (!scene || !camera || !controls) return;
+
+    if (!glbUrl) {
+      if (currentModelRef.current) {
+        scene.remove(currentModelRef.current);
+        disposeObject3D(currentModelRef.current);
+        currentModelRef.current = null;
+      }
+      setStatus("");
+      return;
+    }
+
+    let cancelled = false;
+    setStatus("Loading 3D tile...");
+    const loader = new GLTFLoader();
+    loader.load(
+      glbUrl,
+      (gltf) => {
+        if (cancelled) {
+          disposeObject3D(gltf.scene);
+          return;
+        }
+        if (currentModelRef.current) {
+          scene.remove(currentModelRef.current);
+          disposeObject3D(currentModelRef.current);
+          currentModelRef.current = null;
+        }
+
+        gltf.scene.traverse((obj) => {
+          if (obj instanceof THREE.Mesh) {
+            if (!obj.geometry.attributes.normal) {
+              obj.geometry.computeVertexNormals();
+            }
+            if (obj.material instanceof THREE.MeshStandardMaterial) {
+              obj.material.side = THREE.DoubleSide;
+              obj.material.wireframe = wireframeRef.current;
+            }
+          }
+        });
+        scene.add(gltf.scene);
+        currentModelRef.current = gltf.scene;
+
+        const box = new THREE.Box3().setFromObject(gltf.scene);
+        const center = box.getCenter(new THREE.Vector3());
+        const size = box.getSize(new THREE.Vector3());
+        const maxDim = Math.max(size.x, size.y, size.z, 250);
+        controls.target.copy(center);
+        camera.position.set(
+          center.x + maxDim * 0.65,
+          center.y + maxDim * 0.45,
+          center.z + maxDim * 0.65
+        );
+        controls.update();
+        setStatus("");
+      },
+      undefined,
+      (err) => {
+        if (!cancelled) {
+          setStatus(`Failed to load 3D tile: ${String(err)}`);
+        }
+      }
+    );
+
+    return () => {
+      cancelled = true;
     };
   }, [glbUrl]);
 
   useEffect(() => {
-    if (!sceneRef.current) return;
-    sceneRef.current.traverse((obj) => {
+    if (!currentModelRef.current) return;
+    currentModelRef.current.traverse((obj) => {
       if (obj instanceof THREE.Mesh && obj.material instanceof THREE.MeshStandardMaterial) {
         obj.material.wireframe = wireframe;
       }

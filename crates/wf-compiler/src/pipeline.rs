@@ -2,11 +2,13 @@ use crate::buildings::{clear_and_align_buildings, synthesize_sparse_buildings};
 use crate::junctions::cluster_junctions;
 use crate::scale::apply_scale_and_prune;
 use crate::smoothing::{
-    carve_roadbeds_into_dem, simplify_roads_rdp, smooth_and_clamp_roads, smooth_terrain_dem,
+    carve_roadbeds_into_dem, resample_roads_from_dem, sample_elevation_bilinear,
+    simplify_roads_rdp, smooth_and_clamp_roads, smooth_terrain_dem,
 };
 use anyhow::{Context, Result};
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -40,7 +42,7 @@ fn hash_str(h: &mut Sha256, s: &str) {
 
 fn compute_tile_input_hash(manifest: &WorldManifest, input: &TileInput) -> String {
     let mut hasher = Sha256::new();
-    hash_str(&mut hasher, "wf-compiler-v0.3.2");
+    hash_str(&mut hasher, "wf-compiler-v0.3.3");
     hash_str(&mut hasher, &manifest.schema_version);
     hash_str(&mut hasher, &format!("{:?}", manifest.scale));
     hash_str(&mut hasher, &format!("{:?}", manifest.preset));
@@ -165,6 +167,15 @@ fn compute_tile_input_hash(manifest: &WorldManifest, input: &TileInput) -> Strin
     hex::encode(hasher.finalize())
 }
 
+fn parse_tile_coords(tile_id: &str) -> Option<(i32, i32)> {
+    if tile_id.len() >= 11 && tile_id.starts_with('t') {
+        let tx = tile_id[1..6].parse::<i32>().ok()?;
+        let ty = tile_id[6..11].parse::<i32>().ok()?;
+        return Some((tx, ty));
+    }
+    None
+}
+
 pub fn compile_tiles_parallel(
     ir_root: &Path,
     manifest: &WorldManifest,
@@ -173,116 +184,201 @@ pub fn compile_tiles_parallel(
     let tiles_root = ir_root.join("tiles");
     std::fs::create_dir_all(&tiles_root)?;
 
-    let batch_stage = ir_root.join(".staging_batch");
-    if batch_stage.exists() {
-        std::fs::remove_dir_all(&batch_stage)?;
-    }
+    let mut rand_bytes = [0u8; 8];
+    let _ = getrandom::fill(&mut rand_bytes);
+    let nonce = hex::encode(rand_bytes);
+    let batch_stage = ir_root.join(format!(".staging_batch_{nonce}"));
     std::fs::create_dir_all(&batch_stage)?;
+
+    // Precompute input hashes for all tiles so we can determine which tiles (and neighbors) need recompiling
+    let pre_hashes: Vec<String> = inputs
+        .iter()
+        .map(|i| compute_tile_input_hash(manifest, i))
+        .collect();
+
+    // If a tile is dirty, also mark its adjacent neighbors dirty so post-carve border sync never reopens seams
+    let mut dirty = vec![false; inputs.len()];
+    let mut coord_to_idx: HashMap<(i32, i32), usize> = HashMap::new();
+    for (idx, inp) in inputs.iter().enumerate() {
+        if let Some(xy) = parse_tile_coords(&inp.tile_id) {
+            coord_to_idx.insert(xy, idx);
+        }
+        let tile_dir = tiles_root.join(&inp.tile_id);
+        let hash_path = tile_dir.join(".tile_hash");
+        if !(has_complete_tile_inventory(&tile_dir)
+            && std::fs::read_to_string(&hash_path).ok().as_deref()
+                == Some(pre_hashes[idx].as_str()))
+        {
+            dirty[idx] = true;
+        }
+    }
+    let initial_dirty = dirty.clone();
+    for (idx, inp) in inputs.iter().enumerate() {
+        if !initial_dirty[idx] {
+            continue;
+        }
+        if let Some((tx, ty)) = parse_tile_coords(&inp.tile_id) {
+            for nb in [(tx + 1, ty), (tx - 1, ty), (tx, ty + 1), (tx, ty - 1)] {
+                if let Some(&nb_idx) = coord_to_idx.get(&nb) {
+                    dirty[nb_idx] = true;
+                }
+            }
+        }
+    }
 
     let compiled = AtomicUsize::new(0);
     let skipped = AtomicUsize::new(0);
     let staged_ids: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-    // Phase 1: Compile & write all dirty tiles into `.staging_batch` without touching live tiles
-    let compile_res: Result<()> = inputs
-        .into_par_iter()
-        .try_for_each(|mut input| -> Result<()> {
-            let tile_dir = tiles_root.join(&input.tile_id);
-            let hash_path = tile_dir.join(".tile_hash");
-            let input_hash = compute_tile_input_hash(manifest, &input);
-            if has_complete_tile_inventory(&tile_dir)
-                && std::fs::read_to_string(&hash_path).ok().as_deref() == Some(input_hash.as_str())
+    let mut dirty_tiles: Vec<(TileInput, String)> = Vec::new();
+    for (idx, inp) in inputs.into_iter().enumerate() {
+        if !dirty[idx] {
+            skipped.fetch_add(1, Ordering::Relaxed);
+        } else {
+            dirty_tiles.push((inp, pre_hashes[idx].clone()));
+        }
+    }
+
+    // Step 1: Smooth DEM, resample/RDP/grade roads, and carve roadbeds BEFORE border sync
+    dirty_tiles.par_iter_mut().for_each(|(input, _)| {
+        apply_scale_and_prune(&mut input.vectors, manifest.scale);
+        let v_div = manifest.scale.vertical_divisor();
+        if v_div > 1.0 {
+            let v_div_f32 = v_div as f32;
+            for e in &mut input.rasters.elevation_m {
+                *e /= v_div_f32;
+            }
+            for r in &mut input.vectors.roads {
+                for pt in &mut r.points_xyz {
+                    pt[1] /= v_div;
+                }
+            }
+            for rail in &mut input.vectors.rails {
+                for pt in &mut rail.points_xyz {
+                    pt[1] /= v_div;
+                }
+            }
+            for prop in &mut input.vectors.props {
+                prop.y /= v_div;
+            }
+        }
+
+        smooth_terrain_dem(&mut input.rasters, manifest.tile_size_m, 0.65);
+        resample_roads_from_dem(
+            &mut input.vectors.roads,
+            &input.rasters,
+            manifest.tile_size_m,
+        );
+
+        let rdp_eps = match manifest.scale {
+            wf_ir::schema::ScaleMode::OneToOne => 1.5,
+            wf_ir::schema::ScaleMode::OneToFive => 4.0,
+            wf_ir::schema::ScaleMode::OneToTen => 8.0,
+            wf_ir::schema::ScaleMode::OneToNineteen => 14.0,
+        };
+        simplify_roads_rdp(&mut input.vectors.roads, rdp_eps);
+        smooth_and_clamp_roads(&mut input.vectors.roads, 0.08);
+        carve_roadbeds_into_dem(
+            &mut input.rasters,
+            &input.vectors.roads,
+            manifest.tile_size_m,
+        );
+    });
+
+    // Step 2: Synchronize shared tile border edges AFTER roadbed carving so seams never reopen
+    {
+        let mut idx_map: HashMap<(i32, i32), usize> = HashMap::new();
+        for (i, (inp, _)) in dirty_tiles.iter().enumerate() {
+            if let Some(xy) = parse_tile_coords(&inp.tile_id) {
+                idx_map.insert(xy, i);
+            }
+        }
+        let keys: Vec<(i32, i32)> = idx_map.keys().copied().collect();
+        for (tx, ty) in keys {
+            let idx_a = idx_map[&(tx, ty)];
+            if let Some(&idx_b) = idx_map.get(&(tx + 1, ty))
+                && idx_a != idx_b
             {
-                skipped.fetch_add(1, Ordering::Relaxed);
-                return Ok(());
-            }
-
-            // Apply horizontal scale pruning + proportional vertical terrain compression
-            apply_scale_and_prune(&mut input.vectors, manifest.scale);
-            let v_div = manifest.scale.vertical_divisor();
-            if v_div > 1.0 {
-                let v_div_f32 = v_div as f32;
-                for e in &mut input.rasters.elevation_m {
-                    *e /= v_div_f32;
-                }
-                for r in &mut input.vectors.roads {
-                    for pt in &mut r.points_xyz {
-                        pt[1] /= v_div;
+                let wa = dirty_tiles[idx_a].0.rasters.width as usize;
+                let ha = dirty_tiles[idx_a].0.rasters.height as usize;
+                let wb = dirty_tiles[idx_b].0.rasters.width as usize;
+                let hb = dirty_tiles[idx_b].0.rasters.height as usize;
+                if wa >= 2 && wb >= 2 && ha == hb {
+                    for r in 0..ha {
+                        let ea = dirty_tiles[idx_a].0.rasters.elevation_m[r * wa + (wa - 1)];
+                        let eb = dirty_tiles[idx_b].0.rasters.elevation_m[r * wb];
+                        let avg = 0.5 * (ea + eb);
+                        dirty_tiles[idx_a].0.rasters.elevation_m[r * wa + (wa - 1)] = avg;
+                        dirty_tiles[idx_b].0.rasters.elevation_m[r * wb] = avg;
                     }
                 }
-                for rail in &mut input.vectors.rails {
-                    for pt in &mut rail.points_xyz {
-                        pt[1] /= v_div;
-                    }
-                }
-                for prop in &mut input.vectors.props {
-                    prop.y /= v_div;
-                }
             }
-
-            // Relax >65% cliff walls on compressed mountain terrain before road grading
-            smooth_terrain_dem(&mut input.rasters, manifest.tile_size_m, 0.65);
-
-            let rdp_eps = match manifest.scale {
-                wf_ir::schema::ScaleMode::OneToOne => 1.5,
-                wf_ir::schema::ScaleMode::OneToFive => 4.0,
-                wf_ir::schema::ScaleMode::OneToTen => 8.0,
-                wf_ir::schema::ScaleMode::OneToNineteen => 14.0,
-            };
-            simplify_roads_rdp(&mut input.vectors.roads, rdp_eps);
-            smooth_and_clamp_roads(&mut input.vectors.roads, 0.08);
-            carve_roadbeds_into_dem(
-                &mut input.rasters,
-                &input.vectors.roads,
-                manifest.tile_size_m,
-            );
-            input.vectors.junctions = cluster_junctions(&input.vectors.roads, 18.0);
-            synthesize_sparse_buildings(
-                &input.vectors.roads,
-                &mut input.vectors.buildings,
-                &input.rasters.landcover,
-                input.rasters.width,
-                input.rasters.height,
-                manifest.tile_size_m,
-            );
-            clear_and_align_buildings(&input.vectors.roads, &mut input.vectors.buildings, 2.0);
-            if !input.rasters.elevation_m.is_empty()
-                && input.rasters.width > 0
-                && input.rasters.height > 0
+            if let Some(&idx_b) = idx_map.get(&(tx, ty + 1))
+                && idx_a != idx_b
             {
-                let w = input.rasters.width;
-                let h = input.rasters.height;
-                for b in &mut input.vectors.buildings {
-                    if b.footprint_xy.is_empty() {
-                        continue;
+                let wa = dirty_tiles[idx_a].0.rasters.width as usize;
+                let wb = dirty_tiles[idx_b].0.rasters.width as usize;
+                let hb = dirty_tiles[idx_b].0.rasters.height as usize;
+                if hb >= 2 && wa == wb {
+                    for c in 0..wa {
+                        let ea = dirty_tiles[idx_a].0.rasters.elevation_m[c];
+                        let eb = dirty_tiles[idx_b].0.rasters.elevation_m[(hb - 1) * wb + c];
+                        let avg = 0.5 * (ea + eb);
+                        dirty_tiles[idx_a].0.rasters.elevation_m[c] = avg;
+                        dirty_tiles[idx_b].0.rasters.elevation_m[(hb - 1) * wb + c] = avg;
                     }
-                    let cx = b.footprint_xy.iter().map(|p| p[0]).sum::<f64>()
-                        / (b.footprint_xy.len() as f64);
-                    let cz = b.footprint_xy.iter().map(|p| p[1]).sum::<f64>()
-                        / (b.footprint_xy.len() as f64);
-                    let px = ((cx / manifest.tile_size_m) * f64::from(w - 1))
-                        .clamp(0.0, f64::from(w - 1)) as usize;
-                    let py = ((cz / manifest.tile_size_m) * f64::from(h - 1))
-                        .clamp(0.0, f64::from(h - 1)) as usize;
-                    b.ground_y = input.rasters.elevation_m[py * (w as usize) + px];
                 }
             }
+        }
+    }
 
-            let tile_stage = batch_stage.join(&input.tile_id);
-            write_tile_rasters(&tile_stage, &input.rasters)?;
-            write_tile_vectors(&tile_stage, &input.vectors)?;
-            std::fs::write(tile_stage.join(".tile_hash"), &input_hash)?;
+    // Step 3: Finish junctions, building synthesis/clearance, ground_y (from final synced DEM) & stage writes
+    let compile_res: Result<()> =
+        dirty_tiles
+            .into_par_iter()
+            .try_for_each(|(mut input, input_hash)| -> Result<()> {
+                input.vectors.junctions = cluster_junctions(&input.vectors.roads, 18.0);
+                synthesize_sparse_buildings(
+                    &input.vectors.roads,
+                    &mut input.vectors.buildings,
+                    &input.rasters.landcover,
+                    input.rasters.width,
+                    input.rasters.height,
+                    manifest.tile_size_m,
+                );
+                clear_and_align_buildings(&input.vectors.roads, &mut input.vectors.buildings, 2.0);
+                if !input.rasters.elevation_m.is_empty()
+                    && input.rasters.width > 0
+                    && input.rasters.height > 0
+                {
+                    for b in &mut input.vectors.buildings {
+                        if b.footprint_xy.is_empty() {
+                            continue;
+                        }
+                        let cx = b.footprint_xy.iter().map(|p| p[0]).sum::<f64>()
+                            / (b.footprint_xy.len() as f64);
+                        let cz = b.footprint_xy.iter().map(|p| p[1]).sum::<f64>()
+                            / (b.footprint_xy.len() as f64);
+                        b.ground_y =
+                            sample_elevation_bilinear(&input.rasters, manifest.tile_size_m, cx, cz);
+                    }
+                }
 
-            if !has_complete_tile_inventory(&tile_stage) {
-                anyhow::bail!("staged tile {} failed completeness check", input.tile_id);
-            }
-            staged_ids
-                .lock()
-                .expect("staged_ids mutex poisoned")
-                .push(input.tile_id);
-            compiled.fetch_add(1, Ordering::Relaxed);
-            Ok(())
-        });
+                let tile_stage = batch_stage.join(&input.tile_id);
+                write_tile_rasters(&tile_stage, &input.rasters)?;
+                write_tile_vectors(&tile_stage, &input.vectors)?;
+                std::fs::write(tile_stage.join(".tile_hash"), &input_hash)?;
+
+                if !has_complete_tile_inventory(&tile_stage) {
+                    anyhow::bail!("staged tile {} failed completeness check", input.tile_id);
+                }
+                staged_ids
+                    .lock()
+                    .expect("staged_ids mutex poisoned")
+                    .push(input.tile_id);
+                compiled.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            });
 
     if let Err(err) = compile_res {
         let _ = std::fs::remove_dir_all(&batch_stage);
@@ -291,10 +387,7 @@ pub fn compile_tiles_parallel(
 
     // Phase 2: Rollback-safe publish of all staged tiles + atomic manifest swap
     let ids_to_publish = staged_ids.into_inner().expect("staged_ids mutex poisoned");
-    let prev_batch = ir_root.join(".prev_batch");
-    if prev_batch.exists() {
-        let _ = std::fs::remove_dir_all(&prev_batch);
-    }
+    let prev_batch = ir_root.join(format!(".prev_batch_{nonce}"));
     std::fs::create_dir_all(&prev_batch)?;
 
     let mut swapped: Vec<String> = Vec::new();

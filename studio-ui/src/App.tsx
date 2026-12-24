@@ -18,6 +18,9 @@ import {
   buildProject,
   downloadGeofabrikPbf,
   exportProject,
+  getJobWsUrl,
+  getSessionToken,
+  getSupportedGeofabrikCountries,
   installEts2Mod,
   launchEts2Editor,
   listPlugins,
@@ -35,6 +38,7 @@ import {
 } from "./data/atlas";
 import MapPicker from "./components/MapPicker";
 import Viewport3D from "./components/Viewport3D";
+import { formatCustomPlaceName, formatScale, slugify } from "./utils";
 
 const SCOPE_TABS: { id: AtlasScope; label: string }[] = [
   { id: "continent", label: "Continents" },
@@ -42,29 +46,6 @@ const SCOPE_TABS: { id: AtlasScope; label: string }[] = [
   { id: "region", label: "Regions" },
   { id: "city", label: "Cities" },
 ];
-
-function slugify(name: string): string {
-  return (
-    name
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, "_")
-      .replace(/^_+|_+$/g, "")
-      .slice(0, 32) || "worldforge_region"
-  );
-}
-
-function formatScale(s: ScaleMode): string {
-  switch (s) {
-    case "OneToOne":
-      return "1:1";
-    case "OneToFive":
-      return "1:5";
-    case "OneToTen":
-      return "1:10";
-    case "OneToNineteen":
-      return "1:19";
-  }
-}
 
 export default function App() {
   const [viewMode, setViewMode] = useState<"2d" | "3d">("2d");
@@ -84,7 +65,10 @@ export default function App() {
       id: selectedPlaces.map((p) => p.id).join("_") || "zurich",
       name: mergedSelection.name,
       scope: selectedPlaces.length > 1 ? "region" : (selectedPlaces[0]?.scope ?? "city"),
-      countryCode: mergedSelection.countryCodes[0],
+      countryCode:
+        mergedSelection.countryCodes.length === 1
+          ? mergedSelection.countryCodes[0]
+          : undefined,
       areaKm2: selectedPlaces.reduce((acc, p) => acc + p.areaKm2, 0),
       recommendedScale:
         selectedPlaces.length > 1 ? "OneToTen" : (selectedPlaces[0]?.recommendedScale ?? "OneToOne"),
@@ -101,6 +85,7 @@ export default function App() {
   const [pbfPath, setPbfPath] = useState("");
   const [maxTiles, setMaxTiles] = useState(4);
 
+  const [supportedGeofabrik, setSupportedGeofabrik] = useState<string[]>([]);
   const [plugins, setPlugins] = useState<PluginManifest[]>([]);
   const [selectedPlugin, setSelectedPlugin] = useState("gltf");
   const [dlcMode, setDlcMode] = useState("base");
@@ -108,6 +93,7 @@ export default function App() {
   const [gameTarget, setGameTarget] = useState<"ets2" | "ats">("ets2");
 
   const [busy, setBusy] = useState(false);
+  const [builtProjectId, setBuiltProjectId] = useState<string | null>(null);
   const [builtTiles, setBuiltTiles] = useState<string[]>([]);
   const [activeTile, setActiveTile] = useState("t+0000+0000");
   const [glbVersion, setGlbVersion] = useState(0);
@@ -119,7 +105,10 @@ export default function App() {
   const [probeInfo, setProbeInfo] = useState<PluginEvent | null>(null);
   const [statusLine, setStatusLine] = useState("WorldForge Studio ready.");
 
-  const projectId = useMemo(() => slugify(selectedPlace.name), [selectedPlace.name]);
+  const projectId = useMemo(
+    () => slugify(selectedPlace.name, selectedPlace.bbox),
+    [selectedPlace.name, selectedPlace.bbox]
+  );
   const gridStats = useMemo(
     () => computeSectorGrid(selectedPlace.bbox, scale),
     [selectedPlace.bbox, scale]
@@ -151,6 +140,10 @@ export default function App() {
     : pbfPath.trim()
       ? `Local PBF (${pbfPath.trim().split(/[/\\]/).pop() ?? pbfPath.trim()})`
       : "Live Overpass + Terrarium DEM";
+  const canDownloadGeofabrik =
+    selectedPlaces.length === 1 &&
+    Boolean(selectedPlace.countryCode) &&
+    supportedGeofabrik.includes(selectedPlace.countryCode!.toUpperCase());
 
   useEffect(() => {
     listPlugins()
@@ -162,14 +155,40 @@ export default function App() {
       })
       .catch((err) => setStatusLine(`Plugin discovery failed: ${String(err)}`));
 
-    const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-    const ws = new WebSocket(`${proto}//${window.location.host}/api/jobs/default/ws`);
-    ws.onmessage = (ev) => {
-      if (ev.data !== "connected") {
-        setStatusLine(String(ev.data));
-      }
+    getSupportedGeofabrikCountries().then((codes) =>
+      setSupportedGeofabrik(codes.map((c) => c.toUpperCase()))
+    );
+
+    let ws: WebSocket | null = null;
+    let disposed = false;
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    let attempt = 0;
+
+    const connect = () => {
+      if (disposed) return;
+      ws = new WebSocket(getJobWsUrl("default"));
+      ws.onopen = () => {
+        attempt = 0;
+      };
+      ws.onmessage = (ev) => {
+        if (ev.data !== "connected") {
+          setStatusLine(String(ev.data));
+        }
+      };
+      ws.onclose = () => {
+        if (disposed) return;
+        const delay = Math.min(15000, 1000 * 2 ** Math.min(attempt, 4));
+        attempt += 1;
+        retryTimer = setTimeout(connect, delay);
+      };
     };
-    return () => ws.close();
+    connect();
+
+    return () => {
+      disposed = true;
+      if (retryTimer) clearTimeout(retryTimer);
+      if (ws) ws.close();
+    };
   }, []);
 
   useEffect(() => {
@@ -178,32 +197,40 @@ export default function App() {
       setRemoteResults([]);
       return;
     }
+    const controller = new AbortController();
     const timer = setTimeout(() => {
-      searchAtlas(q).then((items) => {
-        setRemoteResults(
-          items.map((item, idx) => ({
-            id: `nom_${idx}_${slugify(item.name)}`,
-            name: item.name,
-            parent: item.display_name,
-            scope: item.scope,
-            countryCode: item.country_code,
-            areaKm2: 0,
-            recommendedScale:
-              item.scope === "continent"
-                ? "OneToNineteen"
-                : item.scope === "country"
-                  ? "OneToTen"
-                  : item.scope === "region"
-                    ? "OneToFive"
-                    : "OneToOne",
-            bbox: item.bbox,
-            center: item.center,
-            geojson: item.geojson,
-          }))
-        );
-      });
+      searchAtlas(q, controller.signal)
+        .then((items) => {
+          setRemoteResults(
+            items.map((item, idx) => ({
+              id: `nom_${idx}_${slugify(item.name, item.bbox)}`,
+              name: item.name,
+              parent: item.display_name,
+              scope: item.scope,
+              countryCode: item.country_code,
+              areaKm2: 0,
+              recommendedScale:
+                item.scope === "continent"
+                  ? "OneToNineteen"
+                  : item.scope === "country"
+                    ? "OneToTen"
+                    : item.scope === "region"
+                      ? "OneToFive"
+                      : "OneToOne",
+              bbox: item.bbox,
+              center: item.center,
+              geojson: item.geojson,
+            }))
+          );
+        })
+        .catch(() => {
+          // Aborted or offline search request
+        });
     }, 350);
-    return () => clearTimeout(timer);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
   }, [searchQuery]);
 
   const visiblePlaces = useMemo(() => {
@@ -249,9 +276,10 @@ export default function App() {
   const handleMapClick = (lat: number, lon: number) => {
     const dLat = 0.036;
     const dLon = dLat / Math.max(Math.cos((lat * Math.PI) / 180), 0.1);
+    const label = formatCustomPlaceName(lat, lon);
     const custom: AtlasPlace = {
-      id: `custom_${lat}_${lon}`,
-      name: `Custom ${lat.toFixed(2)}, ${lon.toFixed(2)}`,
+      id: `custom_${lat.toFixed(4)}_${lon.toFixed(4)}`,
+      name: label,
       scope: "city",
       areaKm2: 16,
       recommendedScale: "OneToOne",
@@ -278,6 +306,7 @@ export default function App() {
         max_tiles: maxTiles,
         pbf_path: pbfPath.trim() || undefined,
       });
+      setBuiltProjectId(res.project_id);
       setBuiltTiles(res.tiles);
       setActiveTile(res.tiles[0] ?? "t+0000+0000");
       setGlbVersion(Date.now());
@@ -288,10 +317,13 @@ export default function App() {
       setHasNc(res.has_non_commercial);
       setViewMode("3d");
       const demTag = res.dem_resolution ? `${res.dem_resolution}×${res.dem_resolution} DEM` : "DEM";
+      const sourceLabel = !res.used_live_osm
+        ? "Offline Synthetic Demo"
+        : res.used_live_dem
+          ? "Live OSM + Terrarium DEM"
+          : "Live OSM + Flat DEM Fallback";
       setStatusLine(
-        `Built ${res.tiles.length}/${res.total_estimated_tiles} sector(s) for ${res.selection_name} (${res.road_count} roads, ${res.building_count} buildings, ${demTag}) · ${
-          res.used_live_osm ? "Live OSM + Terrarium DEM" : "Offline Synthetic Demo"
-        }`
+        `Built ${res.tiles.length}/${res.total_estimated_tiles} sector(s) for ${res.selection_name} (${res.road_count} roads, ${res.building_count} buildings, ${demTag}) · ${sourceLabel}`
       );
     } catch (err) {
       setStatusLine(`Build error: ${String(err)}`);
@@ -336,9 +368,13 @@ export default function App() {
     }
   };
 
+  // Always preview the last successfully built project so switching cities never breaks 3D Preview
+  const sessionToken = getSessionToken();
   const glbUrl =
-    glbVersion > 0
-      ? `/api/projects/${encodeURIComponent(projectId)}/tiles/${activeTile}/preview.glb?t=${glbVersion}`
+    glbVersion > 0 && builtProjectId
+      ? `/api/projects/${encodeURIComponent(builtProjectId)}/tiles/${activeTile}/preview.glb?t=${glbVersion}${
+          sessionToken ? `&token=${encodeURIComponent(sessionToken)}` : ""
+        }`
       : null;
 
   return (
@@ -379,6 +415,7 @@ export default function App() {
             bbox={selectedPlace.bbox}
             center={selectedPlace.center}
             scale={scale}
+            maxTiles={maxTiles}
             geojson={selectedPlace.geojson}
             onMapClick={handleMapClick}
           />
@@ -576,7 +613,7 @@ export default function App() {
               >
                 Browse
               </button>
-              {selectedPlace.countryCode && (
+              {canDownloadGeofabrik && (
                 <button
                   type="button"
                   className="btn secondary"
