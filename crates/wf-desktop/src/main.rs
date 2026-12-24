@@ -21,8 +21,8 @@ fn build_missing_ui_html(ui_dist_dir: &std::path::Path) -> String {
     format!(
         r#"<!doctype html>
 <html lang="en">
-<head><meta charset="utf-8"><title>WorldForge Studio — UI Bundle Missing</title>
-<style>body{{background:#0e1211;color:#eceae4;font-family:system-ui,sans-serif;padding:40px;line-height:1.5}}code{{background:#1b2321;padding:2px 6px;border-radius:4px;color:#e89b3c}}</style>
+<head><meta charset="utf-8"><title>WorldForge Studio | UI Bundle Missing</title>
+<style>body{{background:#070b10;color:#f1f5f9;font-family:system-ui,sans-serif;padding:40px;line-height:1.5}}code{{background:#141e2c;padding:2px 6px;border-radius:6px;color:#2dd4bf}}</style>
 </head>
 <body>
 <h1>WorldForge Studio UI assets not found</h1>
