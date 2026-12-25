@@ -234,12 +234,21 @@ mod tests {
         assert_eq!(
             extract.vectors.roads.len(),
             2,
-            "only motorway + roundabout kept"
+            "only motorway + roundabout kept as drivable roads"
         );
         assert!(extract.vectors.roads.iter().all(|r| r.oneway));
-        assert_eq!(extract.vectors.props.len(), 2);
         assert!(extract.vectors.props.iter().any(|p| p.kind == "fuel"));
         assert!(extract.vectors.props.iter().any(|p| p.kind == "rest_area"));
+        assert_eq!(
+            extract
+                .vectors
+                .props
+                .iter()
+                .filter(|p| p.kind == "walkway")
+                .count(),
+            3,
+            "footway, cycleway, steps captured as non-drivable walkway props"
+        );
         assert_eq!(extract.landcover_polygons.len(), 1);
         assert_eq!(extract.landcover_polygons[0].code, 2);
 
@@ -292,7 +301,16 @@ mod tests {
         assert!(admit_road, "drivable highway must be admitted");
 
         let (_, admit_footway) = classify_pbf_way_tags([("highway", "footway")]);
-        assert!(!admit_footway, "footway must not be admitted");
+        assert!(
+            admit_footway,
+            "footway admitted as non-drivable walkway prop"
+        );
+
+        let (_, admit_track) = classify_pbf_way_tags([("highway", "track")]);
+        assert!(!admit_track, "track must not be admitted");
+
+        let (_, admit_park) = classify_pbf_way_tags([("leisure", "park")]);
+        assert!(admit_park, "park polygon must be admitted");
 
         let (_, admit_bldg) = classify_pbf_way_tags([("building", "yes")]);
         assert!(admit_bldg, "building must be admitted");
@@ -327,5 +345,70 @@ mod tests {
             "explicit non-zero layer must take precedence"
         );
         assert_eq!(vectors.roads[3].z_layer, 0, "tunnel=no/bridge=no => 0");
+    }
+
+    #[test]
+    fn osm_extracts_v070_landmarks_parks_playgrounds_walkways_footbridges_underpasses_and_driveways()
+     {
+        use super::osm::parse_overpass_json_full;
+
+        let sample = r#"{
+            "elements": [
+                {"type":"node","id":1,"lat":52.5200,"lon":13.4050},
+                {"type":"node","id":2,"lat":52.5210,"lon":13.4050},
+                {"type":"node","id":3,"lat":52.5210,"lon":13.4060},
+                {"type":"node","id":4,"lat":52.5200,"lon":13.4060},
+                {"type":"node","id":5,"lat":52.5205,"lon":13.4055,"tags":{"amenity":"fountain"}},
+                {"type":"node","id":6,"lat":52.5206,"lon":13.4056,"tags":{"historic":"monument"}},
+                {"type":"node","id":7,"lat":52.5207,"lon":13.4057,"tags":{"highway":"crossing","crossing":"zebra"}},
+                {"type":"way","id":10,"nodes":[1,2,3,4,1],"tags":{"building":"cathedral","height":"65"}},
+                {"type":"way","id":11,"nodes":[1,2,3,4,1],"tags":{"leisure":"park"}},
+                {"type":"way","id":12,"nodes":[1,2,3,4,1],"tags":{"leisure":"playground"}},
+                {"type":"way","id":13,"nodes":[1,2,3,4,1],"tags":{"leisure":"pitch","sport":"basketball"}},
+                {"type":"way","id":14,"nodes":[1,2,3,4,1],"tags":{"amenity":"parking"}},
+                {"type":"way","id":15,"nodes":[1,2],"tags":{"highway":"footway","bridge":"yes"}},
+                {"type":"way","id":16,"nodes":[1,2],"tags":{"highway":"pedestrian","tunnel":"yes"}},
+                {"type":"way","id":17,"nodes":[1,2],"tags":{"highway":"service","service":"driveway"}},
+                {"type":"way","id":18,"nodes":[1,2],"tags":{"highway":"residential","surface":"cobblestone"}}
+            ]
+        }"#;
+        let proj = LocalProjector::new(52.5200, 13.4050);
+        let ext = parse_overpass_json_full(sample, &proj).unwrap();
+
+        // Only the residential cobblestone street enters drivable roads (service/footway/pedestrian stay out!)
+        assert_eq!(ext.vectors.roads.len(), 1);
+        assert_eq!(ext.vectors.roads[0].surface, "cobblestone");
+
+        // Cathedral classified as church landmark
+        assert_eq!(ext.vectors.buildings.len(), 1);
+        assert!(ext.vectors.buildings[0].landmark);
+        assert_eq!(ext.vectors.buildings[0].use_kind, "church");
+
+        // Rich v0.7.0 props extracted with polygon/polyline geometry and z_layer
+        let has = |k: &str| ext.vectors.props.iter().any(|p| p.kind == k);
+        assert!(has("park"), "park missing");
+        assert!(has("playground"), "playground missing");
+        assert!(has("pitch"), "pitch missing");
+        assert!(has("parking"), "parking missing");
+        assert!(has("fountain"), "fountain missing");
+        assert!(has("monument"), "monument missing");
+        assert!(has("crosswalk"), "crosswalk missing");
+        assert!(has("driveway"), "driveway missing");
+        let fb = ext
+            .vectors
+            .props
+            .iter()
+            .find(|p| p.kind == "footbridge")
+            .expect("footbridge missing");
+        assert_eq!(fb.z_layer, 1);
+        assert_eq!(fb.points_xy.len(), 2);
+        let wt = ext
+            .vectors
+            .props
+            .iter()
+            .find(|p| p.kind == "walkway_tunnel")
+            .expect("walkway_tunnel missing");
+        assert_eq!(wt.z_layer, -1);
+        assert_eq!(wt.points_xy.len(), 2);
     }
 }

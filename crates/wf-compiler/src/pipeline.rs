@@ -44,7 +44,7 @@ fn hash_str(h: &mut Sha256, s: &str) {
 
 fn compute_tile_input_hash(manifest: &WorldManifest, input: &TileInput) -> String {
     let mut hasher = Sha256::new();
-    hash_str(&mut hasher, "wf-compiler-v0.4.0");
+    hash_str(&mut hasher, "wf-compiler-v0.7.1");
     hash_str(&mut hasher, &manifest.schema_version);
     hash_str(&mut hasher, &format!("{:?}", manifest.scale));
     hash_str(&mut hasher, &format!("{:?}", manifest.preset));
@@ -117,15 +117,22 @@ fn compute_tile_input_hash(manifest: &WorldManifest, input: &TileInput) -> Strin
         }
     }
 
-    // Full props payload
+    // Full props payload (including v0.7.0 subkind, z_layer, and polygon/polyline geometry)
     hasher.update((input.vectors.props.len() as u64).to_le_bytes());
     for p in &input.vectors.props {
         hasher.update(p.id.to_le_bytes());
         hash_str(&mut hasher, &p.kind);
+        hash_str(&mut hasher, &p.subkind);
+        hasher.update([p.z_layer as u8]);
         hasher.update(p.x.to_le_bytes());
         hasher.update(p.y.to_le_bytes());
         hasher.update(p.z.to_le_bytes());
         hasher.update(p.heading_rad.to_le_bytes());
+        hasher.update((p.points_xy.len() as u64).to_le_bytes());
+        for pt in &p.points_xy {
+            hasher.update(pt[0].to_le_bytes());
+            hasher.update(pt[1].to_le_bytes());
+        }
     }
 
     // Full rails payload

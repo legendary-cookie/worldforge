@@ -27,7 +27,9 @@ public sealed record RoadDto(
     [property: JsonPropertyName("lanes")] byte Lanes,
     [property: JsonPropertyName("width_m")] float WidthM,
     [property: JsonPropertyName("points_xyz")] List<double[]> PointsXyz,
-    [property: JsonPropertyName("z_layer")] sbyte ZLayer = 0);
+    [property: JsonPropertyName("z_layer")] sbyte ZLayer = 0,
+    [property: JsonPropertyName("surface")] string? Surface = null,
+    [property: JsonPropertyName("oneway")] bool Oneway = false);
 
 public sealed record RailDto(
     [property: JsonPropertyName("id")] ulong Id,
@@ -41,14 +43,21 @@ public sealed record BuildingDto(
     [property: JsonPropertyName("footprint_xy")] List<double[]> FootprintXy,
     [property: JsonPropertyName("use_kind")] string? UseKind = null,
     [property: JsonPropertyName("ground_y")] float GroundY = 0f,
-    [property: JsonPropertyName("landmark")] bool Landmark = false);
+    [property: JsonPropertyName("landmark")] bool Landmark = false,
+    [property: JsonPropertyName("roof_shape")] string? RoofShape = null,
+    [property: JsonPropertyName("roof_color")] string? RoofColor = null,
+    [property: JsonPropertyName("material")] string? Material = null);
 
 public sealed record PropDto(
     [property: JsonPropertyName("id")] ulong Id,
     [property: JsonPropertyName("kind")] string Kind,
     [property: JsonPropertyName("x")] double X,
     [property: JsonPropertyName("y")] double Y,
-    [property: JsonPropertyName("z")] double Z);
+    [property: JsonPropertyName("z")] double Z,
+    [property: JsonPropertyName("heading_rad")] float HeadingRad = 0f,
+    [property: JsonPropertyName("subkind")] string? Subkind = null,
+    [property: JsonPropertyName("points_xy")] List<double[]>? PointsXy = null,
+    [property: JsonPropertyName("z_layer")] sbyte ZLayer = 0);
 
 public sealed record EconomyAdminDto(
     [property: JsonPropertyName("id")] ulong Id,

@@ -1646,6 +1646,10 @@ async fn build_project(
                 let mut pf = prop.clone();
                 pf.x -= min_x;
                 pf.z = tile_span_m - (pf.z - min_y);
+                for pt in &mut pf.points_xy {
+                    pt[0] -= min_x;
+                    pt[1] = tile_span_m - (pt[1] - min_y);
+                }
                 pf.y = sample_grid_elev(&elev, dem_res, dem_res, tile_span_m, pf.x, pf.z);
                 tv.props.push(pf);
             }

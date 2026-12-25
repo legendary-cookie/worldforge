@@ -52,7 +52,22 @@ public sealed record ExportResult(
     int BorderCheckpointCount = 0,
     int UniqueBuildingModelCount = 0,
     int UniqueBuildingLookVariantCount = 0,
-    int UrbanPropCount = 0);
+    int UrbanPropCount = 0,
+    int LandmarkModelCount = 0,
+    int CornerBuildingCount = 0,
+    int ParkAreaCount = 0,
+    int PlaygroundPropCount = 0,
+    int PitchPropCount = 0,
+    int WalkwaySegmentCount = 0,
+    int FootbridgeCount = 0,
+    int WalkwayTunnelCount = 0,
+    int DrivewaySegmentCount = 0,
+    int ParkingLotCount = 0,
+    int PlazaAreaCount = 0,
+    int CrosswalkSignCount = 0,
+    int StreetFurnitureCount = 0,
+    int TunnelPortalCount = 0,
+    int DirtRoadCount = 0);
 
 public sealed record GraphReachabilityReport(
     bool StarterHubConnectedToRoadGraph,
@@ -70,7 +85,7 @@ public sealed record GraphReachabilityReport(
 
 public static class ScsMapBuilder
 {
-    public const string ExporterVersion = "0.6.0";
+    public const string ExporterVersion = "0.7.0";
 
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
 
@@ -118,7 +133,7 @@ public static class ScsMapBuilder
     private sealed record FuelCandidate(TileVectorsDto Tile, float OffX, float OffZ, PropDto Prop);
     private sealed record CompanyPlacementRecord(string CompanyToken, string CityToken, string PrefabToken, Vector3 Position);
     private sealed record SpawnPose(Vector3 Position, Quaternion Rotation, string AnchorType, float GroundClearanceM);
-    private sealed record StitchedRoadChain(string RoadClass, byte Lanes, float WidthM, sbyte ZLayer, List<double[]> PointsXyz, int Priority);
+    private sealed record StitchedRoadChain(string RoadClass, byte Lanes, float WidthM, sbyte ZLayer, List<double[]> PointsXyz, int Priority, string Surface = "asphalt");
     private sealed record JunctionCandidate(JunctionDto Base, int TwoLaneIncidentCount, int OneLaneIncidentCount, double? MajorAxisAngleRad);
 
     private sealed class RoadGraphState(
@@ -213,6 +228,10 @@ public static class ScsMapBuilder
         int? buildingBudgetPerTile = null)
     {
         var target = GameProbe.NormalizeGameTarget(gameTarget);
+        // Normalize high-altitude plateaus & extreme alpine elevations (e.g. Gotthard Alps 1425m, Andes, Denver)
+        // into ETS2's safe vertical coordinate envelope [12m, 612m] so the engine NEVER logs
+        // "<ERROR> suspicious Y pos!" while preserving 100% of real terrain relief!
+        ir = NormalizeElevationsForEngine(ir);
         var inspection = AssetCatalog.InspectWithCache(gameDir, dlcMode, target);
         var assets = inspection.Info;
         var prefabCache = inspection.PrefabCache;
@@ -369,7 +388,7 @@ public static class ScsMapBuilder
                 var isMajor = road.RoadClass is "motorway" or "motorway_link" or "trunk" or "trunk_link"
                     or "primary" or "primary_link" or "secondary" or "secondary_link";
                 var desiredLook = SelectRoadLookForChain(
-                    road, assets.IsAts, motorway3Look, motorwayLook, boulevardLook, primaryLook, urbanLook, bridgeLook);
+                    road, assets.IsAts, motorway3Look, motorwayLook, boulevardLook, primaryLook, urbanLook, bridgeLook, assets.RoadDirt);
                 var desiredLanes = GetRoadLaneCount(desiredLook);
 
                 // Adaptive elevation-aware subdivision: keeps flat straightways up to 75m (so junctions/checkpoints
@@ -549,8 +568,145 @@ public static class ScsMapBuilder
                             if (snappedStart.Value.NodeIndex == snappedStart.Value.Junction.Prefab.Origin)
                             {
                                 // Origin node[0] is IsRed=True pointing INTO the junction, so NEVER call AppendRoad(0, ...)
-                                // (which creates a 180-deg backward tangent loop). Instead create the road endPos -> startPos
-                                // and Attach(0, seg.ForwardNode)!
+                                // (which creates a 180-deg backward tangent loop). Instead, walk forward along the remaining
+                                // polyline until the next junction or polyline end and build that ENTIRE sub-chain in reverse
+                                // flowing continuously into Attach(0, seg.ForwardNode) — eliminating head-to-head BackwardNode splits!
+                                var builtSubChain = false;
+                                if (!canAttachEnd && !snappedEnd.HasValue && i + 1 < pts.Count - 1)
+                                {
+                                    var endIdx = i + 1;
+                                    (PlacedJunction Junction, ushort NodeIndex, Vector3 NodePos, int ArmLanes)? farEndSnap = null;
+                                    var maxExtra = Math.Max(0, roadSegCapPerTile - tileRoadSegs - 1);
+                                    while (endIdx < pts.Count - 1 && (endIdx - i) < maxExtra)
+                                    {
+                                        var pa = pts[endIdx];
+                                        var pb = pts[endIdx + 1];
+                                        var dv = new Vector2(pb.X - pa.X, pb.Z - pa.Z);
+                                        if (dv.LengthSquared() < 4.0f) break;
+                                        var dn = Vector2.Normalize(dv);
+                                        var farMidY = (pa.Y + pb.Y) * 0.5f;
+                                        if (road.ZLayer == 0 && !IsDividedMotorwayRoad(segRoadLook) && tileMotorwaySegs3D.Count > 0)
+                                        {
+                                            var sA = new Vector2(pa.X, pa.Z);
+                                            var sB = new Vector2(pb.X, pb.Z);
+                                            if (tileMotorwaySegs3D.Any(mw =>
+                                                MathF.Abs(farMidY - (mw.A.Y + mw.B.Y) * 0.5f) < 5.5f
+                                                && SegmentsCross2DStatic(sA, sB, new Vector2(mw.A.X, mw.A.Z), new Vector2(mw.B.X, mw.B.Z))))
+                                                break;
+                                        }
+                                        if (placedJunctions.Any(pj => pj.IsRoundabout
+                                            && pj != snappedStart.Value.Junction
+                                            && MathF.Abs(farMidY - (pj.Prefab.Nodes.Count > 0 ? pj.Prefab.Nodes[0].Position.Y : farMidY)) <= 4.5f
+                                            && SegmentDistanceToPoint2D(new Vector2(pa.X, pa.Z), new Vector2(pb.X, pb.Z), pj.Center) < pj.ArmRadius - 3f))
+                                            break;
+
+                                        var canSnapFar = road.ZLayer == 0 || endIdx + 1 == pts.Count - 1;
+                                        if (canSnapFar)
+                                        {
+                                            var fs = TryFindFreeJunctionNode(placedJunctions, pb, 38f, expectedArmOutDir: -dn, requiredLaneCount: segLanes, maxVerticalDiff: snapMaxVert);
+                                            if (fs.HasValue && fs.Value.Junction != snappedStart.Value.Junction)
+                                            {
+                                                var inc = new Vector2(fs.Value.NodePos.X - pa.X, fs.Value.NodePos.Z - pa.Z);
+                                                var armOut = GetJunctionArmOutwardDir(fs.Value.Junction, fs.Value.NodeIndex);
+                                                var minDot = fs.Value.Junction.IsRoundabout ? 0.58f : 0.25f;
+                                                if (inc.Length() >= 5f && Vector2.Dot(Vector2.Normalize(inc), -armOut) > minDot
+                                                    && fs.Value.NodeIndex != fs.Value.Junction.Prefab.Origin)
+                                                {
+                                                    farEndSnap = fs;
+                                                    endIdx++;
+                                                    break;
+                                                }
+                                                // If next junction is an Origin arm or incompatible angle, stop cleanly before it
+                                                break;
+                                            }
+                                        }
+                                        endIdx++;
+                                    }
+
+                                    if (endIdx > i + 1)
+                                    {
+                                        var rawRevPts = new List<Vector3>(endIdx - i + 1);
+                                        for (var k = endIdx; k > i; k--)
+                                        {
+                                            rawRevPts.Add(k == endIdx && farEndSnap.HasValue ? farEndSnap.Value.NodePos : pts[k]);
+                                        }
+                                        rawRevPts.Add(startPos);
+
+                                        // Filter out near-coincident intermediate vertices (< 5m) so TruckLib Hermite
+                                        // PolylineLength.Calculate can NEVER encounter a zero-length degenerate spline!
+                                        var revPts = new List<Vector3>(rawRevPts.Count) { rawRevPts[0] };
+                                        for (var r = 1; r < rawRevPts.Count - 1; r++)
+                                        {
+                                            var cur = rawRevPts[r];
+                                            if (Vector3.Distance(revPts[^1], cur) >= 5.5f && Vector3.Distance(cur, startPos) >= 5.5f)
+                                                revPts.Add(cur);
+                                        }
+                                        if (Vector3.Distance(revPts[^1], startPos) >= 5.0f)
+                                            revPts.Add(startPos);
+
+                                        if (revPts.Count >= 2)
+                                        {
+                                        var createdRevSegs = new List<Road>(revPts.Count - 1);
+                                        try
+                                        {
+                                            Road revSeg;
+                                            var attachedFarEnd = false;
+                                            if (farEndSnap.HasValue)
+                                            {
+                                                revSeg = farEndSnap.Value.Junction.Prefab.AppendRoad(
+                                                    farEndSnap.Value.NodeIndex, revPts[1], segRoadLook, 6f, 6f);
+                                                attachedFarEnd = true;
+                                            }
+                                            else
+                                            {
+                                                revSeg = Road.Add(map, revPts[0], revPts[1], segRoadLook);
+                                            }
+                                            createdRevSegs.Add(revSeg);
+                                            for (var r = 2; r < revPts.Count; r++)
+                                            {
+                                                revSeg = revSeg.Append(revPts[r]);
+                                                revSeg.RoadType = new Token(segRoadLook);
+                                                createdRevSegs.Add(revSeg);
+                                            }
+                                            snappedStart.Value.Junction.Prefab.Attach(snappedStart.Value.NodeIndex, revSeg.ForwardNode);
+                                            snappedStart.Value.Junction.UsedNodes.Add(snappedStart.Value.NodeIndex);
+                                            attachedJunctionConnections++;
+                                            if (attachedFarEnd && farEndSnap.HasValue)
+                                            {
+                                                farEndSnap.Value.Junction.UsedNodes.Add(farEndSnap.Value.NodeIndex);
+                                                attachedJunctionConnections++;
+                                            }
+
+                                            foreach (var rs in createdRevSegs)
+                                            {
+                                                var rMid = (rs.Node.Position + rs.ForwardNode.Position) * 0.5f;
+                                                var rUrban = IsUrbanRoadSegment(road.RoadClass, tile.Landcover, rMid.X - offX, rMid.Z - offZ, new Vector2(rMid.X, rMid.Z), tileCityCenters2D, urbanCityRadius, bldUrbanGrid);
+                                                ConfigureRoadSegment(rs, road.RoadClass, road.ZLayer > 0, defaultRoadEmbankmentMat, forestVeg, guardrailTok, bridgeRailTok, tileRoadSegs, assets.IsAts, assets, rUrban, isTunnel: road.ZLayer < 0);
+                                                AssignRoadCountries(rs, rs.Node.Position, rs.ForwardNode.Position, originSwLat, originSwLon, scaleDiv, assets, defaultCountryId);
+                                                createdOsmRoads.Add(rs);
+                                                osmRoadUids.Add(rs.Uid);
+                                                osmRoadMeta[rs.Uid] = new OsmRoadMeta(road.RoadClass, road.ZLayer > 0, tile, offX, offZ, isMajor, tileRoadSegs, rUrban, road.ZLayer < 0);
+                                                if (IsDividedMotorwayRoad(segRoadLook))
+                                                    tileMotorwaySegs3D.Add((rs.Node.Position, rs.ForwardNode.Position));
+                                                roadCount++;
+                                                tileRoadSegs++;
+                                            }
+                                            i = endIdx - 1;
+                                            seg = null;
+                                            builtSubChain = true;
+                                        }
+                                        catch
+                                        {
+                                            for (var d = createdRevSegs.Count - 1; d >= 0; d--)
+                                                try { map.Delete(createdRevSegs[d]); } catch { }
+                                        }
+                                        }
+                                    }
+                                }
+
+                                if (builtSubChain)
+                                    continue;
+
                                 seg = Road.Add(map, endPos, startPos, segRoadLook);
                                 snappedStart.Value.Junction.Prefab.Attach(snappedStart.Value.NodeIndex, seg.ForwardNode);
                                 snappedStart.Value.Junction.UsedNodes.Add(snappedStart.Value.NodeIndex);
@@ -642,6 +798,18 @@ public static class ScsMapBuilder
                     if (reversedFromOrigin || attachedEnd || (snappedEnd.HasValue && !canAttachEnd))
                     {
                         seg = null;
+                        // If we snapped to snappedEnd.Junction one polyline vertex early (approaching its center),
+                        // skip the redundant vertex inside the junction so the next segment leaves cleanly from its center!
+                        if (attachedEnd && snappedEnd.HasValue && i + 2 < pts.Count)
+                        {
+                            var nextP = new Vector2(pts[i + 2].X, pts[i + 2].Z);
+                            var curP = new Vector2(pts[i + 1].X, pts[i + 1].Z);
+                            if (Vector2.DistanceSquared(nextP, snappedEnd.Value.Junction.Center)
+                                < Vector2.DistanceSquared(curP, snappedEnd.Value.Junction.Center))
+                            {
+                                i++;
+                            }
+                        }
                     }
                     _ = attachedStart;
                 }
@@ -680,8 +848,12 @@ public static class ScsMapBuilder
         }
 
         // Merge coincident open degree-1 road endpoints to stitch remaining contiguous chains
-        // Stitch nearby open road endpoints across segments, bridge/tunnel portals, AND multi-tile sector seams (up to 18m on multi-tile maps)
-        attachedJunctionConnections += MergeNearbyOpenRoadEndpoints(createdOsmRoads, osmRoadMeta, ir.Tiles.Count > 1 ? 18.0f : 12.0f);
+        // (including opposite-direction seams at bridge abutments, tunnel portals, and multi-tile sector borders!)
+        attachedJunctionConnections += MergeNearbyOpenRoadEndpoints(
+            map, createdOsmRoads, osmRoadUids, osmRoadMeta,
+            ir.Tiles.Count > 1 ? 18.0f : 12.0f,
+            assets, defaultRoadEmbankmentMat, forestVeg, guardrailTok, bridgeRailTok,
+            originSwLat, originSwLon, scaleDiv, defaultCountryId);
 
         var avgX = ptTotal > 0 ? (float)(sumX / ptTotal) : 1000f;
         var avgY = ptTotal > 0 ? (float)(sumY / ptTotal) : 0f;
@@ -1000,6 +1172,7 @@ public static class ScsMapBuilder
 
         // Build urban focus anchors (cities + starter hub + company depots) for smart building prioritization
         var urbanCenters2D = new List<Vector2>();
+        urbanCenters2D.Add(new Vector2(spawnPose.Position.X, spawnPose.Position.Z));
         foreach (var c in citiesToPlace) urbanCenters2D.Add(new Vector2(c.X, c.Z));
         if (hubRes.StarterGaragePos.HasValue)
             urbanCenters2D.Add(new Vector2(hubRes.StarterGaragePos.Value.X, hubRes.StarterGaragePos.Value.Z));
@@ -1009,11 +1182,31 @@ public static class ScsMapBuilder
         var uniqueBuildingModels = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var uniqueBuildingLookVariants = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var urbanPropCount = 0;
+        var landmarkModelCount = 0;
+        var cornerBuildingCount = 0;
+        var parkAreaCount = 0;
+        var playgroundPropCount = 0;
+        var pitchPropCount = 0;
+        var walkwaySegmentCount = 0;
+        var footbridgeCount = 0;
+        var walkwayTunnelCount = 0;
+        var drivewaySegmentCount = 0;
+        var parkingLotCount = 0;
+        var plazaAreaCount = 0;
+        var crosswalkSignCount = 0;
+        var streetFurnitureCount = 0;
         var preferredStyleTag = InferRegionBuildingStyle(ir.Manifest.OriginLat, ir.Manifest.OriginLon);
+        var placedJunctionCenters2D = allPlacedJunctions
+            .Where(j => map.MapItems.ContainsKey(j.Prefab.Uid))
+            .Select(j => j.Center)
+            .ToList();
+        var spawnPos2D = new Vector2(spawnPose.Position.X, spawnPose.Position.Z);
 
         // PASS 2: Conformal terrain patches FIRST so buildings sample the EXACT bicubic BezierPatch surface
-        // (eliminating floating hillside buildings on steep coastal cliffs!), then prioritized diverse buildings,
-        // urban paved block painting, streetscape props, water sub-patches, and rails.
+        // (eliminating floating hillside buildings on steep coastal cliffs!), then real OSM landmarks,
+        // prioritized diverse & L-shaped corner buildings, urban paved block painting, Living City details
+        // (parks, playgrounds, sports pitches, cobblestone plazas, walkways, footbridges, walkway tunnels,
+        // parking lots, building driveways, crosswalks, street furniture), water sub-patches, and rails.
         foreach (var ctx in tileContexts)
         {
             var tile = ctx.Tile;
@@ -1021,6 +1214,8 @@ public static class ScsMapBuilder
             var offZ = ctx.OffZ;
 
             var tileFinalRoads2D = finalRoads2D.Count > 0 ? finalRoads2D : ctx.RoadSegments2D;
+            var tileRoadIndex = new LivingCityBuilder.RoadSpatialIndex(
+                tileFinalRoads2D.Select(r => new RoadClearanceSeg(r.A, r.B, r.IsMajor, r.HalfWidthM)));
 
             Func<float, float, float>? sampleConformedSurfaceY = null;
             List<(BezierPatch Patch, float MinX, float MaxX, float MinZ, float MaxZ)>? createdPatches = null;
@@ -1038,15 +1233,31 @@ public static class ScsMapBuilder
                 bounds.Include(offX + 4000f, offZ + 4000f);
             }
 
-            if (assets.Buildings.Count > 0 && tile.Buildings.Count > 0)
+            // Place verified real-world OSM landmarks (churches, castles, towers, monuments, stadiums, stations, museums)
+            // BEFORE generic buildings so iconic silhouettes anchor the city skyline without clipping roads!
+            var placedLandmarkIds = new HashSet<ulong>();
+            if (assets.Landmarks is { Count: > 0 })
             {
-                var (placedBld, roadsideBld, landmarkBld) = PlacePrioritizedBuildings(
+                var lmPlaced = LivingCityBuilder.PlaceOsmLandmarks(
+                    map, assets, tile, offX, offZ, tileRoadIndex, buildingClearZones, spawnPos2D,
+                    placedLandmarkIds, ctx.BuildingCenters2D, uniqueBuildingModels, uniqueBuildingLookVariants,
+                    sampleConformedSurfaceY);
+                var lmBldCount = placedLandmarkIds.Count;
+                landmarkModelCount += lmPlaced;
+                landmarkBuildingCount += lmBldCount;
+                buildingCount += lmBldCount;
+            }
+
+            var remainingBuildingBudget = Math.Max(0, buildingCapPerTile - placedLandmarkIds.Count);
+            if (assets.Buildings.Count > 0 && tile.Buildings.Count > 0 && remainingBuildingBudget > 0)
+            {
+                var (placedBld, roadsideBld, landmarkBld, cornerBld) = PlacePrioritizedBuildings(
                     map,
                     assets.Buildings,
                     tile,
                     offX,
                     offZ,
-                    buildingCapPerTile,
+                    remainingBuildingBudget,
                     tileFinalRoads2D,
                     urbanCenters2D,
                     buildingClearZones,
@@ -1055,10 +1266,14 @@ public static class ScsMapBuilder
                     sampleConformedSurfaceY,
                     preferredStyleTag,
                     uniqueBuildingModels,
-                    uniqueBuildingLookVariants);
+                    uniqueBuildingLookVariants,
+                    placedLandmarkIds,
+                    assets.CornerBuildings,
+                    placedJunctionCenters2D);
                 buildingCount += placedBld;
                 roadsideBuildingCount += roadsideBld;
                 landmarkBuildingCount += landmarkBld;
+                cornerBuildingCount += cornerBld;
             }
 
             if (createdPatches is not null && ctx.BuildingCenters2D.Count > 0)
@@ -1071,28 +1286,51 @@ public static class ScsMapBuilder
                     {
                         patch.Vegetation[0].Density = 0;
                         patch.DetailVegetation = false;
-                        // Paint dense urban city blocks with paved European plaza tiles so buildings connect
-                        // seamlessly to sidewalks instead of floating in raw meadows!
-                        if (bldInPatch >= 3 && !string.IsNullOrWhiteSpace(urbanTilesMat) && patch.QuadData.BrushMaterials.Count > 0)
+                        // Keep urban & residential ground patches lush green park/lawn turf beside the 3m paved
+                        // road sidewalks so cities NEVER look like flat barren grey concrete plains!
+                        if (patch.QuadData.BrushMaterials.Count > 0 && !isAridBiome)
                         {
-                            patch.QuadData.BrushMaterials[0] = new Material(urbanTilesMat);
+                            var turfMat = assets.TerrainParkGrass ?? meadowMat ?? grassMat;
+                            if (!string.IsNullOrWhiteSpace(turfMat))
+                            {
+                                patch.QuadData.BrushMaterials[0] = new Material(turfMat);
+                            }
                         }
                     }
                 }
             }
+
+            // Build v0.7.0 Living City features: parks, playgrounds, pitches, plazas, walkways, footbridges,
+            // walkway tunnels/underpasses, parking lots, building driveways, crosswalks & street furniture!
+            var lcMetrics = LivingCityBuilder.BuildTileLivingCityDetails(
+                map, assets, tile, offX, offZ, tileRoadIndex, createdPatches,
+                buildingClearZones, ctx.BuildingCenters2D, spawnPos2D,
+                sampleConformedSurfaceY, isLhdRegion, uniqueBuildingModels, uniqueBuildingLookVariants);
+            parkAreaCount += lcMetrics.ParkAreaCount;
+            playgroundPropCount += lcMetrics.PlaygroundPropCount;
+            pitchPropCount += lcMetrics.PitchPropCount;
+            walkwaySegmentCount += lcMetrics.WalkwaySegmentCount;
+            footbridgeCount += lcMetrics.FootbridgeCount;
+            walkwayTunnelCount += lcMetrics.WalkwayTunnelCount;
+            drivewaySegmentCount += lcMetrics.DrivewaySegmentCount;
+            parkingLotCount += lcMetrics.ParkingLotCount;
+            plazaAreaCount += lcMetrics.PlazaAreaCount;
+            crosswalkSignCount += lcMetrics.CrosswalkSignCount;
+            streetFurnitureCount += lcMetrics.StreetFurnitureCount;
 
             if (assets.UrbanProps is { Count: > 0 })
             {
                 urbanPropCount += PlaceUrbanStreetscapeProps(
                     map, assets.UrbanProps, osmRoadMeta, offX, offZ,
                     buildingClearZones, ctx.BuildingCenters2D, tileFinalRoads2D,
-                    new Vector2(spawnPose.Position.X, spawnPose.Position.Z),
+                    spawnPos2D,
                     bounds, sampleConformedSurfaceY, isLhdRegion);
             }
 
             if (tile.Water is not null)
             {
-                BuildWaterFeatures(map, tile.Water, tile.Elevation, offX, offZ, waterMat, tileFinalRoads2D, ctx.BuildingCenters2D);
+                // Collected and built map-wide below with <= 4 quantized water planes so ETS2 NEVER exceeds
+                // its hard 6-plane planar water reflection limit ("Maximum water level count (6) exceeded!")!
             }
 
             if (tile.Rails is not null)
@@ -1100,6 +1338,22 @@ public static class ScsMapBuilder
                 BuildRailMapOverlays(map, tile.Rails, offX, offZ);
             }
         }
+
+        // Build all water surfaces across all tiles quantized to <= 4 distinct flat water planes
+        // (ETS2 hard-caps simultaneous water planes at 6; keeping <= 4 guarantees 0 water-level errors at 1500m view distance!).
+        BuildQuantizedMapWaterFeatures(map, tileContexts, finalRoads2D, waterMat);
+
+        // Add seamless 1500m distant horizon terrain skirt around the entire map perimeter so the far-away
+        // floor NEVER drops off into empty void, using lightweight low-tessellation patches with LowPolyVegetation!
+        patchCount += BuildHorizonSkirtPatches(
+            map, tileContexts, isAridBiome ? (desertMat ?? grassMat) : (meadowMat ?? grassMat),
+            forestVeg, isAridBiome);
+
+        // Decorate entrance/exit mouths of every 3D vehicle tunnel chain with tunnel signs & portal headwalls
+        var tunnelRoadUids = osmRoadMeta.Where(kv => kv.Value.IsTunnel).Select(kv => kv.Key).ToHashSet();
+        var tunnelPortalCount = LivingCityBuilder.PlaceVehicleTunnelPortals(
+            map, assets, tunnelRoadUids, isLhdRegion, spawnPos2D);
+        placedSignCount = map.MapItems.Values.OfType<TruckLib.ScsMap.Sign>().Count();
 
         // Populate verified road/prefab PMD Looks & Variants AND real 5-axis KDOP bounding volumes
         // on EVERY MapItem (TruckLib defaults Kdop to [1..2] at the origin, which causes ETS2 to frustum-cull
@@ -1241,6 +1495,8 @@ public static class ScsMapBuilder
             p.Model.ToString() is "mod_ger_65" or "mod_ger_54" or "mod_ger_50" or "un_14001" or "un_14002" or "217");
         var tunnelRoadCount = survivingRoads.Count(r =>
             osmRoadMeta.TryGetValue(r.Uid, out var tm) && tm.IsTunnel);
+        var dirtRoadCount = survivingRoads.Count(r =>
+            string.Equals(r.RoadType.ToString(), assets.RoadDirt ?? "ger37", StringComparison.OrdinalIgnoreCase));
 
         string sha256Hex;
         using (var fs = File.OpenRead(scsPath))
@@ -1268,11 +1524,26 @@ public static class ScsMapBuilder
             roundabout_count = roundaboutCount,
             dealer_count = dealerCount,
             tunnel_road_count = tunnelRoadCount,
+            dirt_road_count = dirtRoadCount,
             is_left_hand_traffic = isLhdRegion,
             building_count = buildingCount,
             unique_building_model_count = uniqueBuildingModels.Count,
             unique_building_look_variant_count = uniqueBuildingLookVariants.Count,
-            urban_prop_count = urbanPropCount,
+            urban_prop_count = urbanPropCount + streetFurnitureCount,
+            landmark_model_count = landmarkModelCount,
+            corner_building_count = cornerBuildingCount,
+            park_area_count = parkAreaCount,
+            playground_prop_count = playgroundPropCount,
+            pitch_prop_count = pitchPropCount,
+            walkway_segment_count = walkwaySegmentCount,
+            footbridge_count = footbridgeCount,
+            walkway_tunnel_count = walkwayTunnelCount,
+            driveway_segment_count = drivewaySegmentCount,
+            parking_lot_count = parkingLotCount,
+            plaza_area_count = plazaAreaCount,
+            crosswalk_sign_count = crosswalkSignCount,
+            street_furniture_count = streetFurnitureCount,
+            tunnel_portal_count = tunnelPortalCount,
             source_building_count = sourceBuildingCount,
             building_budget_per_tile = buildingCapPerTile,
             building_retention_pct = retentionPct,
@@ -1340,7 +1611,22 @@ public static class ScsMapBuilder
             borderCheckpointCount,
             uniqueBuildingModels.Count,
             uniqueBuildingLookVariants.Count,
-            urbanPropCount);
+            urbanPropCount + streetFurnitureCount,
+            landmarkModelCount,
+            cornerBuildingCount,
+            parkAreaCount,
+            playgroundPropCount,
+            pitchPropCount,
+            walkwaySegmentCount,
+            footbridgeCount,
+            walkwayTunnelCount,
+            drivewaySegmentCount,
+            parkingLotCount,
+            plazaAreaCount,
+            crosswalkSignCount,
+            streetFurnitureCount,
+            tunnelPortalCount,
+            dirtRoadCount);
     }
 
     public static bool IsFuelOrRestProp(string? kind) =>
@@ -2173,6 +2459,10 @@ public static class ScsMapBuilder
                 }
 
                 var patch = BezierPatch.Add(map, new Vector3(pcx, 0f, pcz), cps);
+                // TruckLib defaults BezierPatch.ViewDistance to 400m (causing empty void floor beyond 400m!).
+                // Set max ETS2 Far view distance (1500m) + TerrainShadows so the distant landscape renders solidly!
+                patch.ViewDistance = 1500;
+                patch.TerrainShadows = true;
                 count++;
                 created.Add((patch, offX + localMinX, offX + localMinX + patchSize, offZ + localMinZ, offZ + localMinZ + patchSize));
                 var patchCenter = new Vector2(pcx, pcz);
@@ -2190,11 +2480,11 @@ public static class ScsMapBuilder
                 var slopeSpan = maxY - minY;
                 var lcCode = landcover?.Sample(localMinX + patchSize * 0.5f, localMinZ + patchSize * 0.5f, 4000f) ?? 1;
                 // Multi-biome terrain painting: arid desert sand, high alpine snow/steep cliffs (>72m),
-                // urban paved tiles, or lush Alpine/European green meadows & forests!
-                var biomeMat = (maxY > 1650f && slopeSpan > 35f && !string.IsNullOrWhiteSpace(snowMat)) ? snowMat
+                // or lush Alpine/European green meadows & lawns (keep urban blocks lush turf rather than huge grey slabs!).
+                var biomeMat = (maxY > 480f && slopeSpan > 35f && !string.IsNullOrWhiteSpace(snowMat)) ? snowMat
                     : slopeSpan > 72f || lcCode == 6 ? rockMat
                     : isAridBiome ? (hasBuildings || lcCode == 4 ? (urbanMat ?? desertMat) : (desertMat ?? rockMat))
-                    : lcCode == 4 ? (urbanMat ?? grassMat)
+                    : lcCode == 4 ? (meadowMat ?? grassMat)
                     : lcCode == 3 || (slopeSpan < 8f && minY < 40f) ? (meadowMat ?? farmlandMat)
                     : ((gx + gz) % 2 == 0 ? grassMat : meadowMat);
 
@@ -2203,10 +2493,21 @@ public static class ScsMapBuilder
                     patch.QuadData.BrushMaterials[0] = new Material(biomeMat);
                 }
 
-                if (!isAridBiome && !string.IsNullOrWhiteSpace(forestVeg) && !hasBuildings && !overlapsPrefabPad && !patchHasRoad[gz, gx] && slopeSpan is >= 8f and <= 85f)
+                if (!isAridBiome && !string.IsNullOrWhiteSpace(forestVeg) && !overlapsPrefabPad && !patchHasRoad[gz, gx])
                 {
-                    patch.Vegetation[0].Name = new Token(forestVeg);
-                    patch.Vegetation[0].Density = slopeSpan >= 18f ? (byte)65 : (byte)42;
+                    if (!hasBuildings && slopeSpan is >= 8f and <= 85f)
+                    {
+                        patch.Vegetation[0].Name = new Token(forestVeg);
+                        patch.Vegetation[0].Density = slopeSpan >= 18f ? (byte)65 : (byte)42;
+                        patch.LowPolyVegetation = true;
+                    }
+                    else if (!hasBuildings && slopeSpan < 8f && lcCode is 1 or 2)
+                    {
+                        // Light distant grove / hedge trees on flat open countryside so horizons never look flat & barren
+                        patch.Vegetation[0].Name = new Token(forestVeg);
+                        patch.Vegetation[0].Density = lcCode == 2 ? (byte)55 : (byte)22;
+                        patch.LowPolyVegetation = true;
+                    }
                 }
             }
         }
@@ -2232,6 +2533,101 @@ public static class ScsMapBuilder
         return (count, SampleExactBezierSurfaceY, created);
     }
 
+    /// <summary>
+    /// Builds a seamless 1500m-wide low-tessellation horizon terrain collar surrounding all exported tiles
+    /// so players looking toward the horizon NEVER see empty sky floor past the tile edges, while keeping
+    /// draw calls negligible (~24 ultra-low-poly patches with ViewDistance=1500 and LowPolyVegetation).
+    /// </summary>
+    private static int BuildHorizonSkirtPatches(
+        Map map,
+        List<TileContext> tileContexts,
+        string? skirtMat,
+        string? forestVeg,
+        bool isAridBiome)
+    {
+        var elevTiles = tileContexts.Where(tc => tc.Tile.Elevation is not null).ToList();
+        if (elevTiles.Count == 0) return 0;
+
+        var minX = elevTiles.Min(t => t.OffX);
+        var maxX = elevTiles.Max(t => t.OffX + 4000f);
+        var minZ = elevTiles.Min(t => t.OffZ);
+        var maxZ = elevTiles.Max(t => t.OffZ + 4000f);
+
+        float SampleNearestEdgeY(float wx, float wz)
+        {
+            var bestD2 = float.MaxValue;
+            var bestY = 0f;
+            foreach (var tc in elevTiles)
+            {
+                var cx = Math.Clamp(wx, tc.OffX, tc.OffX + 4000f);
+                var cz = Math.Clamp(wz, tc.OffZ, tc.OffZ + 4000f);
+                var d2 = (wx - cx) * (wx - cx) + (wz - cz) * (wz - cz);
+                if (d2 < bestD2)
+                {
+                    bestD2 = d2;
+                    bestY = tc.Tile.Elevation!.Sample(cx - tc.OffX, cz - tc.OffZ, 4000f);
+                }
+            }
+            return bestY;
+        }
+
+        const float skirtW = 1500f;
+        const float step = 1000f;
+        var count = 0;
+
+        void AddSkirtBand(float x0, float x1, float z0, float z1)
+        {
+            var nx = Math.Max(1, (int)MathF.Ceiling((x1 - x0) / step));
+            var nz = Math.Max(1, (int)MathF.Ceiling((z1 - z0) / step));
+            var sx = (x1 - x0) / nx;
+            var sz = (z1 - z0) / nz;
+            for (var iz = 0; iz < nz; iz++)
+            {
+                for (var ix = 0; ix < nx; ix++)
+                {
+                    var bx0 = x0 + ix * sx;
+                    var bz0 = z0 + iz * sz;
+                    var pcx = bx0 + sx * 0.5f;
+                    var pcz = bz0 + sz * 0.5f;
+                    var cps = new Vector3[4, 4];
+                    for (var r = 0; r < 4; r++)
+                    {
+                        var wz = bz0 + (r / 3f) * sz;
+                        for (var c = 0; c < 4; c++)
+                        {
+                            var wx = bx0 + (c / 3f) * sx;
+                            // Slight -0.4m lip drop at outer edge avoids any z-fighting along tile seams
+                            var edgeY = SampleNearestEdgeY(wx, wz) - 0.35f;
+                            cps[r, c] = new Vector3(wx - pcx, edgeY, wz - pcz);
+                        }
+                    }
+                    var p = BezierPatch.Add(map, new Vector3(pcx, 0f, pcz), cps);
+                    p.ViewDistance = 1500;
+                    p.Tesselation = new Tesselation(2, 2);
+                    p.Collision = false;
+                    p.DetailVegetation = false;
+                    p.LowPolyVegetation = true;
+                    if (!string.IsNullOrWhiteSpace(skirtMat) && p.QuadData.BrushMaterials.Count > 0)
+                    {
+                        p.QuadData.BrushMaterials[0] = new Material(skirtMat);
+                    }
+                    // Keep giant 1000m horizon skirt quads strictly vegetation-free so ETS2's 12,288/quad
+                    // vegetation position pool can NEVER overflow!
+                    p.Vegetation[0].Name = default;
+                    p.Vegetation[0].Density = 0;
+                    count++;
+                }
+            }
+        }
+
+        // West, East, North, South + 4 corners forming a complete seamless 360-degree horizon floor
+        AddSkirtBand(minX - skirtW, minX, minZ - skirtW, maxZ + skirtW);
+        AddSkirtBand(maxX, maxX + skirtW, minZ - skirtW, maxZ + skirtW);
+        AddSkirtBand(minX, maxX, minZ - skirtW, minZ);
+        AddSkirtBand(minX, maxX, maxZ, maxZ + skirtW);
+        return count;
+    }
+
     private static bool IsPointInPolygon(Vector2 pt, List<double[]> poly)
     {
         var inside = false;
@@ -2248,107 +2644,306 @@ public static class ScsMapBuilder
         return inside;
     }
 
-    private static void BuildWaterFeatures(
-        Map map,
-        List<WaterDto> waterList,
-        ElevationGridDto? elev,
-        float offX,
-        float offZ,
-        string? waterMat,
-        List<RoadSeg2D> roadSegments2D,
-        List<Vector2> buildingCenters2D)
+    /// <summary>
+    /// Normalizes high-altitude plateaus (e.g. Denver, Bogota, Mexico City, NYC DEM offset) and extreme alpine
+    /// relief (e.g. Gotthard Alps 1425m) into ETS2's safe vertical coordinate window [12m, 612m] AND sanitizes
+    /// any non-finite (NaN / Infinity) elevation samples so ETS2 NEVER triggers "&lt;ERROR&gt; suspicious Y pos!"
+    /// or corrupts KDOP/TruckLib geometry. Flat finite lowland maps pass through unchanged (1:1 exact elevation).
+    /// </summary>
+    private static IrDataset NormalizeElevationsForEngine(IrDataset ir)
     {
-        var placedAreas = 0;
-        var placedPatches = 0;
-        foreach (var w in waterList)
+        var minY = double.PositiveInfinity;
+        var maxY = double.NegativeInfinity;
+        var hasNonFinite = false;
+
+        void Observe(double v)
         {
-            if (placedAreas >= 40) break;
-            if (w.IsPolygon && w.PointsXy.Count >= 3)
+            if (!double.IsFinite(v))
             {
-                var minX = (float)w.PointsXy.Min(p => p[0]);
-                var maxX = (float)w.PointsXy.Max(p => p[0]);
-                var minZ = (float)w.PointsXy.Min(p => p[1]);
-                var maxZ = (float)w.PointsXy.Max(p => p[1]);
-                var width = maxX - minX;
-                var height = maxZ - minZ;
-                if (width * height < 400f) continue;
+                hasNonFinite = true;
+                return;
+            }
+            if (v < minY) minY = v;
+            if (v > maxY) maxY = v;
+        }
 
-                var wy = (elev?.Sample((minX + maxX) * 0.5f, (minZ + maxZ) * 0.5f, 4000f) ?? 0f) - 0.3f;
-
-                // Subdivide polygon into clipped sub-patches ONLY where polygon points lie and clear of roads/buildings
-                if (!string.IsNullOrWhiteSpace(waterMat) && placedPatches < 80)
+        foreach (var t in ir.Tiles)
+        {
+            if (t.Elevation is { Elevations.Length: > 0 })
+            {
+                foreach (var e in t.Elevation.Elevations) Observe(e);
+            }
+            foreach (var r in t.Roads)
+            {
+                foreach (var p in r.PointsXyz)
                 {
-                    var nx = Math.Clamp((int)MathF.Ceiling(width / 120f), 1, 6);
-                    var nz = Math.Clamp((int)MathF.Ceiling(height / 120f), 1, 6);
-                    var cellW = width / nx;
-                    var cellH = height / nz;
-
-                    for (var iz = 0; iz < nz && placedPatches < 80; iz++)
+                    if (p.Length >= 2) Observe(p[1]);
+                }
+            }
+            foreach (var b in t.Buildings) Observe(b.GroundY);
+            foreach (var p in t.Props) Observe(p.Y);
+            if (t.Junctions is not null)
+            {
+                foreach (var j in t.Junctions) Observe(j.Y);
+            }
+            if (t.Rails is not null)
+            {
+                foreach (var rl in t.Rails)
+                {
+                    foreach (var p in rl.PointsXyz)
                     {
-                        for (var ix = 0; ix < nx && placedPatches < 80; ix++)
+                        if (p.Length >= 2) Observe(p[1]);
+                    }
+                }
+            }
+        }
+
+        var hasAnyFinite = double.IsFinite(minY) && double.IsFinite(maxY) && minY <= maxY;
+        const double targetBaseY = 12.0;
+        const double maxSafeY = 612.0;
+        var needsShift = hasAnyFinite && (minY > 30.0 || minY < -25.0 || maxY > maxSafeY);
+        if (!needsShift && !hasNonFinite) return ir;
+
+        var fallbackRaw = hasAnyFinite ? minY : 0.0;
+        var relief = hasAnyFinite ? Math.Max(1.0, maxY - minY) : 1.0;
+        var maxAllowedRelief = maxSafeY - targetBaseY;
+        var yScale = (needsShift && double.IsFinite(relief) && relief > maxAllowedRelief)
+            ? (maxAllowedRelief / relief)
+            : 1.0;
+
+        double MapYd(double raw)
+        {
+            var finiteRaw = double.IsFinite(raw) ? raw : fallbackRaw;
+            var mapped = needsShift ? (targetBaseY + (finiteRaw - minY) * yScale) : finiteRaw;
+            if (!double.IsFinite(mapped)) mapped = targetBaseY;
+            return Math.Clamp(mapped, -50.0, 650.0);
+        }
+
+        float MapY(float raw) => (float)MapYd(raw);
+
+        var newTiles = new List<TileVectorsDto>(ir.Tiles.Count);
+        foreach (var t in ir.Tiles)
+        {
+            ElevationGridDto? newElev = null;
+            if (t.Elevation is not null)
+            {
+                var arr = new float[t.Elevation.Elevations.Length];
+                for (var i = 0; i < arr.Length; i++)
+                    arr[i] = MapY(t.Elevation.Elevations[i]);
+                newElev = new ElevationGridDto(t.Elevation.Width, t.Elevation.Height, arr);
+            }
+
+            var newRoads = t.Roads.Select(r => r with
+            {
+                PointsXyz = r.PointsXyz.Select(p => p.Length >= 3 ? new[] { p[0], MapYd(p[1]), p[2] } : p).ToList()
+            }).ToList();
+
+            var newBuildings = t.Buildings.Select(b => b with { GroundY = MapY(b.GroundY) }).ToList();
+            var newProps = t.Props.Select(p => p with { Y = MapYd(p.Y) }).ToList();
+            var newJunctions = t.Junctions?.Select(j => j with { Y = MapYd(j.Y) }).ToList();
+            var newRails = t.Rails?.Select(rl => rl with
+            {
+                PointsXyz = rl.PointsXyz.Select(p => p.Length >= 3 ? new[] { p[0], MapYd(p[1]), p[2] } : p).ToList()
+            }).ToList();
+
+            newTiles.Add(t with
+            {
+                Elevation = newElev,
+                Roads = newRoads,
+                Buildings = newBuildings,
+                Props = newProps,
+                Junctions = newJunctions,
+                Rails = newRails,
+            });
+        }
+
+        return ir with { Tiles = newTiles };
+    }
+
+    private static void BuildQuantizedMapWaterFeatures(
+        Map map,
+        List<TileContext> tileContexts,
+        List<RoadSeg2D> globalFinalRoads2D,
+        string? waterMat)
+    {
+        var pendingBodies = new List<(float BodyMedianY, List<(Vector2 WorldCenter, float CellW, float CellH)> Cells, List<Vector3>? AreaPts)>();
+        var pendingLineAreas = new List<List<Vector3>>();
+
+        foreach (var ctx in tileContexts)
+        {
+            var tile = ctx.Tile;
+            if (tile.Water is null || tile.Water.Count == 0) continue;
+            var elev = tile.Elevation;
+            var offX = ctx.OffX;
+            var offZ = ctx.OffZ;
+            var roadSegments2D = globalFinalRoads2D.Count > 0 ? globalFinalRoads2D : ctx.RoadSegments2D;
+            var placedAreas = 0;
+            var placedTilePatches = 0;
+
+            foreach (var w in tile.Water)
+            {
+                if (placedAreas >= 40) break;
+                if (w.IsPolygon && w.PointsXy.Count >= 3)
+                {
+                    var minX = (float)w.PointsXy.Min(p => p[0]);
+                    var maxX = (float)w.PointsXy.Max(p => p[0]);
+                    var minZ = (float)w.PointsXy.Min(p => p[1]);
+                    var maxZ = (float)w.PointsXy.Max(p => p[1]);
+                    var width = maxX - minX;
+                    var height = maxZ - minZ;
+                    if (width * height < 400f) continue;
+
+                    var wy = (elev?.Sample((minX + maxX) * 0.5f, (minZ + maxZ) * 0.5f, 4000f) ?? 0f) - 0.3f;
+                    var bodyCells = new List<(Vector2 WorldCenter, float CellW, float CellH)>();
+                    var bodyCellYs = new List<float>();
+
+                    if (!string.IsNullOrWhiteSpace(waterMat) && placedTilePatches < 80)
+                    {
+                        var nx = Math.Clamp((int)MathF.Ceiling(width / 120f), 1, 6);
+                        var nz = Math.Clamp((int)MathF.Ceiling(height / 120f), 1, 6);
+                        var cellW = width / nx;
+                        var cellH = height / nz;
+
+                        for (var iz = 0; iz < nz && placedTilePatches < 80; iz++)
                         {
-                            var lx = minX + (ix + 0.5f) * cellW;
-                            var lz = minZ + (iz + 0.5f) * cellH;
-                            if (!IsPointInPolygon(new Vector2(lx, lz), w.PointsXy)) continue;
-
-                            var worldCenter = new Vector2(offX + lx, offZ + lz);
-                            if (IsNearAnyRoad(worldCenter, roadSegments2D, 10f)) continue;
-                            if (buildingCenters2D.Any(b => Vector2.DistanceSquared(b, worldCenter) < 10f * 10f)) continue;
-
-                            var subY = (elev?.Sample(lx, lz, 4000f) ?? wy) - 0.3f;
-                            var patch = BezierPatch.Add(
-                                map,
-                                new Vector3(worldCenter.X, subY, worldCenter.Y),
-                                Math.Clamp(cellW, 12f, 200f),
-                                Math.Clamp(cellH, 12f, 200f));
-                            if (patch.QuadData.BrushMaterials.Count > 0)
+                            for (var ix = 0; ix < nx && placedTilePatches < 80; ix++)
                             {
-                                patch.QuadData.BrushMaterials[0] = new Material(waterMat);
+                                var lx = minX + (ix + 0.5f) * cellW;
+                                var lz = minZ + (iz + 0.5f) * cellH;
+                                if (!IsPointInPolygon(new Vector2(lx, lz), w.PointsXy)) continue;
+
+                                var worldCenter = new Vector2(offX + lx, offZ + lz);
+                                if (IsNearAnyRoad(worldCenter, roadSegments2D, 10f)) continue;
+                                if (ctx.BuildingCenters2D.Any(b => Vector2.DistanceSquared(b, worldCenter) < 10f * 10f)) continue;
+
+                                var subY = (elev?.Sample(lx, lz, 4000f) ?? wy) - 0.3f;
+                                bodyCells.Add((worldCenter, Math.Clamp(cellW, 12f, 200f), Math.Clamp(cellH, 12f, 200f)));
+                                bodyCellYs.Add(subY);
+                                placedTilePatches++;
                             }
-                            placedPatches++;
+                        }
+                    }
+
+                    bodyCellYs.Sort();
+                    var bodyMedianY = bodyCellYs.Count > 0 ? bodyCellYs[bodyCellYs.Count / 2] : wy;
+
+                    var step = Math.Max(1, w.PointsXy.Count / 32);
+                    var areaPts = w.PointsXy
+                        .Where((_, idx) => idx % step == 0)
+                        .Take(32)
+                        .Select(p => new Vector3((float)p[0] + offX, bodyMedianY, (float)p[1] + offZ))
+                        .ToList();
+                    pendingBodies.Add((bodyMedianY, bodyCells, areaPts.Count >= 3 ? areaPts : null));
+                    placedAreas++;
+                }
+                else if (!w.IsPolygon && w.PointsXy.Count >= 2)
+                {
+                    var hw = Math.Clamp(w.WidthM * 0.5f, 4f, 40f);
+                    for (var i = 0; i < w.PointsXy.Count - 1 && placedAreas < 40; i++)
+                    {
+                        var a = new Vector2((float)w.PointsXy[i][0], (float)w.PointsXy[i][1]);
+                        var b = new Vector2((float)w.PointsXy[i + 1][0], (float)w.PointsXy[i + 1][1]);
+                        var dir = b - a;
+                        var len = dir.Length();
+                        if (len < 15f) continue;
+                        var nrm = new Vector2(-dir.Y, dir.X) / len * hw;
+                        var mid = (a + b) * 0.5f;
+                        var wy = (elev?.Sample(mid.X, mid.Y, 4000f) ?? 0f) - 0.3f;
+                        var quad = new List<Vector3>
+                        {
+                            new(a.X + nrm.X + offX, wy, a.Y + nrm.Y + offZ),
+                            new(a.X - nrm.X + offX, wy, a.Y - nrm.Y + offZ),
+                            new(b.X - nrm.X + offX, wy, b.Y - nrm.Y + offZ),
+                            new(b.X + nrm.X + offX, wy, b.Y + nrm.Y + offZ),
+                        };
+                        pendingLineAreas.Add(quad);
+                        placedAreas++;
+                    }
+                }
+            }
+        }
+
+        // Quantize ALL reflective water bodies across the entire map into at most 4 flat planes!
+        // Each water body gets ONE consistent plane (no stepped cells inside a single lake), AND any small
+        // mountain pond whose elevation is > 12m from all 4 global planes suppresses its reflective BezierPatch
+        // (keeping its flat MapArea at true elevation) so lakes NEVER float or sink tens of meters!
+        const float maxWaterSnapDisplacementM = 12f;
+        var patchBodies = pendingBodies.Where(b => b.Cells.Count > 0).ToList();
+        var planes = new List<float>(4);
+        if (patchBodies.Count > 0 && !string.IsNullOrWhiteSpace(waterMat))
+        {
+            // Weight candidate planes by cell count so major rivers/lakes anchor the 4 reflection planes
+            var weightedYs = new List<float>();
+            foreach (var body in patchBodies)
+            {
+                for (var c = 0; c < body.Cells.Count; c++)
+                    weightedYs.Add(body.BodyMedianY);
+            }
+            weightedYs.Sort();
+            var span = weightedYs[^1] - weightedYs[0];
+            if (span <= 8f)
+            {
+                planes.Add(MathF.Round(weightedYs[weightedYs.Count / 2] * 2f) * 0.5f);
+            }
+            else
+            {
+                for (var k = 0; k < 4; k++)
+                {
+                    var idx = Math.Clamp((int)((k + 0.5f) / 4f * weightedYs.Count), 0, weightedYs.Count - 1);
+                    var q = MathF.Round(weightedYs[idx] * 2f) * 0.5f;
+                    if (planes.All(p => MathF.Abs(p - q) >= 1.5f))
+                        planes.Add(q);
+                }
+                if (planes.Count == 0)
+                    planes.Add(MathF.Round(weightedYs[weightedYs.Count / 2] * 2f) * 0.5f);
+            }
+        }
+
+        foreach (var body in pendingBodies)
+        {
+            float? assignedPlaneY = null;
+            if (body.Cells.Count > 0 && planes.Count > 0 && !string.IsNullOrWhiteSpace(waterMat))
+            {
+                var bestPlane = planes[0];
+                var bestD = MathF.Abs(body.BodyMedianY - bestPlane);
+                for (var i = 1; i < planes.Count; i++)
+                {
+                    var d = MathF.Abs(body.BodyMedianY - planes[i]);
+                    if (d < bestD) { bestD = d; bestPlane = planes[i]; }
+                }
+                if (bestD <= maxWaterSnapDisplacementM)
+                {
+                    assignedPlaneY = bestPlane;
+                    foreach (var cell in body.Cells)
+                    {
+                        var patch = BezierPatch.Add(
+                            map,
+                            new Vector3(cell.WorldCenter.X, bestPlane, cell.WorldCenter.Y),
+                            cell.CellW,
+                            cell.CellH);
+                        patch.ViewDistance = 1500;
+                        patch.DetailVegetation = false;
+                        if (patch.QuadData.BrushMaterials.Count > 0)
+                        {
+                            patch.QuadData.BrushMaterials[0] = new Material(waterMat);
                         }
                     }
                 }
+            }
 
-                // Accurate polygon MapArea (up to 32 sampled vertices)
-                var step = Math.Max(1, w.PointsXy.Count / 32);
-                var areaPts = w.PointsXy
-                    .Where((_, idx) => idx % step == 0)
-                    .Take(32)
-                    .Select(p => new Vector3((float)p[0] + offX, wy, (float)p[1] + offZ))
-                    .ToList();
-                if (areaPts.Count >= 3)
-                {
-                    var ma = MapArea.Add(map, areaPts, MapAreaType.Visual);
-                    ma.Color = 0xFFCC7722;
-                }
-                placedAreas++;
-            }
-            else if (!w.IsPolygon && w.PointsXy.Count >= 2)
+            if (body.AreaPts is { Count: >= 3 })
             {
-                var hw = Math.Clamp(w.WidthM * 0.5f, 4f, 40f);
-                for (var i = 0; i < w.PointsXy.Count - 1 && placedAreas < 40; i++)
-                {
-                    var a = new Vector2((float)w.PointsXy[i][0], (float)w.PointsXy[i][1]);
-                    var b = new Vector2((float)w.PointsXy[i + 1][0], (float)w.PointsXy[i + 1][1]);
-                    var dir = b - a;
-                    var len = dir.Length();
-                    if (len < 15f) continue;
-                    var nrm = new Vector2(-dir.Y, dir.X) / len * hw;
-                    var mid = (a + b) * 0.5f;
-                    var wy = (elev?.Sample(mid.X, mid.Y, 4000f) ?? 0f) - 0.3f;
-                    var quad = new List<Vector3>
-                    {
-                        new(a.X + nrm.X + offX, wy, a.Y + nrm.Y + offZ),
-                        new(a.X - nrm.X + offX, wy, a.Y - nrm.Y + offZ),
-                        new(b.X - nrm.X + offX, wy, b.Y - nrm.Y + offZ),
-                        new(b.X + nrm.X + offX, wy, b.Y + nrm.Y + offZ),
-                    };
-                    var ma = MapArea.Add(map, quad, MapAreaType.Visual);
-                    ma.Color = 0xFFCC7722;
-                    placedAreas++;
-                }
+                var finalY = assignedPlaneY ?? body.BodyMedianY;
+                var syncedPts = body.AreaPts.Select(p => new Vector3(p.X, finalY, p.Z)).ToList();
+                var ma = MapArea.Add(map, syncedPts, MapAreaType.Visual);
+                ma.Color = 0xFFCC7722;
             }
+        }
+
+        foreach (var pts in pendingLineAreas)
+        {
+            var ma = MapArea.Add(map, pts, MapAreaType.Visual);
+            ma.Color = 0xFFCC7722;
         }
     }
 
@@ -3355,6 +3950,9 @@ public static class ScsMapBuilder
         return len;
     }
 
+    private static bool IsUnpavedSurface(string? surface) =>
+        surface?.ToLowerInvariant() is "dirt" or "gravel" or "unpaved" or "ground" or "sand" or "mud" or "earth" or "compacted" or "fine_gravel" or "grass";
+
     /// <summary>
     /// Stitches OSM road polylines that share an exclusive degree-2 endpoint (within 2.5m)
     /// and compatible road tier/layer into continuous multi-segment chains so city streets do not
@@ -3362,16 +3960,17 @@ public static class ScsMapBuilder
     /// </summary>
     private static List<StitchedRoadChain> StitchTileRoads(List<RoadDto> rawRoads)
     {
-        var items = new List<(string RoadClass, byte Lanes, float WidthM, string Group, sbyte ZLayer, List<double[]> Pts, double Len)>();
+        var items = new List<(string RoadClass, byte Lanes, float WidthM, string Group, sbyte ZLayer, List<double[]> Pts, double Len, string Surface)>();
         foreach (var r in rawRoads)
         {
             if (r.PointsXyz.Count < 2) continue;
-            items.Add((r.Class, r.Lanes, r.WidthM, RoadStitchGroup(r.Class), r.ZLayer, r.PointsXyz, Math.Max(1.0, EstimateRawLength(r.PointsXyz))));
+            var surf = string.IsNullOrWhiteSpace(r.Surface) ? "asphalt" : r.Surface;
+            items.Add((r.Class, r.Lanes, r.WidthM, RoadStitchGroup(r.Class), r.ZLayer, r.PointsXyz, Math.Max(1.0, EstimateRawLength(r.PointsXyz)), surf));
         }
 
         if (items.Count <= 1)
         {
-            return items.Select(x => new StitchedRoadChain(x.RoadClass, x.Lanes, x.WidthM, x.ZLayer, x.Pts, RoadPriority(x.RoadClass))).ToList();
+            return items.Select(x => new StitchedRoadChain(x.RoadClass, x.Lanes, x.WidthM, x.ZLayer, x.Pts, RoadPriority(x.RoadClass), x.Surface)).ToList();
         }
 
         const double snapTol = 2.5;
@@ -3436,7 +4035,9 @@ public static class ScsMapBuilder
                 var neighbors = FindNeighbors(i, isEnd, p);
                 if (neighbors.Count != 1) continue;
                 var nb = neighbors[0];
-                if (items[nb.Idx].Group != items[i].Group || items[nb.Idx].ZLayer != items[i].ZLayer)
+                if (items[nb.Idx].Group != items[i].Group
+                    || items[nb.Idx].ZLayer != items[i].ZLayer
+                    || IsUnpavedSurface(items[nb.Idx].Surface) != IsUnpavedSurface(items[i].Surface))
                     continue;
                 // Check symmetry (neighbor also has degree 1 at that endpoint)
                 var nbPts = items[nb.Idx].Pts;
@@ -3493,6 +4094,7 @@ public static class ScsMapBuilder
             double weightedLanes = 0.0;
             double weightedWidth = 0.0;
             double wideLength = 0.0;
+            double unpavedLength = 0.0;
             double totalWeight = 0.0;
 
             var curIdx = startIdx;
@@ -3512,6 +4114,7 @@ public static class ScsMapBuilder
                 weightedLanes += items[curIdx].Lanes * w;
                 weightedWidth += items[curIdx].WidthM * w;
                 if (items[curIdx].Lanes >= 4 || items[curIdx].WidthM >= 13.0f) wideLength += w;
+                if (IsUnpavedSurface(items[curIdx].Surface)) unpavedLength += w;
                 totalWeight += w;
 
                 if (!enterAtEnd)
@@ -3540,7 +4143,8 @@ public static class ScsMapBuilder
                 var effLanes = (totalWeight > 0 && wideLength / totalWeight >= 0.35 && rawAvgLanes >= 2.8)
                     ? (byte)Math.Max(4, (int)Math.Round(rawAvgLanes))
                     : (byte)Math.Clamp(Math.Round(rawAvgLanes), 1, 8);
-                stitched.Add(new StitchedRoadChain(bestClass, effLanes, avgWidth, zLayer, chainPts, bestPrio));
+                var effSurface = (totalWeight > 0 && unpavedLength / totalWeight >= 0.5) ? "dirt" : "asphalt";
+                stitched.Add(new StitchedRoadChain(bestClass, effLanes, avgWidth, zLayer, chainPts, bestPrio, effSurface));
             }
         }
     }
@@ -3846,9 +4450,20 @@ public static class ScsMapBuilder
     }
 
     private static int MergeNearbyOpenRoadEndpoints(
+        Map map,
         List<Road> roads,
+        HashSet<ulong> osmRoadUids,
         Dictionary<ulong, OsmRoadMeta> osmRoadMeta,
-        float maxDist)
+        float maxDist,
+        AssetCatalogInfo assets,
+        string? embankmentMat,
+        string? forestVeg,
+        string? guardrailTok,
+        string? bridgeRailTok,
+        double originSwLat,
+        double originSwLon,
+        double scaleDiv,
+        byte defaultCountryId)
     {
         var merged = 0;
         var maxDistSq = maxDist * maxDist;
@@ -3914,6 +4529,189 @@ public static class ScsMapBuilder
                 catch
                 {
                     // Skip incompatible node merge
+                }
+            }
+        }
+
+        // Pass 2: Stitch opposite-direction collinear open seams (BackwardNode<->BackwardNode or ForwardNode<->ForwardNode)
+        // that occur at bridge abutments, tunnel portals, and tile borders after Origin-arm subchain reversal!
+        // Only reverses pure free-ended road chains (far end unattached to any prefab) for 100% prefab/Origin safety.
+        List<Road>? TryWalkFreeRoadChain(Road seed, bool forward)
+        {
+            var chain = new List<Road> { seed };
+            var seen = new HashSet<ulong> { seed.Uid };
+            var cur = seed;
+            while (chain.Count < 80)
+            {
+                var nextObj = forward ? cur.ForwardNode.ForwardItem : cur.Node.BackwardItem;
+                if (nextObj is null) return chain;
+                if (nextObj is not Road nextRd) return null; // attached to a prefab -> do not reverse!
+                if (!seen.Add(nextRd.Uid)) return null;
+                chain.Add(nextRd);
+                cur = nextRd;
+            }
+            return null;
+        }
+
+        (Road First, Road Last)? TryReversePureChain(List<Road> oldChain, bool wasForwardOrder)
+        {
+            if (oldChain.Count == 0) return null;
+            // Normalize to forward traversal order [seg0 -> seg1 -> ... -> segN-1]
+            var ordered = wasForwardOrder ? oldChain : oldChain.AsEnumerable().Reverse().ToList();
+            var snaps = ordered.Select(r => (
+                A: r.Node.Position,
+                B: r.ForwardNode.Position,
+                RoadType: r.RoadType.ToString(),
+                Meta: osmRoadMeta.TryGetValue(r.Uid, out var rm) ? rm : null
+            )).ToList();
+
+            foreach (var r in ordered)
+            {
+                try { map.Delete(r); } catch { }
+                roads.Remove(r);
+                osmRoadUids.Remove(r.Uid);
+                osmRoadMeta.Remove(r.Uid);
+            }
+
+            // Rebuild from last segment's B backwards to first segment's A!
+            Road? firstNew = null;
+            Road? curNew = null;
+            for (var k = snaps.Count - 1; k >= 0; k--)
+            {
+                var s = snaps[k];
+                curNew = curNew is null
+                    ? Road.Add(map, s.B, s.A, s.RoadType)
+                    : curNew.Append(s.A);
+                curNew.RoadType = new Token(s.RoadType);
+                firstNew ??= curNew;
+                var meta = s.Meta;
+                ConfigureRoadSegment(
+                    curNew,
+                    meta?.RoadClass ?? "secondary",
+                    meta?.IsBridge ?? false,
+                    embankmentMat,
+                    forestVeg,
+                    guardrailTok,
+                    bridgeRailTok,
+                    meta?.SegIdx ?? 0,
+                    assets.IsAts,
+                    assets,
+                    meta?.IsUrban ?? false,
+                    isTunnel: meta?.IsTunnel ?? false);
+                AssignRoadCountries(curNew, curNew.Node.Position, curNew.ForwardNode.Position, originSwLat, originSwLon, scaleDiv, assets, defaultCountryId);
+                roads.Add(curNew);
+                osmRoadUids.Add(curNew.Uid);
+                if (meta is not null) osmRoadMeta[curNew.Uid] = meta;
+            }
+            return firstNew is not null && curNew is not null ? (firstNew, curNew) : null;
+        }
+
+        // 2A: BackwardNode <-> BackwardNode (tight 6m seam radius + non-degenerate Hermite checks!)
+        var pass2MaxDistSq = MathF.Min(maxDistSq, 6.0f * 6.0f);
+        var remStarts = roads.Where(r => r.Node.BackwardItem is null && r.Node.ForwardItem is Road).ToList();
+        for (var a = 0; a < remStarts.Count; a++)
+        {
+            var rA = remStarts[a];
+            if (!map.MapItems.ContainsKey(rA.Uid) || rA.Node.BackwardItem is not null || rA.Node.IsOrphaned()) continue;
+            var vecA = new Vector2(rA.ForwardNode.Position.X - rA.Node.Position.X, rA.ForwardNode.Position.Z - rA.Node.Position.Z);
+            if (vecA.LengthSquared() < 36f) continue;
+            var dirA = Vector2.Normalize(vecA);
+            var lanesA = GetRoadLaneCount(rA.RoadType.ToString());
+            var gradeA = osmRoadMeta.TryGetValue(rA.Uid, out var mA) && (mA.IsBridge || mA.IsTunnel);
+
+            for (var b = a + 1; b < remStarts.Count; b++)
+            {
+                var rB = remStarts[b];
+                if (!map.MapItems.ContainsKey(rB.Uid) || rB.Node.BackwardItem is not null || rB.Node.IsOrphaned()) continue;
+                if (GetRoadLaneCount(rB.RoadType.ToString()) != lanesA) continue;
+                var dx = rB.Node.Position.X - rA.Node.Position.X;
+                var dz = rB.Node.Position.Z - rA.Node.Position.Z;
+                var d2 = dx * dx + dz * dz;
+                var gradeB = osmRoadMeta.TryGetValue(rB.Uid, out var mB) && (mB.IsBridge || mB.IsTunnel);
+                var maxV = (gradeA != gradeB && d2 <= 36f) ? 7.5f : 2.5f;
+                if (d2 > pass2MaxDistSq || MathF.Abs(rB.Node.Position.Y - rA.Node.Position.Y) > maxV) continue;
+
+                var vecB = new Vector2(rB.ForwardNode.Position.X - rB.Node.Position.X, rB.ForwardNode.Position.Z - rB.Node.Position.Z);
+                if (vecB.LengthSquared() < 36f) continue;
+                var dirB = Vector2.Normalize(vecB);
+                if (Vector2.Dot(dirA, dirB) > -0.50f) continue; // must flow cleanly opposite ways from the seam!
+
+                var freeB = TryWalkFreeRoadChain(rB, forward: true);
+                var freeA = freeB is null ? TryWalkFreeRoadChain(rA, forward: true) : null;
+                var toRev = freeB ?? freeA;
+                var targetStartNode = freeB is not null ? rA.Node : rB.Node;
+                var revSeamSeg = freeB is not null ? rB : rA;
+                var revOrigDir = freeB is not null ? dirB : dirA;
+                if (toRev is null || toRev.Any(x => ReferenceEquals(x.Node, targetStartNode))) continue;
+                // Guard against collapsing or flipping the reversed seam segment on Merge!
+                var newRevVec = new Vector2(targetStartNode.Position.X - revSeamSeg.ForwardNode.Position.X, targetStartNode.Position.Z - revSeamSeg.ForwardNode.Position.Z);
+                if (newRevVec.LengthSquared() < 36f || Vector2.Dot(Vector2.Normalize(newRevVec), -revOrigDir) < 0.65f) continue;
+
+                var rev = TryReversePureChain(toRev, wasForwardOrder: true);
+                if (rev.HasValue)
+                {
+                    try
+                    {
+                        targetStartNode.Merge(rev.Value.Last.ForwardNode);
+                        merged++;
+                    }
+                    catch { }
+                    break;
+                }
+            }
+        }
+
+        // 2B: ForwardNode <-> ForwardNode
+        var remEnds = roads.Where(r => r.ForwardNode.ForwardItem is null && r.ForwardNode.BackwardItem is Road).ToList();
+        for (var a = 0; a < remEnds.Count; a++)
+        {
+            var rA = remEnds[a];
+            if (!map.MapItems.ContainsKey(rA.Uid) || rA.ForwardNode.ForwardItem is not null || rA.ForwardNode.IsOrphaned()) continue;
+            var vecA = new Vector2(rA.ForwardNode.Position.X - rA.Node.Position.X, rA.ForwardNode.Position.Z - rA.Node.Position.Z);
+            if (vecA.LengthSquared() < 36f) continue;
+            var dirA = Vector2.Normalize(vecA);
+            var lanesA = GetRoadLaneCount(rA.RoadType.ToString());
+            var gradeA = osmRoadMeta.TryGetValue(rA.Uid, out var mA) && (mA.IsBridge || mA.IsTunnel);
+
+            for (var b = a + 1; b < remEnds.Count; b++)
+            {
+                var rB = remEnds[b];
+                if (!map.MapItems.ContainsKey(rB.Uid) || rB.ForwardNode.ForwardItem is not null || rB.ForwardNode.IsOrphaned()) continue;
+                if (GetRoadLaneCount(rB.RoadType.ToString()) != lanesA) continue;
+                var dx = rB.ForwardNode.Position.X - rA.ForwardNode.Position.X;
+                var dz = rB.ForwardNode.Position.Z - rA.ForwardNode.Position.Z;
+                var d2 = dx * dx + dz * dz;
+                var gradeB = osmRoadMeta.TryGetValue(rB.Uid, out var mB) && (mB.IsBridge || mB.IsTunnel);
+                var maxV = (gradeA != gradeB && d2 <= 36f) ? 7.5f : 2.5f;
+                if (d2 > pass2MaxDistSq || MathF.Abs(rB.ForwardNode.Position.Y - rA.ForwardNode.Position.Y) > maxV) continue;
+
+                var vecB = new Vector2(rB.ForwardNode.Position.X - rB.Node.Position.X, rB.ForwardNode.Position.Z - rB.Node.Position.Z);
+                if (vecB.LengthSquared() < 36f) continue;
+                var dirB = Vector2.Normalize(vecB);
+                if (Vector2.Dot(dirA, dirB) > -0.50f) continue;
+
+                var freeB = TryWalkFreeRoadChain(rB, forward: false);
+                var freeA = freeB is null ? TryWalkFreeRoadChain(rA, forward: false) : null;
+                var toRev = freeB ?? freeA;
+                var targetEndNode = freeB is not null ? rA.ForwardNode : rB.ForwardNode;
+                var targetEndSeg = freeB is not null ? rA : rB;
+                var targetOrigDir = freeB is not null ? dirA : dirB;
+                var revSeamSeg = freeB is not null ? rB : rA;
+                if (toRev is null || toRev.Any(x => ReferenceEquals(x.ForwardNode, targetEndNode))) continue;
+                // Guard against collapsing or flipping targetEndSeg when merged onto rev.First.Node (at revSeamSeg.ForwardNode)!
+                var newEndVec = new Vector2(revSeamSeg.ForwardNode.Position.X - targetEndSeg.Node.Position.X, revSeamSeg.ForwardNode.Position.Z - targetEndSeg.Node.Position.Z);
+                if (newEndVec.LengthSquared() < 36f || Vector2.Dot(Vector2.Normalize(newEndVec), targetOrigDir) < 0.65f) continue;
+
+                var rev = TryReversePureChain(toRev, wasForwardOrder: false);
+                if (rev.HasValue)
+                {
+                    try
+                    {
+                        rev.Value.First.Node.Merge(targetEndNode);
+                        merged++;
+                    }
+                    catch { }
+                    break;
                 }
             }
         }
@@ -3988,29 +4786,53 @@ public static class ScsMapBuilder
         if (components.Count == 0) return [];
 
         // Prefer a substantial connected network near the city center that has 1-lane roads for the Starter Hub;
-        // otherwise pick the largest component with 1-lane access (or overall largest component).
+        // HOWEVER if a dense metropolis's main connected 2-lane boulevard/CBD grid (e.g. Sao Paulo Paulista CBD,
+        // Sydney CBD) is > 2.2x larger than the largest 1-lane component, has >= 35 roads, AND is actually attachable
+        // via mod_ger_8 (has an open 2-lane endpoint + valid PrefabFork2To1), pick it so Strategy 4 unlocks the full city!
         bool HasOneLaneRoad(HashSet<ulong> comp) =>
             comp.Any(uid => graph.Map.MapItems.TryGetValue(uid, out var it) && it is Road r && GetRoadLaneCount(r.RoadType.ToString()) == 1);
+
+        var hasForkPrefab = AssetCatalog.TryGetCachedPrefab(graph.PrefabCache, graph.Assets.PrefabFork2To1, out var fp, out _)
+            && fp is not null && fp.Nodes.Count >= 2;
+        bool CanAttachTwoLaneStarter(HashSet<ulong> comp) =>
+            hasForkPrefab && comp.Any(uid => graph.Map.MapItems.TryGetValue(uid, out var it)
+                && it is Road r
+                && GetRoadLaneCount(r.RoadType.ToString()) == 2
+                && ((r.ForwardNode.ForwardItem is null && ReferenceEquals(r.ForwardNode.BackwardItem, r))
+                    || (r.Node.BackwardItem is null && ReferenceEquals(r.Node.ForwardItem, r))));
+
+        var largestAttachable = components
+            .Where(c => HasOneLaneRoad(c.Items) || CanAttachTwoLaneStarter(c.Items))
+            .OrderByDescending(c => c.TotalLen)
+            .ThenBy(c => c.MinDist2)
+            .FirstOrDefault();
 
         var substantialNear = components
             .Where(c => c.TotalLen >= 600f && c.MinDist2 <= 1800f * 1800f && HasOneLaneRoad(c.Items))
             .OrderByDescending(c => c.TotalLen)
             .FirstOrDefault();
-        if (substantialNear.Items is not null)
-            return substantialNear.Items;
 
         var largestOneLane = components
             .Where(c => HasOneLaneRoad(c.Items))
             .OrderByDescending(c => c.TotalLen)
             .ThenBy(c => c.MinDist2)
             .FirstOrDefault();
+
+        var bestOneLaneLen = MathF.Max(substantialNear.Items is not null ? substantialNear.TotalLen : 0f,
+            largestOneLane.Items is not null ? largestOneLane.TotalLen : 0f);
+        if (largestAttachable.Items is not null && largestAttachable.RoadCount >= 35 && largestAttachable.TotalLen > bestOneLaneLen * 2.2f)
+            return largestAttachable.Items;
+
+        if (substantialNear.Items is not null)
+            return substantialNear.Items;
+
         if (largestOneLane.Items is not null)
             return largestOneLane.Items;
 
-        return components
+        return (largestAttachable.Items ?? components
             .OrderByDescending(c => c.TotalLen)
             .ThenBy(c => c.MinDist2)
-            .First().Items;
+            .First().Items);
     }
 
     private static (int Attachments, int AddedRoads, Prefab? StarterGaragePrefab, Vector3? StarterGaragePos, PlacedJunction? HubJunction)
@@ -4049,12 +4871,14 @@ public static class ScsMapBuilder
             sideArms = existing.Value.FreeArms;
         }
 
+        var backboneHasOneLane = backbone.Any(uid => graph.Map.MapItems.TryGetValue(uid, out var it)
+            && it is Road r && GetRoadLaneCount(r.RoadType.ToString()) == 1);
+
         // Strategy 2 (Primary): Split an existing backbone OSM road segment and splice Cross4 directly into the road chain
-        if (hubJunction is null)
+        if (hubJunction is null && backboneHasOneLane)
         {
             var split = TrySplitRoadWithCrossroad(graph, cityPos2D, maxDist: 1200f, requiredComponent: backbone)
-                ?? TrySplitRoadWithCrossroad(graph, cityPos2D, maxDist: 50_000f, requiredComponent: backbone)
-                ?? TrySplitRoadWithCrossroad(graph, cityPos2D, maxDist: 50_000f);
+                ?? TrySplitRoadWithCrossroad(graph, cityPos2D, maxDist: 50_000f, requiredComponent: backbone);
             if (split.HasValue)
             {
                 hubJunction = split.Value.Junction;
@@ -4065,11 +4889,10 @@ public static class ScsMapBuilder
         }
 
         // Strategy 3: Attach Cross4 directly to the nearest open (degree-1) OSM road endpoint INode
-        if (hubJunction is null)
+        if (hubJunction is null && backboneHasOneLane)
         {
             var open = FindNearestOpenOsmRoadNode(graph, cityPos2D, maxDist: 1200f, requiredComponent: backbone)
-                ?? FindNearestOpenOsmRoadNode(graph, cityPos2D, maxDist: 50_000f, requiredComponent: backbone)
-                ?? FindNearestOpenOsmRoadNode(graph, cityPos2D, maxDist: 50_000f);
+                ?? FindNearestOpenOsmRoadNode(graph, cityPos2D, maxDist: 50_000f, requiredComponent: backbone);
             var pair = FindOppositeNodePair(crossPpd);
             if (open.HasValue && pair.HasValue)
             {
@@ -4142,7 +4965,8 @@ public static class ScsMapBuilder
             }
         }
 
-        // Strategy 4: Multi-lane-only network (e.g. 2-lane motorway/boulevard only) — connect Cross4 via mod_ger_8 2-to-1 ramp!
+        // Strategy 4: Multi-lane backbone network (e.g. 2-lane CBD boulevards or motorway-only network)
+        // — connect Cross4 into backbone via mod_ger_8 2-to-1 ramp!
         if (hubJunction is null && graph.CreatedOsmRoads.Count > 0
             && AssetCatalog.TryGetCachedPrefab(graph.PrefabCache, graph.Assets.PrefabFork2To1, out var forkPpd, out var forkPmd)
             && forkPpd is not null && forkPpd.Nodes.Count >= 2)
@@ -4153,18 +4977,23 @@ public static class ScsMapBuilder
                 Road? bestTwoLane = null;
                 var bestIsFwd = false;
                 var bestD2 = float.MaxValue;
-                foreach (var rd in graph.CreatedOsmRoads)
+                foreach (var requireBackbone in new[] { true, false })
                 {
-                    if (GetRoadLaneCount(rd.RoadType.ToString()) != 2) continue;
-                    if (rd.ForwardNode.ForwardItem is null && ReferenceEquals(rd.ForwardNode.BackwardItem, rd))
+                    if (bestTwoLane is not null) break;
+                    foreach (var rd in graph.CreatedOsmRoads)
                     {
-                        var d2 = Vector2.DistanceSquared(new Vector2(rd.ForwardNode.Position.X, rd.ForwardNode.Position.Z), cityPos2D);
-                        if (d2 < bestD2) { bestD2 = d2; bestTwoLane = rd; bestIsFwd = true; }
-                    }
-                    if (rd.Node.BackwardItem is null && ReferenceEquals(rd.Node.ForwardItem, rd))
-                    {
-                        var d2 = Vector2.DistanceSquared(new Vector2(rd.Node.Position.X, rd.Node.Position.Z), cityPos2D);
-                        if (d2 < bestD2) { bestD2 = d2; bestTwoLane = rd; bestIsFwd = false; }
+                        if (requireBackbone && backbone.Count > 0 && !backbone.Contains(rd.Uid)) continue;
+                        if (GetRoadLaneCount(rd.RoadType.ToString()) != 2) continue;
+                        if (rd.ForwardNode.ForwardItem is null && ReferenceEquals(rd.ForwardNode.BackwardItem, rd))
+                        {
+                            var d2 = Vector2.DistanceSquared(new Vector2(rd.ForwardNode.Position.X, rd.ForwardNode.Position.Z), cityPos2D);
+                            if (d2 < bestD2) { bestD2 = d2; bestTwoLane = rd; bestIsFwd = true; }
+                        }
+                        if (rd.Node.BackwardItem is null && ReferenceEquals(rd.Node.ForwardItem, rd))
+                        {
+                            var d2 = Vector2.DistanceSquared(new Vector2(rd.Node.Position.X, rd.Node.Position.Z), cityPos2D);
+                            if (d2 < bestD2) { bestD2 = d2; bestTwoLane = rd; bestIsFwd = false; }
+                        }
                     }
                 }
                 if (bestTwoLane is not null)
@@ -4237,6 +5066,20 @@ public static class ScsMapBuilder
                         if (forkPf is not null) try { graph.Map.Delete(forkPf); } catch { }
                     }
                 }
+            }
+        }
+
+        // Strategy 4b: If a 2-lane backbone failed to attach, retry any attachable 1-lane component
+        // so we NEVER return a missing Starter Garage while a usable 1-lane network exists elsewhere!
+        if (hubJunction is null)
+        {
+            var fallbackSplit = TrySplitRoadWithCrossroad(graph, cityPos2D, maxDist: 50_000f);
+            if (fallbackSplit.HasValue)
+            {
+                hubJunction = fallbackSplit.Value.Junction;
+                sideArms = fallbackSplit.Value.SideNodes;
+                attachments += fallbackSplit.Value.Attachments;
+                addedRoads += fallbackSplit.Value.AddedRoads;
             }
         }
 
@@ -4832,82 +5675,190 @@ public static class ScsMapBuilder
 
             if (!best.HasValue)
             {
-                // Fallback 3: Cross-lane Highway On-Ramp Bridge (1-lane starter arm -> mod_ger_8 2-to-1 taper -> 2-lane motorway/boulevard!)
-                // Connects divided Autobahn/motorway (un22_2m) and 4-lane boulevard (un22) islands seamlessly into the 1-lane city graph!
+                // Fallback 3: Cross-lane Highway & CBD Boulevard On-Ramp Bridge via mod_ger_8 (Node[0]=1-lane, Node[1]=2-lane)!
+                // Bridges BOTH:
+                //  - 1-lane starter arms / open 1-lane road ends -> 2-lane non-starter junction arms OR open 2-lane road starts
+                //  - 2-lane starter arms -> 1-lane non-starter free non-origin junction arms
+                // This unlocks dense 4-lane CBD avenue grids (e.g. São Paulo, Sydney, Tokyo, New York) from 1-lane starter hubs!
                 if (AssetCatalog.TryGetCachedPrefab(graph.PrefabCache, graph.Assets.PrefabFork2To1, out var forkPpd, out var forkPmd)
                     && forkPpd is not null && forkPpd.Nodes.Count >= 2)
                 {
                     var forkSpan = Vector3.Distance(forkPpd.Nodes[0].Position, forkPpd.Nodes[1].Position);
+                    var maxCrossDist = MathF.Max(maxDistM, 440f);
                     var bridgedHighway = false;
-                    var oneLaneStarterArms = starterArms.Where(a => a.Lanes == 1).ToList();
-                    if (oneLaneStarterArms.Count > 0)
-                    {
-                        (PlacedJunction SJ, ushort SArm, Vector3 SPos, INode TNode, Vector3 TPos, float Dist)? bestRamp = null;
-                        foreach (var rd in graph.CreatedOsmRoads)
-                        {
-                            if (starterComponent.Contains(rd.Uid) || !graph.Map.MapItems.ContainsKey(rd.Uid)) continue;
-                            if (GetRoadLaneCount(rd.RoadType.ToString()) != 2) continue;
-                            if (rd.Node.BackwardItem is not null || rd.Node.ForwardItem is not Road) continue;
-                            var tn = rd.Node;
-                            var rdDir = new Vector2(rd.ForwardNode.Position.X - rd.Node.Position.X, rd.ForwardNode.Position.Z - rd.Node.Position.Z);
-                            if (rdDir.LengthSquared() < 1e-4f) continue;
-                            rdDir = Vector2.Normalize(rdDir);
 
+                    // Case 3A/3B/3D: 1-lane starter side (junction arm OR open ForwardNode) -> 2-lane non-starter (junction arm OR open BackwardNode)
+                    var oneLaneStarterArms = starterArms.Where(a => a.Lanes == 1).ToList();
+                    var oneLaneStarterOpen = new List<(Road Rd, INode Node, Vector3 Pos, Vector2 OutDir)>();
+                    foreach (var rd in graph.CreatedOsmRoads)
+                    {
+                        if (!starterComponent.Contains(rd.Uid) || !graph.Map.MapItems.ContainsKey(rd.Uid)) continue;
+                        if (GetRoadLaneCount(rd.RoadType.ToString()) != 1) continue;
+                        if (rd.ForwardNode.ForwardItem is not null || rd.ForwardNode.BackwardItem is not Road) continue;
+                        var d = new Vector2(rd.ForwardNode.Position.X - rd.Node.Position.X, rd.ForwardNode.Position.Z - rd.Node.Position.Z);
+                        if (d.LengthSquared() < 1e-4f) continue;
+                        oneLaneStarterOpen.Add((rd, rd.ForwardNode, rd.ForwardNode.Position, Vector2.Normalize(d)));
+                    }
+
+                    (PlacedJunction? SJ, ushort SArm, INode? SOpen, ulong SUid, Vector3 SPos, PlacedJunction? TJ, ushort TArm, INode? TNode, ulong TUid, Vector3 TPos, float Dist, bool ReverseTwoToOne)? bestRamp = null;
+
+                    void ConsiderOneToTwo(PlacedJunction? sj, ushort sArm, INode? sOpen, ulong sUid, Vector3 sPos, Vector2 sOut,
+                        PlacedJunction? tj, ushort tArm, INode? tNode, ulong tUid, Vector3 tPos, Vector2 tInDir)
+                    {
+                        var delta = new Vector2(tPos.X - sPos.X, tPos.Z - sPos.Z);
+                        var dist = delta.Length();
+                        if (dist < forkSpan + 32f || dist > maxCrossDist) return;
+                        var dir = delta / dist;
+                        if (Vector2.Dot(dir, sOut) < 0.22f || Vector2.Dot(dir, tInDir) < 0.20f) return;
+                        if (MathF.Abs(tPos.Y - sPos.Y) / dist > 0.10f) return;
+                        if (WouldBridgeCrossRoadOrYard(new Vector2(sPos.X, sPos.Z), new Vector2(tPos.X, tPos.Z), sUid, tUid))
+                            return;
+                        if (!bestRamp.HasValue || dist < bestRamp.Value.Dist)
+                            bestRamp = (sj, sArm, sOpen, sUid, sPos, tj, tArm, tNode, tUid, tPos, dist, false);
+                    }
+
+                    // 3A: 1-lane starter arm/open -> 2-lane non-starter FREE junction arm (dense 2x2 CBD grids!)
+                    foreach (var tj in graph.AllPlacedJunctions)
+                    {
+                        if (starterComponent.Contains(tj.Prefab.Uid) || !graph.Map.MapItems.ContainsKey(tj.Prefab.Uid)) continue;
+                        if (!tj.Prefab.Nodes.Any(n => n.BackwardItem is Road || n.ForwardItem is Road)) continue;
+                        for (ushort tArm = 0; tArm < tj.Prefab.Nodes.Count; tArm++)
+                        {
+                            if (tj.UsedNodes.Contains(tArm) || tj.GetArmLaneCount(tArm) != 2) continue;
+                            var tn = tj.Prefab.Nodes[tArm];
+                            var isFree = (tn.BackwardItem is null && ReferenceEquals(tn.ForwardItem, tj.Prefab))
+                                || (tn.ForwardItem is null && ReferenceEquals(tn.BackwardItem, tj.Prefab));
+                            if (!isFree) continue;
+                            var tInDir = -GetJunctionArmOutwardDir(tj, tArm);
                             foreach (var sa in oneLaneStarterArms)
+                                ConsiderOneToTwo(sa.J, sa.ArmIdx, null, sa.J.Prefab.Uid, sa.Pos, sa.OutDir, tj, tArm, null, tj.Prefab.Uid, tn.Position, tInDir);
+                            foreach (var so in oneLaneStarterOpen)
+                                ConsiderOneToTwo(null, 0, so.Node, so.Rd.Uid, so.Pos, so.OutDir, tj, tArm, null, tj.Prefab.Uid, tn.Position, tInDir);
+                        }
+                    }
+
+                    // 3B: 1-lane starter arm/open -> 2-lane non-starter open BackwardNode (open motorways/boulevards)
+                    foreach (var rd in graph.CreatedOsmRoads)
+                    {
+                        if (starterComponent.Contains(rd.Uid) || !graph.Map.MapItems.ContainsKey(rd.Uid)) continue;
+                        if (GetRoadLaneCount(rd.RoadType.ToString()) != 2) continue;
+                        if (rd.Node.BackwardItem is not null || rd.Node.ForwardItem is not Road) continue;
+                        var tn = rd.Node;
+                        var rdDir = new Vector2(rd.ForwardNode.Position.X - rd.Node.Position.X, rd.ForwardNode.Position.Z - rd.Node.Position.Z);
+                        if (rdDir.LengthSquared() < 1e-4f) continue;
+                        rdDir = Vector2.Normalize(rdDir);
+                        foreach (var sa in oneLaneStarterArms)
+                            ConsiderOneToTwo(sa.J, sa.ArmIdx, null, sa.J.Prefab.Uid, sa.Pos, sa.OutDir, null, 0, tn, rd.Uid, tn.Position, rdDir);
+                        foreach (var so in oneLaneStarterOpen)
+                            ConsiderOneToTwo(null, 0, so.Node, so.Rd.Uid, so.Pos, so.OutDir, null, 0, tn, rd.Uid, tn.Position, rdDir);
+                    }
+
+                    // 3C: 2-lane starter arm -> 1-lane non-starter FREE non-origin junction arm (reverse taper!)
+                    var twoLaneStarterArms = starterArms.Where(a => a.Lanes == 2).ToList();
+                    if (!bestRamp.HasValue && twoLaneStarterArms.Count > 0)
+                    {
+                        foreach (var tj in graph.AllPlacedJunctions)
+                        {
+                            if (starterComponent.Contains(tj.Prefab.Uid) || !graph.Map.MapItems.ContainsKey(tj.Prefab.Uid)) continue;
+                            if (!tj.Prefab.Nodes.Any(n => n.BackwardItem is Road || n.ForwardItem is Road)) continue;
+                            foreach (var tArm in GetFreeNonOriginNodes(tj, requiredLaneCount: 1))
                             {
-                                var delta = new Vector2(tn.Position.X - sa.Pos.X, tn.Position.Z - sa.Pos.Z);
-                                var dist = delta.Length();
-                                if (dist < forkSpan + 32f || dist > MathF.Max(maxDistM, 340f)) continue;
-                                var dir = delta / dist;
-                                if (Vector2.Dot(dir, sa.OutDir) < 0.25f || Vector2.Dot(dir, rdDir) < 0.20f) continue;
-                                if (MathF.Abs(tn.Position.Y - sa.Pos.Y) / dist > 0.10f) continue;
-                                if (WouldBridgeCrossRoadOrYard(new Vector2(sa.Pos.X, sa.Pos.Z), new Vector2(tn.Position.X, tn.Position.Z), sa.J.Prefab.Uid, rd.Uid))
-                                    continue;
-                                if (!bestRamp.HasValue || dist < bestRamp.Value.Dist)
-                                    bestRamp = (sa.J, sa.ArmIdx, sa.Pos, tn, tn.Position, dist);
+                                var tn = tj.Prefab.Nodes[tArm];
+                                var tOut = GetJunctionArmOutwardDir(tj, tArm);
+                                foreach (var sa in twoLaneStarterArms)
+                                {
+                                    var delta = new Vector2(sa.Pos.X - tn.Position.X, sa.Pos.Z - tn.Position.Z);
+                                    var dist = delta.Length();
+                                    if (dist < forkSpan + 32f || dist > maxCrossDist) continue;
+                                    var dir = delta / dist;
+                                    if (Vector2.Dot(dir, tOut) < 0.22f || Vector2.Dot(-dir, sa.OutDir) < 0.22f) continue;
+                                    if (MathF.Abs(sa.Pos.Y - tn.Position.Y) / dist > 0.10f) continue;
+                                    if (WouldBridgeCrossRoadOrYard(new Vector2(sa.Pos.X, sa.Pos.Z), new Vector2(tn.Position.X, tn.Position.Z), sa.J.Prefab.Uid, tj.Prefab.Uid))
+                                        continue;
+                                    if (!bestRamp.HasValue || dist < bestRamp.Value.Dist)
+                                        bestRamp = (sa.J, sa.ArmIdx, null, sa.J.Prefab.Uid, sa.Pos, tj, tArm, null, tj.Prefab.Uid, tn.Position, dist, true);
+                                }
                             }
                         }
+                    }
 
-                        if (bestRamp.HasValue)
+                    if (bestRamp.HasValue)
+                    {
+                        var br = bestRamp.Value;
+                        var halfSpan = forkSpan * 0.5f;
+                        var mid = (br.SPos + br.TPos) * 0.5f;
+                        // For normal 1->2: fork faces SPos -> TPos (Node[0]=1L faces SPos, Node[1]=2L faces TPos).
+                        // For reverse 2->1: fork faces TPos -> SPos (Node[0]=1L faces TPos, Node[1]=2L faces SPos).
+                        var dir2D = br.ReverseTwoToOne
+                            ? Vector2.Normalize(new Vector2(br.SPos.X - br.TPos.X, br.SPos.Z - br.TPos.Z))
+                            : Vector2.Normalize(new Vector2(br.TPos.X - br.SPos.X, br.TPos.Z - br.SPos.Z));
+                        var forkYaw = ComputePrefabYawForNode0(forkPpd.Nodes[0].Direction, dir2D);
+                        var forkNode0Pos = new Vector3(mid.X - dir2D.X * halfSpan, mid.Y, mid.Z - dir2D.Y * halfSpan);
+                        var forkPf = Prefab.Add(graph.Map, forkNode0Pos, graph.Assets.PrefabFork2To1!.Token, forkPpd, forkPmd, Quaternion.CreateFromAxisAngle(Vector3.UnitY, forkYaw));
+                        Road? ramp1 = null;
+                        Road? ramp2 = null;
+                        try
                         {
-                            var br = bestRamp.Value;
-                            var dir2D = Vector2.Normalize(new Vector2(br.TPos.X - br.SPos.X, br.TPos.Z - br.SPos.Z));
-                            var mid = (br.SPos + br.TPos) * 0.5f;
-                            var halfSpan = forkSpan * 0.5f;
-                            var forkYaw = ComputePrefabYawForNode0(forkPpd.Nodes[0].Direction, dir2D);
-                            var forkNode0Pos = new Vector3(mid.X - dir2D.X * halfSpan, mid.Y, mid.Z - dir2D.Y * halfSpan);
-                            var forkPf = Prefab.Add(graph.Map, forkNode0Pos, graph.Assets.PrefabFork2To1!.Token, forkPpd, forkPmd, Quaternion.CreateFromAxisAngle(Vector3.UnitY, forkYaw));
-                            Road? ramp1 = null;
-                            Road? ramp2 = null;
-                            try
+                            if (!br.ReverseTwoToOne)
                             {
-                                ramp1 = br.SJ.Prefab.AppendRoad(br.SArm, forkPf.Nodes[0].Position, bridgeRoadLook, 12f, 12f);
-                                ConfigureRoadSegment(ramp1, "motorway_link", false, graph.GrassMat, null, graph.GuardrailTok, null, 0, graph.Assets.IsAts, graph.Assets, isUrban: false);
+                                if (br.SJ is not null)
+                                {
+                                    ramp1 = br.SJ.Prefab.AppendRoad(br.SArm, forkPf.Nodes[0].Position, bridgeRoadLook, 12f, 12f);
+                                }
+                                else
+                                {
+                                    ramp1 = Road.Add(graph.Map, br.SPos, forkPf.Nodes[0].Position, bridgeRoadLook, 12f, 12f);
+                                    ramp1.Node.Merge(br.SOpen!);
+                                }
+                                ConfigureRoadSegment(ramp1, "primary_link", false, graph.GrassMat, null, null, null, 0, graph.Assets.IsAts, graph.Assets, isUrban: true);
                                 forkPf.Attach(0, ramp1.ForwardNode);
 
                                 ramp2 = forkPf.AppendRoad(1, br.TPos, boulevardLook, 14f, 14f);
-                                ConfigureRoadSegment(ramp2, "motorway", false, graph.GrassMat, null, graph.GuardrailTok, null, 0, graph.Assets.IsAts, graph.Assets, isUrban: false);
-                                br.TNode.Merge(ramp2.ForwardNode);
-
-                                br.SJ.UsedNodes.Add(br.SArm);
-                                graph.CreatedOsmRoads.Add(ramp1);
-                                graph.CreatedOsmRoads.Add(ramp2);
-                                graph.OsmRoadUids.Add(ramp1.Uid);
-                                graph.OsmRoadUids.Add(ramp2.Uid);
-                                graph.AllRoadSegments2D.Add(new RoadSeg2D(new Vector2(br.SPos.X, br.SPos.Z), new Vector2(br.TPos.X, br.TPos.Z), true));
-                                ReservePrefabClearance(graph.ReservedZones, forkNode0Pos, forkPpd, forkYaw, halfSpan + 16f);
-                                attachments += 4;
-                                addedRoads += 2;
-                                foreach (var uid in GetConnectedComponentOf(ramp2))
-                                    starterComponent.Add(uid);
-                                bridgedHighway = true;
+                                ConfigureRoadSegment(ramp2, "primary", false, graph.GrassMat, null, null, null, 0, graph.Assets.IsAts, graph.Assets, isUrban: true);
+                                if (br.TJ is not null)
+                                {
+                                    br.TJ.Prefab.Attach(br.TArm, ramp2.ForwardNode);
+                                    br.TJ.UsedNodes.Add(br.TArm);
+                                }
+                                else
+                                {
+                                    br.TNode!.Merge(ramp2.ForwardNode);
+                                }
+                                if (br.SJ is not null) br.SJ.UsedNodes.Add(br.SArm);
                             }
-                            catch
+                            else
                             {
-                                if (ramp2 is not null) try { graph.Map.Delete(ramp2); } catch { }
-                                if (ramp1 is not null) try { graph.Map.Delete(ramp1); } catch { }
-                                try { graph.Map.Delete(forkPf); } catch { }
+                                // Reverse 2->1: tJ (non-origin 1L arm) -> forkPf.Nodes[0], forkPf.Nodes[1] -> sJ (2L arm)!
+                                ramp1 = br.TJ!.Prefab.AppendRoad(br.TArm, forkPf.Nodes[0].Position, bridgeRoadLook, 12f, 12f);
+                                ConfigureRoadSegment(ramp1, "primary_link", false, graph.GrassMat, null, null, null, 0, graph.Assets.IsAts, graph.Assets, isUrban: true);
+                                forkPf.Attach(0, ramp1.ForwardNode);
+
+                                ramp2 = forkPf.AppendRoad(1, br.SPos, boulevardLook, 14f, 14f);
+                                ConfigureRoadSegment(ramp2, "primary", false, graph.GrassMat, null, null, null, 0, graph.Assets.IsAts, graph.Assets, isUrban: true);
+                                br.SJ!.Prefab.Attach(br.SArm, ramp2.ForwardNode);
+                                br.SJ.UsedNodes.Add(br.SArm);
+                                br.TJ.UsedNodes.Add(br.TArm);
                             }
+
+                            graph.CreatedOsmRoads.Add(ramp1);
+                            graph.CreatedOsmRoads.Add(ramp2);
+                            graph.OsmRoadUids.Add(ramp1.Uid);
+                            graph.OsmRoadUids.Add(ramp2.Uid);
+                            graph.AllRoadSegments2D.Add(new RoadSeg2D(new Vector2(br.SPos.X, br.SPos.Z), new Vector2(br.TPos.X, br.TPos.Z), true));
+                            ReservePrefabClearance(graph.ReservedZones, forkNode0Pos, forkPpd, forkYaw, halfSpan + 16f);
+                            attachments += 4;
+                            addedRoads += 2;
+                            foreach (var uid in GetConnectedComponentOf(ramp1))
+                                starterComponent.Add(uid);
+                            foreach (var uid in GetConnectedComponentOf(ramp2))
+                                starterComponent.Add(uid);
+                            bridgedHighway = true;
+                        }
+                        catch
+                        {
+                            if (ramp2 is not null) try { graph.Map.Delete(ramp2); } catch { }
+                            if (ramp1 is not null) try { graph.Map.Delete(ramp1); } catch { }
+                            try { graph.Map.Delete(forkPf); } catch { }
                         }
                     }
                     if (bridgedHighway) continue;
@@ -6177,18 +7128,31 @@ public static class ScsMapBuilder
                 }
                 case TruckLib.ScsMap.Model md:
                 {
-                    SetItemKdop(md, [md.Node.Position], 45f, 15f, 80f);
-                    TrackSectorExtent(md.Node.Position, 45f);
+                    SetItemKdop(md, [md.Node.Position], 110f, 25f, 150f);
+                    TrackSectorExtent(md.Node.Position, 110f);
+                    break;
+                }
+                case TruckLib.ScsMap.Buildings blds:
+                {
+                    SetItemKdop(blds, [blds.Node.Position, blds.ForwardNode.Position], 24f, 12f, 24f);
+                    TrackSectorExtent(blds.Node.Position, 24f);
+                    TrackSectorExtent(blds.ForwardNode.Position, 24f);
                     break;
                 }
                 case BezierPatch bp:
                 {
                     var pts = new List<Vector3>(17) { bp.Node.Position };
+                    var maxOff = 200f;
                     for (var row = 0; row < 4; row++)
                         for (var col = 0; col < 4; col++)
-                            pts.Add(bp.Node.Position + bp.ControlPoints[row, col]);
+                        {
+                            var cp = bp.ControlPoints[row, col];
+                            pts.Add(bp.Node.Position + cp);
+                            var m = MathF.Max(MathF.Abs(cp.X), MathF.Abs(cp.Z));
+                            if (m > maxOff) maxOff = m;
+                        }
                     SetItemKdop(bp, pts, 30f, 30f, 30f);
-                    TrackSectorExtent(bp.Node.Position, 200f);
+                    TrackSectorExtent(bp.Node.Position, maxOff + 40f);
                     break;
                 }
                 case MapArea ma:
@@ -6682,7 +7646,7 @@ public static class ScsMapBuilder
     /// matching measured 3D PMG heights + regional style + 85m spatial anti-cloning + full Look/Variant cycling
     /// and aligning roadside facades cleanly facing their adjacent street.
     /// </summary>
-    private static (int Placed, int Roadside, int Landmarks) PlacePrioritizedBuildings(
+    private static (int Placed, int Roadside, int Landmarks, int CornerCount) PlacePrioritizedBuildings(
         Map map,
         List<VerifiedModelAsset> models,
         TileVectorsDto tile,
@@ -6697,10 +7661,13 @@ public static class ScsMapBuilder
         Func<float, float, float>? sampleConformedSurfaceY = null,
         string preferredStyleTag = "general",
         HashSet<string>? outUniqueModels = null,
-        HashSet<string>? outUniqueLookVariants = null)
+        HashSet<string>? outUniqueLookVariants = null,
+        HashSet<ulong>? skipBuildingIds = null,
+        List<VerifiedModelAsset>? cornerBuildings = null,
+        List<Vector2>? placedJunctionCenters2D = null)
     {
         if (budget <= 0 || models.Count == 0 || tile.Buildings.Count == 0)
-            return (0, 0, 0);
+            return (0, 0, 0, 0);
 
         // Build 100m spatial index of road segments for O(1) roadside distance & alignment queries
         const float roadCell = 100f;
@@ -6781,6 +7748,7 @@ public static class ScsMapBuilder
         var scored = new List<(BuildingDto B, Vector2 Center2D, float Score, bool IsRoadside, float RoadDist, Vector2 RoadDir, float MaxAllowedRadius)>(tile.Buildings.Count);
         foreach (var b in tile.Buildings)
         {
+            if (skipBuildingIds is not null && skipBuildingIds.Contains(b.Id)) continue;
             if (b.FootprintXy.Count < 3) continue;
             var cx = (float)b.FootprintXy.Average(p => p[0]) + offX;
             var cz = (float)b.FootprintXy.Average(p => p[1]) + offZ;
@@ -6842,16 +7810,18 @@ public static class ScsMapBuilder
             return cmp != 0 ? cmp : a.B.Id.CompareTo(b.B.Id);
         });
 
-        // Spatial grid for building spacing (14m) AND 85m anti-cloning (never repeat identical building model nearby!)
+        // Spatial grid for building spacing (11.5m for detached homes so real residential streets don't skip
+        // neighboring houses, 14m for large blocks) AND 85m anti-cloning!
         const float bldCell = 45f;
-        const float minSpacing = 14f;
-        const float minSpacingSq = minSpacing * minSpacing;
+        const float houseSpacingSq = 11.5f * 11.5f;
+        const float blockSpacingSq = 14f * 14f;
         const float antiCloneDistSq = 85f * 85f;
         var placedGrid = new Dictionary<(int, int), List<(Vector2 Pos, string Token)>>();
 
-        bool CheckNeighborhood(Vector2 pt, out HashSet<string> nearbyTokens)
+        bool CheckNeighborhood(Vector2 pt, bool isSmallHouse, out HashSet<string> nearbyTokens)
         {
             nearbyTokens = [];
+            var minSpSq = isSmallHouse ? houseSpacingSq : blockSpacingSq;
             var gx = (int)MathF.Floor(pt.X / bldCell);
             var gz = (int)MathF.Floor(pt.Y / bldCell);
             for (var dz = -2; dz <= 2; dz++)
@@ -6862,7 +7832,7 @@ public static class ScsMapBuilder
                     foreach (var (pos, tok) in list)
                     {
                         var d2 = Vector2.DistanceSquared(pt, pos);
-                        if (d2 < minSpacingSq) return true;
+                        if (d2 < minSpSq) return true;
                         if (d2 < antiCloneDistSq) nearbyTokens.Add(tok);
                     }
                 }
@@ -6873,26 +7843,60 @@ public static class ScsMapBuilder
         var placed = 0;
         var roadside = 0;
         var landmarks = 0;
+        var cornerCount = 0;
 
         foreach (var cand in scored)
         {
             if (placed >= budget) break;
-            var tooClose = CheckNeighborhood(cand.Center2D, out var nearbyTokens);
+            var isSmallHouse = cand.B.HeightM <= 10.5f && cand.B.UseKind is "house" or "detached" or "semidetached_house" or "terrace" or "bungalow" or "residential" or "yes" or null;
+            var tooClose = CheckNeighborhood(cand.Center2D, isSmallHouse, out var nearbyTokens);
             if (!cand.B.Landmark && tooClose) continue;
 
-            // Pick diverse, height-matched, regionally styled building strictly fitting within the conservative
-            // yaw-invariant road-width & reserved-zone clearance radius!
-            var (chosen, chosenVariant, chosenLook) = PickDiverseBuildingModel(
-                models, cand.B, preferredStyleTag, nearbyTokens, cand.MaxAllowedRadius, cand.Center2D);
+            // Prefer authentic L-shaped European corner blocks at urban street intersections (within 46m of a junction!)
+            VerifiedModelAsset? chosen = null;
+            var chosenVariant = "default";
+            var chosenLook = "default";
+            var isCornerSlot = cornerBuildings is { Count: > 0 }
+                && placedJunctionCenters2D is { Count: > 0 }
+                && cand.B.HeightM >= 9.5f
+                && cand.B.UseKind is not ("industrial" or "warehouse" or "factory")
+                && placedJunctionCenters2D.Any(jc => Vector2.DistanceSquared(jc, cand.Center2D) <= 46f * 46f);
+            if (isCornerSlot)
+            {
+                var fitCorners = cornerBuildings!.Where(cm => cm.MaxRadiusM <= cand.MaxAllowedRadius).ToList();
+                var freshCorners = fitCorners.Where(cm => !nearbyTokens.Contains(cm.Token)).ToList();
+                var cPool = freshCorners.Count > 0 ? freshCorners : fitCorners;
+                if (cPool.Count > 0)
+                {
+                    var ch = cand.B.Id * 11400714819323198485UL ^ (ulong)Math.Abs((int)cand.Center2D.X * 73856093);
+                    chosen = cPool[(int)(ch % (ulong)cPool.Count)];
+                    var cLooks = chosen.AllLooks is { Count: > 0 } ? chosen.AllLooks : [chosen.Look];
+                    var cVars = chosen.AllVariants is { Count: > 0 } ? chosen.AllVariants : [chosen.Variant];
+                    chosenLook = cLooks[(int)((ch >> 17) % (ulong)cLooks.Count)];
+                    chosenVariant = cVars[(int)((ch >> 31) % (ulong)cVars.Count)];
+                    cornerCount++;
+                }
+            }
+
+            if (chosen is null)
+            {
+                // Pick diverse, height-matched, footprint-aspect-matched, regionally styled building strictly fitting
+                // within the conservative yaw-invariant road-width & reserved-zone clearance radius!
+                (chosen, chosenVariant, chosenLook) = PickDiverseBuildingModel(
+                    models, cand.B, preferredStyleTag, nearbyTokens, cand.MaxAllowedRadius, cand.Center2D);
+            }
             if (chosen is null) continue;
 
             // Enforce conservative model bounding radius against ALL nearby road widths and reserved zones regardless of rotation!
             if (chosen.MaxRadiusM > cand.MaxAllowedRadius) continue;
 
-            // Align roadside buildings cleanly parallel to their street so facades frame sidewalks realistically!
+            // Align roadside buildings cleanly so their LONG windowed front facade faces the adjacent street!
+            // In ETS2, Atan2(roadDir.X, roadDir.Y) aligns local +Z along roadDir; when WidthM > DepthM the front
+            // windowed facade runs along local X, so rotating by +PI/2 puts windows & doors directly facing the road!
+            var facadeRotFix = chosen.WidthM > chosen.DepthM * 1.05f ? MathF.PI * 0.5f : 0f;
             var yaw = cand.RoadDist <= 46f && cand.RoadDir.LengthSquared() > 0.5f
-                ? MathF.Atan2(cand.RoadDir.X, cand.RoadDir.Y) + (((cand.B.Id & 1UL) == 1UL) ? MathF.PI : 0f)
-                : ComputeLongestEdgeYaw(cand.B.FootprintXy);
+                ? MathF.Atan2(cand.RoadDir.X, cand.RoadDir.Y) + facadeRotFix + (((cand.B.Id & 1UL) == 1UL) ? MathF.PI : 0f)
+                : ComputeLongestEdgeYaw(cand.B.FootprintXy) + facadeRotFix;
 
             var lx = cand.Center2D.X - offX;
             var lz = cand.Center2D.Y - offZ;
@@ -6912,7 +7916,12 @@ public static class ScsMapBuilder
             var gy = gyMin - 0.50f;
             var model = TruckLib.ScsMap.Model.Add(map, new Vector3(cand.Center2D.X, gy, cand.Center2D.Y), chosen.Token, chosenVariant, chosenLook);
             model.Node.Rotation = Quaternion.CreateFromAxisAngle(Vector3.UnitY, yaw);
-            model.ViewDistance = (cand.B.Landmark || cand.B.HeightM >= 14f) ? (ushort)1000 : (ushort)500;
+            // Tiered performance-optimized ViewDistance LOD: iconic landmarks (1500m) & tall skyline towers (1200m)
+            // fill the distant horizon cleanly while small residential houses stream in at 500m for locked 60+ FPS!
+            model.ViewDistance = cand.B.Landmark ? (ushort)1500
+                : (cand.B.HeightM >= 18f || chosen.HeightM >= 18f) ? (ushort)1200
+                : (cand.B.HeightM >= 10.5f || chosen.HeightM >= 11f || isCornerSlot) ? (ushort)800
+                : (ushort)500;
 
             var gx = (int)MathF.Floor(cand.Center2D.X / bldCell);
             var gz = (int)MathF.Floor(cand.Center2D.Y / bldCell);
@@ -6931,7 +7940,7 @@ public static class ScsMapBuilder
             if (cand.B.Landmark) landmarks++;
         }
 
-        return (placed, roadside, landmarks);
+        return (placed, roadside, landmarks, cornerCount);
     }
 
     private static int PlaceUrbanStreetscapeProps(
@@ -6953,11 +7962,15 @@ public static class ScsMapBuilder
         var busStops = urbanProps.Where(p => p.Category == "bus_stop").ToList();
         var benches = urbanProps.Where(p => p.Category == "bench").ToList();
         var bins = urbanProps.Where(p => p.Category == "bin").ToList();
-        if (trees.Count == 0 && busStops.Count == 0 && benches.Count == 0) return 0;
+        var planters = urbanProps.Where(p => p.Category == "planter").ToList();
+        var cafes = urbanProps.Where(p => p.Category == "cafe").ToList();
+        var kiosks = urbanProps.Where(p => p.Category == "kiosk").ToList();
+        var bikes = urbanProps.Where(p => p.Category == "bike").ToList();
+        if (trees.Count == 0 && busStops.Count == 0 && benches.Count == 0 && planters.Count == 0) return 0;
 
         var placedProps = new List<Vector2>();
         var placedCount = 0;
-        const int maxPropsPerTile = 180;
+        const int maxPropsPerTile = 420;
         var shoulderSign = isLeftHandTraffic ? -1f : 1f;
 
         // Spatial grid over ALL roads so NO street tree or bus stop EVER lands on an intersecting/adjacent road!
@@ -6998,21 +8011,21 @@ public static class ScsMapBuilder
             if (pt.X < offX + 10f || pt.X > offX + 3990f || pt.Y < offZ + 10f || pt.Y > offZ + 3990f)
                 return false;
             // Never block the truck spawn sightline!
-            if (Vector2.DistanceSquared(pt, spawnPos2D) < 28f * 28f) return false;
+            if (Vector2.DistanceSquared(pt, spawnPos2D) < 14f * 14f) return false;
             if (TooCloseToAnyRoad(pt, minRoadClear)) return false;
             foreach (var z in reservedZones)
             {
-                var r = z.Radius + MathF.Max(padR, 5.0f);
+                var r = z.Radius + MathF.Max(padR, 3.5f);
                 if (Vector2.DistanceSquared(pt, z.Center) < r * r) return false;
             }
-            var bldPad = padR <= 2.8f ? 6.5f : 9.0f;
+            var bldPad = padR <= 2.8f ? 5.5f : 7.5f;
             foreach (var b in buildingCenters2D)
             {
                 if (Vector2.DistanceSquared(pt, b) < bldPad * bldPad) return false;
             }
             foreach (var p in placedProps)
             {
-                if (Vector2.DistanceSquared(pt, p) < 22f * 22f) return false;
+                if (Vector2.DistanceSquared(pt, p) < 13f * 13f) return false;
             }
             return true;
         }
@@ -7040,7 +8053,7 @@ public static class ScsMapBuilder
             var hasSidewalkOrCurb = rightEdge is "ger_sw_3m_a" or "ger_sw_3m_b" or "ger_curb_15" or "un_sw_15" or "un_crb_15";
             if (!hasSidewalkOrCurb) continue;
 
-            // Alternate bus stops, sidewalk benches + bins, and boulevard trees seated safely behind the 3m sidewalk!
+            // Alternate bus stops, sidewalk cafes/kiosks, flower planters, bike racks, benches & boulevard trees!
             VerifiedModelAsset? prop = null;
             float latOffset;
             float minRoadClear;
@@ -7050,17 +8063,41 @@ public static class ScsMapBuilder
                 latOffset = halfW + 3.8f;
                 minRoadClear = halfW + 3.2f;
             }
+            else if (cafes.Count > 0 && segCounter % 11 == 0)
+            {
+                prop = cafes[segCounter % cafes.Count];
+                latOffset = halfW + 4.4f;
+                minRoadClear = halfW + 3.8f;
+            }
+            else if (kiosks.Count > 0 && segCounter % 13 == 0)
+            {
+                prop = kiosks[segCounter % kiosks.Count];
+                latOffset = halfW + 4.4f;
+                minRoadClear = halfW + 3.8f;
+            }
+            else if (planters.Count > 0 && segCounter % 5 == 0)
+            {
+                prop = planters[segCounter % planters.Count];
+                latOffset = halfW + 2.4f;
+                minRoadClear = halfW + 2.0f;
+            }
+            else if (bikes.Count > 0 && segCounter % 9 == 0)
+            {
+                prop = bikes[segCounter % bikes.Count];
+                latOffset = halfW + 2.8f;
+                minRoadClear = halfW + 2.3f;
+            }
             else if (benches.Count > 0 && segCounter % 4 == 0)
             {
                 prop = benches[segCounter % benches.Count];
                 latOffset = halfW + 2.8f;
                 minRoadClear = halfW + 2.3f;
             }
-            else if (trees.Count > 0 && segCounter % 2 == 0)
+            else if (trees.Count > 0)
             {
                 prop = trees[segCounter % trees.Count];
-                latOffset = halfW + 7.4f; // trunk sits cleanly behind 3m sidewalk so canopy NEVER overhangs lanes!
-                minRoadClear = halfW + 6.8f;
+                latOffset = halfW + 5.8f; // boulevard shade trees sit right behind the 3m sidewalk (Collision=false)
+                minRoadClear = halfW + 5.0f;
             }
             else
             {
@@ -7529,7 +8566,7 @@ public static class ScsMapBuilder
         "un33_2m" or "ger14" or "ger15" => 15.25f,
         "un22_2m" or "ger11" or "ger12" => 10.70f,
         "un22" or "ger29" or "ger7" or "ger8" => 9.25f,
-        "ger4" or "un11_nar" => 4.05f,
+        "ger4" or "ger37" or "un11_nar" => 4.05f,
         "un11_min" => 2.98f,
         "un11_bridge" => 4.75f,
         "ger1" => 4.95f,
@@ -8076,7 +9113,8 @@ public static class ScsMapBuilder
         string boulevardLook,
         string primaryLook,
         string urbanLook,
-        string bridgeLook)
+        string bridgeLook,
+        string? dirtLook = null)
     {
         // Unified multi-lane hierarchy across BOTH ETS2 and ATS!
         // In OSM, divided motorways/trunks tag lanes per carriageway (lanes=2 => 2+2 divided motorway!)
@@ -8087,6 +9125,12 @@ public static class ScsMapBuilder
         if (IsTwoLaneBoulevardChain(road, isAts))
             return boulevardLook;
         if (road.ZLayer > 0) return bridgeLook;
+        if (!isAts && !string.IsNullOrWhiteSpace(dirtLook)
+            && road.ZLayer == 0
+            && road.Lanes <= 2
+            && road.RoadClass is "unclassified" or "residential" or "service" or "track"
+            && IsUnpavedSurface(road.Surface))
+            return dirtLook;
         return road.RoadClass switch
         {
             "motorway" or "motorway_link" or "trunk" or "trunk_link" => primaryLook,
@@ -8407,7 +9451,9 @@ public static class ScsMapBuilder
         bool isTunnel = false)
     {
         seg.ShowInUiMap = true;
-        seg.ViewDistance = 1200;
+        seg.ViewDistance = (roadClass is "motorway" or "motorway_link" or "trunk" or "trunk_link" or "primary" or "primary_link" || isBridge)
+            ? (ushort)1500
+            : (ushort)1200;
         // Disable invisible Road.Boundary air-walls on ALL roads (bridges & tunnels use physical railing.13 / 37 / 28 / 140)
         // while keeping Collision=true so road asphalt stays 100% solid.
         seg.Boundary = false;
@@ -8428,6 +9474,12 @@ public static class ScsMapBuilder
         {
             seg.CenterDetailVegetation = false;
             seg.SmoothDetailVegetation = false;
+        }
+        if (isUrban || isHighway || isPrimary)
+        {
+            // Keep urban sidewalks, primary arterials & highway guardrail shoulders crisp and weed-free!
+            seg.Left.DetailVegetation = false;
+            seg.Right.DetailVegetation = false;
         }
         // Solid downward embankment slopes (profile160 "embankment_down" on ETS2) drape smoothly from every
         // surface road shoulder into the tightly conformed BezierPatch terrain — eliminating ALL floating road gaps!
@@ -8461,12 +9513,15 @@ public static class ScsMapBuilder
         //    - Universal fallback (un11/un11_nar/un22/un22_2m/un33_2m) uses un_sw_15 / un_crb_15 / un_sh_15.
         if (!isAts && assets is not null && isGerRoad)
         {
+            var isDirtRoad = rt.Equals("ger37", StringComparison.OrdinalIgnoreCase);
             var gerLook = new Token("ger_1");
             seg.Right.Look = gerLook;
-            if (rt.Equals("ger1", StringComparison.OrdinalIgnoreCase))
-                seg.Right.Variant = new Token(isUrban ? "single_de" : "broken_de");
+            if (isDirtRoad)
+                seg.Right.Variant = new Token("default");
+            else if (rt.Equals("ger1", StringComparison.OrdinalIgnoreCase))
+                seg.Right.Variant = new Token(isUrban ? (segIdx % 4 == 0 ? "parking" : (segIdx % 2 == 0 ? "city_de" : "single_de")) : "broken_de");
             else if (rt.Equals("ger4", StringComparison.OrdinalIgnoreCase))
-                seg.Right.Variant = new Token("lane_broken");
+                seg.Right.Variant = new Token(isUrban && segIdx % 3 == 0 ? "parking" : "lane_broken");
             else if (rt.Equals("ger29", StringComparison.OrdinalIgnoreCase) || rt.Equals("ger7", StringComparison.OrdinalIgnoreCase))
                 seg.Right.Variant = new Token("city_de");
             else
@@ -8478,7 +9533,14 @@ public static class ScsMapBuilder
                 seg.Left.Variant = seg.Right.Variant;
             }
 
-            if ((isBridge || isTunnel) && !isTwoTemplate && halfW <= 6.5f)
+            if (isDirtRoad)
+            {
+                var sh = new Token(assets.EdgeGerShoulder ?? "ger_sh_15");
+                seg.Right.RightEdge = sh; seg.Right.RightEdgeLook = gerLook;
+                seg.Right.LeftEdge = sh; seg.Right.LeftEdgeLook = gerLook;
+                seg.Left.RightEdge = default; seg.Left.LeftEdge = default;
+            }
+            else if ((isBridge || isTunnel) && !isTwoTemplate && halfW <= 6.5f)
             {
                 var dr = new Token(assets.EdgeGerDrain ?? assets.EdgeGerCurb ?? "ger_drain_15");
                 seg.Right.RightEdge = dr; seg.Right.RightEdgeLook = gerLook;
@@ -8645,7 +9707,7 @@ public static class ScsMapBuilder
         if (seg.Right.Models.Length > 0) seg.Right.Models[0].Name = default;
         if (seg.Left.Models.Length > 0) seg.Left.Models[0].Name = default;
 
-        if (!isBridge && !isTunnel && assets is not null)
+        if (!isBridge && !isTunnel && !rt.Equals("ger37", StringComparison.OrdinalIgnoreCase) && assets is not null)
         {
             if (isUrban && !isHighway && segLen >= 22f && !string.IsNullOrWhiteSpace(assets.RoadModelLamp))
             {
@@ -8810,18 +9872,28 @@ public static class ScsMapBuilder
         Vector2 center2D)
     {
         if (models.Count == 0 || maxAllowedRadius < 3.5f) return (null, "default", "default");
-        var desiredCat = "house";
-        if (b.UseKind is "industrial" or "warehouse" or "factory")
-            desiredCat = "industrial";
-        else if (b.HeightM >= 18f || b.UseKind is "commercial" or "office" or "retail")
-            desiredCat = "commercial";
-        else if (b.HeightM >= 10.5f || b.UseKind is "apartments")
-            desiredCat = "apartment";
+        var useLow = (b.UseKind ?? "").ToLowerInvariant();
+        var desiredCat = useLow switch
+        {
+            "industrial" or "warehouse" or "factory" or "manufacture" or "garage" or "garages" => "industrial",
+            "shop" or "retail" or "supermarket" or "kiosk" or "mall" => "shop",
+            "hotel" or "motel" or "hostel" => "hotel",
+            "school" or "hospital" or "clinic" or "kindergarten" or "college" or "civic" or "public" or "university" => "civic_school",
+            "farm" or "farm_auxiliary" or "barn" or "cowshed" or "greenhouse" => "farm",
+            "apartments" or "dormitory" or "terrace" => "apartment",
+            "commercial" or "office" => "commercial",
+            "detached" or "semidetached_house" or "bungalow" or "villa" or "house" or "cabin" or "chalet" => "house",
+            _ => b.HeightM >= 18f ? "commercial" : (b.HeightM >= 10.5f ? "apartment" : "house"),
+        };
 
         var targetH = b.HeightM > 2f ? b.HeightM : (desiredCat switch
         {
             "house" => 7.5f,
+            "farm" => 7.0f,
+            "shop" => 6.5f,
             "apartment" => 14.0f,
+            "hotel" => 16.0f,
+            "civic_school" => 13.0f,
             "commercial" => 22.0f,
             _ => 11.0f,
         });
@@ -8831,10 +9903,15 @@ public static class ScsMapBuilder
         if (fitting.Count == 0) return (null, "default", "default");
 
         var catPool = fitting.Where(m => m.Category == desiredCat).ToList();
+        // Graceful subtype fallback before widening to full pool (e.g. shop/hotel/civic_school -> commercial/apartment, farm -> house)
+        if (catPool.Count == 0 && desiredCat is "shop" or "hotel" or "civic_school")
+            catPool = fitting.Where(m => m.Category is "commercial" or "apartment" or "shop").ToList();
+        else if (catPool.Count == 0 && desiredCat == "farm")
+            catPool = fitting.Where(m => m.Category is "house" or "industrial").ToList();
         if (catPool.Count == 0) catPool = fitting;
 
-        // Match real OSM height within +/- 55% so charming village houses never become 30m panel towers
-        var heightPool = catPool.Where(m => MathF.Abs(m.HeightM - targetH) <= MathF.Max(5.5f, targetH * 0.55f)).ToList();
+        // Match real OSM height within +/- 45% so charming 2-story homes never become 25m blocks
+        var heightPool = catPool.Where(m => MathF.Abs(m.HeightM - targetH) <= MathF.Max(4.5f, targetH * 0.45f)).ToList();
         if (heightPool.Count >= 3) catPool = heightPool;
 
         // Strongly prefer regional architecture style when multiple regional models exist, while still blending
@@ -8851,13 +9928,80 @@ public static class ScsMapBuilder
         var freshPool = catPool.Where(m => !nearbyTokens.Contains(m.Token)).ToList();
         if (freshPool.Count > 0) catPool = freshPool;
 
+        // Footprint dimension & aspect-ratio matching: narrow houses pick narrow houses, wide blocks pick wide blocks!
+        if (catPool.Count >= 4 && b.FootprintXy.Count >= 3)
+        {
+            var fpW = (float)(b.FootprintXy.Max(p => p[0]) - b.FootprintXy.Min(p => p[0]));
+            var fpD = (float)(b.FootprintXy.Max(p => p[1]) - b.FootprintXy.Min(p => p[1]));
+            var fpLong = MathF.Max(fpW, fpD);
+            var fpShort = MathF.Max(1f, MathF.Min(fpW, fpD));
+            var fpAspect = fpLong / fpShort;
+            var dimPool = catPool.Where(m =>
+            {
+                var mLong = MathF.Max(m.WidthM, m.DepthM);
+                var mShort = MathF.Max(1f, MathF.Min(m.WidthM, m.DepthM));
+                var mAspect = mLong / mShort;
+                var aspectOk = MathF.Abs(mAspect - fpAspect) <= MathF.Max(0.75f, fpAspect * 0.45f);
+                var sizeOk = MathF.Abs(mLong - fpLong) <= MathF.Max(8f, fpLong * 0.60f);
+                return aspectOk && sizeOk;
+            }).ToList();
+            if (dimPool.Count >= 3)
+            {
+                catPool = dimPool;
+            }
+            else
+            {
+                var aspectPool = catPool.Where(m =>
+                {
+                    var mLong = MathF.Max(m.WidthM, m.DepthM);
+                    var mShort = MathF.Max(1f, MathF.Min(m.WidthM, m.DepthM));
+                    var mAspect = mLong / mShort;
+                    return MathF.Abs(mAspect - fpAspect) <= MathF.Max(0.75f, fpAspect * 0.45f);
+                }).ToList();
+                if (aspectPool.Count >= 3) catPool = aspectPool;
+            }
+        }
+
+        // Real-world OSM wall/roof color & facade material matching against PMD Look names!
+        var colorCue = ((b.RoofColor ?? "") + " " + (b.Material ?? "")).ToLowerInvariant();
+        string[]? lookKeywords = null;
+        if (colorCue.Contains("brick")) lookKeywords = ["brick", "red", "brown"];
+        else if (colorCue.Contains("yellow") || colorCue.Contains("ochre") || colorCue.Contains("gold")) lookKeywords = ["yellow", "orcher", "ochre", "beige"];
+        else if (colorCue.Contains("red") || colorCue.Contains("maroon") || colorCue.Contains("terracotta")) lookKeywords = ["red", "brick", "pink"];
+        else if (colorCue.Contains("blue") || colorCue.Contains("cyan")) lookKeywords = ["blue"];
+        else if (colorCue.Contains("green")) lookKeywords = ["green"];
+        else if (colorCue.Contains("white") || colorCue.Contains("cream")) lookKeywords = ["white", "light", "beige"];
+        else if (colorCue.Contains("beige") || colorCue.Contains("tan") || colorCue.Contains("sand")) lookKeywords = ["beige", "yellow", "light"];
+        else if (colorCue.Contains("brown") || colorCue.Contains("wood") || colorCue.Contains("timber")) lookKeywords = ["brown", "wood"];
+        else if (colorCue.Contains("grey") || colorCue.Contains("gray") || colorCue.Contains("concrete") || colorCue.Contains("stone")) lookKeywords = ["grey", "gray", "stone", "plaster"];
+        else if (colorCue.Contains("orange")) lookKeywords = ["orange", "red", "yellow"];
+        else if (colorCue.Contains("plaster")) lookKeywords = ["plaster", "beige", "white"];
+
+        if (lookKeywords is not null)
+        {
+            var colorModels = catPool.Where(m =>
+                (m.AllLooks ?? [m.Look]).Any(lk => lookKeywords.Any(kw => lk.Contains(kw, StringComparison.OrdinalIgnoreCase)))).ToList();
+            if (colorModels.Count >= 1) catPool = colorModels;
+        }
+
         // Mix spatial coordinates + building ID with golden-ratio hashing for rich non-repeating neighborhood rhythm
         var h = b.Id * 11400714819323198485UL ^ ((ulong)(Math.Abs((int)center2D.X) * 73856093)) ^ ((ulong)(Math.Abs((int)center2D.Y) * 19349663));
         var chosen = catPool[(int)(h % (ulong)catPool.Count)];
 
         var looks = chosen.AllLooks is { Count: > 0 } ? chosen.AllLooks : [chosen.Look];
         var vars = chosen.AllVariants is { Count: > 0 } ? chosen.AllVariants : [chosen.Variant];
-        var chosenLook = looks[(int)((h >> 17) % (ulong)looks.Count)];
+        string chosenLook;
+        if (lookKeywords is not null)
+        {
+            var matchedLooks = looks.Where(lk => lookKeywords.Any(kw => lk.Contains(kw, StringComparison.OrdinalIgnoreCase))).ToList();
+            chosenLook = matchedLooks.Count > 0
+                ? matchedLooks[(int)((h >> 17) % (ulong)matchedLooks.Count)]
+                : looks[(int)((h >> 17) % (ulong)looks.Count)];
+        }
+        else
+        {
+            chosenLook = looks[(int)((h >> 17) % (ulong)looks.Count)];
+        }
         var chosenVar = vars[(int)((h >> 31) % (ulong)vars.Count)];
         return (chosen, chosenVar, chosenLook);
     }

@@ -384,6 +384,42 @@ export function summarizeValidationMetrics(
     });
   }
 
+  const landmarks = num("landmark_model_count");
+  if (landmarks !== null && landmarks > 0) {
+    pills.push({
+      label: "Landmarks",
+      value: `${landmarks} iconic`,
+      tone: "ok",
+    });
+  }
+
+  const parks = num("park_area_count") ?? 0;
+  const playgrounds = num("playground_prop_count") ?? 0;
+  const splines = num("spline_detail_count") ?? 0;
+  const footbridges = num("footbridge_count") ?? 0;
+  const underpasses = num("walkway_tunnel_count") ?? 0;
+  if (parks > 0 || playgrounds > 0 || splines > 0 || footbridges > 0 || underpasses > 0) {
+    const parts: string[] = [];
+    if (parks > 0) parts.push(`${parks} parks`);
+    if (playgrounds > 0) parts.push(`${playgrounds} play`);
+    if (splines > 0) parts.push(`${splines} walkways`);
+    if (footbridges + underpasses > 0) parts.push(`${footbridges + underpasses} crossings`);
+    pills.push({
+      label: "Living City",
+      value: parts.join(" · "),
+      tone: "ok",
+    });
+  }
+
+  const portals = num("tunnel_portal_count");
+  if (portals !== null && portals > 0) {
+    pills.push({
+      label: "Portals",
+      value: `${portals} tunnel`,
+      tone: "ok",
+    });
+  }
+
   const rawErrs = num("ets2_raw_error_count");
   const modErrs = num("ets2_mod_error_count");
   if (rawErrs !== null && modErrs !== null) {

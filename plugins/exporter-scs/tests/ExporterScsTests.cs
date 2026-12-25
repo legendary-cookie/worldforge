@@ -123,9 +123,10 @@ public class ExporterScsTests(ITestOutputHelper output)
             var low = ScsMapBuilder.Export(ds, tmp, "tier_low", "base", "ultra-light", "ets2", missing, false);
             var mid = ScsMapBuilder.Export(ds, tmp, "tier_mid", "base", "balanced", "ets2", missing, false);
             var high = ScsMapBuilder.Export(ds, tmp, "tier_high", "base", "high", "ets2", missing, false);
-            Assert.Equal(256, low.PatchCount);  // 16x16
-            Assert.Equal(576, mid.PatchCount);  // 24x24
-            Assert.Equal(784, high.PatchCount); // 28x28
+            // Core grid (16x16 / 24x24 / 28x28) + 44 seamless 1500m horizon skirt patches surrounding the perimeter
+            Assert.Equal(256 + 44, low.PatchCount);  // 16x16 + 44 skirt
+            Assert.Equal(576 + 44, mid.PatchCount);  // 24x24 + 44 skirt
+            Assert.Equal(784 + 44, high.PatchCount); // 28x28 + 44 skirt
         }
         finally
         {
@@ -2350,6 +2351,243 @@ public class ExporterScsTests(ITestOutputHelper output)
             [wideRect, compactHouse], bld, "germany", [], ger14Allowance, new System.Numerics.Vector2(100f, 25f));
         Assert.NotNull(pickedSafe);
         Assert.Equal("bld_compact", pickedSafe!.Token);
+    }
+
+    [Fact]
+    public void RealEts2_V070_LivingCities_Landmarks_Parks_Playgrounds_Walkways_Tunnels_Driveways_DirtRoads_AndCbdBridging()
+    {
+        var probe = GameProbe.Probe(null, "ets2");
+        if (!probe.Found) return;
+
+        var tmp = Path.Combine(Path.GetTempPath(), "wf_scs_v070_living_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tmp);
+        try
+        {
+            var buildings = new List<BuildingDto>
+            {
+                // Iconic OSM landmarks across church, castle, tower, station, civic
+                new(101, 38f, [[260, 260], [295, 260], [295, 285], [260, 285]], UseKind: "church", Landmark: true),
+                new(102, 28f, [[1420, 220], [1490, 220], [1490, 290], [1420, 290]], UseKind: "castle", Landmark: true),
+                new(103, 36f, [[620, 250], [636, 250], [636, 266], [620, 266]], UseKind: "tower", Landmark: true),
+                new(104, 22f, [[1050, 230], [1085, 230], [1085, 265], [1050, 265]], UseKind: "station", Landmark: true),
+                new(105, 19f, [[820, 230], [860, 230], [860, 270], [820, 270]], UseKind: "civic", Landmark: true),
+                // Corner-block candidates sitting right beside junctions (500,500) and (900,500)
+                new(201, 18f, [[468, 466], [484, 466], [484, 482], [468, 482]], UseKind: "apartments"),
+                new(202, 18f, [[520, 466], [536, 466], [536, 482], [520, 482]], UseKind: "apartments"),
+                new(203, 18f, [[868, 466], [884, 466], [884, 482], [868, 482]], UseKind: "apartments"),
+                new(204, 18f, [[920, 466], [936, 466], [936, 482], [920, 482]], UseKind: "apartments"),
+                // Set-back roadside buildings (24m..36m from road) with real-world OSM subtypes & colors!
+                new(205, 8f, [[320, 462], [336, 462], [336, 476], [320, 476]], UseKind: "detached", RoofColor: "wall:yellow|roof:red", Material: "brick"),
+                new(206, 8f, [[380, 462], [396, 462], [396, 476], [380, 476]], UseKind: "shop", RoofColor: "wall:white"),
+                new(207, 14f, [[700, 462], [716, 462], [716, 476], [700, 476]], UseKind: "hotel", RoofColor: "wall:beige"),
+                new(208, 12f, [[760, 462], [776, 462], [776, 476], [760, 476]], UseKind: "school", RoofColor: "wall:red", Material: "brick"),
+            };
+
+            var props = new List<PropDto>
+            {
+                new(10, "fuel", 1150.0, 0.0, 500.0),
+                // Residential front-yard hedge & garden fence around detached home
+                new(19, "garden_hedge", 328.0, 0.0, 456.0, 0f, "hedge", [[314, 456], [344, 456]], 0),
+                // Large OSM Park (with hedges, fountain/gazebo, benches, shade trees & playground corner)
+                new(20, "park", 650.0, 0.0, 740.0, 0f, "park", [[570, 660], [740, 660], [740, 820], [570, 820]], 0),
+                // Explicit OSM Playground + Basketball Pitch
+                new(21, "playground", 420.0, 0.0, 730.0, 0f, "playground", [[405, 715], [435, 715], [435, 745], [405, 745]], 0),
+                new(22, "pitch", 820.0, 0.0, 740.0, 0f, "basketball", [[800, 725], [840, 725], [840, 755], [800, 755]], 0),
+                // Cobblestone Plaza
+                new(23, "plaza", 1040.0, 0.0, 740.0, 0f, "plaza", [[1000, 700], [1080, 700], [1080, 780], [1000, 780]], 0),
+                // Surface Pedestrian Walkway (3m tiled pavement spline)
+                new(24, "walkway", 650.0, 0.0, 610.0, 0f, "pedestrian", [[570, 610], [660, 610], [740, 610]], 0),
+                // Overhead Pedestrian Footbridge crossing primary road (clear of spawn midpoint!)
+                new(25, "footbridge", 320.0, 0.0, 500.0, 0f, "footway", [[320, 480], [320, 520]], 1),
+                new(35, "footbridge", 1100.0, 0.0, 500.0, 0f, "footway", [[1100, 480], [1100, 520]], 1),
+                // Recessed Pedestrian Walkway Tunnel / Underpass alongside arterial
+                new(26, "walkway_tunnel", 1100.0, 0.0, 500.0, 0f, "footway", [[1100, 485], [1100, 515]], -1),
+                // Parking Lot + Service Driveway
+                new(27, "parking", 320.0, 0.0, 730.0, 0f, "parking", [[285, 700], [355, 700], [355, 760], [285, 760]], 0),
+                new(28, "driveway", 340.0, 0.0, 660.0, 0f, "driveway", [[340, 630], [340, 690]], 0),
+                // Point POIs: monument, fountain, crosswalk, cafe, kiosk, bike parking
+                new(29, "monument", 600.0, 0.0, 440.0, 0f, "monument"),
+                new(30, "fountain", 780.0, 0.0, 440.0, 0f, "fountain"),
+                new(31, "crosswalk", 240.0, 0.0, 500.0, 0f, "crossing"),
+                new(36, "crosswalk", 1760.0, 0.0, 500.0, 0f, "crossing"),
+                new(32, "cafe", 560.0, 0.0, 560.0, 0f, "cafe"),
+                new(33, "kiosk", 620.0, 0.0, 560.0, 0f, "kiosk"),
+                new(34, "bike_parking", 680.0, 0.0, 560.0, 0f, "bicycle_parking"),
+            };
+
+            var roads = new List<RoadDto>
+            {
+                // 1-lane city backbone + vehicle tunnel bore + rural dirt road
+                new(1, "primary", 2, 7.5f, [[150.0, 0.0, 500.0], [1300.0, 0.0, 500.0]]),
+                new(2, "primary", 2, 7.5f, [[1300.0, 0.0, 500.0], [1600.0, 0.0, 500.0]], ZLayer: -1),
+                new(3, "primary", 2, 7.5f, [[1600.0, 0.0, 500.0], [2050.0, 0.0, 500.0]]),
+                new(4, "secondary", 2, 7.0f, [[500.0, 0.0, 180.0], [500.0, 0.0, 960.0]]),
+                new(5, "secondary", 2, 7.0f, [[900.0, 0.0, 180.0], [900.0, 0.0, 960.0]]),
+                // Rural unpaved dirt road branching cleanly off Road 4 at T-junction (500, 860) -> (180, 860)
+                new(6, "unclassified", 2, 6.0f, [[500.0, 0.0, 860.0], [180.0, 0.0, 860.0]], Surface: "dirt"),
+                // Separate 2x2 4-lane CBD boulevard grid 140m north (tests mod_ger_8 cross-lane CBD bridging!)
+                new(7, "primary", 4, 14.0f, [[1200.0, 0.0, 1120.0], [2100.0, 0.0, 1120.0]]),
+                new(8, "primary", 4, 14.0f, [[1650.0, 0.0, 760.0], [1650.0, 0.0, 1480.0]]),
+            };
+
+            var ds = new IrDataset(
+                MakeSampleDataset(withElevation: true).Manifest,
+                [
+                    new TileVectorsDto(
+                        "t+0000+0000",
+                        roads,
+                        buildings,
+                        props,
+                        EconomyAdmin:
+                        [
+                            new EconomyAdminDto(1, "city", "LivingCity", 500.0, 500.0),
+                            new EconomyAdminDto(2, "town", "EastDistrict", 1850.0, 500.0),
+                        ],
+                        Elevation: new ElevationGridDto(8, 8, new float[64]),
+                        Junctions:
+                        [
+                            new JunctionDto(1, "FourWay", 500.0, 0.0, 500.0, [0.0, Math.PI / 2, Math.PI, -Math.PI / 2]),
+                            new JunctionDto(2, "FourWay", 900.0, 0.0, 500.0, [0.0, Math.PI / 2, Math.PI, -Math.PI / 2]),
+                            new JunctionDto(3, "FourWay", 1650.0, 0.0, 1120.0, [0.0, Math.PI / 2, Math.PI, -Math.PI / 2]),
+                        ])
+                ]);
+
+            var res = ScsMapBuilder.Export(ds, tmp, "v070_living", "base", "balanced", "ets2", null, true);
+
+            Assert.True(res.LandmarkModelCount >= 4, $"Expected >= 4 real landmark models, got {res.LandmarkModelCount}");
+            Assert.True(res.ParkAreaCount >= 1, $"Expected >= 1 park area, got {res.ParkAreaCount}");
+            Assert.True(res.PlaygroundPropCount >= 1, $"Expected >= 1 playground prop, got {res.PlaygroundPropCount}");
+            Assert.True(res.PitchPropCount >= 1, $"Expected >= 1 sports pitch prop, got {res.PitchPropCount}");
+            Assert.True(res.PlazaAreaCount >= 1, $"Expected >= 1 cobblestone plaza, got {res.PlazaAreaCount}");
+            Assert.True(res.WalkwaySegmentCount >= 1, $"Expected >= 1 spline walkway segment, got {res.WalkwaySegmentCount}");
+            Assert.True(res.FootbridgeCount >= 1, $"Expected >= 1 pedestrian footbridge, got {res.FootbridgeCount}");
+            Assert.True(res.WalkwayTunnelCount >= 1, $"Expected >= 1 pedestrian walkway tunnel/underpass, got {res.WalkwayTunnelCount}");
+            Assert.True(res.DrivewaySegmentCount >= 1, $"Expected >= 1 driveway spline segment, got {res.DrivewaySegmentCount}");
+            Assert.True(res.ParkingLotCount >= 1, $"Expected >= 1 parking lot, got {res.ParkingLotCount}");
+            Assert.True(res.CrosswalkSignCount >= 1, $"Expected >= 1 crosswalk sign, got {res.CrosswalkSignCount}");
+            Assert.True(res.TunnelPortalCount >= 1, $"Expected >= 1 3D vehicle tunnel portal, got {res.TunnelPortalCount}");
+            Assert.True(res.DirtRoadCount >= 1, $"Expected >= 1 unpaved dirt road (ger37), got {res.DirtRoadCount}");
+            Assert.True(res.MultilaneRoadCount >= 2, $"Expected 2x2 CBD boulevards bridged into starter graph, got {res.MultilaneRoadCount}");
+
+            var verify = ModVerifier.Verify(tmp, "v070_living", "ets2");
+            Assert.True(verify.Valid, verify.Message);
+            Assert.Empty(verify.Validation!.Errors);
+            Assert.Equal(0, Convert.ToInt32(verify.Validation.Metrics["default_kdop_item_count"]));
+            Assert.Equal(0, Convert.ToInt32(verify.Validation.Metrics["lane_mismatch_count"]));
+            Assert.Equal(0, Convert.ToInt32(verify.Validation.Metrics["look_transition_mismatch_count"]));
+            Assert.Equal(0, Convert.ToInt32(verify.Validation.Metrics["road_prefab_look_mismatch_count"]));
+            Assert.Equal(0, Convert.ToInt32(verify.Validation.Metrics["corner_terrain_col_mismatch_count"]));
+            Assert.Equal(0, Convert.ToInt32(verify.Validation.Metrics["detached_prefab_count"]));
+            Assert.True(Convert.ToInt32(verify.Validation.Metrics["spline_detail_count"]) > 0);
+            Assert.True(Convert.ToInt32(verify.Validation.Metrics["dirt_road_count"]) >= 1);
+            Assert.Equal(0, Convert.ToInt32(verify.Validation.Metrics["low_view_dist_patch_count"]));
+            // Verify far-horizon skirt patches extend seamless ground outside [0..4000]
+            Assert.True(Convert.ToInt32(verify.Validation.Metrics["terrain_patch_count"]) > 24 * 24,
+                "Expected seamless 1500m horizon skirt patches around tile perimeter");
+
+            // Verify real-world OSM facade color/material Look matching works deterministically!
+            var yellowBrickHome = new BuildingDto(999, 8f, [[0, 0], [10, 0], [10, 10], [0, 10]], UseKind: "detached", RoofColor: "wall:yellow", Material: "plaster");
+            var sampleHomeModel = new VerifiedModelAsset("h_col", "/model/building/h.pmd", "default", "grey", "house", 6f, 8f, 10f, 10f, ["grey", "yellow", "blue"], ["default"], "germany");
+            var (_, _, pickedColorLook) = ScsMapBuilder.PickDiverseBuildingModel([sampleHomeModel], yellowBrickHome, "germany", [], 12f, new System.Numerics.Vector2(50f, 50f));
+            Assert.Equal("yellow", pickedColorLook);
+
+            // Reopen serialized .mbd and assert collision safety & dirt road Look consistency!
+            var ext = Path.Combine(tmp, "ext");
+            System.IO.Compression.ZipFile.ExtractToDirectory(res.ScsArchivePath, ext);
+            var map = TruckLib.ScsMap.Map.Open(Path.Combine(ext, "map", "v070_living.mbd"));
+            var splines = map.MapItems.Values.OfType<TruckLib.ScsMap.Buildings>().ToList();
+            Assert.NotEmpty(splines);
+            Assert.All(splines, s => Assert.False(s.Collision));
+            var dirtRds = map.MapItems.Values.OfType<TruckLib.ScsMap.Road>()
+                .Where(r => r.RoadType.ToString() == "ger37").ToList();
+            Assert.NotEmpty(dirtRds);
+            Assert.All(dirtRds, r => Assert.Equal("ger_1", r.Right.Look.ToString()));
+            // Footbridges and tunnel portals must have Collision=false so trucks never snag!
+            var overheadModels = map.MapItems.Values.OfType<TruckLib.ScsMap.Model>()
+                .Where(m => m.Name.ToString() is "blkw_0u00b" or "ibe_0801x" or "lux_0s001" or "dlc_fr_147" or "ch_25002" or "ch_0y001" or "ch_3r002")
+                .ToList();
+            Assert.NotEmpty(overheadModels);
+            Assert.All(overheadModels, m => Assert.False(m.Collision));
+        }
+        finally
+        {
+            if (Directory.Exists(tmp)) Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void AlpineElevationNormalization_And_WaterPlaneQuantization_StayWithinEts2Limits()
+    {
+        var tmp = Path.Combine(Path.GetTempPath(), "wf_scs_alpine_water_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tmp);
+        try
+        {
+            // Simulate a steep Swiss Alpine pass (900m..2400m ASL) with 12 distinct lakes/ponds at 12 different elevations!
+            var elev = new float[64];
+            for (var y = 0; y < 8; y++)
+            {
+                for (var x = 0; x < 8; x++)
+                {
+                    elev[y * 8 + x] = 900f + (x * 110f) + (y * 100f); // 900m .. 2370m
+                }
+            }
+            var waters = new List<WaterDto>();
+            for (var k = 0; k < 12; k++)
+            {
+                var wx = 400.0 + (k % 4) * 750.0;
+                var wz = 600.0 + (k / 4) * 900.0;
+                waters.Add(new WaterDto(
+                    (ulong)(100 + k),
+                    IsPolygon: true,
+                    WidthM: 120f,
+                    PointsXy: [[wx, wz], [wx + 180, wz], [wx + 180, wz + 180], [wx, wz + 180]]));
+            }
+
+            var manifest = new ManifestDto(
+                "1.0.0", 46.6625, 8.589, "OneToOne", "Balanced", 4000.0, ["t+0000+0000"],
+                [new AttributionDto("OpenStreetMap", "ODbL", false)],
+                OriginSwLat: 46.645, OriginSwLon: 8.560);
+
+            var ds = new IrDataset(
+                manifest,
+                [
+                    new TileVectorsDto(
+                        "t+0000+0000",
+                        [
+                            new RoadDto(1, "primary", 2, 7.5f, [[200.0, 1100.0, 1800.0], [1600.0, 1400.0, 1800.0]]),
+                            new RoadDto(2, "secondary", 2, 6.5f, [[900.0, 1250.0, 1200.0], [900.0, 1500.0, 2400.0]]),
+                        ],
+                        [
+                            new BuildingDto(1, 10f, [[700, 1650], [720, 1650], [720, 1670], [700, 1670]], GroundY: 1200f),
+                        ],
+                        [new PropDto(10, "fuel", 1100.0, 1250.0, 1800.0)],
+                        EconomyAdmin: [new EconomyAdminDto(1, "town", "GoeschenenTest", 900.0, 1800.0)],
+                        Elevation: new ElevationGridDto(8, 8, elev),
+                        Water: waters)
+                ]);
+
+            var missing = Path.Combine(tmp, "none");
+            // Also inject NaN and +Infinity samples into the DEM to prove P1-04 non-finite sanitization!
+            elev[0] = float.NaN;
+            elev[1] = float.PositiveInfinity;
+
+            var res = ScsMapBuilder.Export(ds, tmp, "alpine_water_test", "base", "balanced", "ets2", missing, false);
+            var verify = ModVerifier.Verify(tmp, "alpine_water_test", "ets2");
+            Assert.True(verify.Valid, verify.Message);
+            Assert.Empty(verify.Validation!.Errors);
+
+            var maxY = Convert.ToDouble(verify.Validation.Metrics["max_item_y"]);
+            var waterPlanes = Convert.ToInt32(verify.Validation.Metrics["distinct_water_plane_count"]);
+            var nonFinite = Convert.ToInt32(verify.Validation.Metrics["non_finite_coord_count"]);
+            Assert.Equal(0, nonFinite);
+            Assert.True(maxY > 50.0 && maxY <= 680.0, $"Expected normalized Alpine max Y in (50, 680], got {maxY}");
+            Assert.True(waterPlanes >= 1 && waterPlanes <= 4, $"Expected quantized water planes in [1, 4], got {waterPlanes}");
+            Assert.Equal(0, Convert.ToInt32(verify.Validation.Metrics["empty_spline_scheme_count"]));
+        }
+        finally
+        {
+            if (Directory.Exists(tmp)) Directory.Delete(tmp, recursive: true);
+        }
     }
 
     private static (bool HitAny, int MatchCount) CountReachableMatchingRoads(

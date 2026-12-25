@@ -1,4 +1,7 @@
+using System.Collections.Concurrent;
+using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 using TruckLib.HashFs;
 using TruckLib.Models;
@@ -122,7 +125,31 @@ public sealed record AssetCatalogInfo(
     VerifiedPrefabAsset? PrefabBorder1Lane = null,
     VerifiedPrefabAsset? PrefabBorder2Lane = null,
     VerifiedPrefabAsset? PrefabPortCompact = null,
-    List<VerifiedModelAsset>? UrbanProps = null);
+    List<VerifiedModelAsset>? UrbanProps = null,
+    List<VerifiedModelAsset>? Landmarks = null,
+    List<VerifiedModelAsset>? CornerBuildings = null,
+    List<VerifiedModelAsset>? ParkProps = null,
+    List<VerifiedModelAsset>? WalkwayStructures = null,
+    string? RoadDirt = null,
+    string? TerrainParkGrass = null,
+    string? TerrainCobblestone = null,
+    string? TerrainParkingAsphalt = null,
+    string? TerrainPlaygroundSand = null,
+    string? SchemeWalkwayPavement = null,
+    string? SchemeWalkwayHex = null,
+    string? SchemeParkHedge = null,
+    string? SchemeFlowerHedge = null,
+    string? SchemePlanterHedge = null,
+    string? SchemeParkFence = null,
+    string? SchemeParkingRow = null,
+    string? SchemeCoveredWalkway = null,
+    string? SignTunnelDe = null,
+    string? SignTunnelUk = null,
+    string? SignCrosswalkDe = null,
+    string? SignParkingDe = null,
+    string? SignParkingUk = null,
+    string? SignWalkwayDe = null,
+    HashSet<string>? DefinedBuildingSchemes = null);
 
 public static class AssetCatalog
 {
@@ -313,7 +340,65 @@ public static class AssetCatalog
             EdgeGerCurb: isAts ? null : "ger_curb_15",
             EdgeGerShoulder: isAts ? null : "ger_sh_15",
             EdgeGerShoulderAsphalt: isAts ? null : "ger_sh_as_15",
-            EdgeGerDrain: isAts ? null : "ger_drain_15");
+            EdgeGerDrain: isAts ? null : "ger_drain_15",
+            UrbanProps: isAts ? null : [
+                new("1036", "/model/vegetation/tree/buk_tree_1_high_model.pmd", "default", "default", "tree_street", 4.5f, 9f, 6f, 6f, ["default"], ["default"], "prop"),
+                new("1sc", "/model/vegetation/tree/sc_single_oak_tree.pmd", "default", "default", "tree_park", 8.5f, 12f, 10f, 10f, ["default"], ["default"], "prop"),
+                new("lux_7e000", "/model2/building/bus_stops/bus_stop_01_nl_lux.pmd", "thick_frame", "grey_ad1", "bus_stop", 2.5f, 3f, 4.7f, 1.5f, ["grey_ad1"], ["thick_frame"], "prop"),
+                new("ok_41008", "/asset/props/bench/ok_bench_city_generic.pmd", "default", "05_black", "bench", 1.0f, 1.0f, 1.5f, 0.6f, ["05_black"], ["default"], "prop"),
+                new("3n000", "/asset/props/street/ok_flowerpot_concrete2.pmd", "default1", "cncrtwhite", "planter", 0.8f, 1.3f, 1.0f, 1.0f, ["cncrtwhite"], ["default1"], "prop"),
+                new("ibe_09014", "/model2/props/street/chairs_umbrella_01_ibe.pmd", "var1", "default", "cafe", 2.2f, 2.9f, 3.2f, 3.2f, ["default"], ["var1"], "prop"),
+                new("2t001", "/model2/shop/tourist/tourist_stall_01_blkw.pmd", "magazines1", "default", "kiosk", 2.2f, 1.9f, 3.8f, 1.5f, ["default"], ["magazines1"], "prop"),
+                new("il_79001", "/asset/props/street/il_bicycle.pmd", "default", "default", "bike", 1.2f, 1.2f, 2.0f, 1.2f, ["default"], ["default"], "prop"),
+                new("at_2t003", "/model2/props/street/trash_bin_small_01_at.pmd", "default", "default", "bin", 0.4f, 1.1f, 0.6f, 0.6f, ["default"], ["default"], "prop"),
+            ],
+            Landmarks: isAts ? null : [
+                new("lux_2z009", "/model2/building/church/church_01_be_lux.pmd", "default", "brown_brick", "church", 20f, 40f, 39f, 19f, ["brown_brick", "white_brick"], ["default"], "landmark"),
+                new("lux_4u001", "/model2/landmark/be/roche_chateau_01_lux.pmd", "default", "default", "castle", 50f, 30f, 102f, 92f, ["default"], ["default"], "landmark"),
+                new("lux_32001", "/model2/props/tower_gate_mid_01_lu_lux.pmd", "var1", "beige_stone", "tower", 9f, 35f, 12f, 12f, ["beige_stone"], ["var1"], "landmark"),
+                new("lux_0m002", "/model2/landmark/nl/groningen_monument_01_lux.pmd", "default", "default", "monument", 3f, 7.5f, 1.6f, 3.6f, ["default"], ["default"], "landmark"),
+                new("lux_0o00a", "/model2/landmark/nl/groningen_stadium_02_lux.pmd", "default", "default", "stadium", 48f, 16f, 91f, 86f, ["default"], ["default"], "landmark"),
+                new("lux_3m005", "/model2/landmark/nl/groningen_railway_station_01_lux.pmd", "default", "default", "station", 16f, 26f, 21f, 27f, ["default"], ["default"], "landmark"),
+                new("lux_4y003", "/model2/landmark/nl/groningen_museum_complex_03_lux.pmd", "default", "default", "civic", 24f, 20f, 44f, 44f, ["default"], ["default"], "landmark"),
+            ],
+            CornerBuildings: isAts ? null : [
+                new("de_0k001", "/model2/building/flats/de/block_of_flats_07_corner_de.pmd", "flats_low", "redgrey", "corner", 10f, 21f, 13.5f, 14.1f, ["redgrey"], ["flats_low"], "germany"),
+                new("de_25001", "/model2/building/flats/block_of_flats_02_corner_de.pmd", "corner_short", "grey", "corner", 11f, 22f, 15.5f, 14.1f, ["grey"], ["corner_short"], "germany"),
+            ],
+            ParkProps: isAts ? null : [
+                new("0900c", "/model2/props/street/playground/children_toys_01.pmd", "default", "default", "playground", 6.5f, 1.7f, 9.8f, 8.6f, ["default"], ["default"], "park"),
+                new("dlc_fr_435", "/model2/props/street/playground/toys_house_01_fr.pmd", "default", "default", "playground", 3.4f, 3.2f, 4.4f, 5.0f, ["default"], ["default"], "park"),
+                new("dlc_fr_352", "/model2/props/street/playground/basketball_01_fr.pmd", "default", "default", "pitch", 16f, 3.5f, 28.2f, 15.2f, ["default"], ["default"], "park"),
+                new("shr_02000", "/asset/water/fountain_small_1.pmd", "variant1", "default", "fountain", 3.0f, 1.5f, 4.2f, 4.2f, ["default"], ["variant1"], "park"),
+                new("rus_0m005", "/asset/props/garden/summerhouse_01_rus.pmd", "var1", "default", "gazebo", 3.5f, 5.3f, 5.2f, 4.5f, ["default"], ["var1"], "park"),
+            ],
+            WalkwayStructures: isAts ? null : [
+                new("blkw_0u00b", "/model2/bridge/footbridge_03_blkw.pmd", "default", "white", "footbridge_wide", 16f, 15.1f, 29.1f, 13.4f, ["white"], ["default"], "walkway"),
+                new("dlc_fr_147", "/model2/distribution/footbridge_01_fr.pmd", "default", "default", "footbridge_park", 4.5f, 3.6f, 1.8f, 8.0f, ["default"], ["default"], "walkway"),
+                new("de_0v007", "/model2/props/street/subway_entrance_01_de.pmd", "var1", "default", "underpass", 11.5f, 6.5f, 12.5f, 19.0f, ["default"], ["var1"], "walkway"),
+                new("0101y", "/model2/props/street/stairs_concrete_01_de.pmd", "default", "look01", "stairs", 9.8f, 3.1f, 17.9f, 7.7f, ["look01"], ["default"], "walkway"),
+                new("ch_25002", "/model2/landmark/ch/goschenen_tunnel_entrance_ch.pmd", "default", "default", "tunnel_portal", 28f, 16.7f, 51.3f, 30.7f, ["default"], ["default"], "walkway"),
+                new("tx_1e00a", "/asset/building/house/tx_car_shelter_2.pmd", "variant1", "default", "parking_structure", 5.5f, 3.7f, 7.3f, 7.6f, ["default"], ["variant1"], "walkway"),
+            ],
+            RoadDirt: isAts ? null : "ger37",
+            TerrainParkGrass: isAts ? null : "77",
+            TerrainCobblestone: isAts ? null : "dlc_balt_21",
+            TerrainParkingAsphalt: isAts ? null : "blke_7",
+            TerrainPlaygroundSand: isAts ? null : "187",
+            SchemeWalkwayPavement: isAts ? null : "scheme37",
+            SchemeWalkwayHex: isAts ? null : "scheme55",
+            SchemeParkHedge: isAts ? null : "scheme16",
+            SchemeFlowerHedge: isAts ? null : "scheme80",
+            SchemePlanterHedge: isAts ? null : "dlc_no_44",
+            SchemeParkFence: isAts ? null : "dlc_no_30",
+            SchemeParkingRow: isAts ? null : "dlc_no_69",
+            SchemeCoveredWalkway: isAts ? null : "dlc_no_146",
+            SignTunnelDe: isAts ? null : "157",
+            SignTunnelUk: isAts ? null : "441",
+            SignCrosswalkDe: isAts ? null : "de_3",
+            SignParkingDe: isAts ? null : "28",
+            SignParkingUk: isAts ? null : "437",
+            SignWalkwayDe: isAts ? null : "5g05k");
     }
 
     public static bool IsDlcToken(string tok, bool isAts = false, bool strictBaseMode = true)
@@ -407,6 +492,102 @@ public static class AssetCatalog
         return true;
     }
 
+    private static readonly ConcurrentDictionary<string, AssetInspectionResult> InspectionCache = new(StringComparer.OrdinalIgnoreCase);
+
+    private static List<string> ResolveGameArchivePaths(string installPath, string dlcMode)
+    {
+        var paths = new List<string>();
+        foreach (var archiveName in ArchiveSearchOrder)
+        {
+            var ap = Path.Combine(installPath, archiveName);
+            if (File.Exists(ap)) paths.Add(ap);
+        }
+        if (string.Equals(dlcMode, "owned", StringComparison.OrdinalIgnoreCase) && Directory.Exists(installPath))
+        {
+            foreach (var dlcPath in Directory.GetFiles(installPath, "dlc_*.scs").OrderBy(f => f, StringComparer.OrdinalIgnoreCase))
+            {
+                if (!OwnedMapDlcArchiveNames.Contains(Path.GetFileName(dlcPath))) continue;
+                paths.Add(dlcPath);
+            }
+        }
+        return paths;
+    }
+
+    private static string BuildArchiveStamp(string installPath, string dlcMode, string target)
+    {
+        var sb = new StringBuilder();
+        sb.Append("v071|").Append(installPath.ToLowerInvariant()).Append('|').Append(dlcMode.ToLowerInvariant()).Append('|').Append(target.ToLowerInvariant());
+        var defPath = Path.Combine(installPath, "def.scs");
+        var allPaths = new List<string>();
+        if (File.Exists(defPath)) allPaths.Add(defPath);
+        allPaths.AddRange(ResolveGameArchivePaths(installPath, dlcMode));
+        foreach (var p in allPaths.OrderBy(x => Path.GetFileName(x), StringComparer.OrdinalIgnoreCase))
+        {
+            if (!File.Exists(p)) continue;
+            var fi = new FileInfo(p);
+            sb.Append('|').Append(Path.GetFileName(p).ToLowerInvariant()).Append(':').Append(fi.Length).Append(':').Append(fi.LastWriteTimeUtc.Ticks);
+        }
+        return sb.ToString();
+    }
+
+    private static string GetBuildingsDiskCachePath(string stamp)
+    {
+        var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(stamp)))[..16].ToLowerInvariant();
+        var root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "WorldForge", "cache");
+        return Path.Combine(root, $"scs_buildings_v071_{hash}.json");
+    }
+
+    private static bool IsValidCachedBuildingAsset(VerifiedModelAsset? b, List<IHashFsReader> readers)
+    {
+        if (b is null) return false;
+        if (string.IsNullOrWhiteSpace(b.Token) || string.IsNullOrWhiteSpace(b.ModelDesc)
+            || string.IsNullOrWhiteSpace(b.Variant) || string.IsNullOrWhiteSpace(b.Look)
+            || string.IsNullOrWhiteSpace(b.Category))
+            return false;
+        if (!float.IsFinite(b.MaxRadiusM) || b.MaxRadiusM < 0.25f || b.MaxRadiusM > 250f) return false;
+        if (!float.IsFinite(b.HeightM) || b.HeightM < 0.5f || b.HeightM > 350f) return false;
+        if (!float.IsFinite(b.WidthM) || b.WidthM < 0.5f || b.WidthM > 400f) return false;
+        if (!float.IsFinite(b.DepthM) || b.DepthM < 0.5f || b.DepthM > 400f) return false;
+        if (b.AllLooks is not null && (b.AllLooks.Count == 0 || b.AllLooks.Any(string.IsNullOrWhiteSpace))) return false;
+        if (b.AllVariants is not null && (b.AllVariants.Count == 0 || b.AllVariants.Any(string.IsNullOrWhiteSpace))) return false;
+        var rel = b.ModelDesc.TrimStart('/');
+        return readers.Any(r => r.EntryExists(rel) == EntryType.File);
+    }
+
+    private static List<VerifiedModelAsset>? TryLoadBuildingsDiskCache(string stamp, List<IHashFsReader> readers)
+    {
+        try
+        {
+            var path = GetBuildingsDiskCachePath(stamp);
+            if (!File.Exists(path)) return null;
+            var list = JsonSerializer.Deserialize<List<VerifiedModelAsset>>(File.ReadAllText(path));
+            if (list is null || list.Count < 20) return null;
+            foreach (var item in list)
+            {
+                if (!IsValidCachedBuildingAsset(item, readers)) return null;
+            }
+            return list;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static void TrySaveBuildingsDiskCache(string stamp, List<VerifiedModelAsset> buildings)
+    {
+        if (buildings.Count < 20) return;
+        try
+        {
+            var path = GetBuildingsDiskCachePath(stamp);
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            var tmp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            File.WriteAllText(tmp, JsonSerializer.Serialize(buildings));
+            File.Move(tmp, path, overwrite: true);
+        }
+        catch { }
+    }
+
     public static AssetCatalogInfo Inspect(string? gameDir, string dlcMode = "owned", string preferredGame = "ets2") =>
         InspectWithCache(gameDir, dlcMode, preferredGame).Info;
 
@@ -431,6 +612,12 @@ public static class AssetCatalog
             return new AssetInspectionResult(
                 new AssetCatalogInfo(null, null, null, null, null, null, [], [], [], IsAts: isAts, GameFound: false),
                 prefabCache);
+        }
+
+        var archiveStamp = BuildArchiveStamp(probe.InstallPath, dlcMode, target);
+        if (InspectionCache.TryGetValue(archiveStamp, out var cachedResult))
+        {
+            return cachedResult;
         }
 
         var roadLooks = new List<string>();
@@ -777,12 +964,23 @@ public static class AssetCatalog
                     }
                 }
 
-                // 6. Candidate building models: prioritize modern base.scs EU reskin buildings (Germany/Switzerland/Benelux)
-                //    alongside model.sii & model.stable.sii — VerifyBuildingModels strictly validates physical .pmd/.pmg presence!
+                // 6. Candidate building models: unlock ALL physically-present base.scs European & global buildings
+                //    (Germany/Switzerland/Benelux/Austria/France/Italy/Baltics/Balkans/Iberia reworked base models
+                //    plus model.sii & model.stable.sii). VerifyBuildingModels strictly requires physical .pmd/.pmg
+                //    presence inside the opened archives (zero DLC dependency in "base" mode!).
                 var modelFiles = files
                     .Where(f => Path.GetFileName(f).StartsWith("model", StringComparison.OrdinalIgnoreCase)
                              && f.EndsWith(".sii", StringComparison.OrdinalIgnoreCase)
-                             && IsAllowedSiiFileForMode(f, dlcMode, isAts))
+                             && !f.Contains("dlc_xmas", StringComparison.OrdinalIgnoreCase)
+                             && !f.Contains("mod_xmas", StringComparison.OrdinalIgnoreCase)
+                             && !f.Contains("mod_academy", StringComparison.OrdinalIgnoreCase)
+                             && !f.Contains("mod_polar_circle", StringComparison.OrdinalIgnoreCase)
+                             && !f.Contains("mod_iceland", StringComparison.OrdinalIgnoreCase)
+                             && !f.Contains("base_vehicle", StringComparison.OrdinalIgnoreCase)
+                             && !f.Contains("farmprops", StringComparison.OrdinalIgnoreCase)
+                             && !f.Contains("forest_harvesting", StringComparison.OrdinalIgnoreCase)
+                             && !f.Contains("sports", StringComparison.OrdinalIgnoreCase)
+                             && !(!isAts && f.Contains("base_share", StringComparison.OrdinalIgnoreCase)))
                     .OrderBy(f =>
                     {
                         var fn = Path.GetFileName(f);
@@ -810,7 +1008,6 @@ public static class AssetCatalog
                     foreach (Match m in ModelDefBlockRegex.Matches(text))
                     {
                         var tok = m.Groups[1].Value;
-                        if (!isModernBaseReskin && IsDlcToken(tok, isAts, strictBase)) continue;
                         if (IsDlcToken(tok, isAts, strictBaseMode: false)) continue;
                         var body = m.Groups[2].Value;
                         var descMatch = ModelDescRegex.Match(body);
@@ -840,8 +1037,9 @@ public static class AssetCatalog
             .OrderBy(c => c.Priority)
             .ToList();
 
-        // Collect candidate sign tokens -> model_desc from def/world/sign*.sii for .pmd verification
+        // Collect candidate sign tokens -> model_desc from def/world/sign*.sii AND active building_scheme definitions
         var candidateSigns = new Dictionary<string, (string ModelDesc, string SignName)>(StringComparer.OrdinalIgnoreCase);
+        var definedBuildingSchemes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         string? atsTunnelRailing = null;
         string? atsLampModel = null;
         string? atsDelineatorModel = null;
@@ -851,7 +1049,21 @@ public static class AssetCatalog
             using var defReader = HashFsReader.Open(defPath);
             if (defReader.EntryExists("def/world") == EntryType.Directory)
             {
-                var signFiles = defReader.GetDirectoryListing("def/world").Files
+                var worldFiles = defReader.GetDirectoryListing("def/world").Files;
+                var schemeFiles = worldFiles
+                    .Where(f => Path.GetFileName(f).StartsWith("building_scheme", StringComparison.OrdinalIgnoreCase)
+                             && f.EndsWith(".sii", StringComparison.OrdinalIgnoreCase)
+                             && IsAllowedSiiFileForMode(f, dlcMode, isAts))
+                    .ToList();
+                var schemeDefRx = new Regex(@"building_scheme\s*:\s*bld_scheme\.([a-zA-Z0-9_]+)", RegexOptions.Compiled);
+                foreach (var bsf in schemeFiles)
+                {
+                    var btxt = Encoding.UTF8.GetString(defReader.Extract(bsf)[0]);
+                    foreach (Match bm in schemeDefRx.Matches(btxt))
+                        definedBuildingSchemes.Add(bm.Groups[1].Value);
+                }
+
+                var signFiles = worldFiles
                     .Where(f => Path.GetFileName(f).StartsWith("sign", StringComparison.OrdinalIgnoreCase)
                              && f.EndsWith(".sii", StringComparison.OrdinalIgnoreCase)
                              && IsAllowedSiiFileForMode(f, dlcMode, isAts))
@@ -927,6 +1139,28 @@ public static class AssetCatalog
         VerifiedPrefabAsset? prefabBorder2Lane = null;
         VerifiedPrefabAsset? prefabGasStation;
         var urbanProps = new List<VerifiedModelAsset>();
+        var landmarks = new List<VerifiedModelAsset>();
+        var cornerBuildings = new List<VerifiedModelAsset>();
+        var parkProps = new List<VerifiedModelAsset>();
+        var walkwayStructures = new List<VerifiedModelAsset>();
+        string? terrainParkGrass = null;
+        string? terrainCobblestone = null;
+        string? terrainParkingAsphalt = null;
+        string? terrainPlaygroundSand = null;
+        string? schemeWalkwayPavement = null;
+        string? schemeWalkwayHex = null;
+        string? schemeParkHedge = null;
+        string? schemeFlowerHedge = null;
+        string? schemePlanterHedge = null;
+        string? schemeParkFence = null;
+        string? schemeParkingRow = null;
+        string? schemeCoveredWalkway = null;
+        string? signTunnelDe = null;
+        string? signTunnelUk = null;
+        string? signCrosswalkDe = null;
+        string? signParkingDe = null;
+        string? signParkingUk = null;
+        string? signWalkwayDe = null;
         var roadStyles = new Dictionary<string, VerifiedRoadTemplateStyle>(StringComparer.OrdinalIgnoreCase);
         var universalSafeCountryIds = new HashSet<byte>();
         var verifiedSignTokens = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -956,7 +1190,8 @@ public static class AssetCatalog
 
         try
         {
-            verifiedBuildings = VerifyBuildingModels(readers, orderedModels);
+            verifiedBuildings = TryLoadBuildingsDiskCache(archiveStamp, readers) ?? VerifyBuildingModels(readers, orderedModels);
+            TrySaveBuildingsDiskCache(archiveStamp, verifiedBuildings);
 
             // Prefer non-deprecated Garage Medium 01 (43001) on ETS2, falling back to 43002
             prefabGarage = VerifyKnownPrefab(readers, prefabCache, "43001", "/prefab/garage_player/garage_medium_01.ppd", "/prefab/garage_player/garage_medium_01.pmd", !isAts)
@@ -1163,38 +1398,276 @@ public static class AssetCatalog
                 if (readers.Any(r => r.EntryExists("road_template/un/road_edges/un_curb_special.pmd") == EntryType.File))
                     edgeBridgeCurb = "un_crb_spec";
 
-                // Verify base-game urban streetscape props (compact street trees, bus stops, benches, trash bins)
+                // Verify base-game urban streetscape props, landmarks, corner blocks, park/playground props,
+                // walkway structures (footbridges, underpasses, stairs, tunnel portals), building schemes, and signs!
+                VerifiedModelAsset? TryVerifyCuratedModel(string tok, string path, string cat, float fallbackRad, string styleTag)
+                {
+                    var rel = path.TrimStart('/');
+                    var relPmg = Path.ChangeExtension(rel, ".pmg");
+                    byte[]? pmdB = null;
+                    byte[]? pmgB = null;
+                    foreach (var r in readers)
+                    {
+                        if (pmdB is null && r.EntryExists(rel) == EntryType.File) pmdB = r.Extract(rel)[0];
+                        if (pmgB is null && r.EntryExists(relPmg) == EntryType.File) pmgB = r.Extract(relPmg)[0];
+                    }
+                    if (pmdB is null || pmgB is null) return null;
+                    try
+                    {
+                        var pmd = Model.Load(pmdB, pmgB);
+                        var looks = pmd.Looks.Select(l => l.Name.ToString()).Where(s => !string.IsNullOrWhiteSpace(s)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+                        var vars = pmd.Variants.Select(v => v.Name.ToString()).Where(s => !string.IsNullOrWhiteSpace(s)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+                        if (looks.Count == 0 || vars.Count == 0) return null;
+
+                        float maxRad = fallbackRad, hM = 4f, wM = fallbackRad * 2f, dM = fallbackRad * 2f;
+                        if (pmd.Parts.Count > 0)
+                        {
+                            float mnX = float.MaxValue, mxX = float.MinValue, mnY = float.MaxValue, mxY = float.MinValue, mnZ = float.MaxValue, mxZ = float.MinValue;
+                            float maxAbsX = 0f, maxAbsZ = 0f;
+                            var anyV = false;
+                            foreach (var pt in pmd.Parts)
+                                foreach (var pc in pt.Pieces)
+                                    foreach (var v in pc.Vertices)
+                                    {
+                                        anyV = true;
+                                        if (v.Position.X < mnX) mnX = v.Position.X; if (v.Position.X > mxX) mxX = v.Position.X;
+                                        if (v.Position.Y < mnY) mnY = v.Position.Y; if (v.Position.Y > mxY) mxY = v.Position.Y;
+                                        if (v.Position.Z < mnZ) mnZ = v.Position.Z; if (v.Position.Z > mxZ) mxZ = v.Position.Z;
+                                        var ax = MathF.Abs(v.Position.X); var az = MathF.Abs(v.Position.Z);
+                                        if (ax > maxAbsX) maxAbsX = ax; if (az > maxAbsZ) maxAbsZ = az;
+                                    }
+                            if (anyV)
+                            {
+                                wM = MathF.Max(0.5f, mxX - mnX);
+                                hM = MathF.Max(0.5f, mxY - mnY);
+                                dM = MathF.Max(0.5f, mxZ - mnZ);
+                                maxRad = MathF.Max(0.5f, MathF.Sqrt(maxAbsX * maxAbsX + maxAbsZ * maxAbsZ));
+                            }
+                        }
+                        return new VerifiedModelAsset(tok, path, vars[0], looks[0], cat, maxRad, hM, wM, dM, looks, vars, styleTag);
+                    }
+                    catch { return null; }
+                }
+
                 (string Tok, string Path, string Cat, float Rad)[] knownProps =
                 [
                     ("1036", "/model/vegetation/tree/buk_tree_1_high_model.pmd", "tree_street", 4.5f),
                     ("1sc", "/model/vegetation/tree/sc_single_oak_tree.pmd", "tree_park", 8.5f),
                     ("122", "/model/vegetation/tree/single_oak_tree.pmd", "tree_park", 8.5f),
                     ("at_2z000", "/model2/building/bus_tram_stop/bus_tram_stop_01_at.pmd", "bus_stop", 2.8f),
-                    ("lux_7e000", "/model2/building/bus_stop/bus_stop_01_nl_lux.pmd", "bus_stop", 2.5f),
+                    ("lux_6w000", "/model2/building/bus_stops/bus_stop_01_lu_lux.pmd", "bus_stop", 2.5f),
+                    ("lux_7e000", "/model2/building/bus_stops/bus_stop_01_nl_lux.pmd", "bus_stop", 2.5f),
+                    ("lux_5q009", "/model2/building/bus_stops/bus_stop_01_be_lux.pmd", "bus_stop", 2.2f),
+                    ("ok_41008", "/asset/props/bench/ok_bench_city_generic.pmd", "bench", 1.0f),
+                    ("il_3y005", "/asset/props/street/il_bench_city_02.pmd", "bench", 1.4f),
+                    ("il_7c001", "/asset/props/street/il_bench_city.pmd", "bench", 2.0f),
                     ("dlc_balt_605", "/model2/props/street/bench_01_balt.pmd", "bench", 1.2f),
                     ("dlc_balt_606", "/model2/props/street/bench_02_balt.pmd", "bench", 1.2f),
                     ("at_2t003", "/model2/props/street/trash_bin_small_01_at.pmd", "bin", 0.4f),
+                    ("3n000", "/asset/props/street/ok_flowerpot_concrete2.pmd", "planter", 0.8f),
+                    ("ok_3n00b", "/asset/props/street/ok_flowerpot_concrete.pmd", "planter", 0.5f),
+                    ("ok_1000k", "/asset/props/street/ok_flowerpot2.pmd", "planter", 0.8f),
+                    ("bi_3n004", "/asset/props/street/flower_pot_01_bi.pmd", "planter", 1.8f),
+                    ("ibe_09014", "/model2/props/street/chairs_umbrella_01_ibe.pmd", "cafe", 2.2f),
+                    ("rus_2t00p", "/asset/props/street/chairs_plastic_01_rus.pmd", "cafe", 1.0f),
+                    ("2t001", "/model2/shop/tourist/tourist_stall_01_blkw.pmd", "kiosk", 2.2f),
+                    ("scene_37", "/model2/props/street/fruit_stall_parasol.pmd", "kiosk", 2.0f),
+                    ("scene_38", "/model2/props/street/fruit_stall_tent.pmd", "kiosk", 2.8f),
+                    ("scene_39", "/model2/props/street/fruit_stall_wooden.pmd", "kiosk", 1.8f),
+                    ("blkw_30004", "/model2/props/street/market_stall_01_blkw.pmd", "kiosk", 3.5f),
+                    ("blkw_3000h", "/model2/props/street/stall_market_01_blkw.pmd", "kiosk", 3.2f),
+                    ("il_79001", "/asset/props/street/il_bicycle.pmd", "bike", 1.2f),
                 ];
                 foreach (var kp in knownProps)
                 {
-                    var rel = kp.Path.TrimStart('/');
-                    foreach (var r in readers)
-                    {
-                        if (r.EntryExists(rel) != EntryType.File) continue;
-                        try
-                        {
-                            var pmd = Model.Load(r.Extract(rel)[0], Array.Empty<byte>());
-                            var looks = pmd.Looks.Select(l => l.Name.ToString()).Where(s => !string.IsNullOrWhiteSpace(s)).ToList();
-                            var vars = pmd.Variants.Select(v => v.Name.ToString()).Where(s => !string.IsNullOrWhiteSpace(s)).ToList();
-                            if (looks.Count > 0 && vars.Count > 0)
-                            {
-                                urbanProps.Add(new VerifiedModelAsset(kp.Tok, kp.Path, vars[0], looks[0], kp.Cat, kp.Rad, 3f, kp.Rad * 2f, kp.Rad * 2f, looks, vars, "prop"));
-                                break;
-                            }
-                        }
-                        catch { }
-                    }
+                    var verified = TryVerifyCuratedModel(kp.Tok, kp.Path, kp.Cat, kp.Rad, "prop");
+                    if (verified is not null) urbanProps.Add(verified);
                 }
+
+                // Dedicated verified base-game Landmark catalog (churches, castles, towers, monuments, stadiums, stations, civic)
+                (string Tok, string Path, string Cat, float Rad)[] knownLandmarks =
+                [
+                    ("lux_2z009", "/model2/building/church/church_01_be_lux.pmd", "church", 22f),
+                    ("lux_2z00b", "/model2/building/church/church_02_be_lux.pmd", "church", 48f),
+                    ("de_3q001", "/model2/building/church/church_neogothic_mid_01_de.pmd", "church", 30f),
+                    ("de_12009", "/model2/landmark/de/kiel_church_01_de.pmd", "church", 30f),
+                    ("de_3p002", "/model2/landmark/de/dusseldorf_church_01_de.pmd", "church", 36f),
+                    ("de_3u002", "/model2/landmark/de/dusseldorf_church_02_de.pmd", "church", 29f),
+                    ("ch_01005", "/model2/landmark/ch/zurich_church_02_ch.pmd", "church", 39f),
+                    ("ch_01006", "/model2/landmark/ch/bern_church_01_ch.pmd", "church", 30f),
+                    ("ch_0v003", "/model2/landmark/ch/geneve_church_01_ch.pmd", "church", 20f),
+                    ("ch_0v007", "/model2/landmark/ch/zurich_church_01_ch.pmd", "church", 33f),
+                    ("ch_2t003", "/model2/landmark/ch/aosta_church_01_ch.pmd", "church", 12f),
+                    ("ch_0100b", "/model2/landmark/ch/bern_cathedral_02_ch.pmd", "church", 28f),
+                    ("ch_4l002", "/model2/landmark/ch/geneve_cathedral_01_ch.pmd", "church", 37f),
+                    ("lux_0o009", "/model2/landmark/nl/groningen_church_01_lux.pmd", "church", 21f),
+                    ("lux_4u001", "/model2/landmark/be/roche_chateau_01_lux.pmd", "castle", 68f),
+                    ("ch_3r003", "/model2/landmark/ch/messoco_castle_01_ch.pmd", "castle", 68f),
+                    ("de_0u004", "/model2/landmark/de/duisburg_townhall_de.pmd", "castle", 48f),
+                    ("de_47002", "/model2/landmark/de/hamburg_concert_hall_de.pmd", "castle", 41f),
+                    ("lux_32001", "/model2/props/tower_gate_mid_01_lu_lux.pmd", "tower", 9f),
+                    ("lux_25002", "/model2/props/tower_rampart_mid_01_lu_lux.pmd", "tower", 12f),
+                    ("lux_5q002", "/model2/landmark/lu/luxembourg_watertower_01_lux.pmd", "tower", 12f),
+                    ("lux_0b001", "/model2/landmark/lu/luxembourg_tower_01_lux.pmd", "tower", 24f),
+                    ("lux_32005", "/model2/landmark/nl/amsterdam_tower_05_lux.pmd", "tower", 34f),
+                    ("lux_25003", "/model2/landmark/be/liege_business_tower_01_lux.pmd", "tower", 29f),
+                    ("lux_0x006", "/model2/landmark/nl/amsterdam_tower_07_lux.pmd", "tower", 30f),
+                    ("lux_0m006", "/model2/building/administration/admin_tower_01_lux.pmd", "tower", 26f),
+                    ("245", "/model/panorama/hamburg/tv_tower.pmd", "tower", 28f),
+                    ("246", "/model/panorama/duisburg/fernmeldeturm.pmd", "tower", 14f),
+                    ("lux_0o003", "/model2/landmark/nl/groningen_museum_arch_01_lux.pmd", "tower", 6f),
+                    ("de_1200e", "/model2/landmark/de/duisburg_column_01_de.pmd", "tower", 5f),
+                    ("lux_6e002", "/model2/landmark/lu/luxembourg_statue_01_lux.pmd", "monument", 7f),
+                    ("lux_0m002", "/model2/landmark/nl/groningen_monument_01_lux.pmd", "monument", 3f),
+                    ("lux_6e000", "/model2/landmark/be/liege_round_sculpture_01_lux.pmd", "monument", 5f),
+                    ("lux_0m000", "/model2/landmark/nl/groningen_sculpture_01_lux.pmd", "monument", 6f),
+                    ("lux_32003", "/model2/landmark/nl/groningen_museum_statue_01_lux.pmd", "monument", 6f),
+                    ("lux_4o003", "/model2/landmark/be/liege_memorial_01_lux.pmd", "monument", 22f),
+                    ("lux_4o007", "/model2/landmark/nl/ijmuiden_statue_01_lux.pmd", "monument", 1.5f),
+                    ("0505b", "/asset/props/street/art/horse_statue.pmd", "monument", 2f),
+                    ("05056", "/asset/props/street/art/eagle_statue.pmd", "monument", 3f),
+                    ("05007", "/asset/props/street/art/deer_statue.pmd", "monument", 1.5f),
+                    ("lux_0o00a", "/model2/landmark/nl/groningen_stadium_02_lux.pmd", "stadium", 63f),
+                    ("lux_0b008", "/model2/landmark/be/antwerp/antwerp_stadium_01_lux.pmd", "stadium", 99f),
+                    ("de_0p001", "/model2/landmark/de/dusseldorf_arena_01_de.pmd", "stadium", 97f),
+                    ("lux_3m005", "/model2/landmark/nl/groningen_railway_station_01_lux.pmd", "station", 18f),
+                    ("lux_3m006", "/model2/landmark/nl/groningen_railway_station_02_lux.pmd", "station", 20f),
+                    ("lux_3m007", "/model2/landmark/nl/groningen_railway_station_03_lux.pmd", "station", 15f),
+                    ("de_2m005", "/model2/landmark/de/kiel_train_station_01_de.pmd", "station", 65f),
+                    ("lux_4y002", "/model2/landmark/nl/groningen_museum_complex_04_lux.pmd", "civic", 14f),
+                    ("lux_4y003", "/model2/landmark/nl/groningen_museum_complex_03_lux.pmd", "civic", 31f),
+                    ("lux_4y004", "/model2/landmark/nl/groningen_museum_complex_01_lux.pmd", "civic", 29f),
+                    ("lux_65001", "/model2/landmark/nl/groningen_museum_complex_02_lux.pmd", "civic", 41f),
+                    ("lux_0100k", "/model2/landmark/be/antwerp/antwerp_museum_01_lux.pmd", "civic", 45f),
+                    ("lux_4l000", "/model2/landmark/lu/luxembourg_theatre_01_lux.pmd", "civic", 58f),
+                    ("lux_4l007", "/model2/landmark/be/antwerp_hospital_01_lux.pmd", "civic", 51f),
+                    ("de_4l002", "/model2/landmark/de/dortmund_museum_02_de.pmd", "civic", 41f),
+                ];
+                foreach (var lm in knownLandmarks)
+                {
+                    var verified = TryVerifyCuratedModel(lm.Tok, lm.Path, lm.Cat, lm.Rad, "landmark");
+                    if (verified is not null) landmarks.Add(verified);
+                }
+
+                // Dedicated verified base-game L-shaped Corner Buildings for crisp downtown intersections
+                (string Tok, string Path, string Style)[] knownCorners =
+                [
+                    ("de_0k001", "/model2/building/flats/de/block_of_flats_07_corner_de.pmd", "germany"),
+                    ("de_25001", "/model2/building/flats/block_of_flats_02_corner_de.pmd", "germany"),
+                    ("de_25007", "/model2/building/flats/de/block_of_flats_09_corner_de.pmd", "germany"),
+                    ("de_0q001", "/model2/building/flats/block_of_flats_old_02_corner_de.pmd", "germany"),
+                    ("de_0q002", "/model2/building/flats/block_of_flats_01_corner_de.pmd", "germany"),
+                    ("de_0u002", "/model2/building/flats/block_of_flats_old_01_corner_de.pmd", "germany"),
+                    ("de_0x002", "/model2/building/flats/block_of_flats_03_corner_de.pmd", "germany"),
+                    ("de_3p004", "/model2/building/flats/de/block_of_flats_08_corner_de.pmd", "germany"),
+                    ("at_0f001", "/model2/building/flats/block_of_flats_old_04_corner_at.pmd", "alpine"),
+                    ("at_0f002", "/model2/building/flats/block_of_flats_old_01_corner_at.pmd", "alpine"),
+                    ("at_0f003", "/model2/building/flats/block_of_flats_old_02_corner_at.pmd", "alpine"),
+                    ("at_0f00b", "/model2/building/flats/block_of_flats_03_corner_at.pmd", "alpine"),
+                    ("2m002", "/model2/building/flats/block_of_flats_05_corner_at.pmd", "alpine"),
+                    ("blkw_25009", "/model2/building/village_close/village_close_19_corner_blkw.pmd", "mediterranean"),
+                    ("ibe_0900i", "/model2/building/shop/shop_corner_03_ibe.pmd", "mediterranean"),
+                ];
+                foreach (var cb in knownCorners)
+                {
+                    var verified = TryVerifyCuratedModel(cb.Tok, cb.Path, "corner", 14f, cb.Style);
+                    if (verified is not null) cornerBuildings.Add(verified);
+                }
+
+                // Dedicated verified base-game Park, Playground, Sports Pitch, Fountain & Gazebo models
+                (string Tok, string Path, string Cat, float Rad)[] knownParkProps =
+                [
+                    ("0900c", "/model2/props/street/playground/children_toys_01.pmd", "playground", 7f),
+                    ("0900d", "/model2/props/street/playground/children_toys_02.pmd", "playground", 11f),
+                    ("0900e", "/model2/props/street/playground/children_toys_03.pmd", "playground", 14f),
+                    ("dlc_fr_130", "/model2/props/street/playground/children_01_fr.pmd", "playground", 8.5f),
+                    ("dlc_fr_131", "/model2/props/street/playground/children_02_fr.pmd", "playground", 13f),
+                    ("dlc_fr_435", "/model2/props/street/playground/toys_house_01_fr.pmd", "playground", 3.5f),
+                    ("dlc_fr_436", "/model2/props/street/playground/toys_tube_01_fr.pmd", "playground", 3.8f),
+                    ("ibe_09013", "/model2/props/street/playground/playground1_ibe.pmd", "playground", 8.5f),
+                    ("rus_2000h", "/model2/props/street/playground/playground_toys_01_rus.pmd", "playground", 2.5f),
+                    ("dlc_no_660", "/model2/props/garden/trampoline_01.pmd", "playground", 2.6f),
+                    ("dlc_fr_352", "/model2/props/street/playground/basketball_01_fr.pmd", "pitch", 16f),
+                    ("dlc_fr_122", "/model2/plaza/tennis_court_1x_fr.pmd", "pitch", 21f),
+                    ("dlc_fr_353", "/asset/props/street/football_small_04_fr.pmd", "pitch", 16f),
+                    ("shr_02000", "/asset/water/fountain_small_1.pmd", "fountain", 3.0f),
+                    ("shr_54000", "/asset/water/fountain_small_2.pmd", "fountain", 3.0f),
+                    ("rus_0m005", "/asset/props/garden/summerhouse_01_rus.pmd", "gazebo", 3.5f),
+                ];
+                foreach (var pp in knownParkProps)
+                {
+                    var verified = TryVerifyCuratedModel(pp.Tok, pp.Path, pp.Cat, pp.Rad, "park");
+                    if (verified is not null) parkProps.Add(verified);
+                }
+
+                // Dedicated verified base-game Footbridges, Pedestrian Underpasses/Walkway Tunnels, Stairs, Tunnel Portals & Car Shelters
+                (string Tok, string Path, string Cat, float Rad)[] knownWalkwayStructs =
+                [
+                    ("blkw_0u00b", "/model2/bridge/footbridge_03_blkw.pmd", "footbridge_wide", 16f),
+                    ("ibe_0801x", "/model2/bridge/footbridge_stairs_01_blke.pmd", "footbridge_wide", 14f),
+                    ("lux_0s001", "/model2/landmark/nl/bad_nieuweschans_footbridge_01_lux.pmd", "footbridge_wide", 22f),
+                    ("dlc_fr_147", "/model2/distribution/footbridge_01_fr.pmd", "footbridge_park", 4.5f),
+                    ("de_0v007", "/model2/props/street/subway_entrance_01_de.pmd", "underpass", 11.5f),
+                    ("de_0v00b", "/model2/props/street/subway_entrance_02_de.pmd", "underpass", 10.8f),
+                    ("blkw_0v00i", "/model2/props/street/underpass_01_blkw.pmd", "underpass", 13.5f),
+                    ("0101y", "/model2/props/street/stairs_concrete_01_de.pmd", "stairs", 9.8f),
+                    ("dlc_balt_565", "/model2/props/street/stairs_balt.pmd", "stairs", 5.5f),
+                    ("ch_25002", "/model2/landmark/ch/goschenen_tunnel_entrance_ch.pmd", "tunnel_portal", 30f),
+                    ("ch_0y001", "/model2/landmark/ch/airolo_tunnel_entrance_ch.pmd", "tunnel_portal", 37f),
+                    ("ch_3r002", "/model2/landmark/fr/montblanc_tunnel_entrance_01_fr.pmd", "tunnel_portal", 32f),
+                    ("tx_1e00a", "/asset/building/house/tx_car_shelter_2.pmd", "parking_structure", 5.5f),
+                    ("tx_1e00b", "/asset/building/house/tx_car_shelter_3.pmd", "parking_structure", 6.0f),
+                    ("lux_6w00d", "/model2/landmark/be/antwerp/antwerp_parking_02_lux.pmd", "parking_structure", 3.5f),
+                    ("lux_6w00f", "/model2/landmark/be/antwerp/antwerp_parking_01_lux.pmd", "parking_structure", 7.5f),
+                ];
+                foreach (var ws in knownWalkwayStructs)
+                {
+                    var verified = TryVerifyCuratedModel(ws.Tok, ws.Path, ws.Cat, ws.Rad, "walkway");
+                    if (verified is not null) walkwayStructures.Add(verified);
+                }
+
+                // Verify base-game terrain materials for parks, cobblestone plazas, parking lots, and playground sand
+                bool HasTerrainMat(string matPath) => readers.Any(r => r.EntryExists(matPath.TrimStart('/')) == EntryType.File);
+                if (HasTerrainMat("/umatlib/legacy/terrain/grass_flowers_main_height.mat")) terrainParkGrass = "77";
+                else if (HasTerrainMat("/umatlib/legacy/terrain/grass_green_main_height.mat")) terrainParkGrass = "82";
+                if (HasTerrainMat("/umatlib/legacy/terrain/balt/cobblestone_a_balt_height.mat")) terrainCobblestone = "dlc_balt_21";
+                else if (HasTerrainMat("/umatlib/legacy/terrain/balkan/cobblestone_01_blke_height.mat")) terrainCobblestone = "dlc_blke_1";
+                else if (HasTerrainMat("/umatlib/legacy/terrain/pavement_old_it_height.mat")) terrainCobblestone = "dlc_it_7";
+                if (HasTerrainMat("/umatlib/legacy/terrain/asphalt_parklot_base_height.mat")) terrainParkingAsphalt = "blke_7";
+                else if (HasTerrainMat("/umatlib/legacy/terrain/asphalt_height.mat")) terrainParkingAsphalt = "6";
+                if (HasTerrainMat("/umatlib/legacy/terrain/sand_gravel_tracks_height.mat")) terrainPlaygroundSand = "187";
+                else if (HasTerrainMat("/umatlib/legacy/terrain/sand_height.mat")) terrainPlaygroundSand = "3";
+
+                // Verify base-game spline BuildingScheme tokens against BOTH active def/world/building_scheme*.sii
+                // definitions AND physical bld_model .pmd files inside opened archives!
+                bool HasScheme(string schemeTok, string pmdRelPath) =>
+                    (definedBuildingSchemes.Count == 0 || definedBuildingSchemes.Contains(schemeTok))
+                    && readers.Any(r => r.EntryExists(pmdRelPath) == EntryType.File);
+
+                if (HasScheme("scheme37", "model/pavement_3m.pmd")) schemeWalkwayPavement = "scheme37";
+                if (HasScheme("scheme55", "model/pavement_3m.pmd")) schemeWalkwayHex = "scheme55";
+                if (HasScheme("scheme16", "model/hedge.pmd")) schemeParkHedge = "scheme16";
+                if (HasScheme("scheme80", "model/hedge.pmd")) schemeFlowerHedge = "scheme80";
+                if (HasScheme("dlc_no_44", "model2/vegetation/decorative/hedge_low/hedge_pots_01_sc.pmd"))
+                    schemePlanterHedge = "dlc_no_44";
+                if (HasScheme("dlc_no_30", "model2/fences/metal/fence_metal_01_conc_sc.pmd"))
+                    schemeParkFence = "dlc_no_30";
+                if (HasScheme("dlc_no_69", "model2/dirt/parking_1line.pmd"))
+                    schemeParkingRow = "dlc_no_69";
+                if (HasScheme("dlc_no_146", "model2/distribution/corridor_walkers_01_sc.pmd"))
+                    schemeCoveredWalkway = "dlc_no_146";
+
+                // Verify base-game tunnel / crosswalk / parking / walkway signs against BOTH sign*.sii definitions AND PMDs!
+                bool HasSign(string signTok, string pmdRelPath) =>
+                    (candidateSigns.Count == 0 || candidateSigns.ContainsKey(signTok))
+                    && readers.Any(r => r.EntryExists(pmdRelPath) == EntryType.File);
+
+                if (HasSign("157", "model/sign/traffic/de/tunnel_de.pmd")) signTunnelDe = "157";
+                if (HasSign("441", "model/sign/traffic/tunnel_uk.pmd")) signTunnelUk = "441";
+                if (HasSign("de_3", "model/sign/traffic/de/pedestrian_crossing_de.pmd")) signCrosswalkDe = "de_3";
+                if (HasSign("28", "model/sign/traffic/de/parking_de.pmd")) signParkingDe = "28";
+                if (HasSign("437", "model/sign/traffic/parking.pmd")) signParkingUk = "437";
+                if (HasSign("5g05k", "model/sign/traffic/de/pedestrian_bike_path_de.pmd")) signWalkwayDe = "5g05k";
 
                 if (readers.Any(r => r.EntryExists("model2/lamp/lamp_05_ger.pmd") == EntryType.File))
                     roadModelLamp = "mod_ger_7";
@@ -1391,9 +1864,35 @@ public static class AssetCatalog
             PrefabBorder1Lane: prefabBorder1Lane,
             PrefabBorder2Lane: prefabBorder2Lane,
             PrefabPortCompact: prefabPortCompact,
-            UrbanProps: urbanProps.Count > 0 ? urbanProps : null);
+            UrbanProps: urbanProps.Count > 0 ? urbanProps : null,
+            Landmarks: landmarks.Count > 0 ? landmarks : null,
+            CornerBuildings: cornerBuildings.Count > 0 ? cornerBuildings : null,
+            ParkProps: parkProps.Count > 0 ? parkProps : null,
+            WalkwayStructures: walkwayStructures.Count > 0 ? walkwayStructures : null,
+            RoadDirt: (!isAts && roadStyles.ContainsKey("ger37")) ? "ger37" : null,
+            TerrainParkGrass: terrainParkGrass ?? terrainMeadow ?? terrainGrass,
+            TerrainCobblestone: terrainCobblestone ?? terrainUrbanTiles ?? terrainUrban,
+            TerrainParkingAsphalt: terrainParkingAsphalt ?? terrainUrbanTiles ?? terrainUrban,
+            TerrainPlaygroundSand: terrainPlaygroundSand ?? terrainDesert ?? terrainFarmland,
+            SchemeWalkwayPavement: schemeWalkwayPavement,
+            SchemeWalkwayHex: schemeWalkwayHex,
+            SchemeParkHedge: schemeParkHedge,
+            SchemeFlowerHedge: schemeFlowerHedge,
+            SchemePlanterHedge: schemePlanterHedge,
+            SchemeParkFence: schemeParkFence,
+            SchemeParkingRow: schemeParkingRow,
+            SchemeCoveredWalkway: schemeCoveredWalkway,
+            SignTunnelDe: signTunnelDe,
+            SignTunnelUk: signTunnelUk,
+            SignCrosswalkDe: signCrosswalkDe,
+            SignParkingDe: signParkingDe,
+            SignParkingUk: signParkingUk,
+            SignWalkwayDe: signWalkwayDe,
+            DefinedBuildingSchemes: definedBuildingSchemes.Count > 0 ? definedBuildingSchemes : null);
 
-        return new AssetInspectionResult(info, prefabCache);
+        var result = new AssetInspectionResult(info, prefabCache);
+        InspectionCache[archiveStamp] = result;
+        return result;
     }
 
     private static (string Look, string Variant)? TryReadPmdStyle(List<IHashFsReader> readers, string? pmdPath, string? roadToken = null)
@@ -1450,10 +1949,8 @@ public static class AssetCatalog
     private static List<IHashFsReader> OpenGameArchives(string installPath, string dlcMode = "base")
     {
         var readers = new List<IHashFsReader>();
-        foreach (var archiveName in ArchiveSearchOrder)
+        foreach (var ap in ResolveGameArchivePaths(installPath, dlcMode))
         {
-            var ap = Path.Combine(installPath, archiveName);
-            if (!File.Exists(ap)) continue;
             try
             {
                 readers.Add(HashFsReader.Open(ap));
@@ -1461,21 +1958,6 @@ public static class AssetCatalog
             catch
             {
                 // Skip unreadable archive
-            }
-        }
-        if (string.Equals(dlcMode, "owned", StringComparison.OrdinalIgnoreCase) && Directory.Exists(installPath))
-        {
-            foreach (var dlcPath in Directory.GetFiles(installPath, "dlc_*.scs").OrderBy(f => f, StringComparer.OrdinalIgnoreCase))
-            {
-                if (!OwnedMapDlcArchiveNames.Contains(Path.GetFileName(dlcPath))) continue;
-                try
-                {
-                    readers.Add(HashFsReader.Open(dlcPath));
-                }
-                catch
-                {
-                    // Skip unreadable DLC archive
-                }
             }
         }
         return readers;
@@ -1595,11 +2077,26 @@ public static class AssetCatalog
     private static string CategorizeBuilding(string desc)
     {
         var lower = desc.ToLowerInvariant();
-        if (lower.Contains("factory") || lower.Contains("warehouse") || lower.Contains("hall") || lower.Contains("ind") || lower.Contains("barn") || lower.Contains("logistic") || lower.Contains("garage"))
+        if (lower.Contains("supermarket") || lower.Contains("hypermarket") || lower.Contains("market")
+            || lower.Contains("shop") || lower.Contains("store") || lower.Contains("mall")
+            || lower.Contains("bakery") || lower.Contains("restaurant"))
+            return "shop";
+        if (lower.Contains("hotel") || lower.Contains("motel") || lower.Contains("inn"))
+            return "hotel";
+        if (lower.Contains("school") || lower.Contains("hospital") || lower.Contains("clinic")
+            || lower.Contains("fire_station") || lower.Contains("police") || lower.Contains("townhall")
+            || lower.Contains("civic") || lower.Contains("library"))
+            return "civic_school";
+        if (lower.Contains("farm") || lower.Contains("barn") || lower.Contains("stable"))
+            return "farm";
+        if (lower.Contains("factory") || lower.Contains("warehouse") || lower.Contains("hall")
+            || lower.Contains("ind") || lower.Contains("logistic") || lower.Contains("garage"))
             return "industrial";
-        if (lower.Contains("apart") || lower.Contains("block") || lower.Contains("flat") || lower.Contains("tenement") || lower.Contains("pref_"))
+        if (lower.Contains("apart") || lower.Contains("block") || lower.Contains("flat")
+            || lower.Contains("tenement") || lower.Contains("pref_"))
             return "apartment";
-        if (lower.Contains("office") || lower.Contains("shop") || lower.Contains("hotel") || lower.Contains("bank") || lower.Contains("city") || lower.Contains("admin") || lower.Contains("tower"))
+        if (lower.Contains("office") || lower.Contains("bank") || lower.Contains("city")
+            || lower.Contains("admin") || lower.Contains("tower"))
             return "commercial";
         return "house";
     }
@@ -1627,8 +2124,8 @@ public static class AssetCatalog
         var verified = new List<VerifiedModelAsset>();
         var seenTokens = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var categoryCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-        const int maxPerCategory = 60;
-        const int maxTotal = 240;
+        const int maxPerCategory = 160;
+        const int maxTotal = 700;
 
         try
         {
@@ -1639,7 +2136,7 @@ public static class AssetCatalog
                 var initialCat = CategorizeBuilding(desc);
                 if (categoryCounts.TryGetValue(initialCat, out var preCount) && preCount >= maxPerCategory)
                 {
-                    if (categoryCounts.Count >= 4 && verified.Count >= maxTotal) break;
+                    if (categoryCounts.Count >= 6 && verified.Count >= maxTotal) break;
                     continue;
                 }
 
@@ -1707,8 +2204,10 @@ public static class AssetCatalog
                                 }
                             }
 
-                            // Refine category using actual measured 3D height so 25m blocks are never misfiled as "house"
-                            var cat = initialCat == "industrial" ? "industrial"
+                            // Preserve rich non-generic architectural subtypes (shop, hotel, civic_school, farm, industrial)
+                            // while refining generic heights so 25m blocks are never misfiled as detached houses!
+                            var cat = initialCat is "shop" or "hotel" or "civic_school" or "farm" or "industrial"
+                                ? initialCat
                                 : heightM <= 10.5f ? "house"
                                 : (initialCat == "commercial" || heightM >= 19f) ? "commercial"
                                 : "apartment";

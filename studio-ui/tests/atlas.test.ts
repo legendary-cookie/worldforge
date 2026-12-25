@@ -248,6 +248,23 @@ test("summarizeValidationMetrics extracts unified road graph, zero walls, corner
   assert.equal(badPills[0].tone, "bad");
   assert.equal(badPills[1].value, "5 wall(s)");
   assert.equal(badPills[1].tone, "bad");
+
+  const v070Pills = summarizeValidationMetrics({
+    unique_model_count: 52,
+    landmark_model_count: 14,
+    park_area_count: 6,
+    playground_prop_count: 4,
+    spline_detail_count: 88,
+    footbridge_count: 2,
+    walkway_tunnel_count: 3,
+    tunnel_portal_count: 4,
+  });
+  assert.equal(v070Pills.find((p) => p.label === "Landmarks")?.value, "14 iconic");
+  assert.equal(
+    v070Pills.find((p) => p.label === "Living City")?.value,
+    "6 parks · 4 play · 88 walkways · 5 crossings"
+  );
+  assert.equal(v070Pills.find((p) => p.label === "Portals")?.value, "4 tunnel");
   assert.equal(badPills[2].tone, "bad");
   assert.equal(badPills[3].tone, "warn");
   assert.equal(badPills[4].tone, "bad");

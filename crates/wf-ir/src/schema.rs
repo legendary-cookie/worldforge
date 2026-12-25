@@ -130,6 +130,12 @@ pub struct PropFeature {
     pub y: f64,
     pub z: f64,
     pub heading_rad: f32,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub subkind: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub points_xy: Vec<[f64; 2]>,
+    #[serde(default)]
+    pub z_layer: i8,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

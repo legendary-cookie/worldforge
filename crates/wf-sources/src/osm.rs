@@ -46,15 +46,23 @@ pub fn is_drivable_highway(highway: &str) -> bool {
     )
 }
 
-/// Maps OSM `landuse` / `natural` tags to WorldForge landcover codes:
-/// `1` = grass/meadow/heath, `2` = forest/wood/scrub, `3` = farmland/vineyard/orchard/sand/beach,
+/// Returns `true` for pedestrian/cycling walkways rendered visually as non-drivable paths,
+/// footbridges (`bridge=yes`), or walkway tunnels/underpasses (`tunnel=yes`).
+pub fn is_walkway_highway(highway: &str) -> bool {
+    matches!(highway, "footway" | "pedestrian" | "cycleway" | "steps")
+}
+
+/// Maps OSM `landuse` / `natural` / `leisure` tags to WorldForge landcover codes:
+/// `1` = grass/meadow/heath/park, `2` = forest/wood/scrub, `3` = farmland/vineyard/orchard/sand/beach,
 /// `4` = urban (residential/industrial/commercial), `5` = water/wetland, `6` = rock/quarry/glacier.
 pub fn landcover_code_from_tag(k: &str, v: &str) -> Option<u8> {
     match (k, v) {
         ("landuse", "forest") | ("natural", "wood") | ("natural", "scrub") => Some(2),
         ("landuse", "farmland" | "vineyard" | "orchard") | ("natural", "sand" | "beach") => Some(3),
         ("landuse", "residential" | "industrial" | "commercial") => Some(4),
-        ("landuse", "meadow") | ("natural", "heath") => Some(1),
+        ("landuse", "meadow" | "grass" | "recreation_ground")
+        | ("natural", "heath" | "grassland")
+        | ("leisure", "park" | "garden" | "nature_reserve" | "recreation_ground") => Some(1),
         ("landuse", "quarry") | ("natural", "bare_rock" | "glacier") => Some(6),
         ("natural", "wetland" | "water") => Some(5),
         _ => None,
@@ -67,12 +75,242 @@ pub fn landcover_code_from_tags(tags: &HashMap<String, String>) -> Option<u8> {
     {
         return Some(code);
     }
+    if let Some(v) = tags.get("leisure")
+        && let Some(code) = landcover_code_from_tag("leisure", v)
+    {
+        return Some(code);
+    }
     if let Some(v) = tags.get("landuse")
         && let Some(code) = landcover_code_from_tag("landuse", v)
     {
         return Some(code);
     }
     None
+}
+
+/// Classifies real OSM architectural/civic/historic landmarks so ETS2/ATS exporters can place
+/// authentic cathedrals, churches, castles, towers, monuments, stadiums, stations, and museums.
+pub fn classify_landmark_use_kind(tags: &HashMap<String, String>) -> Option<&'static str> {
+    let bld = tags.get("building").map(String::as_str).unwrap_or("");
+    let amen = tags.get("amenity").map(String::as_str).unwrap_or("");
+    let hist = tags.get("historic").map(String::as_str).unwrap_or("");
+    let tour = tags.get("tourism").map(String::as_str).unwrap_or("");
+    let leis = tags.get("leisure").map(String::as_str).unwrap_or("");
+    let man = tags.get("man_made").map(String::as_str).unwrap_or("");
+    let rail = tags.get("railway").map(String::as_str).unwrap_or("");
+
+    if matches!(
+        bld,
+        "church"
+            | "cathedral"
+            | "chapel"
+            | "basilica"
+            | "mosque"
+            | "temple"
+            | "abbey"
+            | "monastery"
+    ) || amen == "place_of_worship"
+    {
+        return Some("church");
+    }
+    if matches!(bld, "castle" | "palace")
+        || matches!(hist, "castle" | "fort" | "manor" | "palace" | "citadel")
+    {
+        return Some("castle");
+    }
+    if matches!(bld, "stadium" | "grandstand") || matches!(leis, "stadium" | "sports_centre") {
+        return Some("stadium");
+    }
+    if matches!(bld, "train_station" | "transportation") || rail == "station" {
+        return Some("station");
+    }
+    if bld == "tower"
+        || matches!(
+            man,
+            "tower" | "lighthouse" | "water_tower" | "obelisk" | "communications_tower"
+        )
+        || hist == "city_gate"
+    {
+        return Some("tower");
+    }
+    if matches!(hist, "monument" | "memorial") || matches!(tour, "monument" | "artwork") {
+        return Some("monument");
+    }
+    if matches!(
+        bld,
+        "museum" | "civic" | "government" | "hospital" | "university" | "public" | "theatre"
+    ) || matches!(
+        amen,
+        "townhall"
+            | "theatre"
+            | "arts_centre"
+            | "courthouse"
+            | "hospital"
+            | "university"
+            | "library"
+    ) || tour == "museum"
+    {
+        return Some("civic");
+    }
+    None
+}
+
+fn infer_z_layer(tags: &HashMap<String, String>) -> i8 {
+    let explicit_layer = tags.get("layer").and_then(|v| v.parse::<i8>().ok());
+    let is_tunnel = tags
+        .get("tunnel")
+        .map(|v| !matches!(v.as_str(), "no" | "false" | "0" | ""))
+        .unwrap_or(false);
+    let is_bridge = tags
+        .get("bridge")
+        .map(|v| !matches!(v.as_str(), "no" | "false" | "0" | ""))
+        .unwrap_or(false);
+    match explicit_layer {
+        Some(l) if l != 0 => l,
+        _ if is_tunnel => -1,
+        _ if is_bridge => 1,
+        _ => 0,
+    }
+}
+
+fn make_point_prop(id: u64, kind: &str, subkind: &str, x: f64, z: f64) -> PropFeature {
+    PropFeature {
+        id,
+        kind: kind.to_string(),
+        x,
+        y: 0.0,
+        z,
+        heading_rad: 0.0,
+        subkind: subkind.to_string(),
+        points_xy: Vec::new(),
+        z_layer: 0,
+    }
+}
+
+fn make_geom_prop(
+    id: u64,
+    kind: &str,
+    subkind: &str,
+    points_xy: Vec<[f64; 2]>,
+    z_layer: i8,
+) -> PropFeature {
+    let (cx, cz, heading) = centroid_and_heading(&points_xy);
+    PropFeature {
+        id,
+        kind: kind.to_string(),
+        x: cx,
+        y: 0.0,
+        z: cz,
+        heading_rad: heading,
+        subkind: subkind.to_string(),
+        points_xy,
+        z_layer,
+    }
+}
+
+fn centroid_and_heading(pts: &[[f64; 2]]) -> (f64, f64, f32) {
+    if pts.is_empty() {
+        return (0.0, 0.0, 0.0);
+    }
+    let n = pts.len() as f64;
+    let cx = pts.iter().map(|p| p[0]).sum::<f64>() / n;
+    let cz = pts.iter().map(|p| p[1]).sum::<f64>() / n;
+    let heading = if pts.len() >= 2 {
+        let dx = pts[pts.len() - 1][0] - pts[0][0];
+        let dz = pts[pts.len() - 1][1] - pts[0][1];
+        (dx.atan2(dz)) as f32
+    } else {
+        0.0
+    };
+    (cx, cz, heading)
+}
+
+fn is_decorative_service_way(highway: &str, tags: &HashMap<String, String>) -> bool {
+    highway == "service"
+        && matches!(
+            tags.get("service").map(String::as_str),
+            Some("driveway" | "parking_aisle")
+        )
+}
+
+fn push_walkway_or_area_prop(
+    props: &mut Vec<PropFeature>,
+    id: u64,
+    tags: &HashMap<String, String>,
+    pts_xy: Vec<[f64; 2]>,
+) -> bool {
+    if pts_xy.len() < 2 {
+        return false;
+    }
+    if let Some(highway) = tags.get("highway").map(String::as_str) {
+        if is_decorative_service_way(highway, tags) {
+            let sub = tags
+                .get("service")
+                .map(String::as_str)
+                .unwrap_or("driveway");
+            props.push(make_geom_prop(id, "driveway", sub, pts_xy, 0));
+            return true;
+        }
+        if is_walkway_highway(highway) {
+            let is_area = tags.get("area").map(String::as_str) == Some("yes") && pts_xy.len() >= 3;
+            if is_area {
+                props.push(make_geom_prop(id, "plaza", highway, pts_xy, 0));
+                return true;
+            }
+            let z_layer = infer_z_layer(tags);
+            let kind = if z_layer > 0 {
+                "footbridge"
+            } else if z_layer < 0 {
+                "walkway_tunnel"
+            } else {
+                "walkway"
+            };
+            props.push(make_geom_prop(id, kind, highway, pts_xy, z_layer));
+            return true;
+        }
+    }
+    if pts_xy.len() >= 3 {
+        if let Some(leis) = tags.get("leisure").map(String::as_str) {
+            match leis {
+                "park" | "garden" | "recreation_ground" | "nature_reserve" => {
+                    props.push(make_geom_prop(id, "park", leis, pts_xy, 0));
+                    return true;
+                }
+                "playground" => {
+                    props.push(make_geom_prop(id, "playground", "playground", pts_xy, 0));
+                    return true;
+                }
+                "pitch" => {
+                    let sport = tags.get("sport").map(String::as_str).unwrap_or("pitch");
+                    props.push(make_geom_prop(id, "pitch", sport, pts_xy, 0));
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        if tags.get("amenity").map(String::as_str) == Some("parking") {
+            let psub = tags.get("parking").map(String::as_str).unwrap_or("surface");
+            props.push(make_geom_prop(id, "parking", psub, pts_xy, 0));
+            return true;
+        }
+        if tags.get("place").map(String::as_str) == Some("square") {
+            props.push(make_geom_prop(id, "plaza", "square", pts_xy, 0));
+            return true;
+        }
+    }
+    if pts_xy.len() >= 2
+        && let Some(bar) = tags.get("barrier").map(String::as_str)
+        && matches!(bar, "hedge" | "fence" | "wall")
+    {
+        let kind = if bar == "hedge" {
+            "garden_hedge"
+        } else {
+            "garden_fence"
+        };
+        props.push(make_geom_prop(id, kind, bar, pts_xy, 0));
+        return true;
+    }
+    false
 }
 
 #[derive(Deserialize)]
@@ -279,21 +517,7 @@ fn push_road_from_tags(
     }
     let lanes = parse_lanes(tags.get("lanes").map(String::as_str));
     let speed_kph = parse_maxspeed_kph(tags.get("maxspeed").map(String::as_str), highway);
-    let explicit_layer = tags.get("layer").and_then(|v| v.parse::<i8>().ok());
-    let is_tunnel = tags
-        .get("tunnel")
-        .map(|v| !matches!(v.as_str(), "no" | "false" | "0" | ""))
-        .unwrap_or(false);
-    let is_bridge = tags
-        .get("bridge")
-        .map(|v| !matches!(v.as_str(), "no" | "false" | "0" | ""))
-        .unwrap_or(false);
-    let z_layer = match explicit_layer {
-        Some(l) if l != 0 => l,
-        _ if is_tunnel => -1,
-        _ if is_bridge => 1,
-        _ => 0,
-    };
+    let z_layer = infer_z_layer(tags);
     let oneway_tag = tags.get("oneway").map(String::as_str).unwrap_or("");
     let oneway = match oneway_tag {
         "yes" | "true" | "1" | "-1" => true,
@@ -333,6 +557,60 @@ fn make_building_from_tags(
         .and_then(|v| v.parse::<u16>().ok())
         .unwrap_or(2);
     let height_m = parse_height_m(tags.get("height").map(String::as_str), floors);
+    let landmark_cls = classify_landmark_use_kind(tags);
+    let raw_use = tags
+        .get("building")
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_else(|| "yes".to_string());
+    let use_kind = if let Some(lm) = landmark_cls {
+        lm.to_string()
+    } else if raw_use == "yes" || raw_use.is_empty() {
+        if tags.contains_key("shop") {
+            "shop".to_string()
+        } else if matches!(
+            tags.get("tourism").map(String::as_str),
+            Some("hotel" | "motel" | "guest_house" | "hostel")
+        ) {
+            "hotel".to_string()
+        } else if matches!(
+            tags.get("amenity").map(String::as_str),
+            Some("school" | "kindergarten" | "college")
+        ) {
+            "school".to_string()
+        } else if matches!(
+            tags.get("amenity").map(String::as_str),
+            Some("hospital" | "clinic")
+        ) {
+            "hospital".to_string()
+        } else if matches!(
+            tags.get("amenity").map(String::as_str),
+            Some("restaurant" | "cafe" | "fast_food" | "bank" | "pharmacy" | "supermarket")
+        ) {
+            "shop".to_string()
+        } else {
+            "yes".to_string()
+        }
+    } else {
+        raw_use
+    };
+    let wall_col = tags
+        .get("building:colour")
+        .map(|s| s.trim().to_ascii_lowercase());
+    let roof_col = tags
+        .get("roof:colour")
+        .map(|s| s.trim().to_ascii_lowercase());
+    let combined_color = match (wall_col.as_deref(), roof_col.as_deref()) {
+        (Some(w), Some(r)) if !w.is_empty() && !r.is_empty() => format!("wall:{w}|roof:{r}"),
+        (Some(w), _) if !w.is_empty() => format!("wall:{w}"),
+        (_, Some(r)) if !r.is_empty() => format!("roof:{r}"),
+        _ => String::new(),
+    };
+    let material = tags
+        .get("building:material")
+        .or_else(|| tags.get("building:facade:material"))
+        .or_else(|| tags.get("roof:material"))
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
     BuildingFeature {
         id,
         height_m,
@@ -342,19 +620,10 @@ fn make_building_from_tags(
             .get("roof:shape")
             .cloned()
             .unwrap_or_else(|| "flat".to_string()),
-        roof_color: tags
-            .get("roof:colour")
-            .cloned()
-            .unwrap_or_else(|| "#666666".to_string()),
-        material: tags
-            .get("building:material")
-            .cloned()
-            .unwrap_or_else(|| "concrete".to_string()),
-        use_kind: tags
-            .get("building")
-            .cloned()
-            .unwrap_or_else(|| "yes".to_string()),
-        landmark: tags.contains_key("wikidata"),
+        roof_color: combined_color,
+        material,
+        use_kind,
+        landmark: landmark_cls.is_some() || tags.contains_key("wikidata"),
         footprint_xy,
     }
 }
@@ -373,7 +642,10 @@ pub fn parse_overpass_json_full(raw: &str, proj: &LocalProjector) -> Result<OsmE
             let (x, y) = proj.project(*lat, *lon);
             nodes.insert(*id, (x, y));
             if let Some(place) = tags.get("place")
-                && matches!(place.as_str(), "city" | "town" | "village" | "suburb")
+                && matches!(
+                    place.as_str(),
+                    "city" | "town" | "village" | "suburb" | "quarter" | "neighbourhood" | "hamlet"
+                )
                 && let Some(name) = pick_display_name(tags)
             {
                 let cc = tags
@@ -392,36 +664,63 @@ pub fn parse_overpass_json_full(raw: &str, proj: &LocalProjector) -> Result<OsmE
                     y,
                 });
             }
-            if tags.get("amenity").map(String::as_str) == Some("fuel") {
-                vectors.props.push(PropFeature {
-                    id: *id,
-                    kind: "fuel".to_string(),
+            let amen = tags.get("amenity").map(String::as_str);
+            let hwy = tags.get("highway").map(String::as_str);
+            let hist = tags.get("historic").map(String::as_str);
+            let tour = tags.get("tourism").map(String::as_str);
+            let leis = tags.get("leisure").map(String::as_str);
+            if amen == Some("fuel") {
+                vectors.props.push(make_point_prop(*id, "fuel", "", x, y));
+            } else if amen == Some("ferry_terminal") {
+                vectors
+                    .props
+                    .push(make_point_prop(*id, "ferry_terminal", "", x, y));
+            } else if matches!(hwy, Some("services" | "rest_area")) {
+                vectors
+                    .props
+                    .push(make_point_prop(*id, "rest_area", "", x, y));
+            } else if amen == Some("fountain") {
+                vectors
+                    .props
+                    .push(make_point_prop(*id, "fountain", "fountain", x, y));
+            } else if matches!(hist, Some("monument" | "memorial"))
+                || matches!(tour, Some("monument" | "artwork"))
+            {
+                vectors.props.push(make_point_prop(
+                    *id,
+                    "monument",
+                    hist.or(tour).unwrap_or("monument"),
                     x,
-                    y: 0.0,
-                    z: y,
-                    heading_rad: 0.0,
-                });
-            } else if tags.get("amenity").map(String::as_str) == Some("ferry_terminal") {
-                vectors.props.push(PropFeature {
-                    id: *id,
-                    kind: "ferry_terminal".to_string(),
+                    y,
+                ));
+            } else if leis == Some("playground") {
+                vectors
+                    .props
+                    .push(make_point_prop(*id, "playground", "playground", x, y));
+            } else if hwy == Some("bus_stop") {
+                vectors
+                    .props
+                    .push(make_point_prop(*id, "bus_stop", "bus_stop", x, y));
+            } else if amen == Some("cafe") {
+                vectors
+                    .props
+                    .push(make_point_prop(*id, "cafe", "cafe", x, y));
+            } else if amen == Some("bicycle_parking") {
+                vectors
+                    .props
+                    .push(make_point_prop(*id, "bike_parking", "bike_parking", x, y));
+            } else if tags.get("shop").map(String::as_str) == Some("kiosk") {
+                vectors
+                    .props
+                    .push(make_point_prop(*id, "kiosk", "kiosk", x, y));
+            } else if hwy == Some("crossing") {
+                vectors.props.push(make_point_prop(
+                    *id,
+                    "crosswalk",
+                    tags.get("crossing").map(String::as_str).unwrap_or("zebra"),
                     x,
-                    y: 0.0,
-                    z: y,
-                    heading_rad: 0.0,
-                });
-            } else if matches!(
-                tags.get("highway").map(String::as_str),
-                Some("services" | "rest_area")
-            ) {
-                vectors.props.push(PropFeature {
-                    id: *id,
-                    kind: "rest_area".to_string(),
-                    x,
-                    y: 0.0,
-                    z: y,
-                    heading_rad: 0.0,
-                });
+                    y,
+                ));
             }
         }
     }
@@ -446,13 +745,20 @@ pub fn parse_overpass_json_full(raw: &str, proj: &LocalProjector) -> Result<OsmE
                     || tags.contains_key("waterway")
                     || tags.contains_key("natural")
                     || tags.contains_key("landuse")
+                    || tags.contains_key("leisure")
+                    || tags.contains_key("amenity")
+                    || tags.contains_key("place")
                     || tags.is_empty();
                 let is_road_or_rail = tags.contains_key("highway") || tags.contains_key("railway");
                 if is_poly_candidate || !is_road_or_rail {
                     ways_by_id.insert(id, pts_xy.clone());
                 }
                 if let Some(highway) = tags.get("highway") {
-                    push_road_from_tags(&mut vectors.roads, id, highway, &tags, pts_xy);
+                    if is_decorative_service_way(highway, &tags) || is_walkway_highway(highway) {
+                        push_walkway_or_area_prop(&mut vectors.props, id, &tags, pts_xy);
+                    } else {
+                        push_road_from_tags(&mut vectors.roads, id, highway, &tags, pts_xy);
+                    }
                 } else if tags.contains_key("building") {
                     vectors
                         .buildings
@@ -479,13 +785,16 @@ pub fn parse_overpass_json_full(raw: &str, proj: &LocalProjector) -> Result<OsmE
                             .unwrap_or(10.0),
                         points_xy: pts_xy,
                     });
-                } else if pts_xy.len() >= 3
-                    && let Some(code) = landcover_code_from_tags(&tags)
-                {
-                    landcover_polygons.push(LandcoverPolygon {
-                        code,
-                        points_xy: pts_xy,
-                    });
+                } else {
+                    if pts_xy.len() >= 3
+                        && let Some(code) = landcover_code_from_tags(&tags)
+                    {
+                        landcover_polygons.push(LandcoverPolygon {
+                            code,
+                            points_xy: pts_xy.clone(),
+                        });
+                    }
+                    push_walkway_or_area_prop(&mut vectors.props, id, &tags, pts_xy);
                 }
             }
             OverpassElement::Relation { id, members, tags } => {
@@ -499,12 +808,19 @@ pub fn parse_overpass_json_full(raw: &str, proj: &LocalProjector) -> Result<OsmE
         let is_water = tags.get("natural").map(|v| v == "water").unwrap_or(false)
             || tags.contains_key("waterway");
         let is_building = tags.contains_key("building");
+        let is_area_prop = matches!(
+            tags.get("leisure").map(String::as_str),
+            Some(
+                "park" | "garden" | "playground" | "pitch" | "recreation_ground" | "nature_reserve"
+            )
+        ) || tags.get("amenity").map(String::as_str) == Some("parking")
+            || tags.get("place").map(String::as_str) == Some("square");
         let lc_code = if !is_water && !is_building {
             landcover_code_from_tags(&tags)
         } else {
             None
         };
-        if !is_water && !is_building && lc_code.is_none() {
+        if !is_water && !is_building && !is_area_prop && lc_code.is_none() {
             continue;
         }
         let outer_segs: Vec<Vec<[f64; 2]>> = members
@@ -515,26 +831,31 @@ pub fn parse_overpass_json_full(raw: &str, proj: &LocalProjector) -> Result<OsmE
         let rings = assemble_multipolygon_rings(&outer_segs);
         for (ring_idx, ring) in rings.into_iter().enumerate() {
             let feat_id = id.wrapping_mul(1000).wrapping_add(ring_idx as u64);
+            let out_id = if ring_idx == 0 { id } else { feat_id };
             if is_water {
                 vectors.water.push(WaterFeature {
-                    id: if ring_idx == 0 { id } else { feat_id },
+                    id: out_id,
                     is_polygon: true,
                     width_m: 10.0,
                     points_xy: ring,
                 });
             } else if is_building {
-                let mut bf =
-                    make_building_from_tags(if ring_idx == 0 { id } else { feat_id }, &tags, ring);
+                let mut bf = make_building_from_tags(out_id, &tags, ring);
                 if !tags.contains_key("building:levels") && !tags.contains_key("height") {
                     bf.floors = 3;
                     bf.height_m = 10.0;
                 }
                 vectors.buildings.push(bf);
-            } else if let Some(code) = lc_code {
-                landcover_polygons.push(LandcoverPolygon {
-                    code,
-                    points_xy: ring,
-                });
+            } else {
+                if let Some(code) = lc_code {
+                    landcover_polygons.push(LandcoverPolygon {
+                        code,
+                        points_xy: ring.clone(),
+                    });
+                }
+                if is_area_prop {
+                    push_walkway_or_area_prop(&mut vectors.props, out_id, &tags, ring);
+                }
             }
         }
     }
@@ -555,9 +876,14 @@ fn record_pbf_node_features<'a>(
     let mut place_kind = None;
     let mut place_name = None;
     let mut country_code = String::new();
-    let mut poi_kind = None;
+    let mut poi_kind: Option<(&'static str, String)> = None;
     for (k, v) in tags {
-        if k == "place" && matches!(v, "city" | "town" | "village" | "suburb") {
+        if k == "place"
+            && matches!(
+                v,
+                "city" | "town" | "village" | "suburb" | "quarter" | "neighbourhood" | "hamlet"
+            )
+        {
             place_kind = Some(v.to_string());
         } else if (k == "name:en" || ((k == "int_name" || k == "name") && place_name.is_none()))
             && !v.trim().is_empty()
@@ -566,11 +892,30 @@ fn record_pbf_node_features<'a>(
         } else if (k == "addr:country" || k == "is_in:country_code") && country_code.is_empty() {
             country_code = v.trim().to_string();
         } else if k == "amenity" && v == "fuel" {
-            poi_kind = Some("fuel");
+            poi_kind = Some(("fuel", String::new()));
         } else if k == "amenity" && v == "ferry_terminal" {
-            poi_kind = Some("ferry_terminal");
+            poi_kind = Some(("ferry_terminal", String::new()));
         } else if k == "highway" && matches!(v, "services" | "rest_area") && poi_kind.is_none() {
-            poi_kind = Some("rest_area");
+            poi_kind = Some(("rest_area", String::new()));
+        } else if k == "amenity" && v == "fountain" && poi_kind.is_none() {
+            poi_kind = Some(("fountain", "fountain".to_string()));
+        } else if ((k == "historic" && matches!(v, "monument" | "memorial"))
+            || (k == "tourism" && matches!(v, "monument" | "artwork")))
+            && poi_kind.is_none()
+        {
+            poi_kind = Some(("monument", v.to_string()));
+        } else if k == "leisure" && v == "playground" && poi_kind.is_none() {
+            poi_kind = Some(("playground", "playground".to_string()));
+        } else if k == "highway" && v == "bus_stop" && poi_kind.is_none() {
+            poi_kind = Some(("bus_stop", "bus_stop".to_string()));
+        } else if k == "amenity" && v == "cafe" && poi_kind.is_none() {
+            poi_kind = Some(("cafe", "cafe".to_string()));
+        } else if k == "amenity" && v == "bicycle_parking" && poi_kind.is_none() {
+            poi_kind = Some(("bike_parking", "bike_parking".to_string()));
+        } else if k == "shop" && v == "kiosk" && poi_kind.is_none() {
+            poi_kind = Some(("kiosk", "kiosk".to_string()));
+        } else if k == "highway" && v == "crossing" && poi_kind.is_none() {
+            poi_kind = Some(("crosswalk", "zebra".to_string()));
         }
     }
     if let (Some(kind), Some(name)) = (place_kind, place_name) {
@@ -585,15 +930,8 @@ fn record_pbf_node_features<'a>(
             y,
         });
     }
-    if let Some(kind) = poi_kind {
-        props.push(PropFeature {
-            id,
-            kind: kind.to_string(),
-            x,
-            y: 0.0,
-            z: y,
-            heading_rad: 0.0,
-        });
+    if let Some((kind, sub)) = poi_kind {
+        props.push(make_point_prop(id, kind, &sub, x, y));
     }
 }
 
@@ -615,7 +953,7 @@ where
         has_any_tag = true;
         if k == "highway" {
             has_road_or_rail = true;
-            if is_drivable_highway(v) {
+            if is_drivable_highway(v) || is_walkway_highway(v) {
                 has_drivable_highway = true;
                 is_interesting = true;
             }
@@ -626,6 +964,20 @@ where
         } else if k == "building"
             || k == "waterway"
             || (k == "natural" && v == "water")
+            || (k == "leisure"
+                && matches!(
+                    v,
+                    "park"
+                        | "garden"
+                        | "playground"
+                        | "pitch"
+                        | "recreation_ground"
+                        | "nature_reserve"
+                        | "stadium"
+                ))
+            || (k == "amenity" && v == "parking")
+            || (k == "place" && v == "square")
+            || (k == "barrier" && matches!(v, "hedge" | "fence" | "wall"))
             || landcover_code_from_tag(k, v).is_some()
         {
             has_poly_tag = true;
@@ -731,16 +1083,32 @@ pub fn read_osm_pbf_bbox_full(
             let mut is_water = false;
             let mut is_building = false;
             let mut is_landcover = false;
+            let mut is_area_prop = false;
             for (k, v) in rel.tags() {
                 if (k == "natural" && v == "water") || k == "waterway" {
                     is_water = true;
                 } else if k == "building" {
                     is_building = true;
-                } else if landcover_code_from_tag(k, v).is_some() {
+                } else if (k == "leisure"
+                    && matches!(
+                        v,
+                        "park"
+                            | "garden"
+                            | "playground"
+                            | "pitch"
+                            | "recreation_ground"
+                            | "nature_reserve"
+                    ))
+                    || (k == "amenity" && v == "parking")
+                    || (k == "place" && v == "square")
+                {
+                    is_area_prop = true;
+                }
+                if landcover_code_from_tag(k, v).is_some() {
                     is_landcover = true;
                 }
             }
-            if !is_water && !is_building && !is_landcover {
+            if !is_water && !is_building && !is_landcover && !is_area_prop {
                 return;
             }
             let outer_ids: Vec<u64> = rel
@@ -777,7 +1145,11 @@ pub fn read_osm_pbf_bbox_full(
     let mut landcover_polygons = Vec::new();
     for (id, pts_xy, tags) in raw_ways {
         if let Some(highway) = tags.get("highway") {
-            push_road_from_tags(&mut vectors.roads, id, highway, &tags, pts_xy);
+            if is_decorative_service_way(highway, &tags) || is_walkway_highway(highway) {
+                push_walkway_or_area_prop(&mut vectors.props, id, &tags, pts_xy);
+            } else {
+                push_road_from_tags(&mut vectors.roads, id, highway, &tags, pts_xy);
+            }
         } else if tags.contains_key("building") {
             vectors
                 .buildings
@@ -804,13 +1176,16 @@ pub fn read_osm_pbf_bbox_full(
                     .unwrap_or(10.0),
                 points_xy: pts_xy,
             });
-        } else if pts_xy.len() >= 3
-            && let Some(code) = landcover_code_from_tags(&tags)
-        {
-            landcover_polygons.push(LandcoverPolygon {
-                code,
-                points_xy: pts_xy,
-            });
+        } else {
+            if pts_xy.len() >= 3
+                && let Some(code) = landcover_code_from_tags(&tags)
+            {
+                landcover_polygons.push(LandcoverPolygon {
+                    code,
+                    points_xy: pts_xy.clone(),
+                });
+            }
+            push_walkway_or_area_prop(&mut vectors.props, id, &tags, pts_xy);
         }
     }
 
@@ -818,6 +1193,13 @@ pub fn read_osm_pbf_bbox_full(
         let is_water = tags.get("natural").map(|v| v == "water").unwrap_or(false)
             || tags.contains_key("waterway");
         let is_building = tags.contains_key("building");
+        let is_area_prop = matches!(
+            tags.get("leisure").map(String::as_str),
+            Some(
+                "park" | "garden" | "playground" | "pitch" | "recreation_ground" | "nature_reserve"
+            )
+        ) || tags.get("amenity").map(String::as_str) == Some("parking")
+            || tags.get("place").map(String::as_str) == Some("square");
         let lc_code = if !is_water && !is_building {
             landcover_code_from_tags(&tags)
         } else {
@@ -830,26 +1212,31 @@ pub fn read_osm_pbf_bbox_full(
         let rings = assemble_multipolygon_rings(&outer_segs);
         for (ring_idx, ring) in rings.into_iter().enumerate() {
             let feat_id = id.wrapping_mul(1000).wrapping_add(ring_idx as u64);
+            let out_id = if ring_idx == 0 { id } else { feat_id };
             if is_water {
                 vectors.water.push(WaterFeature {
-                    id: if ring_idx == 0 { id } else { feat_id },
+                    id: out_id,
                     is_polygon: true,
                     width_m: 10.0,
                     points_xy: ring,
                 });
             } else if is_building {
-                let mut bf =
-                    make_building_from_tags(if ring_idx == 0 { id } else { feat_id }, &tags, ring);
+                let mut bf = make_building_from_tags(out_id, &tags, ring);
                 if !tags.contains_key("building:levels") && !tags.contains_key("height") {
                     bf.floors = 3;
                     bf.height_m = 10.0;
                 }
                 vectors.buildings.push(bf);
-            } else if let Some(code) = lc_code {
-                landcover_polygons.push(LandcoverPolygon {
-                    code,
-                    points_xy: ring,
-                });
+            } else {
+                if let Some(code) = lc_code {
+                    landcover_polygons.push(LandcoverPolygon {
+                        code,
+                        points_xy: ring.clone(),
+                    });
+                }
+                if is_area_prop {
+                    push_walkway_or_area_prop(&mut vectors.props, out_id, &tags, ring);
+                }
             }
         }
     }
@@ -1064,7 +1451,7 @@ pub async fn fetch_osm_bbox_full(
     cache: &DiskCache,
     proj: &LocalProjector,
 ) -> Result<OsmExtract> {
-    let key = format!("v4:{south:.5},{west:.5},{north:.5},{east:.5}");
+    let key = format!("v6:{south:.5},{west:.5},{north:.5},{east:.5}");
     if let Some(cached) = cache.get_bytes("overpass", &key)? {
         let raw = String::from_utf8(cached)?;
         return parse_overpass_json_full(&raw, proj);
@@ -1076,11 +1463,11 @@ pub async fn fetch_osm_bbox_full(
         )
     } else {
         format!(
-            "[out:json][timeout:35];(way[\"highway\"~\"motorway|motorway_link|trunk|trunk_link|primary|primary_link|secondary|secondary_link|tertiary|tertiary_link|residential|unclassified|living_street\"]({south},{west},{north},{east});way[\"building\"]({south},{west},{north},{east});relation[\"building\"]({south},{west},{north},{east});way[\"railway\"]({south},{west},{north},{east});way[\"waterway\"]({south},{west},{north},{east});way[\"natural\"~\"water|wood|scrub|heath|bare_rock|sand|beach|glacier|wetland\"]({south},{west},{north},{east});relation[\"natural\"=\"water\"]({south},{west},{north},{east});way[\"landuse\"~\"forest|farmland|residential|industrial|commercial|meadow|quarry|vineyard|orchard\"]({south},{west},{north},{east});node[\"place\"~\"city|town|village|suburb\"]({south},{west},{north},{east});node[\"amenity\"~\"fuel|ferry_terminal\"]({south},{west},{north},{east});node[\"highway\"~\"services|rest_area\"]({south},{west},{north},{east}););(._;>;);out body;"
+            "[out:json][timeout:35];(way[\"highway\"~\"motorway|motorway_link|trunk|trunk_link|primary|primary_link|secondary|secondary_link|tertiary|tertiary_link|residential|unclassified|living_street|service|pedestrian|footway|cycleway|steps\"]({south},{west},{north},{east});way[\"building\"]({south},{west},{north},{east});relation[\"building\"]({south},{west},{north},{east});way[\"railway\"]({south},{west},{north},{east});way[\"waterway\"]({south},{west},{north},{east});way[\"natural\"~\"water|wood|scrub|heath|bare_rock|sand|beach|glacier|wetland|grassland\"]({south},{west},{north},{east});relation[\"natural\"=\"water\"]({south},{west},{north},{east});way[\"landuse\"~\"forest|farmland|residential|industrial|commercial|meadow|grass|recreation_ground|quarry|vineyard|orchard\"]({south},{west},{north},{east});way[\"leisure\"~\"park|garden|playground|pitch|recreation_ground|nature_reserve|stadium\"]({south},{west},{north},{east});relation[\"leisure\"~\"park|garden|recreation_ground\"]({south},{west},{north},{east});way[\"barrier\"~\"hedge|fence\"]({south},{west},{north},{east});way[\"amenity\"=\"parking\"]({south},{west},{north},{east});way[\"place\"=\"square\"]({south},{west},{north},{east});node[\"place\"~\"city|town|village|suburb|quarter|neighbourhood\"]({south},{west},{north},{east});node[\"amenity\"~\"fuel|ferry_terminal|fountain|cafe|bicycle_parking\"]({south},{west},{north},{east});node[\"highway\"~\"services|rest_area|bus_stop|crossing\"]({south},{west},{north},{east});node[\"historic\"~\"monument|memorial\"]({south},{west},{north},{east});node[\"tourism\"~\"monument|artwork\"]({south},{west},{north},{east});node[\"leisure\"=\"playground\"]({south},{west},{north},{east});node[\"shop\"=\"kiosk\"]({south},{west},{north},{east}););(._;>;);out body;"
         )
     };
     let client = reqwest::Client::builder()
-        .user_agent("WorldForge/0.5.0 (+https://github.com/worldforge)")
+        .user_agent("WorldForge/0.7.0 (+https://github.com/legendary-cookie/worldforge)")
         .timeout(std::time::Duration::from_secs(30))
         .build()?;
     let endpoints = [
@@ -1185,7 +1572,7 @@ pub async fn download_geofabrik_pbf(
     let out_clone = out_path.clone();
     let len = tokio::task::spawn_blocking(move || -> Result<u64> {
         let client = reqwest::blocking::Client::builder()
-            .user_agent("WorldForge/0.4.0 (+https://github.com/legendary-cookie/worldforge)")
+            .user_agent("WorldForge/0.7.0 (+https://github.com/legendary-cookie/worldforge)")
             .timeout(std::time::Duration::from_secs(600))
             .build()?;
         let mut resp = client.get(url).send()?.error_for_status()?;
@@ -1204,4 +1591,44 @@ pub async fn download_geofabrik_pbf(
     })
     .await??;
     Ok((out_path, len, false))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn service_roads_stay_drivable_unless_explicit_driveway_or_parking_aisle() {
+        let bare_service = HashMap::from([("highway".to_string(), "service".to_string())]);
+        assert!(!is_decorative_service_way("service", &bare_service));
+
+        let alley_service = HashMap::from([
+            ("highway".to_string(), "service".to_string()),
+            ("service".to_string(), "alley".to_string()),
+        ]);
+        assert!(!is_decorative_service_way("service", &alley_service));
+
+        let driveway = HashMap::from([
+            ("highway".to_string(), "service".to_string()),
+            ("service".to_string(), "driveway".to_string()),
+        ]);
+        assert!(is_decorative_service_way("service", &driveway));
+
+        let parking_aisle = HashMap::from([
+            ("highway".to_string(), "service".to_string()),
+            ("service".to_string(), "parking_aisle".to_string()),
+        ]);
+        assert!(is_decorative_service_way("service", &parking_aisle));
+
+        let mut props = Vec::new();
+        assert!(push_walkway_or_area_prop(
+            &mut props,
+            42,
+            &driveway,
+            vec![[0.0, 0.0], [15.0, 0.0]]
+        ));
+        assert_eq!(props.len(), 1);
+        assert_eq!(props[0].kind, "driveway");
+        assert_eq!(props[0].subkind, "driveway");
+    }
 }

@@ -321,6 +321,9 @@ mod tests {
                         y: 10.0,
                         z: 20.0,
                         heading_rad: 0.5,
+                        subkind: String::new(),
+                        points_xy: Vec::new(),
+                        z_layer: 0,
                     }],
                     ..Default::default()
                 },

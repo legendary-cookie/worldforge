@@ -161,6 +161,21 @@ public static class ModVerifier
                 else
                 {
                     shaVerified = true;
+                    string[] livingCityKeys =
+                    [
+                        "landmark_model_count", "corner_building_count", "park_area_count",
+                        "playground_prop_count", "pitch_prop_count", "walkway_segment_count",
+                        "footbridge_count", "walkway_tunnel_count", "driveway_segment_count",
+                        "parking_lot_count", "plaza_area_count", "crosswalk_sign_count",
+                        "street_furniture_count", "tunnel_portal_count", "dirt_road_count"
+                    ];
+                    foreach (var k in livingCityKeys)
+                    {
+                        if (doc.RootElement.TryGetProperty(k, out var kv) && kv.ValueKind == JsonValueKind.Number && kv.TryGetInt32(out var iv))
+                        {
+                            metrics[k] = iv;
+                        }
+                    }
                 }
                 if (!string.IsNullOrWhiteSpace(metaPkgVer) && !string.IsNullOrWhiteSpace(archivePkgVersion)
                     && !string.Equals(metaPkgVer, archivePkgVersion, StringComparison.OrdinalIgnoreCase))
@@ -234,7 +249,7 @@ public static class ModVerifier
             {
                 try
                 {
-                    ValidateSerializedMapAndDefs(tmpExtract, modName, l2Errors, warnings, metrics);
+                    ValidateSerializedMapAndDefs(tmpExtract, modName, l2Errors, warnings, metrics, target);
                 }
                 catch (Exception ex)
                 {
@@ -310,7 +325,8 @@ public static class ModVerifier
         string modName,
         List<string> errors,
         List<string> warnings,
-        Dictionary<string, object> metrics)
+        Dictionary<string, object> metrics,
+        string target = "ets2")
     {
         var archivedMbd = Path.Combine(extractedDir, "map", $"{modName}.mbd");
         var reopened = Map.Open(archivedMbd);
@@ -512,6 +528,10 @@ public static class ModVerifier
         var borderCheckpointCount = prefabs.Count(p =>
             p.Model.ToString() is "blkw_2x004" or "dlc_balt_153" or "de_2x00a" or "blkw_2x002" or "94");
         var serializedModels = reopened.MapItems.Values.OfType<TruckLib.ScsMap.Model>().ToList();
+        var serializedSplines = reopened.MapItems.Values.OfType<TruckLib.ScsMap.Buildings>().ToList();
+        var emptySplineSchemes = serializedSplines.Count(s => string.IsNullOrWhiteSpace(s.Name.ToString()));
+        var serializedDirtRoads = roads.Count(r =>
+            r.RoadType.ToString() is "ger37" or "un11_nar_d" or "un11_min_d" or "balt38" or "balt43" or "blke27" or "blkw1md");
         var uniqueModelCount = serializedModels.Select(m => m.Name.ToString()).Distinct(StringComparer.OrdinalIgnoreCase).Count();
         var uniqueModelLookVariantCount = serializedModels
             .Select(m => $"{m.Name}|{m.Variant}|{m.Look}")
@@ -519,9 +539,80 @@ public static class ModVerifier
         metrics["border_checkpoint_count"] = borderCheckpointCount;
         metrics["unique_model_count"] = uniqueModelCount;
         metrics["unique_model_look_variant_count"] = uniqueModelLookVariantCount;
+        metrics["spline_detail_count"] = serializedSplines.Count;
+        metrics["empty_spline_scheme_count"] = emptySplineSchemes;
+        metrics["dirt_road_count"] = serializedDirtRoads;
+        if (emptySplineSchemes > 0)
+        {
+            errors.Add($"{emptySplineSchemes} serialized spline detail item(s) have an empty building_scheme token");
+        }
+        var activeCatalog = AssetCatalog.InspectWithCache(null, "owned", target).Info;
+        if (activeCatalog.GameFound && activeCatalog.DefinedBuildingSchemes is { Count: > 0 } knownSchemes)
+        {
+            var unresolvedSchemes = serializedSplines
+                .Select(s => s.Name.ToString())
+                .Where(tok => !string.IsNullOrWhiteSpace(tok) && !knownSchemes.Contains(tok))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+            metrics["unresolved_spline_scheme_count"] = unresolvedSchemes.Count;
+            if (unresolvedSchemes.Count > 0)
+            {
+                errors.Add($"Unresolved building_scheme token(s) not defined in game def.scs: {string.Join(", ", unresolvedSchemes.Take(5))}");
+            }
+        }
 
-        // 2c. Exact bicubic BezierPatch anti-float grounding check for surface roads & concrete yards!
+        // 2c. Exact bicubic BezierPatch anti-float grounding check, water-plane ceiling (<= 6),
+        //     safe vertical Y ceiling (<= 680m across nodes AND BezierPatch control points!), & far-horizon ViewDistance check!
         var patches = reopened.MapItems.Values.OfType<BezierPatch>().ToList();
+        var lowViewDistPatches = patches.Count(p => p.ViewDistance < 1200 && p.QuadData.BrushMaterials.All(m => m.Name.ToString() != "7"));
+        var distinctWaterPlanes = patches
+            .Where(p => p.QuadData.BrushMaterials.Any(m =>
+                m.Name.ToString().Equals("7", StringComparison.OrdinalIgnoreCase)
+                || m.Name.ToString().Contains("water", StringComparison.OrdinalIgnoreCase)))
+            .Select(p => MathF.Round(p.Node.Position.Y * 10f) / 10f)
+            .Distinct()
+            .Count();
+        var nonFiniteCoordCount = 0;
+        var maxItemY = float.NegativeInfinity;
+        foreach (var n in reopened.Nodes.Values)
+        {
+            if (!float.IsFinite(n.Position.X) || !float.IsFinite(n.Position.Y) || !float.IsFinite(n.Position.Z))
+                nonFiniteCoordCount++;
+            else if (n.Position.Y > maxItemY)
+                maxItemY = n.Position.Y;
+        }
+        foreach (var bp in patches)
+        {
+            for (var r = 0; r < 4; r++)
+            {
+                for (var c = 0; c < 4; c++)
+                {
+                    var wy = bp.Node.Position.Y + bp.ControlPoints[r, c].Y;
+                    if (!float.IsFinite(wy) || !float.IsFinite(bp.ControlPoints[r, c].X) || !float.IsFinite(bp.ControlPoints[r, c].Z))
+                        nonFiniteCoordCount++;
+                    else if (wy > maxItemY)
+                        maxItemY = wy;
+                }
+            }
+        }
+        if (!float.IsFinite(maxItemY)) maxItemY = 0f;
+        metrics["terrain_patch_count"] = patches.Count;
+        metrics["low_view_dist_patch_count"] = lowViewDistPatches;
+        metrics["distinct_water_plane_count"] = distinctWaterPlanes;
+        metrics["max_item_y"] = MathF.Round(maxItemY, 2);
+        metrics["non_finite_coord_count"] = nonFiniteCoordCount;
+        if (nonFiniteCoordCount > 0)
+        {
+            errors.Add($"Map contains {nonFiniteCoordCount} non-finite (NaN/Infinity) node or BezierPatch coordinates");
+        }
+        if (distinctWaterPlanes > 6)
+        {
+            errors.Add($"Map has {distinctWaterPlanes} distinct water elevation planes (ETS2 hard limit is 6; triggers 'Maximum water level count (6) exceeded!')");
+        }
+        if (maxItemY > 680f)
+        {
+            errors.Add($"Map has world elevation Y={maxItemY:F1}m exceeding ETS2 safe ceiling 680m (triggers '<ERROR> suspicious Y pos!')");
+        }
         if (patches.Count > 0)
         {
             static float Bernstein3(int idx, float t)

@@ -433,7 +433,7 @@ fn build_buildings_collada_dae(
         r##"<?xml version="1.0" encoding="utf-8"?>
 <COLLADA xmlns="http://www.collada.org/2005/11/COLLADASchema" version="1.4.1">
   <asset>
-    <contributor><authoring_tool>WorldForge 0.6.0</authoring_tool></contributor>
+    <contributor><authoring_tool>WorldForge 0.7.0</authoring_tool></contributor>
     <created>2026-01-01T00:00:00Z</created>
     <modified>2026-01-01T00:00:00Z</modified>
     <unit name="meter" meter="1"/>
@@ -757,7 +757,7 @@ fn build_bridges_collada_dae(
         r##"<?xml version="1.0" encoding="utf-8"?>
 <COLLADA xmlns="http://www.collada.org/2005/11/COLLADASchema" version="1.4.1">
   <asset>
-    <contributor><authoring_tool>WorldForge 0.6.0</authoring_tool></contributor>
+    <contributor><authoring_tool>WorldForge 0.7.0</authoring_tool></contributor>
     <created>2026-01-01T00:00:00Z</created>
     <modified>2026-01-01T00:00:00Z</modified>
     <unit name="meter" meter="1"/>
