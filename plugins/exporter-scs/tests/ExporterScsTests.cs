@@ -2688,9 +2688,13 @@ public class ExporterScsTests(ITestOutputHelper output)
             var fakeHdr = new byte[128 + 16];
             fakeHdr[0] = (byte)'D'; fakeHdr[1] = (byte)'D'; fakeHdr[2] = (byte)'S'; fakeHdr[3] = (byte)' ';
             BitConverter.GetBytes(124u).CopyTo(fakeHdr, 4);
+            BitConverter.GetBytes(0x000A1007u).CopyTo(fakeHdr, 8);
             BitConverter.GetBytes(512u).CopyTo(fakeHdr, 12);
             BitConverter.GetBytes(512u).CopyTo(fakeHdr, 16);
+            BitConverter.GetBytes(128u * 128u * 8u).CopyTo(fakeHdr, 20);
             BitConverter.GetBytes(10u).CopyTo(fakeHdr, 28);
+            BitConverter.GetBytes(32u).CopyTo(fakeHdr, 76);
+            BitConverter.GetBytes(0x4u).CopyTo(fakeHdr, 80);
             System.Text.Encoding.ASCII.GetBytes("DXT1").CopyTo(fakeHdr, 84);
             File.WriteAllBytes(badDds, fakeHdr);
             Assert.Contains("byte length", ModVerifier.ValidateDxt1DdsFile(badDds));
@@ -2710,7 +2714,7 @@ public class ExporterScsTests(ITestOutputHelper output)
             Assert.Equal("wfb0001", tok);
             var dds = Path.Combine(tmp, "model", "wf_custom", "wf_asian_hdb.dds");
             Assert.Null(ModVerifier.ValidateDxt1DdsFile(dds));
-            Assert.Equal(174904L, new FileInfo(dds).Length);
+            Assert.Equal(1398256L, new FileInfo(dds).Length);    // 1024x1024 mipmapped DXT5 (BC3) albedo + specular mask
         }
         finally
         {
@@ -2811,15 +2815,88 @@ public class ExporterScsTests(ITestOutputHelper output)
             System.IO.Compression.ZipFile.ExtractToDirectory(res.ScsArchivePath, ext);
             Assert.True(File.Exists(Path.Combine(ext, "model", "wf_custom", "wf_windows_night.mat")));
             Assert.Contains("eut2.lightmap.night.rfx", File.ReadAllText(Path.Combine(ext, "model", "wf_custom", "wf_windows_night.mat")));
+            Assert.True(File.Exists(Path.Combine(ext, "model", "wf_custom", "wf_neon_sign.mat")));
+            Assert.True(File.Exists(Path.Combine(ext, "model", "wf_custom", "wf_beacon_red.mat")));
             Assert.True(File.Exists(Path.Combine(ext, "model", "wf_custom", "wf_gnd_sidewalk.mat")));
             Assert.Contains("eut2.dif.decal.over.rfx", File.ReadAllText(Path.Combine(ext, "model", "wf_custom", "wf_gnd_sidewalk.mat")));
             Assert.Contains("eut2.dif.spec.add.env.rfx", File.ReadAllText(Path.Combine(ext, "model", "wf_custom", "wf_us_glass.mat")));
+            Assert.Contains("eut2.dif.spec.rfx", File.ReadAllText(Path.Combine(ext, "model", "wf_custom", "wf_us_brick.mat")));
+
+            // Verify v0.10.0 photoreal streetscape: 1024px DXT5 specular alpha, curb trees, parked cars & road markings!
+            Assert.True(res.BoulevardTreeCount >= 1, $"Expected >= 1 regional curb/park tree, got {res.BoulevardTreeCount}");
+            Assert.True(res.ParkedCarCount >= 1, $"Expected >= 1 curb-parked car, got {res.ParkedCarCount}");
+            Assert.True(res.RoadMarkingCount >= 1, $"Expected >= 1 stop bar/arrow/manhole marking, got {res.RoadMarkingCount}");
+            // Verify v0.10.0 telemetry passes cleanly through ModVerifier.Verify receipt metrics into Studio UI!
+            Assert.True(Convert.ToInt32(verify.Validation!.Metrics["boulevard_tree_count"]) >= 1);
+            Assert.True(Convert.ToInt32(verify.Validation!.Metrics["parked_car_count"]) >= 1);
+            Assert.True(Convert.ToInt32(verify.Validation!.Metrics["road_marking_count"]) >= 1);
+
+            var firstWfb = Directory.GetFiles(Path.Combine(ext, "model", "wf_custom"), "wfb*.pmd").First();
+            var loadedWfb = TruckLib.Models.Model.Open(firstWfb);
+            Assert.All(loadedWfb.Parts[0].Pieces, pc => Assert.False(pc.UseTangents));
 
             var map = TruckLib.ScsMap.Map.Open(Path.Combine(ext, "map", "v090_nyc.mbd"));
             var wfgModels = map.MapItems.Values.OfType<TruckLib.ScsMap.Model>()
                 .Where(m => m.Name.ToString().StartsWith("wfg", StringComparison.OrdinalIgnoreCase)).ToList();
             Assert.NotEmpty(wfgModels);
             Assert.All(wfgModels, m => Assert.False(m.Collision));
+        }
+        finally
+        {
+            if (Directory.Exists(tmp)) Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void V0100_HardenedClearance_DdsHeaders_And_VegetationPathSafety()
+    {
+        // 1. MinEdgeClearance accounts for wider neighboring roads (not just nearest centerline!)
+        var narrowRoad = new RoadClearanceSeg(new System.Numerics.Vector2(0, 0), new System.Numerics.Vector2(100, 0), false, 3.5f);
+        var wideMotorway = new RoadClearanceSeg(new System.Numerics.Vector2(0, 14), new System.Numerics.Vector2(100, 14), true, 12.0f);
+        var idx = new LivingCityBuilder.RoadSpatialIndex([narrowRoad, wideMotorway]);
+        var pt = new System.Numerics.Vector2(50, 5.5f); // Closer to narrowRoad (d=5.5, edge=2.0m), yet 8.5m from wideMotorway (edge=-3.5m INSIDE carriageway!)
+        Assert.True(idx.MinEdgeClearance(pt, 35f) < 0f, "MinEdgeClearance must catch intrusion into wider neighboring carriageway");
+
+        // 2. Strict base vegetation PMD path safety rejects quotes, newlines, traversal, and disallowed prefixes
+        Assert.True(ProceduralBuildingGenerator.CustomAssetRegistry.IsSafeBaseVegetationPmdPath("/asset/vegetation/palms_succulents/date_palm/date_palm_medium02.pmd"));
+        Assert.False(ProceduralBuildingGenerator.CustomAssetRegistry.IsSafeBaseVegetationPmdPath("/asset/vegetation/bad\"inject.pmd"));
+        Assert.False(ProceduralBuildingGenerator.CustomAssetRegistry.IsSafeBaseVegetationPmdPath("/asset/vegetation/a\nb.pmd"));
+        Assert.False(ProceduralBuildingGenerator.CustomAssetRegistry.IsSafeBaseVegetationPmdPath("/asset/vegetation/../secret.pmd"));
+        Assert.False(ProceduralBuildingGenerator.CustomAssetRegistry.IsSafeBaseVegetationPmdPath("/asset/vegetation//double.pmd"));
+        Assert.False(ProceduralBuildingGenerator.CustomAssetRegistry.IsSafeBaseVegetationPmdPath("/model/other/tree.pmd"));
+
+        // 3. Hardened DDS validator rejects corrupt dwFlags, ddspf.dwSize, pfFlags, and linearSize headers
+        var tmp = Path.Combine(Path.GetTempPath(), "wf_dds_hdr_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tmp);
+        try
+        {
+            var goodPath = Path.Combine(tmp, "good_dxt5.dds");
+            var rgba = new byte[16 * 16 * 4];
+            ProceduralBuildingGenerator.WriteMipmappedDxt5Dds(goodPath, rgba, 16, 16);
+            Assert.Null(ModVerifier.ValidateDxt1DdsFile(goodPath));
+
+            byte[] goodBytes = File.ReadAllBytes(goodPath);
+
+            // Corrupt ddspf.dwSize (offset 76)
+            var badPfSize = (byte[])goodBytes.Clone();
+            BitConverter.TryWriteBytes(badPfSize.AsSpan(76, 4), 16u);
+            var badPfSizePath = Path.Combine(tmp, "bad_pfsize.dds");
+            File.WriteAllBytes(badPfSizePath, badPfSize);
+            Assert.NotNull(ModVerifier.ValidateDxt1DdsFile(badPfSizePath));
+
+            // Corrupt dwFlags (offset 8)
+            var badFlags = (byte[])goodBytes.Clone();
+            BitConverter.TryWriteBytes(badFlags.AsSpan(8, 4), 0u);
+            var badFlagsPath = Path.Combine(tmp, "bad_flags.dds");
+            File.WriteAllBytes(badFlagsPath, badFlags);
+            Assert.NotNull(ModVerifier.ValidateDxt1DdsFile(badFlagsPath));
+
+            // Corrupt dwPitchOrLinearSize (offset 20)
+            var badLinear = (byte[])goodBytes.Clone();
+            BitConverter.TryWriteBytes(badLinear.AsSpan(20, 4), 9999u);
+            var badLinearPath = Path.Combine(tmp, "bad_linear.dds");
+            File.WriteAllBytes(badLinearPath, badLinear);
+            Assert.NotNull(ModVerifier.ValidateDxt1DdsFile(badLinearPath));
         }
         finally
         {

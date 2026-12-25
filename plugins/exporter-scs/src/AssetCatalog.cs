@@ -47,6 +47,11 @@ public sealed record VerifiedRoadTemplateStyle(
     string? LeftVariant = null,
     string Material = "0");
 
+public sealed record VerifiedBaseTreeAsset(
+    string PmdPath,
+    string Look,
+    string Variant);
+
 public sealed record AssetCatalogInfo(
     string? RoadMotorway,
     string? RoadPrimary,
@@ -154,11 +159,17 @@ public sealed record AssetCatalogInfo(
     List<string>? CyclistMovers = null,
     List<string>? TrainMovers = null,
     List<string>? BoatMovers = null,
-    bool HasEditableStreetSigns = false);
+    bool HasEditableStreetSigns = false,
+    List<VerifiedModelAsset>? ParkedCars = null,
+    List<VerifiedModelAsset>? StreetFurnitureModels = null,
+    List<VerifiedModelAsset>? WaterfrontProps = null,
+    VerifiedModelAsset? TreeGrateModel = null,
+    List<VerifiedModelAsset>? AlpineMountainModels = null,
+    Dictionary<string, List<VerifiedBaseTreeAsset>>? VerifiedBaseTreePmds = null);
 
 public static class AssetCatalog
 {
-    private static readonly string[] ArchiveSearchOrder = ["base.scs", "base_map.scs", "base_share.scs"];
+    private static readonly string[] ArchiveSearchOrder = ["base.scs", "base_map.scs", "base_share.scs", "base_vehicle.scs"];
 
     private static readonly Regex RoadLookBlockRegex = new(
         @"road_look\s*:\s*road\.([a-zA-Z0-9_]+)\s*\{([^}]*)\}",
@@ -1046,6 +1057,7 @@ public static class AssetCatalog
         // and base-verified living movers (pedestrians, cyclists, trains, boats) + editable sign templates!
         var candidateSigns = new Dictionary<string, (string ModelDesc, string SignName)>(StringComparer.OrdinalIgnoreCase);
         var definedBuildingSchemes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var definedBaseModels = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         var candidateMovers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         var hasSignTemplSii = false;
         string? atsTunnelRailing = null;
@@ -1065,6 +1077,27 @@ public static class AssetCatalog
             if (defReader.EntryExists("def/world") == EntryType.Directory)
             {
                 var worldFiles = defReader.GetDirectoryListing("def/world").Files;
+                // Index ALL active base-game model_def tokens -> model_desc from def.scs (zero paid DLCs)
+                // so curated props, landmarks, parked cars, furniture & waterfront models are strictly verified
+                // against BOTH active base definitions AND physical .pmd/.pmg archive files!
+                var allDefModelFiles = worldFiles
+                    .Where(f => Path.GetFileName(f).StartsWith("model", StringComparison.OrdinalIgnoreCase)
+                             && f.EndsWith(".sii", StringComparison.OrdinalIgnoreCase)
+                             && !f.Contains("dlc_xmas", StringComparison.OrdinalIgnoreCase)
+                             && !f.Contains("mod_xmas", StringComparison.OrdinalIgnoreCase)
+                             && !f.Contains("mod_academy", StringComparison.OrdinalIgnoreCase)
+                             && !f.Contains("mod_polar_circle", StringComparison.OrdinalIgnoreCase)
+                             && !f.Contains("mod_iceland", StringComparison.OrdinalIgnoreCase))
+                    .ToList();
+                foreach (var dmf in allDefModelFiles)
+                {
+                    var dtxt = Encoding.UTF8.GetString(defReader.Extract(dmf)[0]);
+                    foreach (Match dm in ModelDefBlockRegex.Matches(dtxt))
+                    {
+                        var md = ModelDescRegex.Match(dm.Groups[2].Value);
+                        if (md.Success) definedBaseModels.TryAdd(dm.Groups[1].Value, md.Groups[1].Value.Replace('\\', '/'));
+                    }
+                }
                 var moverFiles = worldFiles
                     .Where(f => Path.GetFileName(f).StartsWith("mover", StringComparison.OrdinalIgnoreCase)
                              && f.EndsWith(".sii", StringComparison.OrdinalIgnoreCase)
@@ -1141,8 +1174,9 @@ public static class AssetCatalog
         }
         catch { }
 
-        // Open base.scs, base_map.scs, base_share.scs (+ installed map DLCs in "owned" mode) ONCE
-        var readers = OpenGameArchives(probe.InstallPath, dlcMode);
+        // Open base.scs, base_map.scs, base_share.scs, base_vehicle.scs (+ installed map DLCs in "owned" mode) ONCE
+        // baseReaders is tracked per-archive during open so skipped unreadable archives can never shift DLC readers in!
+        var (readers, baseReaders) = OpenGameArchives(probe.InstallPath, dlcMode);
         List<VerifiedModelAsset> verifiedBuildings;
         VerifiedPrefabAsset? prefabGarage;
         VerifiedPrefabAsset? prefabService;
@@ -1196,6 +1230,12 @@ public static class AssetCatalog
         var trainMovers = new List<string>();
         var boatMovers = new List<string>();
         var hasEditableStreetSigns = false;
+        var parkedCars = new List<VerifiedModelAsset>();
+        var streetFurnitureModels = new List<VerifiedModelAsset>();
+        var waterfrontProps = new List<VerifiedModelAsset>();
+        VerifiedModelAsset? treeGrateModel = null;
+        var alpineMountainModels = new List<VerifiedModelAsset>();
+        var verifiedBaseTreePmds = new Dictionary<string, List<VerifiedBaseTreeAsset>>(StringComparer.OrdinalIgnoreCase);
         var roadStyles = new Dictionary<string, VerifiedRoadTemplateStyle>(StringComparer.OrdinalIgnoreCase);
         var universalSafeCountryIds = new HashSet<byte>();
         var verifiedSignTokens = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -1434,14 +1474,18 @@ public static class AssetCatalog
                     edgeBridgeCurb = "un_crb_spec";
 
                 // Verify base-game urban streetscape props, landmarks, corner blocks, park/playground props,
-                // walkway structures (footbridges, underpasses, stairs, tunnel portals), building schemes, and signs!
+                // walkway structures (footbridges, underpasses, stairs, tunnel portals), parked cars, furniture & waterfront
+                // strictly against BOTH active base-game def.scs model_def entries AND physical .pmd/.pmg files!
                 VerifiedModelAsset? TryVerifyCuratedModel(string tok, string path, string cat, float fallbackRad, string styleTag)
                 {
-                    var rel = path.TrimStart('/');
+                    if (!definedBaseModels.TryGetValue(tok, out var activeDefDesc) || string.IsNullOrWhiteSpace(activeDefDesc))
+                        return null;
+                    var resolvedDesc = activeDefDesc.Replace('\\', '/');
+                    var rel = resolvedDesc.TrimStart('/');
                     var relPmg = Path.ChangeExtension(rel, ".pmg");
                     byte[]? pmdB = null;
                     byte[]? pmgB = null;
-                    foreach (var r in readers)
+                    foreach (var r in baseReaders)
                     {
                         if (pmdB is null && r.EntryExists(rel) == EntryType.File) pmdB = r.Extract(rel)[0];
                         if (pmgB is null && r.EntryExists(relPmg) == EntryType.File) pmgB = r.Extract(relPmg)[0];
@@ -1479,7 +1523,7 @@ public static class AssetCatalog
                                 maxRad = MathF.Max(0.5f, MathF.Sqrt(maxAbsX * maxAbsX + maxAbsZ * maxAbsZ));
                             }
                         }
-                        return new VerifiedModelAsset(tok, path, vars[0], looks[0], cat, maxRad, hM, wM, dM, looks, vars, styleTag);
+                        return new VerifiedModelAsset(tok, resolvedDesc, vars[0], looks[0], cat, maxRad, hM, wM, dM, looks, vars, styleTag);
                     }
                     catch { return null; }
                 }
@@ -1730,6 +1774,129 @@ public static class AssetCatalog
                 CollectVerifiedMovers(["ps_train", "sp_train", "sp_train_blu", "tgv_train", "ind_train"], trainMovers);
                 CollectVerifiedMovers(["yacht_sail1", "yacht_motor1", "barge", "fiboat1", "steamer01"], boatMovers);
 
+                // v0.10.0 Base-verified static parked cars & bikes (zero AI overhead, 100% base*.scs!)
+                (string Tok, string Path, float Rad)[] knownParkedCars =
+                [
+                    ("760", "/model/parked_cars/static/bmw5/car_parked_bmw5.pmd", 2.5f),
+                    ("dlc_no_697", "/model/parked_cars/static/audi_a3/car_parked_audi.pmd", 2.3f),
+                    ("dlc_no_699", "/model/parked_cars/static/kia_ceed/car_parked_kia.pmd", 2.3f),
+                    ("dlc_no_701", "/model/parked_cars/static/ford_transit/car_parked_transit.pmd", 2.9f),
+                    ("dlc_no_705", "/model/parked_cars/static/vw_passat_cc/car_parked_vw.pmd", 2.5f),
+                    ("dlc_fr_338", "/model/parked_cars/static/tourer/car_parked_tourer.pmd", 2.5f),
+                    ("dlc_fr_339", "/model/parked_cars/static/talisman/car_parked_talisman.pmd", 2.4f),
+                    ("dlc_fr_340", "/model/parked_cars/static/p3008/car_parked_p3008.pmd", 2.3f),
+                    ("1147", "/model/parked_cars/static/duster/car_parked_dacia_duster.pmd", 2.3f),
+                    ("dlc_it_393", "/model/parked_bikes/static/parked_bikes.pmd", 1.7f),
+                ];
+                foreach (var pc in knownParkedCars)
+                {
+                    var v = TryVerifyCuratedModel(pc.Tok, pc.Path, "parked_car", pc.Rad, "vehicle");
+                    if (v is not null) parkedCars.Add(v);
+                }
+
+                // v0.10.0 Base-verified modern glass bus shelters, city benches, cafe umbrella tables & planters
+                (string Tok, string Path, string Cat, float Rad)[] knownStreetFurniture =
+                [
+                    ("lux_7e000", "/model2/building/bus_stops/bus_stop_01_nl_lux.pmd", "bus_stop", 2.5f),
+                    ("at_2z000", "/model2/building/bus_stops/bus_tram_stop_01_at.pmd", "bus_stop", 2.7f),
+                    ("lux_6w000", "/model2/building/bus_stops/bus_stop_01_lu_lux.pmd", "bus_stop", 2.4f),
+                    ("ibe_09014", "/model2/props/street/chairs_umbrella_01_ibe.pmd", "cafe", 1.8f),
+                    ("ok_41008", "/asset/props/bench/ok_bench_city_generic.pmd", "bench", 1.0f),
+                    ("il_3y005", "/asset/props/street/il_bench_city_02.pmd", "bench", 1.4f),
+                    ("il_7c001", "/asset/props/street/il_bench_city.pmd", "bench", 2.0f),
+                    ("3n000", "/asset/props/street/ok_flowerpot_concrete2.pmd", "planter", 0.8f),
+                    ("ok_3n00b", "/asset/props/street/ok_flowerpot_concrete.pmd", "planter", 0.6f),
+                    ("bi_3n004", "/asset/props/street/flower_pot_01_bi.pmd", "planter", 1.8f),
+                ];
+                foreach (var sf in knownStreetFurniture)
+                {
+                    var v = TryVerifyCuratedModel(sf.Tok, sf.Path, sf.Cat, sf.Rad, "street_furniture");
+                    if (v is not null) streetFurnitureModels.Add(v);
+                }
+
+                // v0.10.0 Base-verified waterfront boats, barges & cranes + tree grates + alpine horizon ridges
+                (string Tok, string Path, string Cat, float Rad)[] knownWaterfront =
+                [
+                    ("greece_6e006", "/asset/ship/speedboat_01_gr.pmd", "boat", 5.2f),
+                    ("blkw_2t008", "/asset/ship/tug_boat_barge_01_blkw.pmd", "barge", 44f),
+                    ("blkw_01004", "/prefab/depots/river_port/port_crane_01_blkw.pmd", "crane", 14f),
+                    ("il_1500a", "/asset/ship/il_marina_boats_mid.pmd", "marina", 11f),
+                ];
+                foreach (var wf in knownWaterfront)
+                {
+                    var v = TryVerifyCuratedModel(wf.Tok, wf.Path, wf.Cat, wf.Rad, "waterfront");
+                    if (v is not null) waterfrontProps.Add(v);
+                }
+                treeGrateModel = TryVerifyCuratedModel("0601p", "/asset/props/street/tree_grate_decal.pmd", "tree_grate", 0.9f, "street_furniture");
+                foreach (var (mTok, mPath) in new[] { ("at_2d001", "/asset/hill/alpine_mountain1/alpine_mountain1.pmd"), ("at_2d002", "/asset/hill/alpine_mountain_ridge1/alpine_mountain_ridge1.pmd") })
+                {
+                    var v = TryVerifyCuratedModel(mTok, mPath, "mountain", 130f, "alpine");
+                    if (v is not null) alpineMountainModels.Add(v);
+                }
+
+                // v0.10.0 Verify regional base_share.scs 3D tree & tropical palm PMDs (zero DLCs, zero mod payload!)
+                (string Group, string[] Paths)[] treeCatalog =
+                [
+                    ("urban_deciduous", [
+                        "/asset/vegetation/deciduous/decorative_tree/decorative_tree_green1.pmd",
+                        "/asset/vegetation/deciduous/decorative_tree/decorative_tree_green2.pmd",
+                        "/asset/vegetation/deciduous/decorative_tree/decorative_tree_green3.pmd",
+                    ]),
+                    ("park_deciduous", [
+                        "/asset/vegetation/deciduous/birch/birch01.pmd",
+                        "/asset/vegetation/deciduous/chestnut/chestnut_1.pmd",
+                        "/asset/vegetation/deciduous/european_beech/european_beech_medium03.pmd",
+                    ]),
+                    ("palm_tropical", [
+                        "/asset/vegetation/palms_succulents/date_palm/date_palm_medium02.pmd",
+                        "/asset/vegetation/palms_succulents/date_palm/date_palm_medium03.pmd",
+                        "/asset/vegetation/palms_succulents/washingtonia_palm/washingtonia_palm_medium01.pmd",
+                        "/asset/vegetation/palms_succulents/washingtonia_palm/washingtonia_palm_medium02.pmd",
+                        "/asset/vegetation/palms_succulents/banana_tree/banana_tree_large.pmd",
+                    ]),
+                    ("eucalypt", [
+                        "/asset/vegetation/deciduous/eucalypt/eucalypt1_small_ibe.pmd",
+                        "/asset/vegetation/deciduous/eucalypt/eucalypt2_small_ibe.pmd",
+                    ]),
+                    ("med_cypress", [
+                        "/asset/vegetation/coniferous/cypress_mediterranean/cypress_decorative_1.pmd",
+                        "/asset/vegetation/coniferous/cypress_mediterranean/cypress_mediterranean_fastigiate01.pmd",
+                    ]),
+                    ("alpine_conifer", [
+                        "/asset/vegetation/coniferous/blue_spruce/blue_spruce_medium01_co.pmd",
+                        "/asset/vegetation/coniferous/douglas_fir/douglas_fir_medium_01.pmd",
+                    ]),
+                ];
+                foreach (var (grp, paths) in treeCatalog)
+                {
+                    var okTrees = new List<VerifiedBaseTreeAsset>();
+                    foreach (var p in paths)
+                    {
+                        var rel = p.TrimStart('/');
+                        var relPmg = Path.ChangeExtension(rel, ".pmg");
+                        byte[]? pmdB = null;
+                        byte[]? pmgB = null;
+                        foreach (var r in baseReaders)
+                        {
+                            if (pmdB is null && r.EntryExists(rel) == EntryType.File) pmdB = r.Extract(rel)[0];
+                            if (pmgB is null && r.EntryExists(relPmg) == EntryType.File) pmgB = r.Extract(relPmg)[0];
+                        }
+                        if (pmdB is null || pmgB is null) continue;
+                        try
+                        {
+                            var pmd = Model.Load(pmdB, pmgB);
+                            var look = pmd.Looks.Select(l => l.Name.ToString()).FirstOrDefault(s => !string.IsNullOrWhiteSpace(s));
+                            var variant = pmd.Variants.Select(v => v.Name.ToString()).FirstOrDefault(s => !string.IsNullOrWhiteSpace(s));
+                            if (!string.IsNullOrWhiteSpace(look) && !string.IsNullOrWhiteSpace(variant))
+                            {
+                                okTrees.Add(new VerifiedBaseTreeAsset(p, look, variant));
+                            }
+                        }
+                        catch { }
+                    }
+                    if (okTrees.Count > 0) verifiedBaseTreePmds[grp] = okTrees;
+                }
+
                 if (readers.Any(r => r.EntryExists("model2/lamp/lamp_05_ger.pmd") == EntryType.File))
                     roadModelLamp = "mod_ger_7";
                 if (readers.Any(r => r.EntryExists("model/sign/reflective_post.pmd") == EntryType.File))
@@ -1954,7 +2121,13 @@ public static class AssetCatalog
             CyclistMovers: cyclistMovers.Count > 0 ? cyclistMovers : null,
             TrainMovers: trainMovers.Count > 0 ? trainMovers : null,
             BoatMovers: boatMovers.Count > 0 ? boatMovers : null,
-            HasEditableStreetSigns: hasEditableStreetSigns);
+            HasEditableStreetSigns: hasEditableStreetSigns,
+            ParkedCars: parkedCars.Count > 0 ? parkedCars : null,
+            StreetFurnitureModels: streetFurnitureModels.Count > 0 ? streetFurnitureModels : null,
+            WaterfrontProps: waterfrontProps.Count > 0 ? waterfrontProps : null,
+            TreeGrateModel: treeGrateModel,
+            AlpineMountainModels: alpineMountainModels.Count > 0 ? alpineMountainModels : null,
+            VerifiedBaseTreePmds: verifiedBaseTreePmds.Count > 0 ? verifiedBaseTreePmds : null);
 
         var result = new AssetInspectionResult(info, prefabCache);
         InspectionCache[archiveStamp] = result;
@@ -2012,21 +2185,25 @@ public static class AssetCatalog
         return null;
     }
 
-    private static List<IHashFsReader> OpenGameArchives(string installPath, string dlcMode = "base")
+    private static (List<IHashFsReader> Readers, List<IHashFsReader> BaseReaders) OpenGameArchives(string installPath, string dlcMode = "base")
     {
+        var basePaths = ResolveGameArchivePaths(installPath, "base").ToHashSet(StringComparer.OrdinalIgnoreCase);
         var readers = new List<IHashFsReader>();
+        var baseReaders = new List<IHashFsReader>();
         foreach (var ap in ResolveGameArchivePaths(installPath, dlcMode))
         {
             try
             {
-                readers.Add(HashFsReader.Open(ap));
+                var reader = HashFsReader.Open(ap);
+                readers.Add(reader);
+                if (basePaths.Contains(ap)) baseReaders.Add(reader);
             }
             catch
             {
                 // Skip unreadable archive
             }
         }
-        return readers;
+        return (readers, baseReaders);
     }
 
     private static VerifiedPrefabAsset? VerifyKnownPrefab(

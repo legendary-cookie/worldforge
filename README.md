@@ -6,6 +6,40 @@ Convert any real-world city, region, country, multi-country combo, continent, or
 
 ---
 
+## What's New in v0.10.0 ("Photoreal Cityscape Edition" — 1024px DXT5 Specular Architecture, 3D Architectural Relief, Ground-Contact AO, Regional Street Trees & Tropical Palms, Curb-Parked Cars, Granite Sidewalks, Alpine Horizons & Studio 3D Golden Hour + First-Person Street View)
+
+**Zero paid map DLCs required**: Every `1024×1024` DXT5 (`BC3`) specular-masked building texture, 3D awning/balcony/piloti/cornice/crown/water-tower detail, glowing vertical neon blade sign, crimson skyscraper aviation beacon, regional 3D street tree & tropical palm (`base_share.scs`), static curb-parked car (`base_vehicle.scs`), glass bus shelter, waterfront vessel, Alpine mountain horizon ridge, and mid-tone granite sidewalk runs natively on base ETS2 `1.62.4.2s` (`base.scs` + `base_map.scs` + `base_share.scs` + `base_vehicle.scs` + `def.scs`).
+
+- **AAA 3D Architectural Relief, `1024×1024` DXT5 Albedo+Specular Textures & Ground-Contact AO (`ProceduralBuildingGenerator.cs`)**:
+  - Upgraded all 12 regional building packs to mipmapped **`1024×1024` DXT5 (`BC3`)** textures (`1,398,256` bytes) packing per-pixel specular masks in the alpha channel (matte brick/stone vs gleaming reflective glass panes with interior curtains/blinds/shopfronts) rendered via native `eut2.dif.spec.rfx` and Fresnel sky-reflective `eut2.dif.spec.add.env.rfx` (`UseTangents = false` for TruckLib `0.5.4` PMG safety).
+  - Baked vertex **Ground-Contact Ambient Occlusion** (`0.56× → 1.0×` over the bottom `3.5m`) so buildings sit crisply grounded on sidewalks instead of looking pasted on.
+  - Added block-batched 3D architectural relief with multi-corner Hermite-spline road clearance (`MinEdgeClearance`): **3D structural piloti support columns** under cantilevered `min_height_m >= 2.5m` overhangs, **3D ground-floor striped shopfront awnings**, **3D residential balconies**, **overhanging roof cornices**, **stepped Art Deco / modern skyscraper crowns & spires**, **NYC rooftop wooden water towers & HVAC chillers**, **1024px warm dusk/night glowing windows**, **vertical glowing neon/LED commercial blade signs (`wf_neon_sign`)**, and **crimson skyscraper aviation beacons (`wf_beacon_red`)**.
+- **Living Streetscapes: Regional Boulevard Trees, Tropical Palms, Curb-Parked Cars, Modern Street Furniture & Natural Horizons (`AssetCatalog.cs` + `LivingCityBuilder.cs` + `ScsMapBuilder.cs`)**:
+  - Registered base-verified `base_share.scs` regional 3D vegetation (`wft*` in `def/world/model.wf_custom.sii`, carrying real loaded `.pmd` `Look`/`Variant` with zero extra archive payload): urban deciduous boulevard trees + iron tree grates (`0601p`), **tropical Date & Washingtonia palms** for equatorial cities (Singapore Orchard Road!), park shade trees, eucalyptus, Mediterranean cypress, and Alpine conifers.
+  - Added base-verified static **curb-parked cars & bikes** from `base_vehicle.scs` (`Collision = false`, vehicle-dimension-aware 4-corner clearance tucked cleanly beside curbs completely outside traffic lanes), modern glass bus shelters, benches, cafe umbrella tables, planters, and water-polygon-contained waterfront craft.
+  - Replaced flat empty far horizons with base-verified **Alpine mountain ridges (`at_2d001`/`at_2d002`)** in mountainous regions and **perimeter regional tree horizons** in cities.
+- **Photorealistic Ground Contrast & Hardened Verification (`CityGroundDecalBuilder.cs` + `ModVerifier.cs`)**:
+  - Upgraded sidewalks to rich mid-tone granite flagstones with curb-edge AO, emerald-green cycle lanes, manicured OSM park lawns (`wf_gnd_park_lawn`), pure vector white intersection stop bars + lane arrows, and octagonal cast-iron street manhole covers (`wf_gnd_manhole`).
+  - Hardened `AssetCatalog` (`baseReaders` + active `def.scs` `model_def` verification), Hermite-sampled `<= 10m` `RoadSpatialIndex` chords, strict canonical `IsSafeBaseVegetationPmdPath` validation across all `model.wf_custom.sii` entries (rejecting duplicates), unconditional `DDSD_LINEARSIZE` + pixel-format header validation for DXT1/DXT5 `.dds` textures, and surfaced `Trees`, `Parked Cars`, and `3D Streetlife` telemetry pills in Studio UI.
+- **Studio 3D Preview Photorealistic Upgrade (`Viewport3D.tsx`)**:
+  - Added real-time `PCFSoftShadowMap` directional sun shadows fitted to city bounds, a procedural GLSL **Sky Dome** with sun disc and 3-mode atmosphere cycling (**`Daylight` · `Golden Hour` · `Night`**), enhanced specular water shading, complete GPU texture/shadow/grid disposal, and **First-Person Road-Snapped `Street View` Cab Drive Preview** (spawning on the exact road quad centerline facing down the avenue with `WASD`/Arrows cruise, mouse drag look, `Shift` boost, `Q`/`E` height, and continuous ground-following elevation).
+
+### Live ETS2 `1.62.4.2s` Verification Showcase (v0.10.0, Base Game Only — Zero Paid DLCs)
+
+| Showcase Region | Roads (`Unified`) | Depots | Unique 3D Buildings (`Blocks`) | Street & Park Trees | Parked Cars | Awnings / Neon / Road Marks | Native `-edit` + Live `-preview` (`mod_errors`) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| **New York Midtown** (US) | `791` (`100%`) | `4/4` | `2,376` (`211`) | `300` | `64` | `109` / `115` / `122` | **PASS** — `editor_validated` (`0` edit / `0` preview, screenshot verified) |
+| **Times Sq → Brooklyn Br** (US, 3-tile 10.4 km OSRM Route) | `2,941` (`100%`) | `4/4` | `6,528` (`656`) | `808` | `150` | `1,162` / `303` / `380` | **PASS** — `editor_validated` (`0` edit / `0` preview, screenshot verified) |
+| **Singapore Orchard Home** (SG, LHT, Pinned) | `85` (`100%`) | `4/4` | `2,376` (`397`) | `165` | `16` | `17` / `1` / `11` | **PASS** — `editor_validated` (`0` edit / `0` preview, screenshot verified) |
+| **Tokyo Shibuya** (JP, LHT) | `701` (`100%`) | `4/4` | `2,376` (`239`) | `300` | `64` | `590` / `22` / `104` | **PASS** — `editor_validated` (`0` edit / `0` preview, screenshot verified) |
+| **Paris Tuileries** (FR) | `880` (`100%`) | `4/4` | `2,176` (`331`) | `296` | `64` | `1,280` / `130` / `180` | **PASS** — `editor_validated` (`0` edit / `0` preview, screenshot verified) |
+| **London Westminster** (UK, LHT) | `811` (`100%`) | `4/4` | `2,176` (`160`) | `300` | `64` | `525` / `39` / `79` | **PASS** — `editor_validated` (`0` edit / `0` preview, screenshot verified) |
+| **Swiss Alps Gotthard** (CH) | `285` (`100%`) | `2/2` | `390` (`115`) | `110` | `35` | `2` / `1` / `28` | **PASS** — `editor_validated` (`0` edit / `0` preview, screenshot verified) |
+
+> **Honest Certification Note**: All 7 live ETS2 `1.62.4.2s` builds above passed Levels 1–5 (`Archive Integrity`, `Serialized Road & Economy`, `ETS2 Engine Load`, `Native ETS2 Editor Validation`, and `Grounded Vehicle Spawn` with `0` mod errors and visual cabin screenshot inspection). Levels 6–7 (`Interactive Career Drive & Cargo Delivery` and `Save & Reload`) remain explicitly marked `unverified` in the Validation Ladder until driven interactively in Career Mode (`playable_certified`).
+
+---
+
 ## What's New in v0.9.0 ("Google Maps Drive Edition" — 100% Unique Block-Batched 3D Cities, Dusk/Night Glowing Windows, Reflective Glass Skyscrapers, Complete Walk Paths/Crosswalks/Sidewalks, Real Shop Signs, Satellite Map & Point-to-Point Route Drive)
 
 **Zero paid map DLCs required**: Every block-batched `.pmd`/`.pmg` city block, Fresnel sky-reflective glass tower, dusk/night lit-window overlay, continuous curb-to-building concrete sidewalk apron, OSM walk path/cycleway/crosswalk/plaza/parking/sports court decal, real OSM shop/business sign, and living pedestrian/cyclist mover runs natively on base ETS2 `1.62.4.2s` (`base.scs` + `base_share.scs` + `def.scs`).

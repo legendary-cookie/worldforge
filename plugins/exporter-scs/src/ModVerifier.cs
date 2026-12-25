@@ -170,7 +170,9 @@ public static class ModVerifier
                         "street_furniture_count", "tunnel_portal_count", "dirt_road_count",
                         "procedural_building_count", "procedural_block_count", "ground_block_count",
                         "sidewalk_apron_count", "walk_path_segments_draped", "zebra_crosswalk_count",
-                        "stepped_part_count", "dynamic_street_sign_count", "living_mover_count"
+                        "stepped_part_count", "boulevard_tree_count", "parked_car_count",
+                        "neon_sign_count", "awning_count", "road_marking_count",
+                        "dynamic_street_sign_count", "living_mover_count"
                     ];
                     foreach (var k in livingCityKeys)
                     {
@@ -597,7 +599,8 @@ public static class ModVerifier
             .Count(s => !string.IsNullOrWhiteSpace(s.SignTemplate) && s.SignOverrides.Count > 0);
         var proceduralBuildingModels = serializedModels.Count(m => m.Name.ToString().StartsWith("wfb", StringComparison.OrdinalIgnoreCase));
         var groundDecalBlockModels = serializedModels.Count(m => m.Name.ToString().StartsWith("wfg", StringComparison.OrdinalIgnoreCase));
-        var customWfModels = proceduralBuildingModels + groundDecalBlockModels;
+        var customTreeModels = serializedModels.Count(m => m.Name.ToString().StartsWith("wft", StringComparison.OrdinalIgnoreCase));
+        var customWfModels = proceduralBuildingModels + groundDecalBlockModels + customTreeModels;
         var emptySplineSchemes = serializedSplines.Count(s => string.IsNullOrWhiteSpace(s.Name.ToString()));
         var serializedDirtRoads = roads.Count(r =>
             r.RoadType.ToString() is "ger37" or "un11_nar_d" or "un11_min_d" or "balt38" or "balt43" or "blke27" or "blkw1md");
@@ -630,12 +633,50 @@ public static class ModVerifier
             {
                 var defTxt = File.ReadAllText(customDefSii);
                 var definedCustom = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                var allCustomDefs = new List<(string Key, string Desc)>();
                 foreach (Match dm in Regex.Matches(defTxt, @"model_def\s*:\s*model\.([a-zA-Z0-9_]+)\s*\{[^}]*model_desc\s*:\s*""([^""]+)""", RegexOptions.Singleline))
                 {
-                    definedCustom[dm.Groups[1].Value] = dm.Groups[2].Value;
+                    var key = dm.Groups[1].Value;
+                    var val = dm.Groups[2].Value;
+                    allCustomDefs.Add((key, val));
+                    if (!definedCustom.TryAdd(key, val))
+                    {
+                        errors.Add($"Duplicate model_def entry 'model.{key}' in def/world/model.wf_custom.sii");
+                    }
                 }
                 var missingCustomFiles = 0;
                 var verifiedSharedMats = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                // Validate EVERY model_def declared in model.wf_custom.sii (including duplicates before any overwrite!)
+                foreach (var (k, v) in allCustomDefs)
+                {
+                    var normDesc = v.Replace('\\', '/');
+                    if (k.StartsWith("wft", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (!ProceduralBuildingGenerator.CustomAssetRegistry.IsSafeBaseVegetationPmdPath(normDesc))
+                        {
+                            errors.Add($"Custom vegetation asset {k} references unsafe or disallowed path '{v}'");
+                        }
+                    }
+                    else
+                    {
+                        var safeCustom = ResolveSafeArchiveAssetPath(extractedDir, normDesc, "/model/wf_custom/");
+                        if (safeCustom is null || !safeCustom.EndsWith(".pmd", StringComparison.OrdinalIgnoreCase))
+                        {
+                            errors.Add($"Custom model_def {k} references unsafe or disallowed path '{v}'");
+                        }
+                    }
+                }
+                // Verify all serialized base-archive regional vegetation models (wft*) are declared in model.wf_custom.sii
+                foreach (var treeTok in serializedModels
+                    .Select(m => m.Name.ToString())
+                    .Where(t => t.StartsWith("wft", StringComparison.OrdinalIgnoreCase))
+                    .Distinct(StringComparer.OrdinalIgnoreCase))
+                {
+                    if (!definedCustom.ContainsKey(treeTok))
+                    {
+                        missingCustomFiles++;
+                    }
+                }
                 foreach (var tok in serializedModels
                     .Select(m => m.Name.ToString())
                     .Where(t => t.StartsWith("wfb", StringComparison.OrdinalIgnoreCase) || t.StartsWith("wfg", StringComparison.OrdinalIgnoreCase))
@@ -1208,15 +1249,28 @@ public static class ModVerifier
         }
         if (hdr[0] != 'D' || hdr[1] != 'D' || hdr[2] != 'S' || hdr[3] != ' ') return "missing DDS magic";
         var headerSize = BitConverter.ToUInt32(hdr, 4);
+        var dwFlags = BitConverter.ToUInt32(hdr, 8);
         var height = BitConverter.ToUInt32(hdr, 12);
         var width = BitConverter.ToUInt32(hdr, 16);
+        var linearSize = BitConverter.ToUInt32(hdr, 20);
         var mipCount = Math.Max(1u, BitConverter.ToUInt32(hdr, 28));
+        var pfSize = BitConverter.ToUInt32(hdr, 76);
+        var pfFlags = BitConverter.ToUInt32(hdr, 80);
         var fourCc = Encoding.ASCII.GetString(hdr, 84, 4);
         if (headerSize != 124) return $"unexpected header size {headerSize}";
+        if ((dwFlags & 0x1007u) != 0x1007u) return $"missing required DDS header flags (0x{dwFlags:X})";
+        if (pfSize != 32) return $"unexpected DDS_PIXELFORMAT size {pfSize}";
+        if ((pfFlags & 0x4u) == 0) return $"missing DDPF_FOURCC pixel format flag (0x{pfFlags:X})";
         if (width == 0 || height == 0 || width > 4096 || height > 4096) return $"invalid dimensions {width}x{height}";
         var maxValidMips = 1u + (uint)Math.Floor(Math.Log2(Math.Max(width, height)));
         if (mipCount > maxValidMips) return $"invalid mip count {mipCount} (max {maxValidMips} for {width}x{height})";
-        if (fourCc != "DXT1") return $"unexpected FourCC '{fourCc}'";
+        if (fourCc is not ("DXT1" or "DXT5")) return $"unexpected FourCC '{fourCc}'";
+        var bytesPerBlock = fourCc == "DXT5" ? 16L : 8L;
+        var expectedTopLinear = Math.Max(1u, (width + 3u) / 4u) * Math.Max(1u, (height + 3u) / 4u) * (uint)bytesPerBlock;
+        if ((dwFlags & 0x80000u) == 0)
+            return $"missing DDSD_LINEARSIZE flag for block-compressed {fourCc} texture (0x{dwFlags:X})";
+        if (linearSize != expectedTopLinear)
+            return $"dwPitchOrLinearSize {linearSize} != expected top-mip {expectedTopLinear}";
         long expectedPayload = 0;
         var mw = width;
         var mh = height;
@@ -1224,7 +1278,7 @@ public static class ModVerifier
         {
             var bx = Math.Max(1u, (mw + 3u) / 4u);
             var by = Math.Max(1u, (mh + 3u) / 4u);
-            expectedPayload += (long)bx * by * 8L;
+            expectedPayload += (long)bx * by * bytesPerBlock;
             mw = Math.Max(1u, mw / 2u);
             mh = Math.Max(1u, mh / 2u);
         }

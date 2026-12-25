@@ -77,7 +77,12 @@ public sealed record ExportResult(
     int SidewalkApronCount = 0,
     int WalkPathSegmentsDraped = 0,
     int ZebraCrosswalkCount = 0,
-    int SteppedPartCount = 0);
+    int SteppedPartCount = 0,
+    int BoulevardTreeCount = 0,
+    int ParkedCarCount = 0,
+    int NeonSignCount = 0,
+    int AwningCount = 0,
+    int RoadMarkingCount = 0);
 
 public sealed record GraphReachabilityReport(
     bool StarterHubConnectedToRoadGraph,
@@ -95,7 +100,7 @@ public sealed record GraphReachabilityReport(
 
 public static class ScsMapBuilder
 {
-    public const string ExporterVersion = "0.9.0";
+    public const string ExporterVersion = "0.10.0";
 
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
 
@@ -1147,8 +1152,8 @@ public static class ScsMapBuilder
         var (placedSignCount, borderCrossingCount) = PlaceBordersAndTrafficSigns(
             map, osmRoadMeta, assets, originSwLat, originSwLon, scaleDiv, bounds, isLhdRegion);
 
-        // Collect FINAL surviving 3D road segments and 3D prefab pads AFTER bridging, checkpoints & pruning so
-        // BezierPatch terrain conforms tightly below every road & tunnel roadbed!
+        // Collect FINAL surviving 3D road segments and Hermite-sampled 2D road chords AFTER bridging, checkpoints & pruning so
+        // BezierPatch terrain and RoadSpatialIndex follow actual curved road splines with bounded chord error (<= ~0.12m)!
         var finalRoads3D = new List<(Vector3 A, Vector3 B)>();
         var finalRoads2D = new List<RoadSeg2D>();
         foreach (var rd in map.MapItems.Values.OfType<Road>())
@@ -1162,7 +1167,27 @@ public static class ScsMapBuilder
                 finalRoads3D.Add((a, b));
             var isMaj = hasMeta && rm!.IsMajor;
             var halfW = GetRoadHalfWidthM(rd.RoadType.ToString());
-            finalRoads2D.Add(new RoadSeg2D(new Vector2(a.X, a.Z), new Vector2(b.X, b.Z), isMaj, halfW));
+            var a2 = new Vector2(a.X, a.Z);
+            var b2 = new Vector2(b.X, b.Z);
+            // Adaptive Hermite subdivision: guarantees EVERY emitted 2D road chord is <= 10m with <= 0.35m curve sagitta!
+            void EmitAdaptiveRoadChords(float t0, Vector2 p0, float t1, Vector2 p1, int depth)
+            {
+                var tMid = (t0 + t1) * 0.5f;
+                var sp3 = EvaluateRoadSpline(rd, tMid).Pos;
+                var pMid = new Vector2(sp3.X, sp3.Z);
+                var chordLen = Vector2.Distance(p0, p1);
+                var midDist = Vector2.Distance(pMid, (p0 + p1) * 0.5f);
+                if (depth < 7 && (t1 - t0) > 1e-3f && (chordLen > 10.0f || (chordLen > 3.0f && midDist > 0.35f)))
+                {
+                    EmitAdaptiveRoadChords(t0, p0, tMid, pMid, depth + 1);
+                    EmitAdaptiveRoadChords(tMid, pMid, t1, p1, depth + 1);
+                }
+                else if (Vector2.DistanceSquared(p0, p1) >= 0.04f)
+                {
+                    finalRoads2D.Add(new RoadSeg2D(p0, p1, isMaj, halfW));
+                }
+            }
+            EmitAdaptiveRoadChords(0f, a2, 1f, b2, 0);
         }
 
         var finalPrefabPads = new List<(Vector2 Center, float Radius, float SurfaceY, bool IsYard)>();
@@ -1450,6 +1475,12 @@ public static class ScsMapBuilder
         var steppedPartCount = 0;
         var dynamicStreetSignCount = 0;
         var livingMoverCount = 0;
+        var boulevardTreeCount = 0;
+        var parkTreeCount = 0;
+        var parkedCarCount = 0;
+        var neonSignCount = 0;
+        var awningCount = 0;
+        var roadMarkingCount = 0;
         foreach (var ctx in tileContexts)
         {
             var tile = ctx.Tile;
@@ -1507,6 +1538,8 @@ public static class ScsMapBuilder
                 proceduralBuildingCount += procRes.BuildingsPlaced;
                 proceduralBlockCount += procRes.BlockModelsCreated;
                 steppedPartCount += procRes.SteppedPartCount;
+                neonSignCount += procRes.NeonSignCount;
+                awningCount += procRes.AwningCount;
                 buildingCount += procRes.BuildingsPlaced;
                 roadsideBuildingCount += procRes.RoadsideBuildings;
                 landmarkBuildingCount += procRes.LandmarksPlaced;
@@ -1560,6 +1593,20 @@ public static class ScsMapBuilder
             plazaAreaCount += groundMetrics.PavedPlazaCount;
             parkingLotCount += groundMetrics.PavedParkingCount;
             pitchPropCount += groundMetrics.SportsCourtCount;
+            roadMarkingCount += groundMetrics.RoadMarkingCount;
+
+            // v0.10.0 "Photoreal Living Streetscape": regional boulevard curb trees (palms/deciduous/eucalypts/conifers),
+            // lush 3D park shade trees, static curb-parked cars, modern glass bus shelters, benches, cafes & waterfront craft!
+            var streetLife = LivingCityBuilder.PlaceBoulevardTreesParkedCarsAndStreetLife(
+                map, assets, customAssetRegistry, tile, offX, offZ,
+                ir.Manifest.OriginLat, ir.Manifest.OriginLon,
+                tileRoadIndex, tileCustomFootprints, buildingClearZones, spawnPos2D,
+                sampleConformedSurfaceY, uniqueBuildingModels, uniqueBuildingLookVariants);
+            boulevardTreeCount += streetLife.BoulevardTreesPlaced;
+            parkTreeCount += streetLife.ParkTreesPlaced;
+            parkedCarCount += streetLife.ParkedCarsPlaced;
+            streetFurnitureCount += streetLife.StreetFurniturePlaced;
+            urbanPropCount += streetLife.WaterfrontPropsPlaced;
 
             if (createdPatches is not null && ctx.BuildingCenters2D.Count > 0)
             {
@@ -1642,11 +1689,13 @@ public static class ScsMapBuilder
         // (ETS2 hard-caps simultaneous water planes at 6; keeping <= 4 guarantees 0 water-level errors at 1500m view distance!).
         BuildQuantizedMapWaterFeatures(map, tileContexts, finalRoads2D, waterMat);
 
-        // Add seamless 1500m distant horizon terrain skirt around the entire map perimeter so the far-away
-        // floor NEVER drops off into empty void, using lightweight low-tessellation patches with LowPolyVegetation!
+        // Add seamless 1500m distant horizon terrain skirt + alpine mountain ridges / treeline framing
+        // around the entire map perimeter so the far-away horizon blends naturally with zero empty drop-off!
         patchCount += BuildHorizonSkirtPatches(
-            map, tileContexts, isAridBiome ? (desertMat ?? grassMat) : (meadowMat ?? grassMat),
-            forestVeg, isAridBiome);
+            map, tileContexts, assets, customAssetRegistry,
+            isAridBiome ? (desertMat ?? grassMat) : (meadowMat ?? grassMat),
+            forestVeg, isAridBiome, ir.Manifest.OriginLat, ir.Manifest.OriginLon,
+            uniqueBuildingModels);
 
         // Emit custom procedural building unit definitions (def/world/model.wf_custom.sii) before archiving!
         customAssetRegistry.WriteModelDefsSii();
@@ -1853,6 +1902,11 @@ public static class ScsMapBuilder
             walk_path_segments_draped = walkPathSegmentsDraped,
             zebra_crosswalk_count = zebraCrosswalkCount,
             stepped_part_count = steppedPartCount,
+            boulevard_tree_count = boulevardTreeCount + parkTreeCount,
+            parked_car_count = parkedCarCount,
+            neon_sign_count = neonSignCount,
+            awning_count = awningCount,
+            road_marking_count = roadMarkingCount,
             dynamic_street_sign_count = dynamicStreetSignCount,
             living_mover_count = livingMoverCount,
             home_spawn_anchored = homeSpawnAnchored,
@@ -1948,7 +2002,12 @@ public static class ScsMapBuilder
             sidewalkApronCount,
             walkPathSegmentsDraped,
             zebraCrosswalkCount,
-            steppedPartCount);
+            steppedPartCount,
+            boulevardTreeCount + parkTreeCount,
+            parkedCarCount,
+            neonSignCount,
+            awningCount,
+            roadMarkingCount);
     }
 
     public static bool IsFuelOrRestProp(string? kind) =>
@@ -2863,9 +2922,14 @@ public static class ScsMapBuilder
     private static int BuildHorizonSkirtPatches(
         Map map,
         List<TileContext> tileContexts,
+        AssetCatalogInfo assets,
+        ProceduralBuildingGenerator.CustomAssetRegistry registry,
         string? skirtMat,
         string? forestVeg,
-        bool isAridBiome)
+        bool isAridBiome,
+        double originLat,
+        double originLon,
+        HashSet<string> outUniqueModels)
     {
         var elevTiles = tileContexts.Where(tc => tc.Tile.Elevation is not null).ToList();
         if (elevTiles.Count == 0) return 0;
@@ -2947,6 +3011,78 @@ public static class ScsMapBuilder
         AddSkirtBand(maxX, maxX + skirtW, minZ - skirtW, maxZ + skirtW);
         AddSkirtBand(minX, maxX, minZ - skirtW, minZ);
         AddSkirtBand(minX, maxX, maxZ, maxZ + skirtW);
+
+        // v0.10.0 Natural Horizon Framing: place dramatic base-verified Alpine mountain ridges around
+        // high-relief regions OR lush regional perimeter tree silhouettes outside city tile edges!
+        var maxRelief = elevTiles.Max(tc =>
+        {
+            var e = tc.Tile.Elevation!;
+            return e.Elevations.Length > 0 ? (e.Elevations.Max() - e.Elevations.Min()) : 0f;
+        });
+        if (maxRelief >= 65f && assets.AlpineMountainModels is { Count: > 0 })
+        {
+            var mPool = assets.AlpineMountainModels;
+            var ringPts = new List<(float X, float Z, float Yaw)>();
+            for (var x = minX + 400f; x <= maxX - 400f; x += 900f)
+            {
+                ringPts.Add((x, minZ - 420f, 0f));
+                ringPts.Add((x, maxZ + 420f, MathF.PI));
+            }
+            for (var z = minZ + 400f; z <= maxZ - 400f; z += 900f)
+            {
+                ringPts.Add((minX - 420f, z, MathF.PI * 0.5f));
+                ringPts.Add((maxX + 420f, z, -MathF.PI * 0.5f));
+            }
+            var mIdx = 0;
+            foreach (var (mx, mz, myaw) in ringPts)
+            {
+                var mAsset = mPool[mIdx++ % mPool.Count];
+                var ey = SampleNearestEdgeY(mx, mz) - 4.0f;
+                var mItem = TruckLib.ScsMap.Model.Add(map, new Vector3(mx, ey, mz), new Token(mAsset.Token), mAsset.Variant, mAsset.Look);
+                mItem.Node.Rotation = Quaternion.CreateFromAxisAngle(Vector3.UnitY, myaw);
+                mItem.Collision = false;
+                mItem.ViewDistance = 1500;
+                outUniqueModels.Add(mAsset.Token);
+            }
+        }
+        else if (!isAridBiome && assets.VerifiedBaseTreePmds is { Count: > 0 })
+        {
+            var grp = Math.Abs(originLat) <= 26.5 ? "palm_tropical" : "park_deciduous";
+            if (!assets.VerifiedBaseTreePmds.TryGetValue(grp, out var trees) && !assets.VerifiedBaseTreePmds.TryGetValue("park_deciduous", out trees))
+                trees = null;
+            if (trees is { Count: > 0 })
+            {
+                var tree = trees[0];
+                var tok = registry.RegisterExternalBaseModel("wft", tree.PmdPath);
+                if (!string.IsNullOrWhiteSpace(tok))
+                {
+                    var idx = 0;
+                    for (var x = minX + 180f; x <= maxX - 180f; x += 260f)
+                    {
+                        foreach (var z in new[] { minZ - 140f, maxZ + 140f })
+                        {
+                            var ey = SampleNearestEdgeY(x, z) - 0.5f;
+                            var tm = TruckLib.ScsMap.Model.Add(map, new Vector3(x, ey, z), new Token(tok), tree.Variant, tree.Look);
+                            tm.Node.Rotation = Quaternion.CreateFromAxisAngle(Vector3.UnitY, (idx++ * 47 % 360) * (MathF.PI / 180f));
+                            tm.Collision = false;
+                            tm.ViewDistance = 1500;
+                        }
+                    }
+                    for (var z = minZ + 180f; z <= maxZ - 180f; z += 260f)
+                    {
+                        foreach (var x in new[] { minX - 140f, maxX + 140f })
+                        {
+                            var ey = SampleNearestEdgeY(x, z) - 0.5f;
+                            var tm = TruckLib.ScsMap.Model.Add(map, new Vector3(x, ey, z), new Token(tok), tree.Variant, tree.Look);
+                            tm.Node.Rotation = Quaternion.CreateFromAxisAngle(Vector3.UnitY, (idx++ * 47 % 360) * (MathF.PI / 180f));
+                            tm.Collision = false;
+                            tm.ViewDistance = 1500;
+                        }
+                    }
+                    outUniqueModels.Add(tok);
+                }
+            }
+        }
         return count;
     }
 

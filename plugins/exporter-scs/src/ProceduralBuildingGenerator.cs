@@ -27,16 +27,20 @@ public sealed record ProceduralCityResult(
     int LandmarksPlaced,
     int SteppedPartCount,
     int NightLitBuildingCount,
-    List<PlacedBuildingFootprint> PlacedFootprints);
+    List<PlacedBuildingFootprint> PlacedFootprints,
+    int NeonSignCount = 0,
+    int AwningCount = 0,
+    int PilotiBuildingCount = 0);
 
 /// <summary>
-/// v0.9.0 Block-Batched 100% Unique Real-World City Engine:
-/// Generates native SCS binary 3D building blocks (.pmd + .pmg via TruckLib.Models, .mat using base ETS2
-/// eut2.dif.spec.rfx, eut2.dif.spec.add.env.rfx for reflective glass skyscrapers, and eut2.lightmap.night.rfx
-/// for warm dusk/night glowing windows, .tobj via TruckLib.Models.Tobj, and mipmapped DXT1/BC1 .dds textures).
-/// Batches ALL real OSM buildings &amp; stepped 3D building:part tiers (up to 6,000+/tile) into 250m × 250m city
-/// blocks so every house, brownstone, HDB tower, shophouse, and skyscraper renders its exact real-world
-/// footprint, height, roof shape, and OSM color tint at 120 FPS with ZERO paid DLCs and ZERO generic fallback houses!
+/// v0.10.0 "Photoreal Cityscape" Block-Batched 100% Unique Real-World City Engine:
+/// Generates native SCS binary 3D building blocks (.pmd + .pmg via TruckLib.Models, UseTangents = false):
+///   - 1024x1024 DXT5 (BC3) Albedo + per-pixel Specular-Mask Alpha (matte masonry vs glossy glass)
+///   - Native ETS2 1.62 eut2.dif.spec.rfx &amp; eut2.dif.spec.add.env.rfx (Fresnel sky reflections)
+///   - Baked vertex Ambient Occlusion (AO) ground contact shadows at wall bases
+///   - Real 3D relief batched per 180m block: shopfront awnings, cornice ledges, residential balconies,
+///     structural piloti columns under overhanging building:parts, Art Deco/modern crowns &amp; spires,
+///     NYC rooftop water towers, HVAC units, vertical neon/LED signs, and crimson skyscraper aviation beacons!
 /// </summary>
 internal static class ProceduralBuildingGenerator
 {
@@ -69,12 +73,17 @@ internal static class ProceduralBuildingGenerator
     ];
 
     private const string NightWindowMatName = "wf_windows_night";
+    private const string NeonSignMatName = "wf_neon_sign";
+    private const string BeaconRedMatName = "wf_beacon_red";
+    private const string AwningMatName = "wf_awning";
+    private const string TrimMetalMatName = "wf_trim_metal";
 
     public sealed class CustomAssetRegistry
     {
         private readonly string _customModelDir;
         private readonly string _defWorldDir;
         private readonly List<(string Token, string ModelDesc)> _registeredModels = [];
+        private readonly Dictionary<string, string> _externalDescToToken = new(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, int> _nextIdByPrefix = new(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, AxisAlignedBox> _modelBounds = new(StringComparer.OrdinalIgnoreCase);
         private bool _materialsWritten;
@@ -94,54 +103,70 @@ internal static class ProceduralBuildingGenerator
         {
             if (_materialsWritten) return;
             Directory.CreateDirectory(_customModelDir);
-            foreach (var name in WallPackNames)
+
+            // Parallelize 1024x1024 PBR DXT5 (BC3 Albedo + Alpha Specular Mask) encoding across CPU cores!
+            // Uses UseTangents=false + native eut2.dif.spec.rfx / eut2.dif.spec.add.env.rfx (100% TruckLib 0.5.4 PMG safe!)
+            Parallel.ForEach(WallPackNames, name =>
             {
-                var rgba = PaintWallTexture512(name);
+                var (rgba, _) = PaintWallTexture1024(name);
                 if (name is "us_glass" or "us_modern_office")
                 {
-                    WriteReflectiveWallDdsAndTobjAndMat(
+                    WriteReflectiveDxt5DdsAndTobjAndMat(
                         _customModelDir,
                         $"wf_{name}",
-                        rgba,
-                        512,
-                        512,
-                        envFactor: name == "us_glass" ? 0.52f : 0.28f,
-                        shininess: name == "us_glass" ? 64f : 38f,
-                        spec: name == "us_glass" ? 0.45f : 0.25f);
+                        rgba, 1024, 1024,
+                        envFactor: name == "us_glass" ? 0.62f : 0.34f,
+                        shininess: name == "us_glass" ? 72f : 44f,
+                        spec: name == "us_glass" ? 0.62f : 0.38f);
                 }
                 else
                 {
-                    WriteDxt1DdsAndTobjAndMat(
+                    WriteDxt5DdsAndTobjAndMat(
                         _customModelDir,
                         $"wf_{name}",
-                        rgba,
-                        512,
-                        512,
-                        shininess: 14f,
-                        spec: 0.10f);
+                        rgba, 1024, 1024,
+                        shininess: 32f,
+                        spec: 0.36f);
                 }
-            }
-            foreach (var name in RoofPackNames)
+            });
+
+            Parallel.ForEach(RoofPackNames, name =>
             {
-                var rgba = PaintRoofTexture512(name);
-                WriteDxt1DdsAndTobjAndMat(
+                var (rgba, _) = PaintRoofTexture512(name);
+                WriteDxt5DdsAndTobjAndMat(
                     _customModelDir,
                     $"wf_{name}",
-                    rgba,
-                    512,
-                    512,
-                    shininess: name == "roof_copper" ? 28f : 10f,
-                    spec: name == "roof_copper" ? 0.18f : 0.08f);
-            }
-            var nightRgba = PaintNightWindowsTexture512();
-            WriteNightLightmapDdsAndTobjAndMat(_customModelDir, NightWindowMatName, nightRgba, 512, 512);
+                    rgba, 512, 512,
+                    shininess: name == "roof_copper" ? 36f : 16f,
+                    spec: name == "roof_copper" ? 0.32f : 0.14f);
+            });
+
+            // Trim / Architectural concrete & brushed steel (piloti columns, cornices, HVAC, frames, spires)
+            var (trimRgba, _) = PaintTrimMetalTexture512();
+            WriteDxt5DdsAndTobjAndMat(_customModelDir, TrimMetalMatName, trimRgba, 512, 512, shininess: 28f, spec: 0.24f);
+
+            // Striped canvas shopfront awning texture (vertex-colored for regional canopy hues)
+            var (awnRgba, _) = PaintAwningTexture512();
+            WriteDxt5DdsAndTobjAndMat(_customModelDir, AwningMatName, awnRgba, 512, 512, shininess: 10f, spec: 0.08f);
+
+            // Dusk/Night additive illuminated windows (1024x1024 warm offices + apartments + lit shopfronts!)
+            var nightRgba = PaintNightWindowsTexture1024();
+            WriteNightLightmapDdsAndTobjAndMat(_customModelDir, NightWindowMatName, nightRgba, 1024, 1024, luminanceOutput: 44f);
+
+            // Dusk/Night vertical neon & LED commercial signage (Times Sq / Shibuya / Orchard Rd!)
+            var neonRgba = PaintNeonSignTexture512();
+            WriteNightLightmapDdsAndTobjAndMat(_customModelDir, NeonSignMatName, neonRgba, 512, 512, luminanceOutput: 68f);
+
+            // Crimson skyscraper aviation obstruction beacon (eut2.lightmap.night.rfx)
+            var beaconRgba = PaintBeaconRedTexture64();
+            WriteNightLightmapDdsAndTobjAndMat(_customModelDir, BeaconRedMatName, beaconRgba, 64, 64, luminanceOutput: 95f);
+
             _materialsWritten = true;
         }
 
         private static string FormatModelToken(string prefix, int seq)
         {
             if (seq <= 9999) return $"{prefix}{seq:D4}";
-            // Base-36 5-char suffix keeps token length <= 8 (well under SCS 12-char token limit) for >60M unique blocks!
             const string digits = "0123456789abcdefghijklmnopqrstuvwxyz";
             Span<char> buf = stackalloc char[5];
             var v = (uint)(seq - 10000);
@@ -165,6 +190,47 @@ internal static class ProceduralBuildingGenerator
             _modelBounds[token] = pmd.BoundingBox;
             _nextIdByPrefix[prefix] = next + 1;
             return token;
+        }
+
+        /// <summary>
+        /// Registers a verified base-game .pmd path (e.g. base_share.scs /asset/vegetation/... tree/palm models)
+        /// under a deduplicated custom model token in def/world/model.wf_custom.sii with zero extra archive payload!
+        /// </summary>
+        public string? RegisterExternalBaseModel(string prefix, string basePmdPath, AxisAlignedBox? knownBounds = null)
+        {
+            var norm = basePmdPath.Replace('\\', '/').Trim();
+            if (!IsSafeBaseVegetationPmdPath(norm))
+                return null;
+
+            if (_externalDescToToken.TryGetValue(norm, out var existing))
+                return existing;
+
+            var next = _nextIdByPrefix.GetValueOrDefault(prefix, 1);
+            if (next >= 9999) return null;
+            var token = FormatModelToken(prefix, next);
+            _registeredModels.Add((token, norm));
+            _externalDescToToken[norm] = token;
+            if (knownBounds is not null) _modelBounds[token] = knownBounds;
+            _nextIdByPrefix[prefix] = next + 1;
+            return token;
+        }
+
+        public static bool IsSafeBaseVegetationPmdPath(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path)) return false;
+            if (!path.StartsWith("/asset/vegetation/", StringComparison.OrdinalIgnoreCase)
+                || !path.EndsWith(".pmd", StringComparison.OrdinalIgnoreCase))
+                return false;
+            if (path.Contains("..", StringComparison.Ordinal) || path.Contains("//", StringComparison.Ordinal))
+                return false;
+            foreach (var ch in path)
+            {
+                var ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')
+                    || (ch >= '0' && ch <= '9') || ch is '/' or '_' or '-' or '.';
+                if (!ok) return false;
+            }
+            var parts = path.TrimStart('/').Split('/');
+            return parts.Length >= 3 && parts.All(p => p.Length > 0 && p != "." && p != "..");
         }
 
         public string? EmitBuildingModel(
@@ -309,20 +375,20 @@ internal static class ProceduralBuildingGenerator
         public bool HasLandmark { get; set; }
         public int MaxPieceVertexCount => _pieces.Count == 0 ? 0 : _pieces.Max(p => p.Vertices.Count);
 
-        public Piece GetOrAddPiece(string matPath)
+        public Piece GetOrAddPiece(string matPath, bool useTangents = false)
         {
             if (!_matToIdx.TryGetValue(matPath, out var idx))
             {
                 idx = _materials.Count;
                 _matToIdx[matPath] = idx;
                 _materials.Add(matPath);
-                _pieces.Add(CreateTexturedPiece((uint)idx));
+                _pieces.Add(CreateTexturedPiece((uint)idx, useTangents: false));
             }
             return _pieces[idx];
         }
 
         public bool CanFit(int estimatedNewVerts) =>
-            MaxPieceVertexCount + estimatedNewVerts <= MaxVertsPerPiece && _materials.Count <= 28;
+            MaxPieceVertexCount + estimatedNewVerts <= MaxVertsPerPiece && _materials.Count <= 32;
 
         public PmdModel? Build()
         {
@@ -376,6 +442,8 @@ internal static class ProceduralBuildingGenerator
         List<Vector2> LocalPoly,
         float Radius,
         float DistToRoad,
+        Vector2 NearestRoadPoint,
+        float NearestRoadHalfW,
         float GroundY,
         float MinHeightM,
         float HeightM,
@@ -384,9 +452,10 @@ internal static class ProceduralBuildingGenerator
         float Score);
 
     /// <summary>
-    /// v0.9.0 Block-Batched City Builder: extrudes EVERY eligible real OSM building &amp; stepped 3D
-    /// building:part (up to maxBuildingsPerTile) into 250m × 250m multi-material .pmd/.pmg city blocks,
-    /// with per-building exact BezierPatch terrain grounding, reflective skyscrapers, and warm night-lit windows!
+    /// v0.10.0 Photoreal Block-Batched City Builder: extrudes EVERY eligible real OSM building &amp; stepped 3D
+    /// building:part (up to maxBuildingsPerTile) into 180m × 180m multi-material .pmd/.pmg city blocks with
+    /// 1024px PBR normal-mapped walls, specular glass reflections, baked ground AO, piloti support columns,
+    /// shopfront awnings, balconies, cornice ledges, crowns/spires/water towers, warm night windows &amp; neon signs!
     /// </summary>
     public static ProceduralCityResult PlaceBlockBatchedCityBuildings(
         Map map,
@@ -463,10 +532,9 @@ internal static class ProceduralBuildingGenerator
             }
             if (hitsReserved) continue;
 
-            var (roadDist, centerAllow, _, centerProj, _) = roadIndex.Query(center, MathF.Max(80f, rad + 20f));
+            var (roadDist, centerAllow, _, centerProj, centerRhw) = roadIndex.Query(center, MathF.Max(80f, rad + 20f));
             var isHome = userHomePos2D.HasValue && Vector2.Distance(center, userHomePos2D.Value) <= MathF.Max(rad + 25f, 45f);
 
-            // Ground-level buildings must stay strictly off vehicle roads (<= 4m perimeter sampling + interior check)
             if (!isElevatedTier)
             {
                 var hitsRoad = centerAllow < 0.75f || (roadDist < float.MaxValue && PointInPolygon2D(centerProj - center, localPoly));
@@ -499,14 +567,12 @@ internal static class ProceduralBuildingGenerator
                 + (isPart ? 110f : 0f)
                 + (hasOsmStyle ? 55f : 0f);
 
-            candidates.Add(new CandidateBuilding(b, center, localPoly, rad, roadDist, gy, minHeightM, heightM, isHome, isPart, score));
+            candidates.Add(new CandidateBuilding(b, center, localPoly, rad, roadDist, centerProj, centerRhw, gy, minHeightM, heightM, isHome, isPart, score));
         }
 
         if (candidates.Count == 0)
             return new ProceduralCityResult(0, 0, 0, 0, 0, 0, []);
 
-        // 2. Select top maxBuildingsPerTile candidates (prioritizing Home, stepped landmarks, skyline & roadside)
-        //    and partition into 250m × 250m city blocks!
         var selected = candidates
             .OrderByDescending(c => c.Score)
             .Take(maxBuildingsPerTile)
@@ -531,17 +597,17 @@ internal static class ProceduralBuildingGenerator
         var totalLandmarks = 0;
         var totalStepped = 0;
         var totalNightLit = 0;
+        var totalNeonSigns = 0;
+        var totalAwnings = 0;
+        var totalPiloti = 0;
         var placedFootprints = new List<PlacedBuildingFootprint>(selected.Count);
         var deferredReservedZones = new List<(Vector2 Center, float Radius)>(selected.Count);
 
-        // 3. Emit ONE multi-material .pmd/.pmg per 250m × 250m block (auto-splitting before 45k verts!)
         foreach (var kv in blocks.OrderBy(k => k.Key.Bz).ThenBy(k => k.Key.Bx))
         {
             var blockList = kv.Value;
             if (blockList.Count == 0) continue;
 
-            // Compute block anchor origin, shifting cleanly if within 12m of spawnPos2D so ModVerifier's
-            // node-origin spawn overlap check NEVER triggers a false positive on an open street!
             var blockCenter = new Vector2(
                 blockList.Average(c => c.Center.X),
                 blockList.Average(c => c.Center.Y));
@@ -554,7 +620,7 @@ internal static class ProceduralBuildingGenerator
             var blockBaseY = blockList.Min(c => c.GroundY);
 
             var builder = new BlockMeshBuilder();
-            var pendingCommits = new List<(CandidateBuilding Cand, string StyleTag, bool EmitNight)>();
+            var pendingCommits = new List<(CandidateBuilding Cand, string StyleTag, bool EmitNight, int Neons, int Awnings, bool HasPiloti)>();
 
             void FlushBlock()
             {
@@ -579,8 +645,7 @@ internal static class ProceduralBuildingGenerator
                         outUniqueLookVariants.Add($"{token}|default|default");
                         totalBlocks++;
 
-                        // Commit building metrics & footprints ONLY after the block model registered cleanly!
-                        foreach (var (pcand, styleTag, emitNight) in pendingCommits)
+                        foreach (var (pcand, styleTag, emitNight, neons, awnings, hasPiloti) in pendingCommits)
                         {
                             outUniqueLookVariants.Add(styleTag);
                             placedBuildingIds.Add(pcand.B.Id);
@@ -595,6 +660,9 @@ internal static class ProceduralBuildingGenerator
                             if (pcand.B.Landmark) totalLandmarks++;
                             if (pcand.IsPart || pcand.MinHeightM > 0.5f) totalStepped++;
                             if (emitNight) totalNightLit++;
+                            totalNeonSigns += neons;
+                            totalAwnings += awnings;
+                            if (hasPiloti) totalPiloti++;
                         }
                     }
                 }
@@ -604,7 +672,7 @@ internal static class ProceduralBuildingGenerator
 
             foreach (var cand in blockList)
             {
-                var estVerts = cand.LocalPoly.Count * 16 + 40;
+                var estVerts = cand.LocalPoly.Count * 28 + 140;
                 if (builder.BuildingCount > 0 && !builder.CanFit(estVerts))
                 {
                     FlushBlock();
@@ -617,26 +685,42 @@ internal static class ProceduralBuildingGenerator
 
                 var wallMat = $"/model/wf_custom/wf_{wallPack}.mat";
                 var roofMat = $"/model/wf_custom/wf_{roofPack}.mat";
+                var trimMat = $"/model/wf_custom/{TrimMetalMatName}.mat";
+                var awningMat = $"/model/wf_custom/{AwningMatName}.mat";
                 var emitNight = cand.HeightM >= 5.5f && wallPack != "industrial";
 
                 var wallPiece = builder.GetOrAddPiece(wallMat);
                 var roofPiece = builder.GetOrAddPiece(roofMat);
+                var trimPiece = builder.GetOrAddPiece(trimMat);
+                var awningPiece = builder.GetOrAddPiece(awningMat);
                 var nightPiece = emitNight ? builder.GetOrAddPiece($"/model/wf_custom/{NightWindowMatName}.mat") : null;
+                var neonPiece = emitNight ? builder.GetOrAddPiece($"/model/wf_custom/{NeonSignMatName}.mat") : null;
+                var beaconPiece = cand.HeightM >= 80f ? builder.GetOrAddPiece($"/model/wf_custom/{BeaconRedMatName}.mat") : null;
 
                 var offsetInBlock = new Vector3(
                     cand.Center.X - blockCenter.X,
                     cand.GroundY - blockBaseY,
                     cand.Center.Y - blockCenter.Y);
 
-                var added = AppendBuildingToPieces(
+                var (added, neonsAdded, awningsAdded, hasPiloti) = AppendBuildingToPieces(
                     wallPiece,
                     roofPiece,
+                    trimPiece,
+                    awningPiece,
                     nightPiece,
+                    neonPiece,
+                    beaconPiece,
                     cand.LocalPoly,
                     offsetInBlock,
+                    cand.Center,
+                    cand.DistToRoad,
+                    cand.NearestRoadPoint,
+                    roadIndex,
                     cand.MinHeightM,
                     cand.HeightM,
                     roofShape,
+                    wallPack,
+                    regionZone,
                     wallTint,
                     roofTint,
                     cand.B.Id);
@@ -646,14 +730,12 @@ internal static class ProceduralBuildingGenerator
                 builder.BuildingCount++;
                 if (cand.HeightM > builder.MaxHeightM) builder.MaxHeightM = cand.HeightM;
                 if (cand.B.Landmark) builder.HasLandmark = true;
-                pendingCommits.Add((cand, $"wfb_style|{wallPack}|{roofPack}|{roofShape}", emitNight));
+                pendingCommits.Add((cand, $"wfb_style|{wallPack}|{roofPack}|{roofShape}", emitNight, neonsAdded, awningsAdded, hasPiloti));
             }
 
             FlushBlock();
         }
 
-        // Reserve placed building footprints AFTER all custom buildings are batched so adjacent rowhouses /
-        // stepped building:parts stay tight wall-to-wall while street furniture, movers & trees stay clear!
         reservedZones.AddRange(deferredReservedZones);
 
         return new ProceduralCityResult(
@@ -663,10 +745,12 @@ internal static class ProceduralBuildingGenerator
             totalLandmarks,
             totalStepped,
             totalNightLit,
-            placedFootprints);
+            placedFootprints,
+            totalNeonSigns,
+            totalAwnings,
+            totalPiloti);
     }
 
-    /// <summary>Backward-compatible wrapper for legacy callers/tests.</summary>
     public static (int Placed, int Roadside, int Landmarks) PlaceProceduralHeroBuildings(
         Map map,
         CustomAssetRegistry registry,
@@ -766,13 +850,19 @@ internal static class ProceduralBuildingGenerator
             }
         }
 
-        // Rich deterministic architectural color warmth/coolness variation so every adjacent house is visually distinct
-        var delta = (int)(seedId % 23UL) - 11;
-        var r = Math.Clamp(neutral + delta, 110, 146);
-        var g = Math.Clamp(neutral + (delta * 2) / 3, 110, 144);
-        var b = Math.Clamp(neutral - delta / 2, 110, 144);
+        var delta = (int)(seedId % 25UL) - 12;
+        var r = Math.Clamp(neutral + delta, 108, 148);
+        var g = Math.Clamp(neutral + (delta * 2) / 3, 108, 144);
+        var b = Math.Clamp(neutral - delta / 2, 108, 146);
         return Color.FromArgb(255, r, g, b);
     }
+
+    private static Color ScaleColor(Color c, float factor) =>
+        Color.FromArgb(
+            c.A,
+            Math.Clamp((int)MathF.Round(c.R * factor), 0, 255),
+            Math.Clamp((int)MathF.Round(c.G * factor), 0, 255),
+            Math.Clamp((int)MathF.Round(c.B * factor), 0, 255));
 
     private static Color? ParseCssOrNamedColor(string raw)
     {
@@ -826,6 +916,14 @@ internal static class ProceduralBuildingGenerator
     }
 
     internal static void AddTriCw(Piece pc, Vector3 p0, Vector3 p1, Vector3 p2, Vector3 normal, Vector2 uv0, Vector2 uv1, Vector2 uv2, Color col)
+        => AddTriCwCols(pc, p0, p1, p2, normal, uv0, uv1, uv2, col, col, col);
+
+    private static void AddTriCwCols(
+        Piece pc,
+        Vector3 p0, Vector3 p1, Vector3 p2,
+        Vector3 normal,
+        Vector2 uv0, Vector2 uv1, Vector2 uv2,
+        Color c0, Color c1, Color c2)
     {
         if (pc.Vertices.Count + 3 > ushort.MaxValue) return;
         var n = normal.LengthSquared() > 1e-6f ? Vector3.Normalize(normal) : Vector3.UnitY;
@@ -833,47 +931,97 @@ internal static class ProceduralBuildingGenerator
         if (cross.LengthSquared() < 1e-8f) return;
         var flip = Vector3.Dot(cross, n) > 0f;
 
+        var va = p0; var vb = flip ? p2 : p1; var vc = flip ? p1 : p2;
+        var uva = uv0; var uvb = flip ? uv2 : uv1; var uvc = flip ? uv1 : uv2;
+        var ca = c0; var cb = flip ? c2 : c1; var cc = flip ? c1 : c2;
+
         var i0 = (ushort)pc.Vertices.Count;
-        pc.Vertices.Add(MakeVert(p0, n, uv0, col));
-        pc.Vertices.Add(MakeVert(flip ? p2 : p1, n, flip ? uv2 : uv1, col));
-        pc.Vertices.Add(MakeVert(flip ? p1 : p2, n, flip ? uv1 : uv2, col));
+        pc.Vertices.Add(MakeVert(va, n, uva, ca));
+        pc.Vertices.Add(MakeVert(vb, n, uvb, cb));
+        pc.Vertices.Add(MakeVert(vc, n, uvc, cc));
         pc.Triangles.Add(new Triangle(i0, (ushort)(i0 + 1), (ushort)(i0 + 2)));
     }
 
     internal static void AddQuadCw(Piece pc, Vector3 bl, Vector3 br, Vector3 tr, Vector3 tl, Vector3 normal, Vector2 uvBl, Vector2 uvBr, Vector2 uvTr, Vector2 uvTl, Color col)
+        => AddQuadCwCols(pc, bl, br, tr, tl, normal, uvBl, uvBr, uvTr, uvTl, col, col, col, col);
+
+    private static void AddQuadCwCols(
+        Piece pc,
+        Vector3 bl, Vector3 br, Vector3 tr, Vector3 tl,
+        Vector3 normal,
+        Vector2 uvBl, Vector2 uvBr, Vector2 uvTr, Vector2 uvTl,
+        Color cBl, Color cBr, Color cTr, Color cTl)
     {
-        AddTriCw(pc, bl, br, tr, normal, uvBl, uvBr, uvTr, col);
-        AddTriCw(pc, bl, tr, tl, normal, uvBl, uvTr, uvTl, col);
+        AddTriCwCols(pc, bl, br, tr, normal, uvBl, uvBr, uvTr, cBl, cBr, cTr);
+        AddTriCwCols(pc, bl, tr, tl, normal, uvBl, uvTr, uvTl, cBl, cTr, cTl);
     }
 
-    private static bool AppendBuildingToPieces(
+    private static readonly Color[] AwningPalette =
+    [
+        Color.FromArgb(255, 68, 118, 86),   // Forest / bistro green
+        Color.FromArgb(255, 146, 68, 72),   // Burgundy / terracotta awning
+        Color.FromArgb(255, 66, 88, 128),   // Classic navy blue
+        Color.FromArgb(255, 136, 124, 108), // Warm linen canvas
+        Color.FromArgb(255, 76, 82, 88),    // Charcoal architectural canopy
+    ];
+
+    private static (bool Added, int NeonsAdded, int AwningsAdded, bool HasPiloti) AppendBuildingToPieces(
         Piece wallPiece,
         Piece roofPiece,
+        Piece trimPiece,
+        Piece awningPiece,
         Piece? nightPiece,
+        Piece? neonPiece,
+        Piece? beaconPiece,
         List<Vector2> poly,
         Vector3 offset,
+        Vector2 worldCenter,
+        float distToRoad,
+        Vector2 nearestRoadPt,
+        LivingCityBuilder.RoadSpatialIndex? roadIndex,
         float minHeightM,
         float heightM,
         string roofShape,
+        string wallPack,
+        string regionZone,
         Color wallTint,
         Color roofTint,
         ulong seedId)
     {
-        if (poly.Count < 3) return false;
+        if (poly.Count < 3) return (false, 0, 0, false);
 
-        // Ground-touching buildings sink -1.2m below min corner Y; elevated building:part tiers start at minHeightM - 0.15m
-        var baseY = minHeightM > 0.5f ? (minHeightM - 0.15f) : -1.2f;
+        var isElevatedPart = minHeightM > 0.5f;
+        var baseY = isElevatedPart ? (minHeightM - 0.15f) : -1.2f;
         var topY = MathF.Max(baseY + 1.5f, heightM);
         var spanH = MathF.Max(1.5f, topY - MathF.Max(0f, minHeightM));
         var startWallTris = wallPiece.Triangles.Count;
         var startRoofTris = roofPiece.Triangles.Count;
 
-        // 1. Extrude perimeter walls with continuous horizontal U and unclamped multi-story repeating V!
         var vStories = MathF.Max(1f, spanH / 3.2f);
         var uAccum = 0f;
         var nightSeedU = ((seedId % 7UL) * 0.17f);
         var nightCol = Color.FromArgb(255, 128, 128, 128);
+        var trimCol = Color.FromArgb(255, 124, 126, 130);
+        var aoBaseTint = ScaleColor(wallTint, 0.56f); // Ground contact Ambient Occlusion shadow!
+        var topLitTint = ScaleColor(wallTint, 1.04f);
 
+        var toRoad2D = nearestRoadPt - worldCenter;
+        var hasRoadDir = distToRoad < 65f && toRoad2D.LengthSquared() > 1e-2f;
+        if (hasRoadDir) toRoad2D = Vector2.Normalize(toRoad2D);
+
+        var awningsAdded = 0;
+        var neonsAdded = 0;
+        var balconiesAdded = 0;
+        var wantsAwnings = !isElevatedPart && distToRoad <= 42f && topY >= 6.0f && topY <= 48f
+            && wallPack is "us_brownstone" or "us_brick" or "eu_classic" or "asian_shop" or "tropical" or "us_modern_office";
+        var wantsBalconies = !isElevatedPart && topY >= 14f && topY <= 95f && poly.Count <= 12
+            && wallPack is "asian_hdb" or "eu_classic" or "tropical" or "us_brownstone";
+        var wantsNeon = neonPiece is not null && !isElevatedPart && distToRoad <= 40f && topY >= 11f
+            && wallPack is "asian_shop" or "us_glass" or "us_modern_office" or "us_brick" or "us_brownstone" or "eu_classic" or "tropical"
+            && ((regionZone == "asia" ? (seedId % 3UL == 0) : (seedId % 5UL == 0)));
+        var awningTint = AwningPalette[(int)(seedId % (ulong)AwningPalette.Length)];
+
+        // 1. Extrude perimeter walls with baked ground-contact AO + continuous UVs + 3D relief!
         for (var i = 0; i < poly.Count; i++)
         {
             var a = poly[i];
@@ -883,27 +1031,53 @@ internal static class ProceduralBuildingGenerator
             if (edgeLen < 0.25f) continue;
 
             var outN = Vector3.Normalize(new Vector3(edge.Y, 0f, -edge.X));
-            var bl = offset + new Vector3(a.X, baseY, a.Y);
-            var br = offset + new Vector3(b.X, baseY, b.Y);
-            var tr = offset + new Vector3(b.X, topY, b.Y);
-            var tl = offset + new Vector3(a.X, topY, a.Y);
-
+            var outN2D = new Vector2(outN.X, outN.Z);
             var u0 = edgeLen >= 6.0f ? 0f : uAccum;
             var u1 = edgeLen >= 6.0f ? MathF.Max(0.5f, MathF.Round(edgeLen / 4.5f) * 0.5f) : (uAccum + edgeLen / 9.0f);
             uAccum = (uAccum + edgeLen / 9.0f) % 1.0f;
 
             var vBot = 1.0f;
             var vTop = 1.0f - (vStories / 4.0f);
-            AddQuadCw(wallPiece, bl, br, tr, tl, outN,
-                new Vector2(u0, vBot), new Vector2(u1, vBot), new Vector2(u1, vTop), new Vector2(u0, vTop), wallTint);
 
-            // Emit warm dusk/night glowing window overlay (+0.035m along outward normal, zero Z-fighting!)
+            // Split ground-touching walls at y = 3.5m for baked ground-contact Ambient Occlusion shadow!
+            if (!isElevatedPart && topY > 4.2f)
+            {
+                var aoSplitY = 3.5f;
+                var frac = (aoSplitY - baseY) / (topY - baseY);
+                var vMid = vBot + (vTop - vBot) * frac;
+                var bl = offset + new Vector3(a.X, baseY, a.Y);
+                var br = offset + new Vector3(b.X, baseY, b.Y);
+                var ml = offset + new Vector3(a.X, aoSplitY, a.Y);
+                var mr = offset + new Vector3(b.X, aoSplitY, b.Y);
+                var tr = offset + new Vector3(b.X, topY, b.Y);
+                var tl = offset + new Vector3(a.X, topY, a.Y);
+
+                AddQuadCwCols(wallPiece, bl, br, mr, ml, outN,
+                    new Vector2(u0, vBot), new Vector2(u1, vBot), new Vector2(u1, vMid), new Vector2(u0, vMid),
+                    aoBaseTint, aoBaseTint, wallTint, wallTint);
+                AddQuadCwCols(wallPiece, ml, mr, tr, tl, outN,
+                    new Vector2(u0, vMid), new Vector2(u1, vMid), new Vector2(u1, vTop), new Vector2(u0, vTop),
+                    wallTint, wallTint, topLitTint, topLitTint);
+            }
+            else
+            {
+                var bl = offset + new Vector3(a.X, baseY, a.Y);
+                var br = offset + new Vector3(b.X, baseY, b.Y);
+                var tr = offset + new Vector3(b.X, topY, b.Y);
+                var tl = offset + new Vector3(a.X, topY, a.Y);
+                var lowC = isElevatedPart ? ScaleColor(wallTint, 0.86f) : aoBaseTint;
+                AddQuadCwCols(wallPiece, bl, br, tr, tl, outN,
+                    new Vector2(u0, vBot), new Vector2(u1, vBot), new Vector2(u1, vTop), new Vector2(u0, vTop),
+                    lowC, lowC, topLitTint, topLitTint);
+            }
+
+            // Warm dusk/night glowing window overlay (+0.038m outward, includes warmly lit shopfronts!)
             if (nightPiece is not null && edgeLen >= 2.2f)
             {
-                var nBaseY = MathF.Max(baseY, minHeightM > 0.5f ? minHeightM : 2.6f);
+                var nBaseY = MathF.Max(baseY, isElevatedPart ? minHeightM : 1.0f);
                 if (topY - nBaseY >= 2.4f)
                 {
-                    var nOff = outN * 0.035f;
+                    var nOff = outN * 0.038f;
                     var nbl = offset + new Vector3(a.X, nBaseY, a.Y) + nOff;
                     var nbr = offset + new Vector3(b.X, nBaseY, b.Y) + nOff;
                     var ntr = offset + new Vector3(b.X, topY - 0.3f, b.Y) + nOff;
@@ -917,10 +1091,146 @@ internal static class ProceduralBuildingGenerator
                         nightCol);
                 }
             }
+
+            var facesRoad = hasRoadDir && Vector2.Dot(outN2D, toRoad2D) > 0.32f;
+
+            // 1a. 3D Ground-Floor Shopfront Awning / Canopy on street-facing commercial edges (full footprint road clearance!)
+            if (wantsAwnings && facesRoad && awningsAdded < 2 && edgeLen >= 6.5f)
+            {
+                var insetT = MathF.Min(0.14f, 1.0f / edgeLen);
+                var pa = Vector2.Lerp(a, b, insetT);
+                var pb = Vector2.Lerp(a, b, 1f - insetT);
+                var proj2 = outN2D * 1.45f;
+                var frontA2 = worldCenter + pa + proj2;
+                var frontM2 = worldCenter + (pa + pb) * 0.5f + proj2;
+                var frontB2 = worldCenter + pb + proj2;
+                var clearOfRoad = roadIndex is null
+                    || (roadIndex.MinEdgeClearance(frontA2, 35f) >= 0.85f
+                        && roadIndex.MinEdgeClearance(frontM2, 35f) >= 0.85f
+                        && roadIndex.MinEdgeClearance(frontB2, 35f) >= 0.85f);
+                if (clearOfRoad)
+                {
+                    var proj = outN * 1.35f;
+                    var backA = offset + new Vector3(pa.X, 3.85f, pa.Y);
+                    var backB = offset + new Vector3(pb.X, 3.85f, pb.Y);
+                    var frontB = offset + new Vector3(pb.X, 3.25f, pb.Y) + proj;
+                    var frontA = offset + new Vector3(pa.X, 3.25f, pa.Y) + proj;
+                    var valB = frontB - new Vector3(0f, 0.28f, 0f);
+                    var valA = frontA - new Vector3(0f, 0.28f, 0f);
+                    var uAwn = MathF.Max(1f, Vector2.Distance(pa, pb) / 2.2f);
+                    var slopeN = Vector3.Normalize(outN * 0.45f + Vector3.UnitY);
+
+                    AddQuadCw(awningPiece, frontA, frontB, backB, backA, slopeN,
+                        new Vector2(0, 1), new Vector2(uAwn, 1), new Vector2(uAwn, 0), new Vector2(0, 0), awningTint);
+                    AddQuadCw(awningPiece, valA, valB, frontB, frontA, outN,
+                        new Vector2(0, 1), new Vector2(uAwn, 1), new Vector2(uAwn, 0.78f), new Vector2(0, 0.78f), ScaleColor(awningTint, 0.85f));
+                    AddQuadCw(awningPiece, backA, backB, frontB, frontA, -slopeN,
+                        new Vector2(0, 0), new Vector2(uAwn, 0), new Vector2(uAwn, 1), new Vector2(0, 1), ScaleColor(awningTint, 0.55f));
+                    awningsAdded++;
+                }
+            }
+
+            // 1b. 3D Protruding Balconies on residential/apartment street facades (full outer edge road clearance!)
+            if (wantsBalconies && facesRoad && balconiesAdded < 1 && edgeLen >= 8.0f)
+            {
+                var dir2 = edge / edgeLen;
+                var balW = MathF.Min(edgeLen * 0.42f, 4.4f);
+                var mid2 = (a + b) * 0.5f;
+                var pL = mid2 - dir2 * (balW * 0.5f);
+                var pR = mid2 + dir2 * (balW * 0.5f);
+                var proj2 = outN2D * 0.95f;
+                var clearOfRoad = roadIndex is null
+                    || (roadIndex.MinEdgeClearance(worldCenter + pL + proj2, 35f) >= 0.85f
+                        && roadIndex.MinEdgeClearance(worldCenter + mid2 + proj2, 35f) >= 0.85f
+                        && roadIndex.MinEdgeClearance(worldCenter + pR + proj2, 35f) >= 0.85f);
+                if (clearOfRoad)
+                {
+                    var dir3 = new Vector3(dir2.X, 0f, dir2.Y);
+                    var depth = outN * 0.85f;
+                    var floors = Math.Min(4, (int)((topY - 6.5f) / 6.4f));
+                    for (var fl = 0; fl < floors; fl++)
+                    {
+                        var by = 6.4f + fl * 6.4f;
+                        if (by + 1.4f >= topY) break;
+                        // Concrete slab + front parapet rail
+                        var bL0 = offset + new Vector3(pL.X, by, pL.Y);
+                        var bR0 = offset + new Vector3(pR.X, by, pR.Y);
+                        var fL0 = bL0 + depth;
+                        var fR0 = bR0 + depth;
+                        var fL1 = fL0 + new Vector3(0f, 1.05f, 0f);
+                        var fR1 = fR0 + new Vector3(0f, 1.05f, 0f);
+                        var bL1 = bL0 + new Vector3(0f, 1.05f, 0f);
+                        var bR1 = bR0 + new Vector3(0f, 1.05f, 0f);
+                        AddQuadCw(trimPiece, fL0, fR0, fR1, fL1, outN,
+                            new Vector2(0, 0), new Vector2(balW / 2f, 0), new Vector2(balW / 2f, 0.5f), new Vector2(0, 0.5f), trimCol);
+                        AddQuadCw(trimPiece, bL0, bR0, fR0, fL0, -Vector3.UnitY,
+                            new Vector2(0, 0), new Vector2(balW / 2f, 0), new Vector2(balW / 2f, 0.4f), new Vector2(0, 0.4f), ScaleColor(trimCol, 0.72f));
+                        AddQuadCw(trimPiece, bL0, fL0, fL1, bL1, -dir3,
+                            new Vector2(0, 0), new Vector2(0.4f, 0), new Vector2(0.4f, 0.5f), new Vector2(0, 0.5f), trimCol);
+                        AddQuadCw(trimPiece, fR0, bR0, bR1, fR1, dir3,
+                            new Vector2(0, 0), new Vector2(0.4f, 0), new Vector2(0.4f, 0.5f), new Vector2(0, 0.5f), trimCol);
+                    }
+                    balconiesAdded++;
+                }
+            }
+
+            // 1c. Vertical Glowing Neon / Commercial LED Blade Sign (dusk/night city atmosphere!)
+            if (wantsNeon && facesRoad && neonsAdded < 1 && edgeLen >= 7.5f && neonPiece is not null)
+            {
+                var dir2 = edge / edgeLen;
+                var signBase2D = Vector2.Lerp(a, b, 0.22f);
+                var signOuterWorld = worldCenter + signBase2D + outN2D * 1.15f;
+                var signOuterL = signOuterWorld + dir2 * 0.18f;
+                var signOuterR = signOuterWorld - dir2 * 0.18f;
+                var clearOfRoad = roadIndex is null
+                    || (roadIndex.MinEdgeClearance(signOuterWorld, 35f) >= 0.85f
+                        && roadIndex.MinEdgeClearance(signOuterL, 35f) >= 0.85f
+                        && roadIndex.MinEdgeClearance(signOuterR, 35f) >= 0.85f);
+                if (clearOfRoad)
+                {
+                    var sideN = new Vector3(dir2.X, 0f, dir2.Y);
+                    var sY0 = 5.2f;
+                    var sY1 = MathF.Min(topY - 1.2f, sY0 + Math.Clamp(topY * 0.28f, 3.6f, 8.2f));
+                    if (sY1 - sY0 >= 3.2f)
+                    {
+                        var halfT = sideN * 0.14f;
+                        var inPt = offset + new Vector3(signBase2D.X, 0f, signBase2D.Y) + outN * 0.18f;
+                        var outPt = inPt + outN * 0.92f;
+                        var stripCol = (int)(seedId % 4UL);
+                        var nu0 = stripCol * 0.25f + 0.02f;
+                        var nu1 = (stripCol + 1) * 0.25f - 0.02f;
+
+                        // Dark daytime frame + glowing neon blade faces on BOTH sides perpendicular to street!
+                        var pIn0A = inPt + new Vector3(0, sY0, 0) + halfT;
+                        var pOut0A = outPt + new Vector3(0, sY0, 0) + halfT;
+                        var pOut1A = outPt + new Vector3(0, sY1, 0) + halfT;
+                        var pIn1A = inPt + new Vector3(0, sY1, 0) + halfT;
+
+                        var pIn0B = inPt + new Vector3(0, sY0, 0) - halfT;
+                        var pOut0B = outPt + new Vector3(0, sY0, 0) - halfT;
+                        var pOut1B = outPt + new Vector3(0, sY1, 0) - halfT;
+                        var pIn1B = inPt + new Vector3(0, sY1, 0) - halfT;
+
+                        var darkFrame = Color.FromArgb(255, 62, 66, 74);
+                        AddQuadCw(trimPiece, pIn0A, pOut0A, pOut1A, pIn1A, sideN, new(0, 0), new(1, 0), new(1, 1), new(0, 1), darkFrame);
+                        AddQuadCw(trimPiece, pOut0B, pIn0B, pIn1B, pOut1B, -sideN, new(0, 0), new(1, 0), new(1, 1), new(0, 1), darkFrame);
+                        AddQuadCw(trimPiece, pOut0A, pOut0B, pOut1B, pOut1A, outN, new(0, 0), new(0.2f, 0), new(0.2f, 1), new(0, 1), darkFrame);
+
+                        var glowShift = sideN * 0.03f;
+                        AddQuadCw(neonPiece, pIn0A + glowShift, pOut0A + glowShift, pOut1A + glowShift, pIn1A + glowShift, sideN,
+                            new Vector2(nu0, 1), new Vector2(nu1, 1), new Vector2(nu1, 0), new Vector2(nu0, 0), nightCol);
+                        AddQuadCw(neonPiece, pOut0B - glowShift, pIn0B - glowShift, pIn1B - glowShift, pOut1B - glowShift, -sideN,
+                            new Vector2(nu0, 1), new Vector2(nu1, 1), new Vector2(nu1, 0), new Vector2(nu0, 0), nightCol);
+                        neonsAdded++;
+                    }
+                }
+            }
         }
 
-        // 2. Cap underside of cantilevered elevated building:parts (minHeightM >= 2.8m, e.g. Marina Bay Sands SkyPark!)
-        if (minHeightM >= 2.8f)
+        // 2. Cap underside AND add 3D structural piloti support columns under elevated building:parts!
+        //    Eliminates floating cantilevered slabs in Singapore Orchard / Manhattan / Tokyo!
+        var hasPiloti = false;
+        if (minHeightM >= 2.5f)
         {
             var underTris = TriangulateSimplePolygon(poly);
             foreach (var (ia, ib, ic) in underTris)
@@ -928,14 +1238,38 @@ internal static class ProceduralBuildingGenerator
                 var a = offset + new Vector3(poly[ia].X, baseY, poly[ia].Y);
                 var b = offset + new Vector3(poly[ib].X, baseY, poly[ib].Y);
                 var c = offset + new Vector3(poly[ic].X, baseY, poly[ic].Y);
-                AddTriCw(roofPiece, a, b, c, -Vector3.UnitY,
+                AddTriCw(trimPiece, a, b, c, -Vector3.UnitY,
                     new Vector2(poly[ia].X / 8f, poly[ia].Y / 8f),
                     new Vector2(poly[ib].X / 8f, poly[ib].Y / 8f),
-                    new Vector2(poly[ic].X / 8f, poly[ic].Y / 8f), roofTint);
+                    new Vector2(poly[ic].X / 8f, poly[ic].Y / 8f), ScaleColor(trimCol, 0.72f));
+            }
+
+            // Place up to 4 sturdy structural support columns inset inside the cantilevered slab down to ground
+            // (checking all 4 column footprint corners against every nearby road so skybridges stay clear over streets!)
+            var step = Math.Max(1, poly.Count / 4);
+            var colsPlaced = 0;
+            for (var i = 0; i < poly.Count && colsPlaced < 4; i += step)
+            {
+                var v = poly[i];
+                var vLen = v.Length();
+                var insetV = vLen > 2.2f ? v * ((vLen - 1.2f) / vLen) : Vector2.Zero;
+                var colWorld = worldCenter + insetV;
+                if (roadIndex is not null && (
+                    roadIndex.MinEdgeClearance(colWorld, 35f) < 1.8f
+                    || roadIndex.MinEdgeClearance(colWorld + new Vector2(0.6f, 0.6f), 35f) < 1.25f
+                    || roadIndex.MinEdgeClearance(colWorld + new Vector2(-0.6f, 0.6f), 35f) < 1.25f
+                    || roadIndex.MinEdgeClearance(colWorld + new Vector2(0.6f, -0.6f), 35f) < 1.25f
+                    || roadIndex.MinEdgeClearance(colWorld + new Vector2(-0.6f, -0.6f), 35f) < 1.25f))
+                {
+                    continue;
+                }
+                AddBox(trimPiece, offset + new Vector3(insetV.X, -1.2f, insetV.Y), 0.55f, baseY + 1.35f, 0.55f, ScaleColor(trimCol, 0.85f), AddQuadCw);
+                colsPlaced++;
+                hasPiloti = true;
             }
         }
 
-        // 3. Build real 3D roof matching OSM roof:shape!
+        // 3. Real 3D roof matching OSM roof:shape + 3D Cornices, Crowns, Spires, Water Towers & Aviation Beacons!
         var builtPitched = false;
         if (roofShape is "gabled" or "hipped" && poly.Count == 4)
         {
@@ -982,6 +1316,12 @@ internal static class ProceduralBuildingGenerator
                     AddTriCw(wallPiece, v3, v0, rA, gN1, new Vector2(0, 0.5f), new Vector2(spanWid / 8f, 0.5f), new Vector2(spanWid / 16f, 0.1f), wallTint);
                     AddTriCw(wallPiece, v1, v2, rB, gN2, new Vector2(0, 0.5f), new Vector2(spanWid / 8f, 0.5f), new Vector2(spanWid / 16f, 0.1f), wallTint);
                 }
+                // Classic residential brick chimney on pitched roofs
+                if (spanLen >= 6f && (seedId % 2UL == 0))
+                {
+                    var chPos = Vector3.Lerp(rA, rB, 0.25f) + new Vector3(0f, -0.5f, 0f);
+                    AddBox(trimPiece, chPos, 0.42f, 1.6f, 0.42f, Color.FromArgb(255, 138, 102, 92), AddQuadCw);
+                }
                 builtPitched = true;
             }
         }
@@ -1003,7 +1343,7 @@ internal static class ProceduralBuildingGenerator
         if (!builtPitched)
         {
             var tris = TriangulateSimplePolygon(poly);
-            if (tris.Count == 0) return wallPiece.Triangles.Count > startWallTris;
+            if (tris.Count == 0) return (wallPiece.Triangles.Count > startWallTris, neonsAdded, awningsAdded, hasPiloti);
             foreach (var (ia, ib, ic) in tris)
             {
                 var a = offset + new Vector3(poly[ia].X, topY, poly[ia].Y);
@@ -1015,8 +1355,9 @@ internal static class ProceduralBuildingGenerator
                     new Vector2(poly[ic].X / 8f, poly[ic].Y / 8f), roofTint);
             }
 
-            // Parapet cornice lip (+0.65m around perimeter)
-            var paraH = topY + 0.65f;
+            // 3D Overhanging Cornice Molding + Parapet Lip around flat roofs
+            var paraH = topY + 0.72f;
+            var corniceLip = topY >= 9.0f ? 0.36f : 0.16f;
             for (var i = 0; i < poly.Count; i++)
             {
                 var a = poly[i];
@@ -1025,25 +1366,77 @@ internal static class ProceduralBuildingGenerator
                 var len = edge.Length();
                 if (len < 0.25f) continue;
                 var outN = Vector3.Normalize(new Vector3(edge.Y, 0f, -edge.X));
-                AddQuadCw(roofPiece,
-                    offset + new Vector3(a.X, topY, a.Y), offset + new Vector3(b.X, topY, b.Y),
-                    offset + new Vector3(b.X, paraH, b.Y), offset + new Vector3(a.X, paraH, a.Y),
-                    outN, new Vector2(0, 0), new Vector2(len / 6f, 0), new Vector2(len / 6f, 0.2f), new Vector2(0, 0.2f), roofTint);
+                var lip = outN * corniceLip;
+                AddQuadCw(trimPiece,
+                    offset + new Vector3(a.X, topY - 0.12f, a.Y) + lip, offset + new Vector3(b.X, topY - 0.12f, b.Y) + lip,
+                    offset + new Vector3(b.X, paraH, b.Y) + lip, offset + new Vector3(a.X, paraH, a.Y) + lip,
+                    outN, new Vector2(0, 0), new Vector2(len / 5f, 0), new Vector2(len / 5f, 0.25f), new Vector2(0, 0.25f), trimCol);
+                AddQuadCw(trimPiece,
+                    offset + new Vector3(a.X, topY - 0.12f, a.Y), offset + new Vector3(b.X, topY - 0.12f, b.Y),
+                    offset + new Vector3(b.X, topY - 0.12f, b.Y) + lip, offset + new Vector3(a.X, topY - 0.12f, a.Y) + lip,
+                    -Vector3.UnitY, new Vector2(0, 0), new Vector2(len / 5f, 0), new Vector2(len / 5f, 0.15f), new Vector2(0, 0.15f), ScaleColor(trimCol, 0.65f));
             }
 
-            if (topY >= 14f && PointInPolygon2D(Vector2.Zero, poly))
+            // Rooftop mechanical penthouses, HVAC units, NYC water towers, Art Deco crowns & skyscraper spires!
+            if (topY >= 12f && PointInPolygon2D(Vector2.Zero, poly))
             {
                 var edgeDist = PolygonEdgeDistanceToOrigin(poly);
-                var boxHalf = Math.Clamp(edgeDist * 0.42f, 0f, 4.8f);
-                var boxH = Math.Clamp(spanH * 0.08f, 2.0f, 3.8f);
-                if (boxHalf >= 1.5f)
+                if (topY >= 46f && edgeDist >= 5.0f)
                 {
-                    AddBox(roofPiece, offset + new Vector3(0f, topY, 0f), boxHalf, boxH, boxHalf, roofTint, AddQuadCw);
+                    // Stepped skyscraper architectural crown + spire + crimson night aviation beacon!
+                    var crownHalf = Math.Clamp(edgeDist * 0.56f, 2.8f, 9.5f);
+                    var crownH = Math.Clamp(spanH * 0.09f, 3.5f, 9.5f);
+                    AddBox(wallPiece, offset + new Vector3(0f, topY, 0f), crownHalf, crownH, crownHalf, wallTint, AddQuadCw);
+                    var capHalf = crownHalf * 0.58f;
+                    var capH = Math.Clamp(crownH * 0.55f, 2.2f, 5.5f);
+                    AddBox(trimPiece, offset + new Vector3(0f, topY + crownH, 0f), capHalf, capH, capHalf, trimCol, AddQuadCw);
+                    if (topY >= 64f && (seedId % 3UL != 2))
+                    {
+                        var spireBaseY = topY + crownH + capH;
+                        var spireH = Math.Clamp(topY * 0.14f, 8.0f, 22.0f);
+                        AddBox(trimPiece, offset + new Vector3(0f, spireBaseY, 0f), 0.32f, spireH, 0.32f, Color.FromArgb(255, 146, 150, 156), AddQuadCw);
+                        if (beaconPiece is not null && topY >= 80f)
+                        {
+                            AddBox(beaconPiece, offset + new Vector3(0f, spireBaseY + spireH, 0f), 0.52f, 0.95f, 0.52f, nightCol, AddQuadCw);
+                        }
+                    }
+                }
+                else
+                {
+                    var boxHalf = Math.Clamp(edgeDist * 0.42f, 0f, 4.6f);
+                    var boxH = Math.Clamp(spanH * 0.08f, 2.0f, 3.6f);
+                    if (boxHalf >= 1.5f)
+                    {
+                        AddBox(trimPiece, offset + new Vector3(0f, topY, 0f), boxHalf, boxH, boxHalf, trimCol, AddQuadCw);
+                        // Secondary rooftop HVAC chiller unit
+                        if (edgeDist >= 5.5f)
+                        {
+                            AddBox(trimPiece, offset + new Vector3(boxHalf * 0.65f, topY, -boxHalf * 0.65f), 1.1f, 1.35f, 0.9f, Color.FromArgb(255, 114, 120, 126), AddQuadCw);
+                        }
+                        // Iconic NYC/North-American rooftop wooden water tower on brick/brownstone mid-rises!
+                        if (regionZone == "anglo_na" && wallPack is "us_brick" or "us_brownstone" && topY is >= 14f and <= 42f && edgeDist >= 5.0f && (seedId % 3UL == 0))
+                        {
+                            var wtPos = offset + new Vector3(-boxHalf * 0.65f, topY, boxHalf * 0.55f);
+                            var woodCol = Color.FromArgb(255, 122, 92, 68);
+                            AddBox(trimPiece, wtPos, 0.22f, 2.2f, 0.22f, Color.FromArgb(255, 68, 70, 74), AddQuadCw);
+                            AddBox(trimPiece, wtPos + new Vector3(0, 2.2f, 0), 1.25f, 2.5f, 1.25f, woodCol, AddQuadCw);
+                            // Conical roof cap
+                            var apex = wtPos + new Vector3(0, 5.7f, 0);
+                            var c0 = wtPos + new Vector3(-1.35f, 4.7f, -1.35f);
+                            var c1 = wtPos + new Vector3(1.35f, 4.7f, -1.35f);
+                            var c2 = wtPos + new Vector3(1.35f, 4.7f, 1.35f);
+                            var c3 = wtPos + new Vector3(-1.35f, 4.7f, 1.35f);
+                            AddTriCw(roofPiece, c0, c1, apex, ComputeUpwardNormal(c0, c1, apex), new(0, 0), new(1, 0), new(0.5f, 1), roofTint);
+                            AddTriCw(roofPiece, c1, c2, apex, ComputeUpwardNormal(c1, c2, apex), new(0, 0), new(1, 0), new(0.5f, 1), roofTint);
+                            AddTriCw(roofPiece, c2, c3, apex, ComputeUpwardNormal(c2, c3, apex), new(0, 0), new(1, 0), new(0.5f, 1), roofTint);
+                            AddTriCw(roofPiece, c3, c0, apex, ComputeUpwardNormal(c3, c0, apex), new(0, 0), new(1, 0), new(0.5f, 1), roofTint);
+                        }
+                    }
                 }
             }
         }
 
-        return wallPiece.Triangles.Count > startWallTris && roofPiece.Triangles.Count > startRoofTris;
+        return (wallPiece.Triangles.Count > startWallTris && roofPiece.Triangles.Count > startRoofTris, neonsAdded, awningsAdded, hasPiloti);
     }
 
     public static PmdModel? BuildExtrudedBuildingPmd(
@@ -1061,9 +1454,14 @@ internal static class ProceduralBuildingGenerator
         var builder = new BlockMeshBuilder();
         var wallPiece = builder.GetOrAddPiece(wallMatPath);
         var roofPiece = builder.GetOrAddPiece(roofMatPath);
+        var trimPiece = builder.GetOrAddPiece($"/model/wf_custom/{TrimMetalMatName}.mat");
+        var awningPiece = builder.GetOrAddPiece($"/model/wf_custom/{AwningMatName}.mat");
         var nightPiece = emitNightGlow ? builder.GetOrAddPiece($"/model/wf_custom/{NightWindowMatName}.mat") : null;
-        if (!AppendBuildingToPieces(wallPiece, roofPiece, nightPiece, poly, Vector3.Zero, minHeightM, heightM, roofShape, wallTint, roofTint, 1UL))
-            return null;
+        var (added, _, _, _) = AppendBuildingToPieces(
+            wallPiece, roofPiece, trimPiece, awningPiece, nightPiece, null, null,
+            poly, Vector3.Zero, Vector2.Zero, 100f, Vector2.Zero, null,
+            minHeightM, heightM, roofShape, "eu_classic", "europe", wallTint, roofTint, 1UL);
+        if (!added) return null;
         return builder.Build();
     }
 
@@ -1096,22 +1494,23 @@ internal static class ProceduralBuildingGenerator
         return n.Y < 0f ? -n : n;
     }
 
-    internal static Piece CreateTexturedPiece(uint materialIdx) => new()
+    internal static Piece CreateTexturedPiece(uint materialIdx, bool useTangents = false) => new()
     {
         Material = materialIdx,
         UseTextureCoordinates = true,
         TextureCoordinateWidth = 1,
         TextureCoordinateMask = 0xFFFFFFF0u,
-        UseTangents = false,
+        UseTangents = useTangents,
         UseSecondaryColor = false,
         UseBoneIndexes = false,
         UseBoneWeights = false,
     };
 
-    private static Vertex MakeVert(Vector3 pos, Vector3 nrm, Vector2 uv, Color col) =>
+    private static Vertex MakeVert(Vector3 pos, Vector3 nrm, Vector2 uv, Color col, Vector4? tangent = null) =>
         new(pos, nrm)
         {
             Color = col,
+            Tangent = tangent,
             TextureCoordinates = [uv],
         };
 
@@ -1238,27 +1637,28 @@ internal static class ProceduralBuildingGenerator
         return !(hasNeg && hasPos);
     }
 
-    // ==================== PROCEDURAL ARCHITECTURAL TEXTURE PAINTERS & DXT1 DDS ENCODER ====================
+    // ==================== v0.10.0 1024x1024 PBR TEXTURE PAINTERS, NORMAL BAKER & DXT5/DXT1 ENCODERS ====================
 
-    private static byte[] PaintWallTexture512(string pack)
+    private static (byte[] RgbaSpec, byte[] HeightMap) PaintWallTexture1024(string pack)
     {
-        const int W = 512, H = 512;
+        const int W = 1024, H = 1024;
         var rgba = new byte[W * H * 4];
+        var hmap = new byte[W * H];
 
         var (baseR, baseG, baseB, trimR, trimG, trimB, glassR, glassG, glassB, rows, cols) = pack switch
         {
-            "asian_hdb"        => (184, 182, 174, 132, 138, 144, 52, 72, 88, 4, 6),
-            "asian_shop"       => (190, 172, 146, 108, 78, 58, 48, 62, 74, 4, 5),
-            "us_glass"         => (62, 86, 112, 42, 50, 60, 88, 124, 158, 5, 8),
-            "us_modern_office" => (154, 152, 146, 112, 114, 118, 64, 88, 112, 5, 6),
-            "us_brownstone"    => (138, 102, 82, 104, 76, 60, 44, 54, 68, 4, 4),
-            "us_brick"         => (152, 82, 66, 182, 170, 152, 46, 58, 72, 4, 5),
-            "eu_classic"       => (182, 168, 146, 148, 136, 116, 46, 58, 72, 4, 5),
-            "alpine"           => (154, 108, 68, 96, 64, 38, 46, 56, 68, 4, 4),
-            "tropical"         => (192, 174, 150, 162, 118, 86, 50, 64, 76, 4, 5),
-            "home_suburb"      => (186, 182, 174, 118, 98, 82, 56, 78, 100, 4, 4),
-            "civic_stone"      => (172, 166, 154, 140, 134, 120, 48, 60, 74, 4, 5),
-            _                  => (144, 150, 156, 106, 112, 120, 54, 68, 82, 4, 6),
+            "asian_hdb"        => (176, 174, 166, 122, 128, 134, 44, 64, 80, 4, 6),
+            "asian_shop"       => (180, 162, 138, 98, 72, 54, 42, 56, 70, 4, 5),
+            "us_glass"         => (52, 74, 98, 36, 44, 54, 72, 108, 144, 5, 8),
+            "us_modern_office" => (144, 142, 136, 102, 106, 112, 54, 78, 102, 5, 6),
+            "us_brownstone"    => (128, 92, 74, 94, 68, 54, 38, 48, 62, 4, 4),
+            "us_brick"         => (140, 74, 58, 168, 158, 142, 40, 52, 66, 4, 5),
+            "eu_classic"       => (172, 158, 138, 138, 126, 108, 40, 52, 66, 4, 5),
+            "alpine"           => (144, 100, 62, 88, 58, 34, 40, 50, 62, 4, 4),
+            "tropical"         => (182, 164, 142, 150, 108, 78, 44, 58, 70, 4, 5),
+            "home_suburb"      => (176, 172, 164, 108, 90, 76, 48, 70, 92, 4, 4),
+            "civic_stone"      => (162, 156, 144, 130, 124, 112, 42, 54, 68, 4, 5),
+            _                  => (134, 140, 146, 98, 104, 112, 48, 62, 76, 4, 6),
         };
 
         var rowH = H / rows;
@@ -1269,128 +1669,348 @@ internal static class ProceduralBuildingGenerator
             var storyFromTop = y / rowH;
             var isGroundFloor = storyFromTop == rows - 1;
             var ly = y % rowH;
-            var noiseRow = ((y * 73) ^ (y >> 2)) & 7;
+            var weatherStreak = (((y * 19) ^ (y >> 3)) & 7) - 3;
 
             for (var x = 0; x < W; x++)
             {
                 var colIdx = x / colW;
                 var lx = x % colW;
-                var grain = (((x * 37 + y * 91) ^ ((x >> 2) * 17)) & 15) - 7;
+                var microGrain = (((x * 37 + y * 91) ^ ((x >> 2) * 17) ^ ((y >> 3) * 29)) & 15) - 7;
+                var coarseWeather = (((x >> 4) * 43 + (y >> 5) * 67) & 15) - 7;
 
-                int r = baseR + grain / 2;
-                int g = baseG + grain / 2;
-                int b = baseB + grain / 2;
+                int r = baseR + microGrain / 2 + coarseWeather / 2;
+                int g = baseG + microGrain / 2 + coarseWeather / 2;
+                int b = baseB + microGrain / 2 + coarseWeather / 2;
+                int specA = 32; // Matte masonry default
+                int hv = 148 + microGrain / 2;
+
+                // Subtle vertical rain/water weathering under ledges
+                if (ly < 18)
+                {
+                    var damp = (18 - ly) * (((x * 13 + (x >> 3) * 41) & 3) + 1) / 6;
+                    r -= damp; g -= damp; b -= damp;
+                }
 
                 if (pack == "us_brick")
                 {
-                    var brickRow = y / 10;
-                    var offset = (brickRow % 2) * 14;
-                    var isMortar = (y % 10 == 0) || ((x + offset) % 28 == 0);
-                    if (isMortar) { r = 186; g = 180; b = 168; }
-                    else { var bv = ((brickRow * 13 + (x + offset) / 28 * 29) & 15) - 7; r += bv; g += bv / 2; }
-                }
-                else if (pack == "us_brownstone")
-                {
-                    if (y % 18 < 2) { r -= 16; g -= 14; b -= 12; }
-                    if (ly < 7) { r = trimR; g = trimG; b = trimB; }
-                }
-                else if (pack == "us_modern_office")
-                {
-                    if (ly < 10 || ly > rowH - 8) { r = trimR; g = trimG; b = trimB; }
-                    if (lx < 5 || lx > colW - 5) { r = baseR + 10; g = baseG + 10; b = baseB + 10; }
-                }
-                else if (pack == "alpine")
-                {
-                    if (isGroundFloor) { r = 184 + grain; g = 180 + grain; b = 172 + grain; }
-                    else if (y % 12 == 0) { r -= 26; g -= 20; b -= 14; }
-                }
-                else if (pack == "civic_stone" || pack == "eu_classic")
-                {
-                    if (isGroundFloor && y % 16 < 2) { r -= 20; g -= 20; b -= 18; }
-                    if (ly < 6) { r = trimR; g = trimG; b = trimB; }
-                }
-                else if (pack == "industrial")
-                {
-                    if ((x % 12) < 4) { r -= 14; g -= 14; b -= 12; }
-                    if (isGroundFloor && ly > rowH / 2) { r = 136; g = 138; b = 142; }
-                }
-                else if (pack == "asian_hdb" || pack == "tropical")
-                {
-                    if (ly < 9 || ly > rowH - 7) { r = trimR; g = trimG; b = trimB; }
-                }
-                else if (pack == "home_suburb")
-                {
-                    if (y % 14 == 0) { r -= 12; g -= 12; b -= 10; }
-                }
-
-                var winPadX = pack == "us_glass" ? 4 : (pack is "us_modern_office" or "asian_hdb" ? 9 : 18);
-                var winTop = pack == "us_glass" ? 6 : (pack == "us_modern_office" ? 14 : 22);
-                var winBot = isGroundFloor && pack is "home_suburb" or "asian_shop" or "eu_classic" or "us_brick" or "us_brownstone"
-                    ? rowH - 4
-                    : rowH - (pack == "us_glass" ? 8 : (pack == "us_modern_office" ? 14 : 22));
-
-                var isFrontDoor = isGroundFloor && colIdx == cols / 2 && pack is "home_suburb" or "us_brick" or "us_brownstone" or "alpine" or "eu_classic";
-                if (isFrontDoor && lx >= colW / 2 - 18 && lx <= colW / 2 + 18 && ly >= 26)
-                {
-                    if (ly <= 32 || lx <= colW / 2 - 14 || lx >= colW / 2 + 14)
-                    { r = trimR; g = trimG; b = trimB; }
-                    else
-                    { r = 108; g = 70; b = 48; }
-                    if (ly >= 42 && ly <= 64 && Math.Abs(lx - colW / 2) <= 9)
-                    { r = 182; g = 200; b = 212; }
-                }
-                else if (lx >= winPadX && lx < colW - winPadX && ly >= winTop && ly < winBot)
-                {
-                    var onFrame = lx < winPadX + 4 || lx >= colW - winPadX - 4 || ly < winTop + 4 || ly >= winBot - 5;
-                    var onMullion = Math.Abs(lx - colW / 2) <= 1 || Math.Abs(ly - (winTop + winBot) / 2) <= 1;
-                    if (onFrame || onMullion)
+                    var brickRow = y / 14;
+                    var offset = (brickRow % 2) * 20;
+                    var bly = y % 14;
+                    var blx = (x + offset) % 40;
+                    var isMortar = bly < 2 || blx < 2;
+                    if (isMortar)
                     {
-                        r = trimR - 18; g = trimG - 18; b = trimB - 16;
+                        r = 166 + microGrain / 2; g = 160 + microGrain / 2; b = 150 + microGrain / 2;
+                        hv = 98;
+                        specA = 18;
                     }
                     else
                     {
-                        var cellSeed = (storyFromTop * 19 + colIdx * 37) % 11;
-                        var skyGrad = (ly - winTop) * 28 / Math.Max(1, winBot - winTop);
-                        if (cellSeed is 2 or 6 or 9)
+                        var bv = ((brickRow * 17 + ((x + offset) / 40) * 31) & 31) - 15;
+                        r += bv; g += bv / 2; b += bv / 3;
+                        hv = (bly == 2 || blx == 2) ? 132 : 162 + (microGrain / 2);
+                        specA = 28;
+                    }
+                    if (ly < 12) { r = trimR - 6; g = trimG - 6; b = trimB - 6; hv = 188; }
+                }
+                else if (pack == "us_brownstone")
+                {
+                    var ashY = y % 28;
+                    var ashX = (x + ((y / 28) % 2) * 36) % 72;
+                    if (ashY < 3 || ashX < 3) { r -= 22; g -= 18; b -= 16; hv = 104; }
+                    else { hv = 158 + microGrain / 2; }
+                    if (ly < 14) { r = trimR; g = trimG; b = trimB; hv = 196; }
+                }
+                else if (pack == "us_modern_office")
+                {
+                    if (ly < 18 || ly > rowH - 14) { r = trimR; g = trimG; b = trimB; hv = 184; specA = 96; }
+                    if (lx < 10 || lx > colW - 10) { r = baseR + 10; g = baseG + 10; b = baseB + 10; hv = 192; specA = 88; }
+                    if (y % 32 < 2 || x % 64 < 2) { r -= 12; g -= 12; b -= 10; hv = 122; }
+                }
+                else if (pack == "us_glass")
+                {
+                    specA = 148;
+                    if (ly < 14 || ly > rowH - 10) { r = trimR; g = trimG; b = trimB; hv = 186; specA = 160; }
+                }
+                else if (pack == "alpine")
+                {
+                    if (isGroundFloor) { r = 174 + microGrain; g = 170 + microGrain; b = 162 + microGrain; hv = 156; }
+                    else if (y % 20 < 3) { r -= 32; g -= 24; b -= 16; hv = 112; }
+                    else { hv = 160; }
+                }
+                else if (pack is "civic_stone" or "eu_classic")
+                {
+                    var blkY = y % 26;
+                    var blkX = (x + ((y / 26) % 2) * 32) % 64;
+                    if (isGroundFloor && (blkY < 3 || blkX < 3)) { r -= 22; g -= 22; b -= 20; hv = 106; }
+                    else if (ly < 12) { r = trimR; g = trimG; b = trimB; hv = 192; }
+                }
+                else if (pack == "industrial")
+                {
+                    var rib = x % 18;
+                    if (rib < 6) { r -= 16; g -= 16; b -= 14; hv = 118; }
+                    else { hv = 168; specA = 78; }
+                    if (isGroundFloor && ly > rowH / 2) { r = 126; g = 128; b = 132; hv = 152; specA = 26; }
+                }
+                else if (pack is "asian_hdb" or "tropical")
+                {
+                    if (ly < 16 || ly > rowH - 12) { r = trimR; g = trimG; b = trimB; hv = 184; }
+                    if (y % 48 < 2) { r -= 10; g -= 10; b -= 10; hv = 126; }
+                }
+                else if (pack == "home_suburb")
+                {
+                    if (y % 22 < 2) { r -= 14; g -= 14; b -= 12; hv = 120; }
+                    else { hv = 158; }
+                }
+
+                // Window dimensions scaled cleanly to 1024x1024
+                var winPadX = pack == "us_glass" ? 8 : (pack is "us_modern_office" or "asian_hdb" ? 18 : 34);
+                var winTop = pack == "us_glass" ? 14 : (pack == "us_modern_office" ? 26 : 42);
+                var winBot = isGroundFloor && pack is "home_suburb" or "asian_shop" or "eu_classic" or "us_brick" or "us_brownstone"
+                    ? rowH - 10
+                    : rowH - (pack == "us_glass" ? 16 : (pack == "us_modern_office" ? 26 : 42));
+
+                // Architectural protruding stone lintel & window sill above/below every masonry window!
+                if (pack is not "us_glass" && lx >= winPadX - 8 && lx < colW - winPadX + 8)
+                {
+                    if (ly >= winTop - 12 && ly < winTop)
+                    {
+                        r = trimR + 6; g = trimG + 6; b = trimB + 4; hv = 212; specA = 40;
+                    }
+                    else if (ly >= winBot && ly < winBot + 10)
+                    {
+                        r = trimR + 12; g = trimG + 12; b = trimB + 10; hv = 224; specA = 44;
+                    }
+                }
+
+                var isFrontDoor = isGroundFloor && colIdx == cols / 2 && pack is "home_suburb" or "us_brick" or "us_brownstone" or "alpine" or "eu_classic";
+                if (isFrontDoor && lx >= colW / 2 - 34 && lx <= colW / 2 + 34 && ly >= 46)
+                {
+                    if (ly <= 58 || lx <= colW / 2 - 26 || lx >= colW / 2 + 26)
+                    { r = trimR; g = trimG; b = trimB; hv = 204; specA = 48; }
+                    else
+                    { r = 96; g = 60; b = 42; hv = 112; specA = 64; }
+                    if (ly >= 76 && ly <= 122 && Math.Abs(lx - colW / 2) <= 18)
+                    { r = 172; g = 192; b = 206; hv = 88; specA = 228; }
+                }
+                else if (lx >= winPadX && lx < colW - winPadX && ly >= winTop && ly < winBot)
+                {
+                    var onFrame = lx < winPadX + 8 || lx >= colW - winPadX - 8 || ly < winTop + 8 || ly >= winBot - 9;
+                    var onMullion = Math.Abs(lx - colW / 2) <= 3 || Math.Abs(ly - (winTop + winBot) / 2) <= 2;
+                    if (onFrame || onMullion)
+                    {
+                        r = trimR - 22; g = trimG - 22; b = trimB - 20;
+                        hv = onFrame ? 176 : 162;
+                        specA = 132;
+                    }
+                    else
+                    {
+                        // Interior room depth simulation: recessed glass, ceiling fluorescent glow, blinds, curtains & reflections!
+                        hv = 64; // Deeply recessed behind facade wall for real 3D normal-map shadow lip!
+                        specA = pack == "us_glass" ? 248 : 228;
+                        var cellSeed = (storyFromTop * 23 + colIdx * 41 + pack.Length * 7) % 13;
+                        var winH = Math.Max(1, winBot - winTop);
+                        var relY = (ly - winTop) / (float)winH;
+                        var relX = (lx - winPadX) / (float)Math.Max(1, colW - winPadX * 2);
+
+                        // Top sky reflection gradient + interior room tone
+                        var skyTint = (int)((1f - relY) * 34f);
+                        var diagGlint = Math.Abs((relX - relY * 0.7f) - 0.15f) < 0.08f ? 18 : 0;
+
+                        if (isGroundFloor && pack is "asian_shop" or "eu_classic" or "us_brownstone" or "us_brick" or "us_modern_office")
                         {
-                            r = glassR + 72 - skyGrad / 2;
-                            g = glassG + 58 - skyGrad / 2;
-                            b = glassB + 18;
+                            // Warm illuminated retail shopfront interior visible through plate glass!
+                            r = 128 + (int)(relY * 26) + diagGlint;
+                            g = 112 + (int)(relY * 20) + diagGlint;
+                            b = 92 + (int)(relY * 14) + diagGlint;
+                        }
+                        else if (cellSeed is 2 or 6 or 10)
+                        {
+                            // Warm lit interior office/apartment room with ceiling glow
+                            var ceilGlow = relY < 0.30f ? 28 : 0;
+                            r = glassR + 68 + ceilGlow + diagGlint;
+                            g = glassG + 54 + ceilGlow + diagGlint;
+                            b = glassB + 18 + ceilGlow / 2 + diagGlint;
+                        }
+                        else if (cellSeed is 4 or 9)
+                        {
+                            // Half-drawn venetian blinds on top 45% of window!
+                            if (relY < 0.45f)
+                            {
+                                var slat = ((ly % 6) < 3) ? 38 : 16;
+                                r = glassR + slat + 26;
+                                g = glassG + slat + 24;
+                                b = glassB + slat + 18;
+                                hv = 94;
+                                specA = 165;
+                            }
+                            else
+                            {
+                                r = glassR + skyTint + diagGlint + weatherStreak;
+                                g = glassG + skyTint + diagGlint + weatherStreak;
+                                b = glassB + skyTint + 14 + diagGlint + weatherStreak;
+                            }
                         }
                         else
                         {
-                            r = glassR + skyGrad + noiseRow;
-                            g = glassG + skyGrad + noiseRow;
-                            b = glassB + skyGrad + 10 + noiseRow;
+                            // Deep reflective dark sky-tinted glass with subtle interior ceiling bar
+                            var interiorFloor = relY > 0.72f ? -14 : 0;
+                            r = glassR + skyTint + interiorFloor + diagGlint + weatherStreak;
+                            g = glassG + skyTint + interiorFloor + diagGlint + weatherStreak;
+                            b = glassB + skyTint + 16 + interiorFloor + diagGlint + weatherStreak;
                         }
-                        if (isGroundFloor && pack is "asian_shop" or "eu_classic" or "us_brownstone" && ly < winTop + 16)
+
+                        // Interior frame drop-shadow at top & left of recessed glass
+                        if (ly < winTop + 16 || lx < winPadX + 14)
                         {
-                            var stripe = ((x / 12) % 2) == 0;
-                            r = stripe ? 172 : 220; g = stripe ? 56 : 216; b = stripe ? 50 : 204;
+                            r = (int)(r * 0.74f); g = (int)(g * 0.74f); b = (int)(b * 0.76f);
                         }
                     }
                 }
                 else if (pack is "eu_classic" or "asian_hdb" or "tropical" && !isGroundFloor
-                    && lx >= winPadX - 4 && lx < colW - winPadX + 4 && ly >= winBot - 16 && ly < winBot + 4 && (lx % 6 < 2 || ly < winBot - 13))
+                    && lx >= winPadX - 8 && lx < colW - winPadX + 8 && ly >= winBot - 28 && ly < winBot + 8 && (lx % 10 < 3 || ly < winBot - 22))
                 {
-                    r = 68; g = 72; b = 78;
+                    r = 62; g = 66; b = 72; hv = 216; specA = 120;
                 }
 
-                var idx = (y * W + x) * 4;
+                var pIdx = y * W + x;
+                hmap[pIdx] = (byte)Math.Clamp(hv, 0, 255);
+                var idx = pIdx * 4;
                 rgba[idx] = (byte)Math.Clamp(r, 0, 255);
                 rgba[idx + 1] = (byte)Math.Clamp(g, 0, 255);
                 rgba[idx + 2] = (byte)Math.Clamp(b, 0, 255);
-                rgba[idx + 3] = 255;
+                rgba[idx + 3] = (byte)Math.Clamp(specA, 0, 255);
             }
         }
-        return rgba;
+        return (rgba, hmap);
     }
 
-    private static byte[] PaintNightWindowsTexture512()
+    private static (byte[] RgbaSpec, byte[] HeightMap) PaintRoofTexture512(string pack)
     {
-        // Additive night-only lightmap (eut2.lightmap.night.rfx): black = unlit wall/dark room,
-        // warm golden & soft office white panes glow realistically across the whole city at dusk/night!
         const int W = 512, H = 512;
+        var rgba = new byte[W * H * 4];
+        var hmap = new byte[W * H];
+        for (var y = 0; y < H; y++)
+        {
+            for (var x = 0; x < W; x++)
+            {
+                var grain = (((x * 53 + y * 97) ^ ((x >> 3) * 31)) & 15) - 7;
+                int r, g, b, hv = 148, specA = 26;
+                if (pack == "roof_terracotta")
+                {
+                    var tileRow = y / 16;
+                    var tileCol = (x + (tileRow % 2) * 8) / 16;
+                    var tv = ((tileRow * 17 + tileCol * 31) & 15) - 7;
+                    var seam = (y % 16 < 2) || ((x + (tileRow % 2) * 8) % 16 < 2);
+                    var curve = (int)(MathF.Sin(((x + (tileRow % 2) * 8) % 16) / 16f * MathF.PI) * 36f);
+                    r = (seam ? 120 : 176) + tv + grain / 2;
+                    g = (seam ? 58 : 86) + tv / 2 + grain / 2;
+                    b = (seam ? 42 : 58) + grain / 2;
+                    hv = seam ? 86 : 140 + curve;
+                    specA = 34;
+                }
+                else if (pack == "roof_slate")
+                {
+                    var tileRow = y / 18;
+                    var off = (tileRow % 2) * 12;
+                    var seam = (y % 18 < 2) || ((x + off) % 24 < 2);
+                    var tv = ((tileRow * 23 + (x + off) / 24 * 19) & 15) - 7;
+                    r = (seam ? 46 : 70) + tv / 2 + grain / 2;
+                    g = (seam ? 50 : 76) + tv / 2 + grain / 2;
+                    b = (seam ? 58 : 86) + tv / 2 + grain / 2;
+                    hv = seam ? 92 : 164 + (y % 18);
+                    specA = 48;
+                }
+                else if (pack == "roof_copper")
+                {
+                    var rib = (x % 32) < 4;
+                    r = (rib ? 58 : 78) + grain;
+                    g = (rib ? 98 : 122) + grain;
+                    b = (rib ? 86 : 108) + grain;
+                    hv = rib ? 210 : 136;
+                    specA = rib ? 140 : 88;
+                }
+                else
+                {
+                    // Gravel / tarred commercial flat roof with membrane seams & AC stain patches
+                    var grid = (x % 64 < 2) || (y % 64 < 2);
+                    var stain = (((x >> 5) * 29 + (y >> 5) * 53) & 15) - 7;
+                    r = (grid ? 96 : 114) + grain + stain;
+                    g = (grid ? 98 : 116) + grain + stain;
+                    b = (grid ? 102 : 120) + grain + stain;
+                    hv = grid ? 114 : 148 + grain;
+                    specA = 22;
+                }
+                var pIdx = y * W + x;
+                hmap[pIdx] = (byte)Math.Clamp(hv, 0, 255);
+                var idx = pIdx * 4;
+                rgba[idx] = (byte)Math.Clamp(r, 0, 255);
+                rgba[idx + 1] = (byte)Math.Clamp(g, 0, 255);
+                rgba[idx + 2] = (byte)Math.Clamp(b, 0, 255);
+                rgba[idx + 3] = (byte)Math.Clamp(specA, 0, 255);
+            }
+        }
+        return (rgba, hmap);
+    }
+
+    private static (byte[] RgbaSpec, byte[] HeightMap) PaintTrimMetalTexture512()
+    {
+        const int W = 512, H = 512;
+        var rgba = new byte[W * H * 4];
+        var hmap = new byte[W * H];
+        for (var y = 0; y < H; y++)
+        {
+            for (var x = 0; x < W; x++)
+            {
+                var grain = (((x * 41 + y * 83) ^ ((x >> 2) * 19)) & 15) - 7;
+                var panelSeam = (y % 64 < 2) || (x % 64 < 2);
+                var r = (panelSeam ? 112 : 144) + grain / 2;
+                var g = (panelSeam ? 114 : 146) + grain / 2;
+                var b = (panelSeam ? 118 : 150) + grain / 2;
+                var pIdx = y * W + x;
+                hmap[pIdx] = (byte)(panelSeam ? 104 : 162 + grain / 2);
+                var idx = pIdx * 4;
+                rgba[idx] = (byte)Math.Clamp(r, 0, 255);
+                rgba[idx + 1] = (byte)Math.Clamp(g, 0, 255);
+                rgba[idx + 2] = (byte)Math.Clamp(b, 0, 255);
+                rgba[idx + 3] = (byte)(panelSeam ? 38 : 86);
+            }
+        }
+        return (rgba, hmap);
+    }
+
+    private static (byte[] RgbaSpec, byte[] HeightMap) PaintAwningTexture512()
+    {
+        const int W = 512, H = 512;
+        var rgba = new byte[W * H * 4];
+        var hmap = new byte[W * H];
+        for (var y = 0; y < H; y++)
+        {
+            for (var x = 0; x < W; x++)
+            {
+                var grain = (((x * 29 + y * 59) ^ (x >> 1)) & 7) - 3;
+                var stripePhase = (x / 32) % 2;
+                var seam = (x % 32) < 2;
+                var isWhiteStripe = stripePhase == 1;
+                var shade = isWhiteStripe ? 212 : 146;
+                if (seam) shade -= 26;
+                var pIdx = y * W + x;
+                hmap[pIdx] = (byte)(seam ? 112 : 160 + (int)(MathF.Sin((x % 32) / 32f * MathF.PI) * 18f));
+                var idx = pIdx * 4;
+                rgba[idx] = (byte)Math.Clamp(shade + grain, 0, 255);
+                rgba[idx + 1] = (byte)Math.Clamp(shade + grain, 0, 255);
+                rgba[idx + 2] = (byte)Math.Clamp(shade + grain - 4, 0, 255);
+                rgba[idx + 3] = 24;
+            }
+        }
+        return (rgba, hmap);
+    }
+
+    private static byte[] PaintNightWindowsTexture1024()
+    {
+        // High-res 1024x1024 additive night lightmap (eut2.lightmap.night.rfx):
+        // Black = unlit wall/dark room; warm golden apartments, cool-white offices & cozy lit ground-floor shops!
+        const int W = 1024, H = 1024;
         var rgba = new byte[W * H * 4];
         const int rows = 4;
         const int cols = 6;
@@ -1401,6 +2021,7 @@ internal static class ProceduralBuildingGenerator
         {
             var row = y / rowH;
             var ly = y % rowH;
+            var isGround = row == rows - 1;
             for (var x = 0; x < W; x++)
             {
                 var col = x / colW;
@@ -1408,85 +2029,127 @@ internal static class ProceduralBuildingGenerator
                 var idx = (y * W + x) * 4;
 
                 var h = ((row * 31 + col * 67 + 13) ^ (row * 7)) % 17;
-                var isLit = h is 1 or 3 or 5 or 7 or 10 or 12 or 15;
-                if (isLit && lx >= 16 && lx < colW - 16 && ly >= 26 && ly < rowH - 26)
+                var isLit = isGround ? (h % 3 != 0) : (h is 1 or 3 or 5 or 7 or 10 or 12 or 15);
+                var padX = isGround ? 22 : 30;
+                var topY = isGround ? 36 : 48;
+                var botY = isGround ? rowH - 22 : rowH - 48;
+
+                if (isLit && lx >= padX && lx < colW - padX && ly >= topY && ly < botY)
                 {
-                    var onMullion = Math.Abs(lx - colW / 2) <= 2 || Math.Abs(ly - rowH / 2) <= 2;
+                    var onMullion = Math.Abs(lx - colW / 2) <= 3 || (!isGround && Math.Abs(ly - rowH / 2) <= 3);
                     if (!onMullion)
                     {
-                        var grad = 1.0f - MathF.Abs(ly - rowH * 0.5f) / (rowH * 0.45f) * 0.25f;
-                        var isCoolOffice = h is 7 or 15;
-                        rgba[idx] = (byte)Math.Clamp((int)((isCoolOffice ? 196 : 252) * grad), 0, 255);
-                        rgba[idx + 1] = (byte)Math.Clamp((int)((isCoolOffice ? 220 : 212) * grad), 0, 255);
-                        rgba[idx + 2] = (byte)Math.Clamp((int)((isCoolOffice ? 246 : 132) * grad), 0, 255);
+                        var relY = (ly - topY) / (float)Math.Max(1, botY - topY);
+                        var grad = 1.0f - MathF.Abs(relY - 0.42f) * 0.35f;
+                        var blindShade = (h == 10 && relY < 0.35f) ? 0.35f : 1.0f;
+                        var isCoolOffice = !isGround && (h is 7 or 15);
+                        var rCol = isGround ? 255f : (isCoolOffice ? 196f : 252f);
+                        var gCol = isGround ? 216f : (isCoolOffice ? 222f : 208f);
+                        var bCol = isGround ? 142f : (isCoolOffice ? 250f : 124f);
+                        rgba[idx] = (byte)Math.Clamp((int)(rCol * grad * blindShade), 0, 255);
+                        rgba[idx + 1] = (byte)Math.Clamp((int)(gCol * grad * blindShade), 0, 255);
+                        rgba[idx + 2] = (byte)Math.Clamp((int)(bCol * grad * blindShade), 0, 255);
                         rgba[idx + 3] = 255;
                         continue;
                     }
                 }
-                rgba[idx] = 0;
-                rgba[idx + 1] = 0;
-                rgba[idx + 2] = 0;
-                rgba[idx + 3] = 255;
+                rgba[idx] = 0; rgba[idx + 1] = 0; rgba[idx + 2] = 0; rgba[idx + 3] = 255;
             }
         }
         return rgba;
     }
 
-    private static byte[] PaintRoofTexture512(string pack)
+    private static byte[] PaintNeonSignTexture512()
     {
+        // 4 vertical neon/LED commercial signage strips side-by-side (0..0.25, 0.25..0.5, 0.5..0.75, 0.75..1.0)
+        // Vivid cyan, magenta-rose, warm gold, and emerald neon bars with stylized glowing character blocks!
         const int W = 512, H = 512;
+        var rgba = new byte[W * H * 4];
+        (byte R, byte G, byte B)[] palettes =
+        [
+            (48, 224, 255),  // Electric cyan
+            (255, 76, 168),  // Tokyo magenta
+            (255, 198, 56),  // Times Sq gold/amber
+            (68, 244, 152),  // Orchard emerald
+        ];
+
+        for (var y = 0; y < H; y++)
+        {
+            for (var x = 0; x < W; x++)
+            {
+                var strip = Math.Clamp(x / 128, 0, 3);
+                var lx = x % 128;
+                var idx = (y * W + x) * 4;
+                var (pr, pg, pb) = palettes[strip];
+
+                // Glowing border frame around each vertical neon blade
+                var onBorder = lx >= 8 && lx < 120 && y >= 10 && y < H - 10
+                    && (lx < 15 || lx >= 113 || y < 18 || y >= H - 18);
+                // Stylized glowing glyph blocks down the center
+                var cellY = y / 64;
+                var cy = y % 64;
+                var glyphSeed = (strip * 17 + cellY * 29 + 5) % 5;
+                var inGlyph = lx >= 26 && lx < 102 && cy >= 14 && cy < 50
+                    && ((glyphSeed == 0 && (cy < 24 || Math.Abs(lx - 64) < 12))
+                        || (glyphSeed == 1 && (lx < 40 || lx > 88 || Math.Abs(cy - 32) < 6))
+                        || (glyphSeed == 2 && (cy < 22 || cy > 42 || Math.Abs(lx - 64) < 10))
+                        || (glyphSeed == 3 && ((lx - 64) * (lx - 64) + (cy - 32) * (cy - 32) < 420))
+                        || (glyphSeed == 4 && (Math.Abs(cy - 32) < 7 || Math.Abs(lx - 46) < 7 || Math.Abs(lx - 82) < 7)));
+
+                if (inGlyph)
+                {
+                    rgba[idx] = (byte)Math.Min(255, pr + 40);
+                    rgba[idx + 1] = (byte)Math.Min(255, pg + 40);
+                    rgba[idx + 2] = (byte)Math.Min(255, pb + 40);
+                    rgba[idx + 3] = 255;
+                }
+                else if (onBorder)
+                {
+                    rgba[idx] = pr;
+                    rgba[idx + 1] = pg;
+                    rgba[idx + 2] = pb;
+                    rgba[idx + 3] = 255;
+                }
+                else if (lx >= 15 && lx < 113 && y >= 18 && y < H - 18)
+                {
+                    // Soft backlight halo inside signboard
+                    rgba[idx] = (byte)(pr / 5);
+                    rgba[idx + 1] = (byte)(pg / 5);
+                    rgba[idx + 2] = (byte)(pb / 5);
+                    rgba[idx + 3] = 255;
+                }
+                else
+                {
+                    rgba[idx] = 0; rgba[idx + 1] = 0; rgba[idx + 2] = 0; rgba[idx + 3] = 255;
+                }
+            }
+        }
+        return rgba;
+    }
+
+    private static byte[] PaintBeaconRedTexture64()
+    {
+        const int W = 64, H = 64;
         var rgba = new byte[W * H * 4];
         for (var y = 0; y < H; y++)
         {
             for (var x = 0; x < W; x++)
             {
-                var grain = (((x * 53 + y * 97) ^ ((x >> 3) * 31)) & 15) - 7;
-                int r, g, b;
-                if (pack == "roof_terracotta")
-                {
-                    var tileRow = y / 16;
-                    var tileCol = (x + (tileRow % 2) * 8) / 16;
-                    var tv = ((tileRow * 17 + tileCol * 31) & 15) - 7;
-                    var seam = (y % 16 < 2) || ((x + (tileRow % 2) * 8) % 16 < 2);
-                    r = (seam ? 132 : 186) + tv + grain / 2;
-                    g = (seam ? 66 : 94) + tv / 2 + grain / 2;
-                    b = (seam ? 48 : 64) + grain / 2;
-                }
-                else if (pack == "roof_slate")
-                {
-                    var tileRow = y / 18;
-                    var off = (tileRow % 2) * 12;
-                    var seam = (y % 18 < 2) || ((x + off) % 24 < 2);
-                    var tv = ((tileRow * 23 + (x + off) / 24 * 19) & 15) - 7;
-                    r = (seam ? 54 : 78) + tv / 2 + grain / 2;
-                    g = (seam ? 58 : 84) + tv / 2 + grain / 2;
-                    b = (seam ? 66 : 94) + tv / 2 + grain / 2;
-                }
-                else if (pack == "roof_copper")
-                {
-                    var rib = (x % 32) < 3;
-                    r = (rib ? 64 : 84) + grain;
-                    g = (rib ? 104 : 126) + grain;
-                    b = (rib ? 92 : 114) + grain;
-                }
-                else
-                {
-                    var grid = (x % 64 < 2) || (y % 64 < 2);
-                    r = (grid ? 114 : 134) + grain;
-                    g = (grid ? 116 : 136) + grain;
-                    b = (grid ? 118 : 138) + grain;
-                }
+                var dx = (x - 31.5f) / 30f;
+                var dy = (y - 31.5f) / 30f;
+                var d = MathF.Sqrt(dx * dx + dy * dy);
+                var glow = Math.Clamp(1.15f - d * 0.7f, 0.25f, 1.0f);
                 var idx = (y * W + x) * 4;
-                rgba[idx] = (byte)Math.Clamp(r, 0, 255);
-                rgba[idx + 1] = (byte)Math.Clamp(g, 0, 255);
-                rgba[idx + 2] = (byte)Math.Clamp(b, 0, 255);
+                rgba[idx] = (byte)(255 * glow);
+                rgba[idx + 1] = (byte)(36 * glow);
+                rgba[idx + 2] = (byte)(24 * glow);
                 rgba[idx + 3] = 255;
             }
         }
         return rgba;
     }
 
-    internal static void WriteTobj(string tobjPath, string ddsRelPath)
+    internal static void WriteTobj(string tobjPath, string ddsRelPath, bool linearColorSpace = false)
     {
         var tobj = new Tobj
         {
@@ -1499,7 +2162,7 @@ internal static class ProceduralBuildingGenerator
             AddrW = TobjAddr.ClampToEdge,
             Compress = true,
             Anisotropic = true,
-            ColorSpace = TobjColorSpace.Srgb,
+            ColorSpace = linearColorSpace ? TobjColorSpace.Linear : TobjColorSpace.Srgb,
             TexturePath = ddsRelPath,
             Unknown4 = 1,
             Unknown10 = 1,
@@ -1533,16 +2196,46 @@ internal static class ProceduralBuildingGenerator
         File.WriteAllText(matPath, mat, new UTF8Encoding(false));
     }
 
-    private static void WriteReflectiveWallDdsAndTobjAndMat(string dir, string baseName, byte[] rgba, int width, int height, float envFactor, float shininess, float spec)
+    private static void WriteDxt5DdsAndTobjAndMat(
+        string dir,
+        string baseName,
+        byte[] rgbaSpec, int w, int h,
+        float shininess,
+        float spec)
     {
-        var ddsPath = Path.Combine(dir, $"{baseName}.dds");
-        var tobjPath = Path.Combine(dir, $"{baseName}.tobj");
-        var matPath = Path.Combine(dir, $"{baseName}.mat");
+        WriteMipmappedDxt5Dds(Path.Combine(dir, $"{baseName}.dds"), rgbaSpec, w, h);
+        WriteTobj(Path.Combine(dir, $"{baseName}.tobj"), $"/model/wf_custom/{baseName}.dds", linearColorSpace: false);
 
-        WriteMipmappedDxt1Dds(ddsPath, rgba, width, height);
-        WriteTobj(tobjPath, $"/model/wf_custom/{baseName}.dds");
+        // Verified native ETS2 1.62 shader: 1024x1024 DXT5 RGB Albedo + Alpha Specular Mask (matte brick vs glossy glass!)
+        var mat = string.Format(
+            CultureInfo.InvariantCulture,
+            "effect : \"eut2.dif.spec.rfx\" {{\n" +
+            "\tadditional_ambient : 0.000000\n" +
+            "\tdiffuse : {{ 0.820000 , 0.820000 , 0.820000 }}\n" +
+            "\treflection : 0.000000\n" +
+            "\tshininess : {0:F6}\n" +
+            "\tspecular : {{ {1:F6} , {1:F6} , {1:F6} }}\n" +
+            "\ttexture : \"texture_base\" {{\n" +
+            "\t\tsource : \"/model/wf_custom/{2}.tobj\"\n" +
+            "\t\tsampler : default\n" +
+            "\t}}\n" +
+            "}}\n",
+            shininess, spec, baseName);
+        File.WriteAllText(Path.Combine(dir, $"{baseName}.mat"), mat, new UTF8Encoding(false));
+    }
 
-        // Verified native ETS2 1.62 shader from base.scs cross_tower.pmd (glossy Fresnel sky reflections!)
+    private static void WriteReflectiveDxt5DdsAndTobjAndMat(
+        string dir,
+        string baseName,
+        byte[] rgbaSpec, int w, int h,
+        float envFactor,
+        float shininess,
+        float spec)
+    {
+        WriteMipmappedDxt5Dds(Path.Combine(dir, $"{baseName}.dds"), rgbaSpec, w, h);
+        WriteTobj(Path.Combine(dir, $"{baseName}.tobj"), $"/model/wf_custom/{baseName}.dds", linearColorSpace: false);
+
+        // Verified native ETS2 1.62 shader from base.scs cross_tower.pmd: Fresnel sky reflections + DXT5 specular alpha!
         var mat = string.Format(
             CultureInfo.InvariantCulture,
             "effect : \"eut2.dif.spec.add.env.rfx\" {{\n" +
@@ -1566,10 +2259,10 @@ internal static class ProceduralBuildingGenerator
             "\t}}\n" +
             "}}\n",
             envFactor, shininess, spec, baseName);
-        File.WriteAllText(matPath, mat, new UTF8Encoding(false));
+        File.WriteAllText(Path.Combine(dir, $"{baseName}.mat"), mat, new UTF8Encoding(false));
     }
 
-    private static void WriteNightLightmapDdsAndTobjAndMat(string dir, string baseName, byte[] rgba, int width, int height)
+    private static void WriteNightLightmapDdsAndTobjAndMat(string dir, string baseName, byte[] rgba, int width, int height, float luminanceOutput = 42f)
     {
         var ddsPath = Path.Combine(dir, $"{baseName}.dds");
         var tobjPath = Path.Combine(dir, $"{baseName}.tobj");
@@ -1578,7 +2271,6 @@ internal static class ProceduralBuildingGenerator
         WriteMipmappedDxt1Dds(ddsPath, rgba, width, height);
         WriteTobj(tobjPath, $"/model/wf_custom/{baseName}.dds");
 
-        // Verified native ETS2 1.62 shader from base.scs cross_tower.pmd (additive night-only window illumination!)
         var mat = string.Format(
             CultureInfo.InvariantCulture,
             "effect : \"eut2.lightmap.night.rfx\" {{\n" +
@@ -1586,18 +2278,18 @@ internal static class ProceduralBuildingGenerator
             "\tdiffuse : {{ 1.000000 , 1.000000 , 1.000000 }}\n" +
             "\tenv_factor : {{ 0.000000 , 0.000000 , 0.000000 }}\n" +
             "\tluminance_night : 0.000000\n" +
-            "\tluminance_output : 42.000000\n" +
+            "\tluminance_output : {0:F6}\n" +
             "\tspecular : {{ 0.000000 , 0.000000 , 0.000000 }}\n" +
             "\ttexture : \"texture_base\" {{\n" +
-            "\t\tsource : \"/model/wf_custom/{0}.tobj\"\n" +
+            "\t\tsource : \"/model/wf_custom/{1}.tobj\"\n" +
             "\t\tsampler : default\n" +
             "\t}}\n" +
             "}}\n",
-            baseName);
+            luminanceOutput, baseName);
         File.WriteAllText(matPath, mat, new UTF8Encoding(false));
     }
 
-    internal static void WriteDecalOverDdsAndTobjAndMat(string dir, string baseName, byte[] rgba, int width, int height, int queueBias, float shininess = 12f, float spec = 0.04f)
+    internal static void WriteDecalOverDdsAndTobjAndMat(string dir, string baseName, byte[] rgba, int width, int height, int queueBias, float shininess = 12f, float spec = 0.04f, float diffuse = 0.80f)
     {
         var ddsPath = Path.Combine(dir, $"{baseName}.dds");
         var tobjPath = Path.Combine(dir, $"{baseName}.tobj");
@@ -1606,26 +2298,25 @@ internal static class ProceduralBuildingGenerator
         WriteMipmappedDxt1Dds(ddsPath, rgba, width, height);
         WriteTobj(tobjPath, $"/model/wf_custom/{baseName}.dds");
 
-        // Verified native ETS2 1.62 ground decal overlay shader from base.scs (zero Z-fighting over terrain/asphalt!)
         var mat = string.Format(
             CultureInfo.InvariantCulture,
             "effect : \"eut2.dif.decal.over.rfx\" {{\n" +
             "\tadditional_ambient : 0.000000\n" +
-            "\tdiffuse : {{ 0.840000 , 0.840000 , 0.840000 }}\n" +
+            "\tdiffuse : {{ {0:F6} , {0:F6} , {0:F6} }}\n" +
             "\treflection : 0.000000\n" +
-            "\tshininess : {0:F6}\n" +
-            "\tspecular : {{ {1:F6} , {1:F6} , {1:F6} }}\n" +
-            "\tqueue_bias : {2}\n" +
+            "\tshininess : {1:F6}\n" +
+            "\tspecular : {{ {2:F6} , {2:F6} , {2:F6} }}\n" +
+            "\tqueue_bias : {3}\n" +
             "\ttexture : \"texture_base\" {{\n" +
-            "\t\tsource : \"/model/wf_custom/{3}.tobj\"\n" +
+            "\t\tsource : \"/model/wf_custom/{4}.tobj\"\n" +
             "\t\tsampler : default\n" +
             "\t}}\n" +
             "}}\n",
-            shininess, spec, queueBias, baseName);
+            diffuse, shininess, spec, queueBias, baseName);
         File.WriteAllText(matPath, mat, new UTF8Encoding(false));
     }
 
-    internal static void WriteMipmappedDxt1Dds(string path, byte[] topRgba, int w, int h)
+    private static List<(int W, int H, byte[] Rgba)> BuildMipChain(byte[] topRgba, int w, int h)
     {
         var mips = new List<(int W, int H, byte[] Rgba)> { (w, h, topRgba) };
         var curW = w;
@@ -1640,7 +2331,7 @@ internal static class ProceduralBuildingGenerator
             {
                 for (var x = 0; x < nw; x++)
                 {
-                    int sr = 0, sg = 0, sb = 0, cnt = 0;
+                    int sr = 0, sg = 0, sb = 0, sa = 0, cnt = 0;
                     for (var dy = 0; dy < 2; dy++)
                     {
                         var sy = Math.Min(curH - 1, y * 2 + dy);
@@ -1648,42 +2339,125 @@ internal static class ProceduralBuildingGenerator
                         {
                             var sx = Math.Min(curW - 1, x * 2 + dx);
                             var si = (sy * curW + sx) * 4;
-                            sr += cur[si]; sg += cur[si + 1]; sb += cur[si + 2]; cnt++;
+                            sr += cur[si]; sg += cur[si + 1]; sb += cur[si + 2]; sa += cur[si + 3]; cnt++;
                         }
                     }
                     var di = (y * nw + x) * 4;
                     next[di] = (byte)(sr / cnt);
                     next[di + 1] = (byte)(sg / cnt);
                     next[di + 2] = (byte)(sb / cnt);
-                    next[di + 3] = 255;
+                    next[di + 3] = (byte)(sa / cnt);
                 }
             }
             mips.Add((nw, nh, next));
             curW = nw; curH = nh; cur = next;
         }
+        return mips;
+    }
 
+    internal static void WriteMipmappedDxt1Dds(string path, byte[] topRgba, int w, int h)
+    {
+        var mips = BuildMipChain(topRgba, w, h);
         using var fs = File.Create(path);
         using var bw = new BinaryWriter(fs);
 
+        WriteDdsHeader(bw, w, h, mips.Count, "DXT1", 8);
+        foreach (var (mw, mh, mrgba) in mips)
+            EncodeDxt1Level(bw, mrgba, mw, mh);
+    }
+
+    internal static void WriteMipmappedDxt5Dds(string path, byte[] topRgba, int w, int h)
+    {
+        var mips = BuildMipChain(topRgba, w, h);
+        using var fs = File.Create(path);
+        using var bw = new BinaryWriter(fs);
+
+        WriteDdsHeader(bw, w, h, mips.Count, "DXT5", 16);
+        foreach (var (mw, mh, mrgba) in mips)
+            EncodeDxt5Level(bw, mrgba, mw, mh);
+    }
+
+    private static void WriteDdsHeader(BinaryWriter bw, int w, int h, int mipCount, string fourCc, int bytesPerBlock)
+    {
         bw.Write(Encoding.ASCII.GetBytes("DDS "));
         bw.Write(124u);
         bw.Write(0x000A1007u);
         bw.Write((uint)h);
         bw.Write((uint)w);
-        bw.Write((uint)(Math.Max(1, (w + 3) / 4) * Math.Max(1, (h + 3) / 4) * 8));
+        bw.Write((uint)(Math.Max(1, (w + 3) / 4) * Math.Max(1, (h + 3) / 4) * bytesPerBlock));
         bw.Write(0u);
-        bw.Write((uint)mips.Count);
+        bw.Write((uint)mipCount);
         for (var i = 0; i < 11; i++) bw.Write(0u);
         bw.Write(32u);
         bw.Write(0x4u);
-        bw.Write(Encoding.ASCII.GetBytes("DXT1"));
+        bw.Write(Encoding.ASCII.GetBytes(fourCc));
         bw.Write(0u); bw.Write(0u); bw.Write(0u); bw.Write(0u); bw.Write(0u);
         bw.Write(0x00401008u);
         bw.Write(0u); bw.Write(0u); bw.Write(0u); bw.Write(0u);
+    }
 
-        foreach (var (mw, mh, mrgba) in mips)
+    private static void EncodeDxt5Level(BinaryWriter bw, byte[] rgba, int w, int h)
+    {
+        var blocksX = Math.Max(1, (w + 3) / 4);
+        var blocksY = Math.Max(1, (h + 3) / 4);
+        Span<int> br = stackalloc int[16];
+        Span<int> bg = stackalloc int[16];
+        Span<int> bb = stackalloc int[16];
+        Span<int> ba = stackalloc int[16];
+        Span<int> aPal = stackalloc int[8];
+
+        for (var by = 0; by < blocksY; by++)
         {
-            EncodeDxt1Level(bw, mrgba, mw, mh);
+            for (var bx = 0; bx < blocksX; bx++)
+            {
+                int minR = 255, minG = 255, minB = 255, minA = 255;
+                int maxR = 0, maxG = 0, maxB = 0, maxA = 0;
+                for (var py = 0; py < 4; py++)
+                {
+                    var sy = Math.Min(h - 1, by * 4 + py);
+                    for (var px = 0; px < 4; px++)
+                    {
+                        var sx = Math.Min(w - 1, bx * 4 + px);
+                        var si = (sy * w + sx) * 4;
+                        var r = rgba[si]; var g = rgba[si + 1]; var b = rgba[si + 2]; var a = rgba[si + 3];
+                        var k = py * 4 + px;
+                        br[k] = r; bg[k] = g; bb[k] = b; ba[k] = a;
+                        if (r < minR) minR = r; if (g < minG) minG = g; if (b < minB) minB = b; if (a < minA) minA = a;
+                        if (r > maxR) maxR = r; if (g > maxG) maxG = g; if (b > maxB) maxB = b; if (a > maxA) maxA = a;
+                    }
+                }
+
+                // 8-byte BC3 interpolated alpha block (a0 > a1 => 8-level ramp)
+                var a0 = (byte)maxA;
+                var a1 = (byte)minA;
+                bw.Write(a0);
+                bw.Write(a1);
+                ulong aBits = 0UL;
+                if (a0 != a1)
+                {
+                    aPal[0] = a0;
+                    aPal[1] = a1;
+                    for (var j = 1; j <= 6; j++)
+                        aPal[j + 1] = ((7 - j) * a0 + j * a1) / 7;
+                    for (var k = 0; k < 16; k++)
+                    {
+                        var av = ba[k];
+                        uint best = 0;
+                        var bestD = Math.Abs(av - aPal[0]);
+                        for (uint p = 1; p < 8; p++)
+                        {
+                            var d = Math.Abs(av - aPal[(int)p]);
+                            if (d < bestD) { bestD = d; best = p; }
+                        }
+                        aBits |= (ulong)best << (k * 3);
+                    }
+                }
+                for (var bIdx = 0; bIdx < 6; bIdx++)
+                    bw.Write((byte)((aBits >> (bIdx * 8)) & 0xFF));
+
+                // 8-byte RGB565 block
+                WriteDxtRgbBlock(bw, br, bg, bb, minR, minG, minB, maxR, maxG, maxB);
+            }
         }
     }
 
@@ -1716,47 +2490,56 @@ internal static class ProceduralBuildingGenerator
                     }
                 }
 
-                var insR = (maxR - minR) >> 4;
-                var insG = (maxG - minG) >> 4;
-                var insB = (maxB - minB) >> 4;
-                maxR = Math.Max(0, maxR - insR); maxG = Math.Max(0, maxG - insG); maxB = Math.Max(0, maxB - insB);
-                minR = Math.Min(255, minR + insR); minG = Math.Min(255, minG + insG); minB = Math.Min(255, minB + insB);
-
-                var c0 = PackRgb565(maxR, maxG, maxB);
-                var c1 = PackRgb565(minR, minG, minB);
-                if (c0 < c1) (c0, c1) = (c1, c0);
-                if (c0 == c1)
-                {
-                    bw.Write(c0);
-                    bw.Write(c1);
-                    bw.Write(0u);
-                    continue;
-                }
-
-                UnpackRgb565(c0, out var p0r, out var p0g, out var p0b);
-                UnpackRgb565(c1, out var p1r, out var p1g, out var p1b);
-                var p2r = (2 * p0r + p1r) / 3; var p2g = (2 * p0g + p1g) / 3; var p2b = (2 * p0b + p1b) / 3;
-                var p3r = (p0r + 2 * p1r) / 3; var p3g = (p0g + 2 * p1g) / 3; var p3b = (p0b + 2 * p1b) / 3;
-
-                uint bits = 0;
-                for (var k = 0; k < 16; k++)
-                {
-                    var d0 = DistSq(br[k], bg[k], bb[k], p0r, p0g, p0b);
-                    var d1 = DistSq(br[k], bg[k], bb[k], p1r, p1g, p1b);
-                    var d2 = DistSq(br[k], bg[k], bb[k], p2r, p2g, p2b);
-                    var d3 = DistSq(br[k], bg[k], bb[k], p3r, p3g, p3b);
-                    uint best = 0;
-                    var bestD = d0;
-                    if (d1 < bestD) { bestD = d1; best = 1; }
-                    if (d2 < bestD) { bestD = d2; best = 2; }
-                    if (d3 < bestD) { best = 3; }
-                    bits |= best << (k * 2);
-                }
-                bw.Write(c0);
-                bw.Write(c1);
-                bw.Write(bits);
+                WriteDxtRgbBlock(bw, br, bg, bb, minR, minG, minB, maxR, maxG, maxB);
             }
         }
+    }
+
+    private static void WriteDxtRgbBlock(
+        BinaryWriter bw,
+        Span<int> br, Span<int> bg, Span<int> bb,
+        int minR, int minG, int minB,
+        int maxR, int maxG, int maxB)
+    {
+        var insR = (maxR - minR) >> 4;
+        var insG = (maxG - minG) >> 4;
+        var insB = (maxB - minB) >> 4;
+        maxR = Math.Max(0, maxR - insR); maxG = Math.Max(0, maxG - insG); maxB = Math.Max(0, maxB - insB);
+        minR = Math.Min(255, minR + insR); minG = Math.Min(255, minG + insG); minB = Math.Min(255, minB + insB);
+
+        var c0 = PackRgb565(maxR, maxG, maxB);
+        var c1 = PackRgb565(minR, minG, minB);
+        if (c0 < c1) (c0, c1) = (c1, c0);
+        if (c0 == c1)
+        {
+            bw.Write(c0);
+            bw.Write(c1);
+            bw.Write(0u);
+            return;
+        }
+
+        UnpackRgb565(c0, out var p0r, out var p0g, out var p0b);
+        UnpackRgb565(c1, out var p1r, out var p1g, out var p1b);
+        var p2r = (2 * p0r + p1r) / 3; var p2g = (2 * p0g + p1g) / 3; var p2b = (2 * p0b + p1b) / 3;
+        var p3r = (p0r + 2 * p1r) / 3; var p3g = (p0g + 2 * p1g) / 3; var p3b = (p0b + 2 * p1b) / 3;
+
+        uint bits = 0;
+        for (var k = 0; k < 16; k++)
+        {
+            var d0 = DistSq(br[k], bg[k], bb[k], p0r, p0g, p0b);
+            var d1 = DistSq(br[k], bg[k], bb[k], p1r, p1g, p1b);
+            var d2 = DistSq(br[k], bg[k], bb[k], p2r, p2g, p2b);
+            var d3 = DistSq(br[k], bg[k], bb[k], p3r, p3g, p3b);
+            uint best = 0;
+            var bestD = d0;
+            if (d1 < bestD) { bestD = d1; best = 1; }
+            if (d2 < bestD) { bestD = d2; best = 2; }
+            if (d3 < bestD) { best = 3; }
+            bits |= best << (k * 2);
+        }
+        bw.Write(c0);
+        bw.Write(c1);
+        bw.Write(bits);
     }
 
     private static ushort PackRgb565(int r, int g, int b) =>

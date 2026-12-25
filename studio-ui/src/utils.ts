@@ -469,6 +469,34 @@ export function summarizeValidationMetrics(
     });
   }
 
+  const trees = num("boulevard_tree_count");
+  if (trees !== null && trees > 0) {
+    pills.push({
+      label: "Trees",
+      value: `${trees} street & park`,
+      tone: "ok",
+    });
+  }
+
+  const parkedCars = num("parked_car_count");
+  if (parkedCars !== null && parkedCars > 0) {
+    pills.push({
+      label: "Parked Cars",
+      value: `${parkedCars} curb`,
+      tone: "ok",
+    });
+  }
+
+  const neonSigns = num("neon_sign_count");
+  const awnings = num("awning_count");
+  if ((neonSigns !== null && neonSigns > 0) || (awnings !== null && awnings > 0)) {
+    pills.push({
+      label: "3D Streetlife",
+      value: `${awnings ?? 0} awnings · ${neonSigns ?? 0} neon`,
+      tone: "ok",
+    });
+  }
+
   const streetSigns = num("dynamic_street_sign_count");
   if (streetSigns !== null && streetSigns > 0) {
     pills.push({

@@ -97,6 +97,13 @@ internal static class LivingCityBuilder
             return (bestDist, minAllowance, bestDir, bestProj, bestHalfW);
         }
 
+        /// <summary>
+        /// Returns the minimum clearance (distance minus carriageway half-width) from <paramref name="pt"/>
+        /// to EVERY nearby road segment within <paramref name="searchRadiusM"/> (handles wider neighboring roads at junctions).
+        /// </summary>
+        public float MinEdgeClearance(Vector2 pt, float searchRadiusM = 35f) =>
+            Query(pt, searchRadiusM).MaxAllowedModelRadius + 3.5f;
+
         public bool SegmentIntrudesAnyRoad(Vector2 p0, Vector2 p1, float extraMarginM = 3.2f)
         {
             var steps = Math.Clamp((int)MathF.Ceiling(Vector2.Distance(p0, p1) / 6f), 2, 16);
@@ -1433,5 +1440,451 @@ internal static class LivingCityBuilder
         }
 
         return placed;
+    }
+
+    public sealed record StreetscapeMetrics(
+        int BoulevardTreesPlaced = 0,
+        int ParkTreesPlaced = 0,
+        int ParkedCarsPlaced = 0,
+        int StreetFurniturePlaced = 0,
+        int WaterfrontPropsPlaced = 0);
+
+    /// <summary>
+    /// v0.10.0 "Photoreal Living Streetscape" Builder:
+    ///   1. Regional boulevard curb trees (palms in Singapore/Tropics, decorative street trees in NYC/EU/Tokyo,
+    ///      eucalypts in Australia, conifers in Alps) with base iron tree-grates + lush 3D park trees!
+    ///   2. Static curb-parked cars (BMW5, Audi A3, Passat, Kia, Duster, Tourer, Talisman, Peugeot, Transit, bikes)
+    ///      neatly aligned along urban streets with zero AI CPU overhead and zero lane intrusion!
+    ///   3. Modern glass bus shelters, city benches, cafe umbrella tables, concrete street planters &amp; waterfront craft!
+    /// </summary>
+    public static StreetscapeMetrics PlaceBoulevardTreesParkedCarsAndStreetLife(
+        Map map,
+        AssetCatalogInfo assets,
+        ProceduralBuildingGenerator.CustomAssetRegistry registry,
+        TileVectorsDto tile,
+        float offX,
+        float offZ,
+        double originLat,
+        double originLon,
+        RoadSpatialIndex roadIndex,
+        List<PlacedBuildingFootprint> placedBuildings,
+        List<(Vector2 Center, float Radius)> reservedZones,
+        Vector2 spawnPos2D,
+        Func<float, float, float>? sampleConformedSurfaceY,
+        HashSet<string> outUniqueModels,
+        HashSet<string> outUniqueLookVariants)
+    {
+        var bldSpatial = new Dictionary<(int, int), List<PlacedBuildingFootprint>>();
+        foreach (var b in placedBuildings)
+        {
+            var gx = (int)MathF.Floor(b.Center.X / 80f);
+            var gz = (int)MathF.Floor(b.Center.Y / 80f);
+            if (!bldSpatial.TryGetValue((gx, gz), out var bl)) { bl = []; bldSpatial[(gx, gz)] = bl; }
+            bl.Add(b);
+        }
+
+        bool HasUrbanBuildingNear(Vector2 pt, float radiusM)
+        {
+            var gx = (int)MathF.Floor(pt.X / 80f);
+            var gz = (int)MathF.Floor(pt.Y / 80f);
+            var r2 = radiusM * radiusM;
+            for (var dz = -1; dz <= 1; dz++)
+                for (var dx = -1; dx <= 1; dx++)
+                    if (bldSpatial.TryGetValue((gx + dx, gz + dz), out var bl))
+                        foreach (var b in bl)
+                            if (Vector2.DistanceSquared(b.Center, pt) <= r2) return true;
+            return false;
+        }
+
+        bool HitsAnyBuildingFootprint(Vector2 pt, float padM)
+        {
+            var gx = (int)MathF.Floor(pt.X / 80f);
+            var gz = (int)MathF.Floor(pt.Y / 80f);
+            for (var dz = -1; dz <= 1; dz++)
+                for (var dx = -1; dx <= 1; dx++)
+                    if (bldSpatial.TryGetValue((gx + dx, gz + dz), out var bl))
+                        foreach (var b in bl)
+                        {
+                            if (b.MinHeightM >= 4.0f) continue;
+                            var r = b.Radius + padM;
+                            if (Vector2.DistanceSquared(b.Center, pt) > r * r) continue;
+                            if (ProceduralBuildingGenerator.PointInPolygon2D(pt - b.Center, b.LocalPoly)) return true;
+                            for (var i = 0; i < b.LocalPoly.Count; i++)
+                            {
+                                var a = b.Center + b.LocalPoly[i];
+                                var c = b.Center + b.LocalPoly[(i + 1) % b.LocalPoly.Count];
+                                var ab = c - a;
+                                var l2 = ab.LengthSquared();
+                                var t = l2 > 1e-4f ? Math.Clamp(Vector2.Dot(pt - a, ab) / l2, 0f, 1f) : 0f;
+                                if (Vector2.DistanceSquared(pt, a + ab * t) < padM * padM) return true;
+                            }
+                        }
+            return false;
+        }
+
+        var tilePrefabPts = map.MapItems.Values.OfType<Prefab>()
+            .SelectMany(pf => pf.Nodes.Select(n => new Vector2(n.Position.X, n.Position.Z)))
+            .Where(p => p.X >= offX - 30f && p.X <= offX + 4030f && p.Y >= offZ - 30f && p.Y <= offZ + 4030f)
+            .ToList();
+        bool NearAnyPrefab(Vector2 pt, float radM)
+        {
+            var r2 = radM * radM;
+            foreach (var pn in tilePrefabPts)
+                if (Vector2.DistanceSquared(pn, pt) < r2) return true;
+            return false;
+        }
+
+        static bool IsBridgeOrTunnel(Road rd) =>
+            rd.Left.Railings.Models.Any(m => m.Model.ToString() is "37" or "28" or "36" or "74" or "145")
+            || rd.Right.Railings.Models.Any(m => m.Model.ToString() is "13" or "37" or "28");
+
+        var tileRoads = map.MapItems.Values.OfType<Road>()
+            .Where(rd =>
+            {
+                if (IsBridgeOrTunnel(rd)) return false;
+                var mid = (rd.Node.Position + rd.ForwardNode.Position) * 0.5f;
+                return mid.X >= offX && mid.X <= offX + 4000f && mid.Z >= offZ && mid.Z <= offZ + 4000f;
+            })
+            .OrderBy(rd => Vector2.DistanceSquared(
+                new Vector2((rd.Node.Position.X + rd.ForwardNode.Position.X) * 0.5f, (rd.Node.Position.Z + rd.ForwardNode.Position.Z) * 0.5f),
+                spawnPos2D))
+            .ToList();
+
+        // Determine regional tree pools from base_share.scs verified PMDs (carrying real PMD Look & Variant)!
+        var treeDict = assets.VerifiedBaseTreePmds;
+        var curbTreeEntries = new List<(string Token, string Look, string Variant)>();
+        var parkTreeEntries = new List<(string Token, string Look, string Variant)>();
+        if (treeDict is { Count: > 0 })
+        {
+            var isTropical = Math.Abs(originLat) <= 26.5;
+            var isAustralia = originLat <= -10.0 && originLon >= 110.0;
+            var isAlpine = originLat >= 45.5 && originLat <= 48.0 && originLon >= 5.8 && originLon <= 16.5;
+            var isMed = originLat >= 32.0 && originLat <= 44.5 && originLon >= -10.0 && originLon <= 42.0;
+
+            void RegisterTreeGroup(string group, List<(string Token, string Look, string Variant)> dest)
+            {
+                if (!treeDict.TryGetValue(group, out var trees)) return;
+                foreach (var tr in trees)
+                {
+                    var tok = registry.RegisterExternalBaseModel("wft", tr.PmdPath);
+                    if (!string.IsNullOrWhiteSpace(tok) && !dest.Any(e => e.Token == tok))
+                        dest.Add((tok, tr.Look, tr.Variant));
+                }
+            }
+
+            if (isTropical)
+            {
+                // Tropical boulevards (Singapore Orchard, Miami, Sao Paulo) lead with iconic palms!
+                RegisterTreeGroup("palm_tropical", curbTreeEntries);
+                RegisterTreeGroup("palm_tropical", parkTreeEntries);
+                RegisterTreeGroup("park_deciduous", parkTreeEntries);
+            }
+            else if (isAustralia)
+            {
+                RegisterTreeGroup("eucalypt", curbTreeEntries);
+                RegisterTreeGroup("urban_deciduous", curbTreeEntries);
+                RegisterTreeGroup("eucalypt", parkTreeEntries);
+                RegisterTreeGroup("park_deciduous", parkTreeEntries);
+            }
+            else if (isAlpine)
+            {
+                RegisterTreeGroup("urban_deciduous", curbTreeEntries);
+                RegisterTreeGroup("alpine_conifer", parkTreeEntries);
+                RegisterTreeGroup("park_deciduous", parkTreeEntries);
+            }
+            else if (isMed)
+            {
+                RegisterTreeGroup("med_cypress", curbTreeEntries);
+                RegisterTreeGroup("urban_deciduous", curbTreeEntries);
+                RegisterTreeGroup("med_cypress", parkTreeEntries);
+                RegisterTreeGroup("park_deciduous", parkTreeEntries);
+            }
+            else
+            {
+                RegisterTreeGroup("urban_deciduous", curbTreeEntries);
+                RegisterTreeGroup("park_deciduous", parkTreeEntries);
+            }
+        }
+
+        var placedTrees = new List<Vector2>();
+        var placedCars = new List<Vector2>();
+        var placedFurn = new List<Vector2>();
+        var boulevardTreeCount = 0;
+        var parkTreeCount = 0;
+        var parkedCarCount = 0;
+        var streetFurnCount = 0;
+        var waterfrontCount = 0;
+
+        // 1. REGIONAL BOULEVARD CURB TREES + TREE GRATES along urban sidewalks (breaks up flat concrete & casts real shadows!)
+        if (curbTreeEntries.Count > 0)
+        {
+            const int maxCurbTrees = 180;
+            foreach (var rd in tileRoads)
+            {
+                if (boulevardTreeCount >= maxCurbTrees) break;
+                var len = Vector2.Distance(
+                    new Vector2(rd.Node.Position.X, rd.Node.Position.Z),
+                    new Vector2(rd.ForwardNode.Position.X, rd.ForwardNode.Position.Z));
+                if (len < 22f) continue;
+                var mid2 = new Vector2((rd.Node.Position.X + rd.ForwardNode.Position.X) * 0.5f, (rd.Node.Position.Z + rd.ForwardNode.Position.Z) * 0.5f);
+                if (!HasUrbanBuildingNear(mid2, 65f)) continue;
+
+                var rhw = ScsMapBuilder.GetRoadHalfWidthM(rd.RoadType.ToString());
+                var treeOff = rhw + 2.85f;
+                var samples = Math.Clamp((int)(len / 26f), 1, 5);
+                for (var s = 0; s < samples && boulevardTreeCount < maxCurbTrees; s++)
+                {
+                    var t = (s + 0.5f) / samples;
+                    var (pos3, dir2, _) = ScsMapBuilder.EvaluateRoadSpline(rd, t);
+                    if (dir2.LengthSquared() < 1e-4f) continue;
+                    var d = Vector2.Normalize(dir2);
+                    var perp = new Vector2(-d.Y, d.X);
+
+                    foreach (var side in new[] { -1f, 1f })
+                    {
+                        if (boulevardTreeCount >= maxCurbTrees) break;
+                        var tp = new Vector2(pos3.X, pos3.Z) + perp * (side * treeOff);
+                        if (!IsInsideTile(tp, offX, offZ, 22f) || IsWaterAt(tile.Landcover, tp, offX, offZ)) continue;
+                        if (Vector2.DistanceSquared(tp, spawnPos2D) < 20f * 20f) continue;
+                        if (NearAnyPrefab(tp, 19f)) continue;
+                        if (placedTrees.Any(p => Vector2.DistanceSquared(p, tp) < 19f * 19f)) continue;
+                        if (roadIndex.MinEdgeClearance(tp, 35f) < 2.2f) continue;
+                        if (HitsAnyBuildingFootprint(tp, 1.9f)) continue;
+
+                        var gy = MathF.Min(pos3.Y + 0.04f, SampleGroundedY(tp.X, tp.Y, offX, offZ, 0.5f, sampleConformedSurfaceY, tile.Elevation));
+                        var entry = curbTreeEntries[(int)((rd.Uid + (ulong)boulevardTreeCount) % (ulong)curbTreeEntries.Count)];
+                        var yaw = ((rd.Uid + (ulong)boulevardTreeCount * 37UL) % 360UL) * (MathF.PI / 180f);
+                        var tm = Model.Add(map, new Vector3(tp.X, gy, tp.Y), new Token(entry.Token), entry.Variant, entry.Look);
+                        tm.Node.Rotation = Quaternion.CreateFromAxisAngle(Vector3.UnitY, yaw);
+                        tm.Collision = false;
+                        tm.ViewDistance = 520;
+                        outUniqueModels.Add(entry.Token);
+                        outUniqueLookVariants.Add($"{entry.Token}|{entry.Look}|{entry.Variant}");
+
+                        // Place iron tree-grate decal neatly around base of urban sidewalk tree
+                        if (assets.TreeGrateModel is not null)
+                        {
+                            PlaceModel(map, assets.TreeGrateModel, new Vector3(tp.X, gy + 0.05f, tp.Y),
+                                MathF.Atan2(d.X, d.Y), viewDist: 220, seedHash: rd.Uid, collision: false);
+                            outUniqueModels.Add(assets.TreeGrateModel.Token);
+                        }
+
+                        placedTrees.Add(tp);
+                        boulevardTreeCount++;
+                    }
+                }
+            }
+        }
+
+        // 2. LUSH 3D PARK SHADE TREES inside OSM parks (Central Park, Tuileries, Hyde Park, Tiergarten, Fort Canning!)
+        if (parkTreeEntries.Count > 0)
+        {
+            const int maxParkTrees = 120;
+            foreach (var pk in tile.Props.Where(p => p.Kind == "park" && p.PointsXy is { Count: >= 3 }).Take(28))
+            {
+                if (parkTreeCount >= maxParkTrees) break;
+                var (c, rad, ww, wd) = PolygonBounds(pk.PointsXy!, offX, offZ);
+                if (rad < 12f) continue;
+                var poly2 = pk.PointsXy!.Where(p => p is { Length: >= 2 }).Select(p => new Vector2((float)p[0] + offX, (float)p[1] + offZ)).ToList();
+                var target = Math.Clamp((int)(rad / 10f), 3, 14);
+                var spacing = Math.Clamp(rad * 0.42f, 12f, 26f);
+                for (var k = 0; k < target * 3 && parkTreeCount < maxParkTrees; k++)
+                {
+                    var ang = ((pk.Id * 17UL + (ulong)k * 137UL) % 360UL) * (MathF.PI / 180f);
+                    var rFrac = 0.15f + (((pk.Id + (ulong)k * 53UL) % 75UL) / 100f);
+                    var tp = c + new Vector2(MathF.Cos(ang) * ww * 0.42f * rFrac, MathF.Sin(ang) * wd * 0.42f * rFrac);
+                    if (!IsInsideTile(tp, offX, offZ, 22f) || IsWaterAt(tile.Landcover, tp, offX, offZ)) continue;
+                    if (!ProceduralBuildingGenerator.PointInPolygon2D(tp, poly2)) continue;
+                    if (Vector2.DistanceSquared(tp, spawnPos2D) < 22f * 22f) continue;
+                    if (placedTrees.Any(p => Vector2.DistanceSquared(p, tp) < spacing * spacing * 0.45f)) continue;
+                    if (roadIndex.MinEdgeClearance(tp, 35f) < 4.0f) continue;
+                    if (HitsAnyBuildingFootprint(tp, 3.2f)) continue;
+
+                    var gy = SampleGroundedY(tp.X, tp.Y, offX, offZ, 1.0f, sampleConformedSurfaceY, tile.Elevation);
+                    var entry = parkTreeEntries[(int)((pk.Id + (ulong)parkTreeCount) % (ulong)parkTreeEntries.Count)];
+                    var yaw = ((pk.Id + (ulong)parkTreeCount * 61UL) % 360UL) * (MathF.PI / 180f);
+                    var tm = Model.Add(map, new Vector3(tp.X, gy, tp.Y), new Token(entry.Token), entry.Variant, entry.Look);
+                    tm.Node.Rotation = Quaternion.CreateFromAxisAngle(Vector3.UnitY, yaw);
+                    tm.Collision = false;
+                    tm.ViewDistance = 680;
+                    outUniqueModels.Add(entry.Token);
+                    outUniqueLookVariants.Add($"{entry.Token}|{entry.Look}|{entry.Variant}");
+                    placedTrees.Add(tp);
+                    parkTreeCount++;
+                }
+            }
+        }
+
+        // 3. CURB-PARKED CARS along urban streets (zero AI overhead, crisp parallel parking outside lanes & intersections!)
+        if (assets.ParkedCars is { Count: > 0 })
+        {
+            const int maxParkedCars = 64;
+            var carPool = assets.ParkedCars;
+            foreach (var rd in tileRoads)
+            {
+                if (parkedCarCount >= maxParkedCars) break;
+                var len = Vector2.Distance(
+                    new Vector2(rd.Node.Position.X, rd.Node.Position.Z),
+                    new Vector2(rd.ForwardNode.Position.X, rd.ForwardNode.Position.Z));
+                if (len < 28f) continue;
+                var mid2 = new Vector2((rd.Node.Position.X + rd.ForwardNode.Position.X) * 0.5f, (rd.Node.Position.Z + rd.ForwardNode.Position.Z) * 0.5f);
+                if (!HasUrbanBuildingNear(mid2, 55f)) continue;
+                // Keep motorways free of curb-parked cars!
+                var rt = rd.RoadType.ToString();
+                if (rt is "ger14" or "ger11" or "un33_2m" or "un22_2m") continue;
+
+                var rhw = ScsMapBuilder.GetRoadHalfWidthM(rt);
+                var slots = Math.Clamp((int)(len / 28f), 1, 3);
+                for (var s = 0; s < slots && parkedCarCount < maxParkedCars; s++)
+                {
+                    var t = 0.25f + (s * 0.28f);
+                    if (t > 0.78f) break;
+                    var (pos3, dir2, _) = ScsMapBuilder.EvaluateRoadSpline(rd, t);
+                    if (dir2.LengthSquared() < 1e-4f) continue;
+                    var d = Vector2.Normalize(dir2);
+                    var perp = new Vector2(-d.Y, d.X);
+                    var side = ((rd.Uid + (ulong)s) % 2UL == 0) ? 1f : -1f;
+
+                    // Select specific vehicle first so clearance checks use its actual oriented width & length!
+                    var carAsset = carPool[(int)((rd.Uid + (ulong)parkedCarCount) % (ulong)carPool.Count)];
+                    var carHalfW = Math.Clamp(MathF.Min(carAsset.WidthM, carAsset.DepthM) * 0.5f, 0.85f, 1.45f);
+                    var carHalfL = Math.Clamp(MathF.Max(carAsset.WidthM, carAsset.DepthM) * 0.5f, 1.80f, 3.40f);
+                    var carOff = rhw + carHalfW + 1.25f;
+                    var cp = new Vector2(pos3.X, pos3.Z) + perp * (side * carOff);
+
+                    if (!IsInsideTile(cp, offX, offZ, 24f) || IsWaterAt(tile.Landcover, cp, offX, offZ)) continue;
+                    if (Vector2.DistanceSquared(cp, spawnPos2D) < 30f * 30f) continue;
+                    if (NearAnyPrefab(cp, 24f)) continue;
+                    if (placedCars.Any(p => Vector2.DistanceSquared(p, cp) < 11f * 11f)) continue;
+                    if (placedTrees.Any(p => Vector2.DistanceSquared(p, cp) < 4.5f * 4.5f)) continue;
+
+                    // Test ALL 4 oriented bounding corners + center against EVERY nearby road & building footprint
+                    var cFL = cp + d * carHalfL + perp * carHalfW;
+                    var cFR = cp + d * carHalfL - perp * carHalfW;
+                    var cRL = cp - d * carHalfL + perp * carHalfW;
+                    var cRR = cp - d * carHalfL - perp * carHalfW;
+                    if (roadIndex.MinEdgeClearance(cp, 35f) < carHalfW + 0.55f
+                        || roadIndex.MinEdgeClearance(cFL, 35f) < 0.55f
+                        || roadIndex.MinEdgeClearance(cFR, 35f) < 0.55f
+                        || roadIndex.MinEdgeClearance(cRL, 35f) < 0.55f
+                        || roadIndex.MinEdgeClearance(cRR, 35f) < 0.55f)
+                    {
+                        continue;
+                    }
+                    if (HitsAnyBuildingFootprint(cp, carHalfW + 0.5f)
+                        || HitsAnyBuildingFootprint(cFL, 0.45f)
+                        || HitsAnyBuildingFootprint(cFR, 0.45f)
+                        || HitsAnyBuildingFootprint(cRL, 0.45f)
+                        || HitsAnyBuildingFootprint(cRR, 0.45f))
+                    {
+                        continue;
+                    }
+
+                    var gy = pos3.Y + 0.04f;
+                    // SCS car models face -Z forward; align neatly parallel to road direction
+                    var yaw = MathF.Atan2(d.X, d.Y) + (side < 0f ? MathF.PI : 0f);
+                    PlaceModel(map, carAsset, new Vector3(cp.X, gy, cp.Y), yaw, viewDist: 360, seedHash: rd.Uid + (ulong)parkedCarCount, collision: false);
+                    outUniqueModels.Add(carAsset.Token);
+                    outUniqueLookVariants.Add($"{carAsset.Token}|{carAsset.Look}|{carAsset.Variant}");
+                    placedCars.Add(cp);
+                    parkedCarCount++;
+                }
+            }
+        }
+
+        // 4. MODERN URBAN STREET FURNITURE: glass bus shelters, city benches, cafe umbrella tables & planters!
+        if (assets.StreetFurnitureModels is { Count: > 0 })
+        {
+            const int maxFurn = 48;
+            var furnPool = assets.StreetFurnitureModels;
+            foreach (var rd in tileRoads)
+            {
+                if (streetFurnCount >= maxFurn) break;
+                var len = Vector2.Distance(
+                    new Vector2(rd.Node.Position.X, rd.Node.Position.Z),
+                    new Vector2(rd.ForwardNode.Position.X, rd.ForwardNode.Position.Z));
+                if (len < 24f) continue;
+                var (pos3, dir2, _) = ScsMapBuilder.EvaluateRoadSpline(rd, 0.5f);
+                if (dir2.LengthSquared() < 1e-4f) continue;
+                var mid2 = new Vector2(pos3.X, pos3.Z);
+                if (!HasUrbanBuildingNear(mid2, 48f)) continue;
+
+                var d = Vector2.Normalize(dir2);
+                var perp = new Vector2(-d.Y, d.X);
+                var rhw = ScsMapBuilder.GetRoadHalfWidthM(rd.RoadType.ToString());
+                var side = ((rd.Uid % 2UL) == 0) ? 1f : -1f;
+                var fp = mid2 + perp * (side * (rhw + 3.7f));
+                if (!IsInsideTile(fp, offX, offZ, 24f) || IsWaterAt(tile.Landcover, fp, offX, offZ)) continue;
+                if (Vector2.DistanceSquared(fp, spawnPos2D) < 22f * 22f) continue;
+                if (NearAnyPrefab(fp, 20f)) continue;
+                if (placedFurn.Any(p => Vector2.DistanceSquared(p, fp) < 28f * 28f)) continue;
+                if (placedTrees.Any(p => Vector2.DistanceSquared(p, fp) < 4.5f * 4.5f)) continue;
+                if (placedCars.Any(p => Vector2.DistanceSquared(p, fp) < 4.5f * 4.5f)) continue;
+                if (roadIndex.MinEdgeClearance(fp, 35f) < 2.6f) continue;
+                if (HitsAnyBuildingFootprint(fp, 2.2f)) continue;
+
+                var asset = furnPool[(int)((rd.Uid + (ulong)streetFurnCount) % (ulong)furnPool.Count)];
+                var gy = MathF.Min(pos3.Y + 0.04f, SampleGroundedY(fp.X, fp.Y, offX, offZ, 0.8f, sampleConformedSurfaceY, tile.Elevation));
+                var yaw = MathF.Atan2(d.X, d.Y) + (side > 0f ? MathF.PI * 0.5f : -MathF.PI * 0.5f);
+                PlaceModel(map, asset, new Vector3(fp.X, gy, fp.Y), yaw, viewDist: 280, seedHash: rd.Uid + (ulong)streetFurnCount, collision: false);
+                outUniqueModels.Add(asset.Token);
+                outUniqueLookVariants.Add($"{asset.Token}|{asset.Look}|{asset.Variant}");
+                placedFurn.Add(fp);
+                streetFurnCount++;
+            }
+        }
+
+        // 5. WATERFRONT CRAFT & HARBOR LIFE on wide rivers/bays (full vessel footprint water containment + road clearance!)
+        if (assets.WaterfrontProps is { Count: > 0 } && tile.Water is { Count: > 0 })
+        {
+            var boatAssets = assets.WaterfrontProps.Where(w => w.Category is "boat" or "marina" or "barge").ToList();
+            if (boatAssets.Count > 0)
+            {
+                var placedWaterPts = new List<Vector2>();
+                foreach (var w in tile.Water.Where(w => w.IsPolygon && w.PointsXy.Count >= 3).Take(16))
+                {
+                    if (waterfrontCount >= 10) break;
+                    var (c, _, ww, wd) = PolygonBounds(w.PointsXy, offX, offZ);
+                    if (MathF.Min(ww, wd) < 48f) continue;
+                    if (!IsInsideTile(c, offX, offZ, 36f)) continue;
+                    if (placedWaterPts.Any(p => Vector2.DistanceSquared(p, c) < 75f * 75f)) continue;
+                    var waterPoly = w.PointsXy.Where(p => p is { Length: >= 2 }).Select(p => new Vector2((float)p[0] + offX, (float)p[1] + offZ)).ToList();
+                    if (waterPoly.Count < 3 || !ProceduralBuildingGenerator.PointInPolygon2D(c, waterPoly)) continue;
+
+                    var asset = boatAssets[(int)((w.Id + (ulong)waterfrontCount) % (ulong)boatAssets.Count)];
+                    var yaw = ((w.Id * 43UL) % 360UL) * (MathF.PI / 180f);
+                    var fwd = new Vector2(MathF.Sin(yaw), MathF.Cos(yaw));
+                    var sideV = new Vector2(fwd.Y, -fwd.X);
+                    var hW = MathF.Max(2.0f, asset.WidthM * 0.5f + 2.0f);
+                    var hD = MathF.Max(3.0f, asset.DepthM * 0.5f + 2.0f);
+                    Vector2[] footprintPts =
+                    [
+                        c,
+                        c + fwd * hD + sideV * hW,
+                        c + fwd * hD - sideV * hW,
+                        c - fwd * hD + sideV * hW,
+                        c - fwd * hD - sideV * hW,
+                    ];
+                    if (footprintPts.Any(pt =>
+                        !ProceduralBuildingGenerator.PointInPolygon2D(pt, waterPoly)
+                        || roadIndex.MinEdgeClearance(pt, 45f) < 8.0f))
+                    {
+                        continue;
+                    }
+                    var gy = SampleGroundedY(c.X, c.Y, offX, offZ, 0f, sampleConformedSurfaceY, tile.Elevation) - 0.35f;
+                    PlaceModel(map, asset, new Vector3(c.X, gy, c.Y), yaw, viewDist: 800, seedHash: w.Id, collision: false);
+                    outUniqueModels.Add(asset.Token);
+                    placedWaterPts.Add(c);
+                    waterfrontCount++;
+                }
+            }
+        }
+
+        return new StreetscapeMetrics(
+            BoulevardTreesPlaced: boulevardTreeCount,
+            ParkTreesPlaced: parkTreeCount,
+            ParkedCarsPlaced: parkedCarCount,
+            StreetFurniturePlaced: streetFurnCount,
+            WaterfrontPropsPlaced: waterfrontCount);
     }
 }

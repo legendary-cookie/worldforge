@@ -313,7 +313,7 @@ export default function App() {
   const [statusLine, setStatusLine] = useState("WorldForge Studio ready.");
   const [logOpen, setLogOpen] = useState(false);
   const [activityLog, setActivityLog] = useState<LogEntry[]>([
-    { ts: formatNow(), message: "WorldForge Studio v0.9.0 ready." },
+    { ts: formatNow(), message: "WorldForge Studio v0.10.0 ready." },
   ]);
 
   const reportStatus = useCallback((message: string) => {
@@ -1278,7 +1278,7 @@ export default function App() {
           </div>
           <div className="brand-title">
             <span className="brand-name">WorldForge</span>
-            <span className="brand-tag">v0.9.0</span>
+            <span className="brand-tag">v0.10.0</span>
           </div>
         </div>
 
