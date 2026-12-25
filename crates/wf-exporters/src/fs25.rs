@@ -600,13 +600,11 @@ pub fn export_fs25_zip(ir_root: &Path, out_zip: &Path, mod_name: &str) -> Result
         "    <TransformGroup name=\"grainSellPoint\" nodeId=\"10\" translation=\"{sell_x:.2} {sell_y:.2} {sell_z:.2}\"/>"
     );
 
-    let mut node_id = 20u32;
-    for (bid, tx, ty, tz) in &bldg_anchors {
+    for (node_id, (bid, tx, ty, tz)) in (20u32..).zip(bldg_anchors.iter()) {
         let _ = writeln!(
             i3d,
             "    <TransformGroup name=\"bldg_{bid}\" nodeId=\"{node_id}\" translation=\"{tx:.2} {ty:.2} {tz:.2}\"/>"
         );
-        node_id += 1;
     }
     i3d.push_str("  </Scene>\n</i3D>\n");
 
