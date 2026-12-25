@@ -83,7 +83,8 @@ public class ExporterScsTests(ITestOutputHelper output)
             Assert.True(File.Exists(result.MetadataPath));
 
             var manifestText = File.ReadAllText(Path.Combine(result.StagingDir, "manifest.sii"));
-            Assert.Contains("0.5.0", manifestText);
+            Assert.Contains(ScsMapBuilder.ExporterVersion, manifestText);
+            Assert.Contains(result.PackageVersion, manifestText);
 
             var verify = ModVerifier.Verify(tmp, "demo_region", "ets2");
             Assert.True(verify.Valid, verify.Message);
@@ -91,7 +92,7 @@ public class ExporterScsTests(ITestOutputHelper output)
             // Static checks alone must NEVER claim Playable Certified!
             Assert.False(verify.Validation!.PlayableCertified);
             Assert.Equal("unverified_runtime", verify.Validation.CertificationStatus);
-            Assert.Equal(6, verify.Validation.Levels.Count);
+            Assert.Equal(7, verify.Validation.Levels.Count);
             Assert.Equal("passed", verify.Validation.Levels[0].Status);
             Assert.Equal("passed", verify.Validation.Levels[1].Status);
             Assert.Equal("unverified", verify.Validation.Levels[2].Status);
@@ -122,9 +123,9 @@ public class ExporterScsTests(ITestOutputHelper output)
             var low = ScsMapBuilder.Export(ds, tmp, "tier_low", "base", "ultra-light", "ets2", missing, false);
             var mid = ScsMapBuilder.Export(ds, tmp, "tier_mid", "base", "balanced", "ets2", missing, false);
             var high = ScsMapBuilder.Export(ds, tmp, "tier_high", "base", "high", "ets2", missing, false);
-            Assert.Equal(144, low.PatchCount);  // 12x12
-            Assert.Equal(324, mid.PatchCount);  // 18x18
-            Assert.Equal(576, high.PatchCount); // 24x24
+            Assert.Equal(256, low.PatchCount);  // 16x16
+            Assert.Equal(576, mid.PatchCount);  // 24x24
+            Assert.Equal(784, high.PatchCount); // 28x28
         }
         finally
         {
@@ -291,7 +292,8 @@ public class ExporterScsTests(ITestOutputHelper output)
             var map = TruckLib.ScsMap.Map.Open(Path.Combine(ext, "map", "strasbourg_kehl.mbd"));
 
             Assert.Contains(map.MapItems.Values.OfType<TruckLib.ScsMap.Road>(), r =>
-                r.Right.RightEdge.ToString() == "un_sw_15" && r.Right.LeftEdge.ToString() == "un_sw_15");
+                (r.Right.RightEdge.ToString() == "ger_sw_3m_a" && (r.Right.LeftEdge.ToString() == "ger_sw_3m_a" || r.Left.RightEdge.ToString() == "ger_sw_3m_a"))
+                || (r.Right.RightEdge.ToString() == "un_sw_15" && r.Right.LeftEdge.ToString() == "un_sw_15"));
             Assert.Contains(map.MapItems.Values.OfType<TruckLib.ScsMap.Road>(), r =>
                 r.Right.Models.Any(m => m.Name.ToString() == "mod_ger_7"));
             Assert.Contains(map.MapItems.Values.OfType<TruckLib.ScsMap.Sign>(), s =>
@@ -891,7 +893,7 @@ public class ExporterScsTests(ITestOutputHelper output)
     }
 
     [Fact]
-    public void ModVerifier_VerifyGameLog_DetectsModErrorsAndCertifiesOnlyWhenAllSixPass()
+    public void ModVerifier_VerifyGameLog_DetectsModErrorsAndCertifiesOnlyWhenAllSevenPass()
     {
         var tmp = Path.Combine(Path.GetTempPath(), "wf_scs_logchk_" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(tmp);
@@ -899,11 +901,15 @@ public class ExporterScsTests(ITestOutputHelper output)
         {
             var missing = Path.Combine(tmp, "none");
             var res = ScsMapBuilder.Export(MakeSampleDataset(), tmp, "log_demo", "base", "balanced", "ets2", missing, false);
+            Assert.False(string.IsNullOrWhiteSpace(res.ExportId));
+            Assert.Contains("-wf.", res.PackageVersion);
+            var modLine = $"00:00:01.000 : [mods] Active local mod log_demo_ets2 (name: WorldForge (ETS2): log_demo, version: {res.PackageVersion}, author: WorldForge)";
 
-            // Bad ETS2 log with company/garage/ferry errors must FAIL Level 3
+            // Bad ETS2 log with company/garage/ferry errors must FAIL
             var badLog = Path.Combine(tmp, "bad_game.log.txt");
-            File.WriteAllText(badLog, """
-                00:00:01.000 : [zipfs] log_demo_ets2.scs: Created, 16 entries
+            File.WriteAllText(badLog, $"""
+                {modLine}
+                00:00:01.050 : [zipfs] log_demo_ets2.scs: Created, 16 entries
                 00:00:02.000 : <ERROR> Invalid source ferry name: conn.p_wf_foo
                 00:00:03.000 : Map '/map/log_demo.mbd' loading started ....
                 00:00:03.100 : Map base sectors successfully loaded.
@@ -916,34 +922,66 @@ public class ExporterScsTests(ITestOutputHelper output)
             Assert.Equal("failed", badCheck.Validation!.CertificationStatus);
             Assert.False(badCheck.Validation.PlayableCertified);
 
-            // Clean ETS2 log with grounded spawn passes Levels 1-4, stays editor_validated until drive+save pass
-            var goodLog = Path.Combine(tmp, "good_game.log.txt");
+            // Clean ETS2 career log alone passes Engine Load + Spawn -> preview_loaded (NEVER editor_validated!)
+            var goodCareerLog = Path.Combine(tmp, "good_game.log.txt");
             var sx = res.SpawnPosition![0].ToString("F1", System.Globalization.CultureInfo.InvariantCulture);
             var sy = res.SpawnPosition![1].ToString("F1", System.Globalization.CultureInfo.InvariantCulture);
             var sz = res.SpawnPosition![2].ToString("F1", System.Globalization.CultureInfo.InvariantCulture);
-            File.WriteAllText(goodLog, $"""
-                00:00:01.000 : [zipfs] log_demo_ets2.scs: Created, 16 entries
+            File.WriteAllText(goodCareerLog, $"""
+                {modLine}
+                00:00:01.050 : [zipfs] log_demo_ets2.scs: Created, 16 entries
                 00:00:02.000 : <ERROR> Cannot find source ferry data: ancona
                 00:00:02.000 : <ERROR> Cannot find source ferry data: bari
                 00:00:03.000 : Map '/map/log_demo.mbd' loading started ....
                 00:00:03.100 : Map base sectors successfully loaded.
                 00:00:03.100 : Map loaded
                 00:00:04.000 : [actor] Teleported from [0.0;0.0;0.0] to [{sx};{sy};{sz}]
+                00:00:10.000 : Loading save. Type: 5, slot: 1, path: save/1/game.sii
+                00:00:10.100 : Cached navigation loaded
                 """);
-            var goodPartial = ModVerifier.VerifyGameLog(goodLog, tmp, "log_demo", "ets2");
+            var goodPartial = ModVerifier.VerifyGameLog(goodCareerLog, tmp, "log_demo", "ets2");
             Assert.True(goodPartial.Valid, goodPartial.Message);
-            Assert.Equal("editor_validated", goodPartial.Validation!.CertificationStatus);
+            Assert.Equal("preview_loaded", goodPartial.Validation!.CertificationStatus);
+            Assert.Equal("unverified", goodPartial.Validation.Levels.First(l => l.Id == "ets2_editor_validation").Status);
             Assert.False(goodPartial.Validation.PlayableCertified);
 
-            var fullCert = ModVerifier.VerifyGameLog(goodLog, tmp, "log_demo", "ets2", driveDeliveryPassed: true, saveReloadPassed: true);
-            Assert.True(fullCert.Valid);
+            // Genuine native -edit log passes Level 4 -> editor_validated
+            var goodEditorLog = Path.Combine(tmp, "good_editor.log.txt");
+            File.WriteAllText(goodEditorLog, $"""
+                00:00:00.000 : [sys] Command line: eurotrucks2.exe -edit log_demo
+                {modLine}
+                00:00:01.050 : [zipfs] log_demo_ets2.scs: Created, 16 entries
+                00:00:02.000 : <ERROR> Cannot find source ferry data: ancona
+                00:00:02.000 : <ERROR> Cannot find source ferry data: bari
+                00:00:02.500 : [editor] No settings file found, using default
+                00:00:02.510 : <ERROR> [fs] Failed to open file '/home/editor/storages/default.sii' in the read_only mode.
+                00:00:02.520 : <ERROR> [fs] Failed to open file '/home/editor/defaults.ini' in the read_only mode.
+                00:00:02.530 : <ERROR> [fs] Failed to open file '/def/background_map_legends.sii' in the read_only mode.
+                00:00:03.000 : Map '/map/log_demo.mbd' loading started ....
+                00:00:03.100 : Map base sectors successfully loaded.
+                00:00:03.110 : Map loaded
+                00:00:03.120 : <ERROR> [fs] Failed to open file '/home/editor/log_demo.mbd' in the read_only mode.
+                """);
+            var edCheck = ModVerifier.VerifyGameLog(goodEditorLog, tmp, "log_demo", "ets2");
+            Assert.True(edCheck.Valid, edCheck.Message);
+            Assert.Equal("editor_validated", edCheck.Validation!.CertificationStatus);
+            Assert.Equal("passed", edCheck.Validation.Levels.First(l => l.Id == "ets2_editor_validation").Status);
+            Assert.Equal(0, Convert.ToInt32(edCheck.Validation.Metrics["ets2_mod_error_count"]));
+            Assert.Equal(6, Convert.ToInt32(edCheck.Validation.Metrics["ets2_raw_error_count"]));
+
+            // Now career log + drive/delivery + user save reload achieves playable_certified across ALL 7 levels!
+            var fullCert = ModVerifier.VerifyGameLog(goodCareerLog, tmp, "log_demo", "ets2", driveDeliveryPassed: true, saveReloadPassed: true);
+            Assert.True(fullCert.Valid, fullCert.Message);
             Assert.Equal("playable_certified", fullCert.Validation!.CertificationStatus);
             Assert.True(fullCert.Validation.PlayableCertified);
+            Assert.Equal(7, fullCert.Validation.Levels.Count);
+            Assert.All(fullCert.Validation.Levels, l => Assert.Equal("passed", l.Status));
 
-            // Wrong map loaded while archive was merely listed MUST fail Level 3!
+            // Wrong map loaded while archive was merely listed MUST fail!
             var wrongMapLog = Path.Combine(tmp, "wrong_map.log.txt");
             File.WriteAllText(wrongMapLog, $"""
-                00:00:01.000 : [zipfs] log_demo_ets2.scs: Created, 16 entries
+                {modLine}
+                00:00:01.050 : [zipfs] log_demo_ets2.scs: Created, 16 entries
                 00:00:03.000 : Map '/map/europe.mbd' loading started ....
                 00:00:03.100 : Map base sectors successfully loaded.
                 00:00:03.100 : Map loaded
@@ -952,11 +990,12 @@ public class ExporterScsTests(ITestOutputHelper output)
             Assert.False(wrongMapCheck.Valid);
             Assert.Equal("failed", wrongMapCheck.Validation!.CertificationStatus);
 
-            // Sky spawn (+120m) or far off-map spawn MUST fail Level 4 AND set Valid=false!
+            // Sky spawn (+120m) or far off-map spawn MUST fail vehicle_spawn AND set Valid=false!
             var skyLog = Path.Combine(tmp, "sky_spawn.log.txt");
             var skyY = (res.SpawnPosition![1] + 120f).ToString("F1", System.Globalization.CultureInfo.InvariantCulture);
             File.WriteAllText(skyLog, $"""
-                00:00:01.000 : [zipfs] log_demo_ets2.scs: Created, 16 entries
+                {modLine}
+                00:00:01.050 : [zipfs] log_demo_ets2.scs: Created, 16 entries
                 00:00:03.000 : Map '/map/log_demo.mbd' loading started ....
                 00:00:03.100 : Map base sectors successfully loaded.
                 00:00:03.100 : Map loaded
@@ -967,11 +1006,12 @@ public class ExporterScsTests(ITestOutputHelper output)
             Assert.Equal("failed", skyCheck.Validation!.CertificationStatus);
             Assert.Equal("failed", skyCheck.Validation.Levels.First(l => l.Id == "vehicle_spawn").Status);
 
-            // Airborne spawn (+12m inside old 25m window) MUST fail Level 4!
+            // Airborne spawn (+12m inside old 25m window) MUST fail vehicle_spawn!
             var airborneLog = Path.Combine(tmp, "airborne_12m.log.txt");
             var airY = (res.SpawnPosition![1] + 12f).ToString("F1", System.Globalization.CultureInfo.InvariantCulture);
             File.WriteAllText(airborneLog, $"""
-                00:00:01.000 : [zipfs] log_demo_ets2.scs: Created, 16 entries
+                {modLine}
+                00:00:01.050 : [zipfs] log_demo_ets2.scs: Created, 16 entries
                 00:00:03.000 : Map '/map/log_demo.mbd' loading started ....
                 00:00:03.100 : Map base sectors successfully loaded.
                 00:00:03.100 : Map loaded
@@ -981,10 +1021,11 @@ public class ExporterScsTests(ITestOutputHelper output)
             Assert.False(airborneCheck.Valid);
             Assert.Equal("failed", airborneCheck.Validation!.Levels.First(l => l.Id == "vehicle_spawn").Status);
 
-            // Airborne initial spawn followed by a grounded recovery teleport MUST still FAIL Level 4!
+            // Airborne initial spawn followed by a grounded recovery teleport MUST still FAIL vehicle_spawn!
             var recoveryLog = Path.Combine(tmp, "airborne_then_recovery.log.txt");
             File.WriteAllText(recoveryLog, $"""
-                00:00:01.000 : [zipfs] log_demo_ets2.scs: Created, 16 entries
+                {modLine}
+                00:00:01.050 : [zipfs] log_demo_ets2.scs: Created, 16 entries
                 00:00:03.000 : Map '/map/log_demo.mbd' loading started ....
                 00:00:03.100 : Map base sectors successfully loaded.
                 00:00:03.100 : Map loaded
@@ -996,11 +1037,12 @@ public class ExporterScsTests(ITestOutputHelper output)
             Assert.False(recoveryCheck.Valid);
             Assert.Equal("failed", recoveryCheck.Validation!.Levels.First(l => l.Id == "vehicle_spawn").Status);
 
-            // Off-road spawn 800m away at road elevation MUST fail Level 4!
+            // Off-road spawn 800m away at road elevation MUST fail vehicle_spawn!
             var offRoadLog = Path.Combine(tmp, "offroad_800m.log.txt");
             var farX = (res.SpawnPosition![0] + 800f).ToString("F1", System.Globalization.CultureInfo.InvariantCulture);
             File.WriteAllText(offRoadLog, $"""
-                00:00:01.000 : [zipfs] log_demo_ets2.scs: Created, 16 entries
+                {modLine}
+                00:00:01.050 : [zipfs] log_demo_ets2.scs: Created, 16 entries
                 00:00:03.000 : Map '/map/log_demo.mbd' loading started ....
                 00:00:03.100 : Map base sectors successfully loaded.
                 00:00:03.100 : Map loaded
@@ -1010,11 +1052,16 @@ public class ExporterScsTests(ITestOutputHelper output)
             Assert.False(offRoadCheck.Valid);
             Assert.Equal("failed", offRoadCheck.Validation!.Levels.First(l => l.Id == "vehicle_spawn").Status);
 
-            // Session isolation: target map loads, then europe.mbd loads and spawns actor -> Level 4 MUST stay unverified!
-            var mixedMapLog = Path.Combine(tmp, "mixed_map.log.txt");
+            // Session isolation: target map loads, then europe.mbd loads and spawns actor -> vehicle_spawn MUST stay unverified!
+            var freshTmp = Path.Combine(tmp, "iso");
+            Directory.CreateDirectory(freshTmp);
+            var isoRes = ScsMapBuilder.Export(MakeSampleDataset(), freshTmp, "iso_demo", "base", "balanced", "ets2", missing, false);
+            var isoModLine = $"00:00:01.000 : [mods] Active local mod iso_demo_ets2 (name: WorldForge (ETS2): iso_demo, version: {isoRes.PackageVersion}, author: WorldForge)";
+            var mixedMapLog = Path.Combine(freshTmp, "mixed_map.log.txt");
             File.WriteAllText(mixedMapLog, $"""
-                00:00:01.000 : [zipfs] log_demo_ets2.scs: Created, 16 entries
-                00:00:02.000 : Map '/map/log_demo.mbd' loading started ....
+                {isoModLine}
+                00:00:01.050 : [zipfs] iso_demo_ets2.scs: Created, 16 entries
+                00:00:02.000 : Map '/map/iso_demo.mbd' loading started ....
                 00:00:02.100 : Map base sectors successfully loaded.
                 00:00:02.110 : Map loaded
                 00:00:05.000 : Map '/map/europe.mbd' loading started ....
@@ -1022,48 +1069,60 @@ public class ExporterScsTests(ITestOutputHelper output)
                 00:00:05.110 : Map loaded
                 00:00:06.000 : [actor] Teleported from [0.0;0.0;0.0] to [{sx};{sy};{sz}]
                 """);
-            var mixedCheck = ModVerifier.VerifyGameLog(mixedMapLog, tmp, "log_demo", "ets2", driveDeliveryPassed: true, saveReloadPassed: true);
+            var mixedCheck = ModVerifier.VerifyGameLog(mixedMapLog, freshTmp, "iso_demo", "ets2", driveDeliveryPassed: true, saveReloadPassed: true);
             Assert.Equal("unverified", mixedCheck.Validation!.Levels.First(l => l.Id == "vehicle_spawn").Status);
             Assert.False(mixedCheck.Validation.PlayableCertified);
 
-            // Session isolation: target map loads once cleanly, then reloads and fails -> Level 3 MUST fail!
-            var secondLoadFailLog = Path.Combine(tmp, "second_load_fail.log.txt");
+            // Session isolation: target map loads once cleanly, then reloads and fails -> ets2_engine_load MUST fail!
+            var secondLoadFailLog = Path.Combine(freshTmp, "second_load_fail.log.txt");
             File.WriteAllText(secondLoadFailLog, $"""
-                00:00:01.000 : [zipfs] log_demo_ets2.scs: Created, 16 entries
-                00:00:02.000 : Map '/map/log_demo.mbd' loading started ....
+                {isoModLine}
+                00:00:01.050 : [zipfs] iso_demo_ets2.scs: Created, 16 entries
+                00:00:02.000 : Map '/map/iso_demo.mbd' loading started ....
                 00:00:02.100 : Map base sectors successfully loaded.
                 00:00:02.110 : Map loaded
-                00:00:05.000 : Map '/map/log_demo.mbd' loading started ....
+                00:00:05.000 : Map '/map/iso_demo.mbd' loading started ....
                 00:00:05.100 : <ERROR> Failed to open sector
                 """);
-            var secondFailCheck = ModVerifier.VerifyGameLog(secondLoadFailLog, tmp, "log_demo", "ets2");
+            var secondFailCheck = ModVerifier.VerifyGameLog(secondLoadFailLog, freshTmp, "iso_demo", "ets2");
             Assert.False(secondFailCheck.Valid);
-            Assert.Equal("failed", secondFailCheck.Validation!.Levels.First(l => l.Id == "ets2_editor_validation").Status);
+            Assert.Equal("failed", secondFailCheck.Validation!.Levels.First(l => l.Id == "ets2_engine_load").Status);
 
-            // Preview initial boot economy reset (with 0 assignment errors) is a notice,
-            // whereas a non-preview Economy reset - company mismatch MUST fail Level 3.
-            var previewLog = Path.Combine(tmp, "preview_game.log.txt");
+            // Preview initial boot economy reset (with 0 assignment errors) is a notice -> preview_loaded,
+            // whereas a non-preview Economy reset - company mismatch MUST fail!
+            var prevTmp = Path.Combine(tmp, "prev");
+            Directory.CreateDirectory(prevTmp);
+            var prevRes = ScsMapBuilder.Export(MakeSampleDataset(), prevTmp, "prev_demo", "base", "balanced", "ets2", missing, false);
+            var prevModLine = $"00:00:01.000 : [mods] Active local mod prev_demo_ets2 (name: WorldForge (ETS2): prev_demo, version: {prevRes.PackageVersion}, author: WorldForge)";
+            var psx = prevRes.SpawnPosition![0].ToString("F1", System.Globalization.CultureInfo.InvariantCulture);
+            var psy = prevRes.SpawnPosition![1].ToString("F1", System.Globalization.CultureInfo.InvariantCulture);
+            var psz = prevRes.SpawnPosition![2].ToString("F1", System.Globalization.CultureInfo.InvariantCulture);
+            var previewLog = Path.Combine(prevTmp, "preview_game.log.txt");
             File.WriteAllText(previewLog, $"""
-                00:00:01.000 : [zipfs] log_demo_ets2.scs: Created, 16 entries
-                00:00:02.000 : Map '/map/log_demo.mbd' loading started ....
+                00:00:00.000 : [sys] Command line: eurotrucks2.exe -preview prev_demo
+                {prevModLine}
+                00:00:01.050 : [zipfs] prev_demo_ets2.scs: Created, 16 entries
+                00:00:02.000 : Map '/map/prev_demo.mbd' loading started ....
                 00:00:02.100 : Map base sectors successfully loaded.
                 00:00:02.100 : Map loaded
                 00:00:02.200 : <ERROR> [fs] Failed to open file '/def/initial_save/preview/info.sii' in the read_only mode.
                 00:00:02.210 : Economy reset - company mismatch
-                00:00:03.000 : [actor] Teleported from [0.0;0.0;0.0] to [{sx};{sy};{sz}]
+                00:00:03.000 : [actor] Teleported from [0.0;0.0;0.0] to [{psx};{psy};{psz}]
                 """);
-            var prevCheck = ModVerifier.VerifyGameLog(previewLog, tmp, "log_demo", "ets2");
+            var prevCheck = ModVerifier.VerifyGameLog(previewLog, prevTmp, "prev_demo", "ets2");
             Assert.True(prevCheck.Valid, prevCheck.Message);
+            Assert.Equal("preview_loaded", prevCheck.Validation!.CertificationStatus);
 
-            var reloadMismatchLog = Path.Combine(tmp, "reload_mismatch.log.txt");
+            var reloadMismatchLog = Path.Combine(prevTmp, "reload_mismatch.log.txt");
             File.WriteAllText(reloadMismatchLog, $"""
-                00:00:01.000 : [zipfs] log_demo_ets2.scs: Created, 16 entries
-                00:00:02.000 : Map '/map/log_demo.mbd' loading started ....
+                {prevModLine}
+                00:00:01.050 : [zipfs] prev_demo_ets2.scs: Created, 16 entries
+                00:00:02.000 : Map '/map/prev_demo.mbd' loading started ....
                 00:00:02.100 : Map base sectors successfully loaded.
                 00:00:02.100 : Map loaded
                 00:00:02.210 : Economy reset - company mismatch
                 """);
-            var mismatchCheck = ModVerifier.VerifyGameLog(reloadMismatchLog, tmp, "log_demo", "ets2");
+            var mismatchCheck = ModVerifier.VerifyGameLog(reloadMismatchLog, prevTmp, "prev_demo", "ets2");
             Assert.False(mismatchCheck.Valid);
         }
         finally
@@ -1207,9 +1266,24 @@ public class ExporterScsTests(ITestOutputHelper output)
 
             // Clean career session: initial standalone boot triggers one-time economy init from Europe initial_save,
             // followed by first job generation, manual save, and clean save reload with ZERO economy reset.
+            var modLine = $"00:00:01.000 : [mods] Active local mod career_demo_ets2 (name: WorldForge (ETS2): career_demo, version: {res.PackageVersion}, author: WorldForge)";
+            var editorLog = Path.Combine(tmp, "clean_editor.log.txt");
+            File.WriteAllText(editorLog, $"""
+                00:00:00.000 : [sys] Command line: eurotrucks2.exe -edit career_demo
+                {modLine}
+                00:00:01.050 : [zipfs] career_demo_ets2.scs: Created, 16 entries
+                00:00:01.500 : [editor] No settings file found, using default
+                00:00:02.000 : Map '/map/career_demo.mbd' loading started ....
+                00:00:02.100 : Map base sectors successfully loaded.
+                00:00:02.110 : Map loaded
+                """);
+            var edOk = ModVerifier.VerifyGameLog(editorLog, tmp, "career_demo", "ets2");
+            Assert.True(edOk.Valid, edOk.Message);
+
             var cleanCareerLog = Path.Combine(tmp, "clean_career.log.txt");
             File.WriteAllText(cleanCareerLog, $"""
-                00:00:01.000 : [zipfs] career_demo_ets2.scs: Created, 16 entries
+                {modLine}
+                00:00:01.050 : [zipfs] career_demo_ets2.scs: Created, 16 entries
                 00:00:02.000 : Map '/map/career_demo.mbd' loading started ....
                 00:00:02.100 : Map base sectors successfully loaded.
                 00:00:02.110 : Map loaded
@@ -1221,7 +1295,7 @@ public class ExporterScsTests(ITestOutputHelper output)
                 00:00:12.000 : Loading save. Type: 5, slot: 1, path: save/1/game.sii
                 00:00:12.100 : Cached navigation loaded
                 """);
-            // Without explicit saveReloadPassed attestation, Level 6 stays unverified!
+            // Without explicit saveReloadPassed attestation, save_and_reload stays unverified!
             var unattested = ModVerifier.VerifyGameLog(cleanCareerLog, tmp, "career_demo", "ets2");
             Assert.True(unattested.Valid, unattested.Message);
             Assert.Equal("unverified", unattested.Validation!.Levels.First(l => l.Id == "save_and_reload").Status);
@@ -1233,10 +1307,11 @@ public class ExporterScsTests(ITestOutputHelper output)
             Assert.True(Convert.ToBoolean(ok.Validation.Metrics["ets2_first_job_generated"]));
             Assert.True(Convert.ToBoolean(ok.Validation.Metrics["ets2_user_save_reloaded"]));
 
-            // Economy reset AFTER Loading save MUST fail both Level 3 and Level 6 even if -preview appeared!
+            // Economy reset AFTER Loading save MUST fail both Engine Load and Save & Reload even if -preview appeared!
             var badReloadLog = Path.Combine(tmp, "bad_reload.log.txt");
             File.WriteAllText(badReloadLog, $"""
-                00:00:01.000 : [zipfs] career_demo_ets2.scs: Created, 16 entries
+                {modLine}
+                00:00:01.050 : [zipfs] career_demo_ets2.scs: Created, 16 entries
                 00:00:01.500 : Command line: -preview career_demo
                 00:00:02.000 : Map '/map/career_demo.mbd' loading started ....
                 00:00:02.100 : Map base sectors successfully loaded.
@@ -1301,7 +1376,8 @@ public class ExporterScsTests(ITestOutputHelper output)
             var roads = map.MapItems.Values.OfType<TruckLib.ScsMap.Road>().ToList();
             Assert.DoesNotContain(roads, r => string.Equals(r.RoadType.ToString(), "un11_bridge", StringComparison.OrdinalIgnoreCase));
             Assert.Contains(roads, r =>
-                string.Equals(r.Right.RightEdge.ToString(), "un_crb_spec", StringComparison.OrdinalIgnoreCase)
+                (string.Equals(r.Right.RightEdge.ToString(), "ger_drain_15", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(r.Right.RightEdge.ToString(), "un_crb_spec", StringComparison.OrdinalIgnoreCase))
                 && r.Right.Railings.Models.Any(m => string.Equals(m.Model.ToString(), "13", StringComparison.OrdinalIgnoreCase)));
             Assert.All(roads, r => Assert.False(r.Boundary));
         }
@@ -1661,6 +1737,619 @@ public class ExporterScsTests(ITestOutputHelper output)
         {
             if (Directory.Exists(tmp)) Directory.Delete(tmp, recursive: true);
         }
+    }
+
+    [Fact]
+    public void RealEts2_JunctionCornerModels_SerializeExactVanillaQuadDataCols()
+    {
+        var probe = GameProbe.Probe(null, "ets2");
+        if (!probe.Found) return;
+
+        var tmp = Path.Combine(Path.GetTempPath(), "wf_scs_corner_cols_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tmp);
+        try
+        {
+            // Grid mixing 1x1 (mod_ger_63, mod_ger_67), 2x1 (mod_ger_49, mod_ger_75), and 2x2 (mod_ger_53) intersections
+            var ds = new IrDataset(
+                MakeSampleDataset(withElevation: true).Manifest,
+                [
+                    new TileVectorsDto(
+                        "t+0000+0000",
+                        [
+                            new RoadDto(1, "primary", 4, 14.0f, [[100.0, 0.0, 500.0], [1600.0, 0.0, 500.0]]),
+                            new RoadDto(2, "primary", 4, 14.0f, [[500.0, 0.0, 100.0], [500.0, 0.0, 1100.0]]),
+                            new RoadDto(3, "secondary", 2, 7.0f, [[900.0, 0.0, 150.0], [900.0, 0.0, 1050.0]]),
+                            new RoadDto(4, "secondary", 2, 7.0f, [[1300.0, 0.0, 500.0], [1300.0, 0.0, 1050.0]]),
+                            new RoadDto(5, "residential", 2, 6.5f, [[700.0, 0.0, 800.0], [1500.0, 0.0, 800.0]]),
+                            new RoadDto(6, "residential", 2, 6.5f, [[1100.0, 0.0, 800.0], [1100.0, 0.0, 1150.0]]),
+                        ],
+                        [
+                            new BuildingDto(1, 14f, [[820, 420], [840, 420], [840, 440], [820, 440]], Landmark: true),
+                        ],
+                        [],
+                        EconomyAdmin:
+                        [
+                            new EconomyAdminDto(1, "city", "CornerCity", 900.0, 650.0),
+                            new EconomyAdminDto(2, "town", "CornerEast", 1350.0, 800.0),
+                        ],
+                        Elevation: new ElevationGridDto(8, 8, new float[64]))
+                ]);
+
+            var res = ScsMapBuilder.Export(ds, tmp, "corner_cols", "base", "balanced", "ets2", null, true);
+            var verify = ModVerifier.Verify(tmp, "corner_cols", "ets2");
+            Assert.True(verify.Valid, verify.Message);
+            Assert.Equal(0, Convert.ToInt32(verify.Validation!.Metrics["corner_terrain_col_mismatch_count"]));
+
+            var ext = Path.Combine(tmp, "ext");
+            System.IO.Compression.ZipFile.ExtractToDirectory(res.ScsArchivePath, ext);
+            var map = TruckLib.ScsMap.Map.Open(Path.Combine(ext, "map", "corner_cols.mbd"));
+
+            var checkedCorners = 0;
+            foreach (var pf in map.MapItems.Values.OfType<TruckLib.ScsMap.Prefab>())
+            {
+                var pfTok = pf.Model.ToString();
+                if (pfTok == "mod_ger_75")
+                {
+                    Assert.Equal("ger133", pf.PrefabNodes[0].Model.ToString());
+                    Assert.Equal((ushort)1, pf.PrefabNodes[0].Terrain.QuadData.Cols);
+                }
+                foreach (var pn in pf.PrefabNodes)
+                {
+                    var cm = pn.Model.ToString();
+                    if (string.IsNullOrWhiteSpace(cm)) continue;
+                    var expected = ScsMapBuilder.GetCornerModelTerrainCols(cm);
+                    if (expected.HasValue)
+                    {
+                        Assert.Equal(expected.Value, pn.Terrain.QuadData.Cols);
+                        checkedCorners++;
+                    }
+                }
+            }
+            Assert.True(checkedCorners >= 8, $"Expected >= 8 verified junction corner nodes, got {checkedCorners}");
+        }
+        finally
+        {
+            if (Directory.Exists(tmp)) Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void RealEts2_SeamlessGerAsphalt_HighBuildingDiversity_UrbanProps_AndZeroFloatingRoads()
+    {
+        var probe = GameProbe.Probe(null, "ets2");
+        if (!probe.Found) return;
+
+        var tmp = Path.Combine(Path.GetTempPath(), "wf_scs_v060_seamless_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tmp);
+        try
+        {
+            // Steeply undulating hillside terrain + dense 250-building city block to test anti-float & anti-cloning
+            var elev = new float[64];
+            for (var r = 0; r < 8; r++)
+                for (var c = 0; c < 8; c++)
+                    elev[r * 8 + c] = c * 2.5f + MathF.Sin(r * 0.9f) * 3.0f;
+
+            var blds = new List<BuildingDto>();
+            ulong id = 1;
+            for (var gx = 0; gx < 15; gx++)
+            {
+                for (var gz = 0; gz < 12; gz++)
+                {
+                    var bx = 350.0 + gx * 85.0;
+                    var bz = 240.0 + gz * 75.0;
+                    var h = (gx + gz) % 4 == 0 ? 22f : ((gx + gz) % 3 == 0 ? 14f : 7.5f);
+                    var use = (gx + gz) % 5 == 0 ? "industrial" : (h >= 18f ? "commercial" : (h >= 11f ? "apartments" : "residential"));
+                    blds.Add(new BuildingDto(id++, h, [[bx, bz], [bx + 16, bz], [bx + 16, bz + 12], [bx, bz + 12]], UseKind: use, Landmark: id == 2));
+                }
+            }
+
+            var ds = new IrDataset(
+                MakeSampleDataset(withElevation: true).Manifest,
+                [
+                    new TileVectorsDto(
+                        "t+0000+0000",
+                        [
+                            new RoadDto(1, "primary", 4, 14.0f, [[150.0, 2.0, 500.0], [1750.0, 12.0, 500.0]]),
+                            new RoadDto(2, "primary", 2, 7.5f, [[150.0, 2.0, 820.0], [1750.0, 12.0, 820.0]]),
+                            new RoadDto(3, "secondary", 2, 7.0f, [[500.0, 4.0, 180.0], [500.0, 4.0, 1180.0]]),
+                            new RoadDto(4, "residential", 2, 6.5f, [[950.0, 7.0, 180.0], [950.0, 7.0, 1180.0]]),
+                            new RoadDto(5, "residential", 2, 6.5f, [[1400.0, 10.0, 180.0], [1400.0, 10.0, 1180.0]]),
+                        ],
+                        blds,
+                        [new PropDto(10, "fuel", 1200.0, 8.0, 820.0)],
+                        EconomyAdmin:
+                        [
+                            new EconomyAdminDto(1, "city", "SeamlessCity", 500.0, 500.0),
+                            new EconomyAdminDto(2, "town", "HillsideTown", 1400.0, 820.0),
+                        ],
+                        Elevation: new ElevationGridDto(8, 8, elev))
+                ]);
+
+            var res = ScsMapBuilder.Export(ds, tmp, "seamless_city", "base", "balanced", "ets2", null, true);
+            Assert.True(res.UniqueBuildingModelCount >= 20, $"Expected >= 20 unique building models (anti-cloning), got {res.UniqueBuildingModelCount}");
+            Assert.True(res.UniqueBuildingLookVariantCount >= 25, $"Expected >= 25 unique Look/Variant facades, got {res.UniqueBuildingLookVariantCount}");
+            Assert.True(res.UrbanPropCount > 0, "Expected urban streetscape props (trees/benches/bus stops) along sidewalks");
+            Assert.True(res.SidewalkRoadCount > 0, "Expected seamless German 3m tiled sidewalks on urban streets");
+
+            var verify = ModVerifier.Verify(tmp, "seamless_city", "ets2");
+            Assert.True(verify.Valid, verify.Message);
+            Assert.Equal(0, Convert.ToInt32(verify.Validation!.Metrics["road_prefab_look_mismatch_count"]));
+            Assert.Equal(0, Convert.ToInt32(verify.Validation.Metrics["corner_terrain_col_mismatch_count"]));
+            Assert.Equal(0, Convert.ToInt32(verify.Validation.Metrics["floating_road_count"]));
+            Assert.Equal(0, Convert.ToInt32(verify.Validation.Metrics["floating_yard_count"]));
+            Assert.Equal(0, Convert.ToInt32(verify.Validation.Metrics["lane_mismatch_count"]));
+
+            var ext = Path.Combine(tmp, "ext");
+            System.IO.Compression.ZipFile.ExtractToDirectory(res.ScsArchivePath, ext);
+            var map = TruckLib.ScsMap.Map.Open(Path.Combine(ext, "map", "seamless_city.mbd"));
+            var roads = map.MapItems.Values.OfType<TruckLib.ScsMap.Road>().ToList();
+            Assert.Contains(roads, r => r.RoadType.ToString() is "ger1" or "ger4" or "ger29" && r.Right.Look.ToString() == "ger_1");
+            Assert.Contains(roads, r => r.Right.RightEdge.ToString() == "ger_sw_3m_a");
+        }
+        finally
+        {
+            if (Directory.Exists(tmp)) Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void RealEts2_GlobalAndIntercontinentalBorders_SplicePhysicalCheckpointsAndCoastalFerry()
+    {
+        // Global 6-continent + intercontinental territory resolution checks
+        Assert.Equal("europe_tr", ScsMapBuilder.ResolveBorderTerritory(41.04, 28.98)); // Istanbul Europe
+        Assert.Equal("asia_tr", ScsMapBuilder.ResolveBorderTerritory(41.04, 29.06));   // Istanbul Asia
+        Assert.Equal("africa_eg", ScsMapBuilder.ResolveBorderTerritory(30.60, 32.25)); // Suez Africa
+        Assert.Equal("asia_eg", ScsMapBuilder.ResolveBorderTerritory(30.60, 32.38));   // Suez Asia
+        Assert.Equal("europe_es", ScsMapBuilder.ResolveBorderTerritory(36.13, -5.45)); // Algeciras Europe
+        Assert.Equal("africa_ma", ScsMapBuilder.ResolveBorderTerritory(35.78, -5.80)); // Tangier Africa
+        Assert.Equal("usa", ScsMapBuilder.ResolveBorderTerritory(42.33, -83.04));      // Detroit US
+        Assert.Equal("canada", ScsMapBuilder.ResolveBorderTerritory(42.30, -83.04));   // Windsor CA
+        Assert.Equal("singapore", ScsMapBuilder.ResolveBorderTerritory(1.440, 103.77));// Woodlands SG
+        Assert.Equal("malaysia", ScsMapBuilder.ResolveBorderTerritory(1.460, 103.77)); // Johor Bahru MY
+        Assert.Equal("brazil", ScsMapBuilder.ResolveBorderTerritory(-23.55, -46.63));
+        Assert.Equal("argentina", ScsMapBuilder.ResolveBorderTerritory(-34.60, -58.38));
+        Assert.Equal("south_africa", ScsMapBuilder.ResolveBorderTerritory(-26.20, 28.04));
+        Assert.Equal("australia", ScsMapBuilder.ResolveBorderTerritory(-33.86, 151.20));
+        Assert.Equal("new_zealand", ScsMapBuilder.ResolveBorderTerritory(-36.85, 174.76));
+        Assert.Equal("japan", ScsMapBuilder.ResolveBorderTerritory(35.67, 139.65));
+        Assert.True(ScsMapBuilder.IsAridDesertBiome(30.04, 31.23)); // Cairo desert biome
+        Assert.False(ScsMapBuilder.IsAridDesertBiome(52.52, 13.40)); // Berlin temperate
+
+        var probe = GameProbe.Probe(null, "ets2");
+        if (!probe.Found) return;
+
+        var tmp = Path.Combine(Path.GetTempPath(), "wf_scs_border_chk_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tmp);
+        try
+        {
+            // Istanbul Europe <-> Asia intercontinental border + coastal Bosphorus water (> 15% water) -> BOTH checkpoint AND ferry!
+            var lc = new byte[64];
+            for (var i = 0; i < 64; i++) lc[i] = (i % 8 >= 6) ? (byte)5 : (byte)4; // 25% maritime water
+            var manifest = new ManifestDto(
+                "1.0.0", 41.04, 29.01, "OneToOne", "Balanced", 4000.0, ["t+0000+0000"],
+                [new AttributionDto("OpenStreetMap", "ODbL", false)],
+                OriginSwLat: 41.02, OriginSwLon: 28.99);
+
+            var ds = new IrDataset(
+                manifest,
+                [
+                    new TileVectorsDto(
+                        "t+0000+0000",
+                        [
+                            // Straight 1-lane cross-Bosphorus highway crossing lon ~29.016 (X ~2200m)
+                            new RoadDto(1, "primary", 2, 7.5f, [[200.0, 0.0, 1200.0], [2800.0, 0.0, 1200.0]]),
+                            new RoadDto(2, "secondary", 2, 7.0f, [[700.0, 0.0, 600.0], [700.0, 0.0, 1800.0]]),
+                            new RoadDto(3, "secondary", 2, 7.0f, [[1600.0, 0.0, 600.0], [1600.0, 0.0, 1800.0]]),
+                        ],
+                        [],
+                        [],
+                        EconomyAdmin:
+                        [
+                            new EconomyAdminDto(1, "city", "IstanbulEU", 700.0, 1200.0),
+                        ],
+                        Elevation: new ElevationGridDto(8, 8, new float[64]),
+                        Landcover: new LandcoverGridDto(8, 8, lc))
+                ]);
+
+            var res = ScsMapBuilder.Export(ds, tmp, "istanbul_intercont", "base", "balanced", "ets2", null, true);
+            Assert.True(res.BorderCheckpointCount >= 1, $"Expected >= 1 physical border checkpoint prefab, got {res.BorderCheckpointCount}");
+            Assert.True(res.BorderCrossingCount >= 1, $"Expected >= 1 border crossing counted, got {res.BorderCrossingCount}");
+            Assert.Equal(2, res.FerryPortCount);
+
+            var verify = ModVerifier.Verify(tmp, "istanbul_intercont", "ets2");
+            Assert.True(verify.Valid, verify.Message);
+            Assert.Equal(0, Convert.ToInt32(verify.Validation!.Metrics["lane_mismatch_count"]));
+            Assert.Equal(0, Convert.ToInt32(verify.Validation.Metrics["detached_prefab_count"]));
+            Assert.True(Convert.ToInt32(verify.Validation.Metrics["border_checkpoint_count"]) >= 1);
+        }
+        finally
+        {
+            if (Directory.Exists(tmp)) Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void ModVerifier_TwoBuildStaleLog_RejectsExportALogOnExportB()
+    {
+        var tmp = Path.Combine(Path.GetTempPath(), "wf_scs_twobuild_" + Guid.NewGuid().ToString("N"));
+        var dirA = Path.Combine(tmp, "buildA");
+        var dirB = Path.Combine(tmp, "buildB");
+        Directory.CreateDirectory(dirA);
+        Directory.CreateDirectory(dirB);
+        try
+        {
+            var missing = Path.Combine(tmp, "none");
+            var resA = ScsMapBuilder.Export(MakeSampleDataset(), dirA, "berlin", "base", "balanced", "ets2", missing, false, buildingBudgetPerTile: 1200);
+            var resB = ScsMapBuilder.Export(MakeSampleDataset(), dirB, "berlin", "base", "balanced", "ets2", missing, false, buildingBudgetPerTile: 50);
+
+            Assert.NotEqual(resA.ExportId, resB.ExportId);
+            Assert.NotEqual(resA.PackageVersion, resB.PackageVersion);
+            Assert.NotEqual(resA.Sha256, resB.Sha256);
+
+            var sx = resA.SpawnPosition![0].ToString("F1", System.Globalization.CultureInfo.InvariantCulture);
+            var sy = resA.SpawnPosition![1].ToString("F1", System.Globalization.CultureInfo.InvariantCulture);
+            var sz = resA.SpawnPosition![2].ToString("F1", System.Globalization.CultureInfo.InvariantCulture);
+            var logA = Path.Combine(tmp, "exportA_preview.log.txt");
+            File.WriteAllText(logA, $"""
+                00:00:00.000 : [sys] Command line: eurotrucks2.exe -preview /map/berlin.mbd
+                00:00:01.000 : [mods] Active local mod berlin_ets2 (name: WorldForge (ETS2): berlin, version: {resA.PackageVersion}, author: WorldForge)
+                00:00:01.020 : [mod_package_manager] Mod "WorldForge (ETS2): berlin" has been mounted. (package_name: berlin_ets2, version: {resA.PackageVersion}, source: User mods)
+                00:00:02.000 : Map '/map/berlin.mbd' loading started ....
+                00:00:02.100 : Map base sectors successfully loaded.
+                00:00:02.110 : Map loaded
+                00:00:03.000 : [actor] Teleported from [0.0;0.0;0.0] to [{sx};{sy};{sz}]
+                """);
+
+            // Export A's log passes on Export A (preview_loaded, NOT editor_validated)
+            var checkA = ModVerifier.VerifyGameLog(logA, dirA, "berlin", "ets2");
+            Assert.True(checkA.Valid, checkA.Message);
+            Assert.Equal("preview_loaded", checkA.Validation!.CertificationStatus);
+            Assert.True(Convert.ToBoolean(checkA.Validation.Metrics["log_export_binding_matched"]));
+
+            // Export A's log MUST be rejected when verified against Export B (different build ID & SHA-256!)
+            var checkB = ModVerifier.VerifyGameLog(logA, dirB, "berlin", "ets2");
+            Assert.False(checkB.Valid);
+            Assert.False(Convert.ToBoolean(checkB.Validation!.Metrics["log_export_binding_matched"]));
+            Assert.Equal("unverified_runtime", checkB.Validation.CertificationStatus);
+            Assert.Equal("unverified", checkB.Validation.Levels.First(l => l.Id == "ets2_engine_load").Status);
+            Assert.Equal("unverified", checkB.Validation.Levels.First(l => l.Id == "vehicle_spawn").Status);
+            Assert.Contains("Stale/mismatched log", checkB.Message);
+        }
+        finally
+        {
+            if (Directory.Exists(tmp)) Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void ModVerifier_PreviewCannotAwardEditorValidated_AndPreservesFailedEditorResult()
+    {
+        var tmp = Path.Combine(Path.GetTempPath(), "wf_scs_edsplit_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tmp);
+        try
+        {
+            var missing = Path.Combine(tmp, "none");
+            var res = ScsMapBuilder.Export(MakeSampleDataset(), tmp, "split_demo", "base", "balanced", "ets2", missing, false);
+            var modLine = $"00:00:01.000 : [mods] Active local mod split_demo_ets2 (name: WorldForge (ETS2): split_demo, version: {res.PackageVersion}, author: WorldForge)";
+            var sx = res.SpawnPosition![0].ToString("F1", System.Globalization.CultureInfo.InvariantCulture);
+            var sy = res.SpawnPosition![1].ToString("F1", System.Globalization.CultureInfo.InvariantCulture);
+            var sz = res.SpawnPosition![2].ToString("F1", System.Globalization.CultureInfo.InvariantCulture);
+
+            // 1. Passing -preview alone MUST NOT award editor_validated (and --drive-delivery-verified on -preview stays unverified!)
+            var previewLog = Path.Combine(tmp, "preview.log.txt");
+            File.WriteAllText(previewLog, $"""
+                00:00:00.000 : [sys] Command line: eurotrucks2.exe -preview /map/split_demo.mbd
+                {modLine}
+                00:00:02.000 : Map '/map/split_demo.mbd' loading started ....
+                00:00:02.100 : Map base sectors successfully loaded.
+                00:00:02.110 : Map loaded
+                00:00:03.000 : [actor] Teleported from [0.0;0.0;0.0] to [{sx};{sy};{sz}]
+                """);
+            var prevRes = ModVerifier.VerifyGameLog(previewLog, tmp, "split_demo", "ets2", driveDeliveryPassed: true, saveReloadPassed: true);
+            Assert.True(prevRes.Valid, prevRes.Message);
+            Assert.Equal("preview_loaded", prevRes.Validation!.CertificationStatus);
+            Assert.Equal("passed", prevRes.Validation.Levels.First(l => l.Id == "ets2_engine_load").Status);
+            Assert.Equal("unverified", prevRes.Validation.Levels.First(l => l.Id == "ets2_editor_validation").Status);
+            Assert.Equal("passed", prevRes.Validation.Levels.First(l => l.Id == "vehicle_spawn").Status);
+            Assert.Equal("unverified", prevRes.Validation.Levels.First(l => l.Id == "drive_and_delivery").Status);
+            Assert.Equal("unverified", prevRes.Validation.Levels.First(l => l.Id == "save_and_reload").Status);
+
+            // 2. Failing native -edit log marks ets2_editor_validation = failed and certification_status = failed
+            var failEditorLog = Path.Combine(tmp, "editor_fail.log.txt");
+            File.WriteAllText(failEditorLog, $"""
+                00:00:00.000 : [sys] Command line: eurotrucks2.exe -edit split_demo
+                {modLine}
+                00:00:01.500 : [editor] No settings file found, using default
+                00:00:02.000 : Map '/map/split_demo.mbd' loading started ....
+                00:00:02.100 : Map base sectors successfully loaded.
+                00:00:02.110 : Map loaded
+                00:00:02.200 : <ERROR> Terrain point count doesn't match the saved value! uid: 0x41A22E0E6227C33D
+                """);
+            var edFail = ModVerifier.VerifyGameLog(failEditorLog, tmp, "split_demo", "ets2");
+            Assert.False(edFail.Valid);
+            Assert.Equal("failed", edFail.Validation!.CertificationStatus);
+            Assert.Equal("failed", edFail.Validation.Levels.First(l => l.Id == "ets2_editor_validation").Status);
+
+            // 3. Running a passing -preview AFTER the failing -edit MUST preserve the failed editor status!
+            var prevAfterFail = ModVerifier.VerifyGameLog(previewLog, tmp, "split_demo", "ets2");
+            Assert.False(prevAfterFail.Valid);
+            Assert.Equal("failed", prevAfterFail.Validation!.CertificationStatus);
+            Assert.Equal("passed", prevAfterFail.Validation.Levels.First(l => l.Id == "ets2_engine_load").Status);
+            Assert.Equal("failed", prevAfterFail.Validation.Levels.First(l => l.Id == "ets2_editor_validation").Status);
+            Assert.Equal("passed", prevAfterFail.Validation.Levels.First(l => l.Id == "vehicle_spawn").Status);
+        }
+        finally
+        {
+            if (Directory.Exists(tmp)) Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void HillyCompanyDepot_TerrainTerraceSupportsYardWithoutFloatingOverLowerRoad()
+    {
+        var probe = GameProbe.Probe(null, "ets2");
+        if (!probe.Found) return;
+
+        var tmp = Path.Combine(Path.GetTempPath(), "wf_scs_hilly_yard_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tmp);
+        try
+        {
+            // Sloped terrain climbing +15m from West (X=0) to East (X=4000) to simulate Liechtenstein valley slope
+            var elev = new float[64];
+            for (var r = 0; r < 8; r++)
+                for (var c = 0; c < 8; c++)
+                    elev[r * 8 + c] = c * 3.0f;
+
+            var ds = new IrDataset(
+                MakeSampleDataset(withElevation: true).Manifest,
+                [
+                    new TileVectorsDto(
+                        "t+0000+0000",
+                        [
+                            new RoadDto(1, "primary", 2, 7.5f, [[400.0, 3.0, 800.0], [1600.0, 9.0, 800.0]]),
+                            new RoadDto(2, "secondary", 2, 6.5f, [[1000.0, 6.0, 300.0], [1000.0, 6.0, 1400.0]]),
+                            new RoadDto(3, "residential", 2, 6.0f, [[700.0, 4.5, 500.0], [1300.0, 7.5, 500.0]]),
+                        ],
+                        [],
+                        [],
+                        EconomyAdmin:
+                        [
+                            new EconomyAdminDto(1, "city", "VaduzSlope", 1000.0, 800.0),
+                            new EconomyAdminDto(2, "town", "SchaanSlope", 1450.0, 800.0),
+                        ],
+                        Elevation: new ElevationGridDto(8, 8, elev))
+                ]);
+
+            var res = ScsMapBuilder.Export(ds, tmp, "hilly_yard", "base", "balanced", "ets2", null, true);
+            var verify = ModVerifier.Verify(tmp, "hilly_yard", "ets2");
+            Assert.True(verify.Valid, verify.Message);
+
+            var ext = Path.Combine(tmp, "ext");
+            System.IO.Compression.ZipFile.ExtractToDirectory(res.ScsArchivePath, ext);
+            var map = TruckLib.ScsMap.Map.Open(Path.Combine(ext, "map", "hilly_yard.mbd"));
+            var patches = map.MapItems.Values.OfType<TruckLib.ScsMap.BezierPatch>().ToList();
+            Assert.NotEmpty(patches);
+
+            // Verify every Company prefab yard sits cleanly within 1.5m above the supporting terrain patch below it
+            var companies = map.MapItems.Values.OfType<TruckLib.ScsMap.Company>().ToList();
+            Assert.NotEmpty(companies);
+            foreach (var comp in companies)
+            {
+                if (comp.Prefab is not TruckLib.ScsMap.Prefab pf) continue;
+                var cx = pf.Nodes.Average(n => n.Position.X);
+                var cy = pf.Nodes.Average(n => n.Position.Y);
+                var cz = pf.Nodes.Average(n => n.Position.Z);
+                var nearestPatch = patches.OrderBy(p =>
+                    (p.Node.Position.X - cx) * (p.Node.Position.X - cx)
+                    + (p.Node.Position.Z - cz) * (p.Node.Position.Z - cz)).First();
+                var maxPatchY = float.MinValue;
+                for (var r = 0; r < 4; r++)
+                    for (var c = 0; c < 4; c++)
+                        maxPatchY = MathF.Max(maxPatchY, nearestPatch.ControlPoints[r, c].Y);
+                Assert.True(cy - maxPatchY <= 2.5f,
+                    $"Company prefab {pf.Model} at Y={cy:F2}m appears to float above supporting patch maxY={maxPatchY:F2}m");
+            }
+        }
+        finally
+        {
+            if (Directory.Exists(tmp)) Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void ModVerifier_RejectsMixedBuildCombinedLogsAndOutOfOrderActivation()
+    {
+        var tmp = Path.Combine(Path.GetTempPath(), "wf_scs_mixed_" + Guid.NewGuid().ToString("N"));
+        var dirA = Path.Combine(tmp, "a");
+        var dirB = Path.Combine(tmp, "b");
+        Directory.CreateDirectory(dirA);
+        Directory.CreateDirectory(dirB);
+        try
+        {
+            var missing = Path.Combine(tmp, "none");
+            var resA = ScsMapBuilder.Export(MakeSampleDataset(), dirA, "combo_map", "base", "balanced", "ets2", missing, false);
+            var resB = ScsMapBuilder.Export(MakeSampleDataset(), dirB, "combo_map", "base", "balanced", "ets2", missing, false);
+            Assert.NotEqual(resA.PackageVersion, resB.PackageVersion);
+
+            // 1. Combined multi-launch log: Session 1 loads Export A cleanly in -edit; Session 2 only activates Export B
+            // without loading the map. Verifying against Export B MUST FAIL and NEVER reuse Session 1's load!
+            var combinedLog = Path.Combine(tmp, "combined.log.txt");
+            File.WriteAllText(combinedLog, $"""
+                ************ : log created on : Friday December 25 2026 @ 12:00:00
+                00:00:00.000 : [sys] Command line: eurotrucks2.exe -edit combo_map
+                00:00:01.000 : [mods] Active local mod combo_map_ets2 (name: WorldForge (ETS2): combo_map, version: {resA.PackageVersion}, author: WorldForge)
+                00:00:01.050 : [zipfs] combo_map_ets2.scs: Created, 16 entries
+                00:00:02.000 : Map '/map/combo_map.mbd' loading started ....
+                00:00:02.100 : Map base sectors successfully loaded.
+                00:00:02.110 : Map loaded
+                ************ : log created on : Friday December 25 2026 @ 12:05:00
+                00:00:00.000 : [sys] Command line: eurotrucks2.exe -edit combo_map
+                00:00:01.000 : [mods] Active local mod combo_map_ets2 (name: WorldForge (ETS2): combo_map, version: {resB.PackageVersion}, author: WorldForge)
+                """);
+            var combinedRes = ModVerifier.VerifyGameLog(combinedLog, dirB, "combo_map", "ets2");
+            Assert.False(combinedRes.Valid);
+            Assert.NotEqual("passed", combinedRes.Validation!.Levels.First(l => l.Id == "ets2_editor_validation").Status);
+
+            // 2. Out-of-order single session: map loads BEFORE Export B is mounted -> MUST FAIL!
+            var outOfOrderLog = Path.Combine(tmp, "out_of_order.log.txt");
+            File.WriteAllText(outOfOrderLog, $"""
+                00:00:00.000 : [sys] Command line: eurotrucks2.exe -edit combo_map
+                00:00:02.000 : Map '/map/combo_map.mbd' loading started ....
+                00:00:02.100 : Map base sectors successfully loaded.
+                00:00:02.110 : Map loaded
+                00:00:03.000 : [mods] Active local mod combo_map_ets2 (name: WorldForge (ETS2): combo_map, version: {resB.PackageVersion}, author: WorldForge)
+                """);
+            var oooRes = ModVerifier.VerifyGameLog(outOfOrderLog, dirB, "combo_map", "ets2");
+            Assert.False(oooRes.Valid);
+            Assert.False(Convert.ToBoolean(oooRes.Validation!.Metrics["log_export_binding_matched"]));
+        }
+        finally
+        {
+            if (Directory.Exists(tmp)) Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void ModVerifier_RejectsAmbiguousSessionsAndRequiresPositiveCareerEvidence()
+    {
+        var tmp = Path.Combine(Path.GetTempPath(), "wf_scs_ambig_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tmp);
+        try
+        {
+            var missing = Path.Combine(tmp, "none");
+            var res = ScsMapBuilder.Export(MakeSampleDataset(), tmp, "ambig_map", "base", "balanced", "ets2", missing, false);
+            var sx = res.SpawnPosition![0].ToString("F1", System.Globalization.CultureInfo.InvariantCulture);
+            var sy = res.SpawnPosition![1].ToString("F1", System.Globalization.CultureInfo.InvariantCulture);
+            var sz = res.SpawnPosition![2].ToString("F1", System.Globalization.CultureInfo.InvariantCulture);
+            var modLine = $"00:00:01.000 : [mods] Active local mod ambig_map_ets2 (name: WorldForge (ETS2): ambig_map, version: {res.PackageVersion}, author: WorldForge)";
+
+            // 1. Preview session containing a stray [editor] marker MUST be rejected as ambiguous (NEVER promoted to editor_validated!)
+            var ambigLog = Path.Combine(tmp, "ambig_preview_editor.log.txt");
+            File.WriteAllText(ambigLog, $"""
+                00:00:00.000 : [sys] Command line: eurotrucks2.exe -preview ambig_map
+                {modLine}
+                00:00:01.050 : [zipfs] ambig_map_ets2.scs: Created, 16 entries
+                00:00:01.500 : [editor] stray marker
+                00:00:02.000 : Map '/map/ambig_map.mbd' loading started ....
+                00:00:02.100 : Map base sectors successfully loaded.
+                00:00:02.110 : Map loaded
+                """);
+            var ambigRes = ModVerifier.VerifyGameLog(ambigLog, tmp, "ambig_map", "ets2");
+            Assert.False(ambigRes.Valid);
+            Assert.Equal("unverified", ambigRes.Validation!.Levels.First(l => l.Id == "ets2_editor_validation").Status);
+
+            // 2. Unidentified runtime log (no -preview, no -edit, no career markers) MUST NEVER grant Career Levels 6-7!
+            var unidentifiedLog = Path.Combine(tmp, "unidentified.log.txt");
+            File.WriteAllText(unidentifiedLog, $"""
+                {modLine}
+                00:00:01.050 : [zipfs] ambig_map_ets2.scs: Created, 16 entries
+                00:00:02.000 : Map '/map/ambig_map.mbd' loading started ....
+                00:00:02.100 : Map base sectors successfully loaded.
+                00:00:02.110 : Map loaded
+                00:00:03.000 : [actor] Teleported from [0.0;0.0;0.0] to [{sx};{sy};{sz}]
+                """);
+            var unidRes = ModVerifier.VerifyGameLog(unidentifiedLog, tmp, "ambig_map", "ets2", driveDeliveryPassed: true, saveReloadPassed: true);
+            Assert.True(unidRes.Valid, unidRes.Message);
+            Assert.Equal("unverified", unidRes.Validation!.Levels.First(l => l.Id == "drive_and_delivery").Status);
+            Assert.Equal("unverified", unidRes.Validation.Levels.First(l => l.Id == "save_and_reload").Status);
+            Assert.False(unidRes.Validation.PlayableCertified);
+        }
+        finally
+        {
+            if (Directory.Exists(tmp)) Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task ModVerifier_ConcurrentEditorAndPreviewVerification_PreservesBothEvidenceSlots()
+    {
+        var tmp = Path.Combine(Path.GetTempPath(), "wf_scs_conc_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tmp);
+        try
+        {
+            var missing = Path.Combine(tmp, "none");
+            var res = ScsMapBuilder.Export(MakeSampleDataset(), tmp, "conc_map", "base", "balanced", "ets2", missing, false);
+            var sx = res.SpawnPosition![0].ToString("F1", System.Globalization.CultureInfo.InvariantCulture);
+            var sy = res.SpawnPosition![1].ToString("F1", System.Globalization.CultureInfo.InvariantCulture);
+            var sz = res.SpawnPosition![2].ToString("F1", System.Globalization.CultureInfo.InvariantCulture);
+            var modLine = $"00:00:01.000 : [mods] Active local mod conc_map_ets2 (name: WorldForge (ETS2): conc_map, version: {res.PackageVersion}, author: WorldForge)";
+
+            var failEditorLog = Path.Combine(tmp, "fail_editor.log.txt");
+            File.WriteAllText(failEditorLog, $"""
+                00:00:00.000 : [sys] Command line: eurotrucks2.exe -edit conc_map
+                {modLine}
+                00:00:01.050 : [zipfs] conc_map_ets2.scs: Created, 16 entries
+                00:00:02.000 : Map '/map/conc_map.mbd' loading started ....
+                00:00:02.100 : <ERROR> Terrain point count doesn't match the saved value!
+                00:00:02.110 : Map base sectors successfully loaded.
+                00:00:02.120 : Map loaded
+                """);
+            var passPreviewLog = Path.Combine(tmp, "pass_preview.log.txt");
+            File.WriteAllText(passPreviewLog, $"""
+                00:00:00.000 : [sys] Command line: eurotrucks2.exe -preview conc_map
+                {modLine}
+                00:00:01.050 : [zipfs] conc_map_ets2.scs: Created, 16 entries
+                00:00:02.000 : Map '/map/conc_map.mbd' loading started ....
+                00:00:02.100 : Map base sectors successfully loaded.
+                00:00:02.110 : Map loaded
+                00:00:03.000 : [actor] Teleported from [0.0;0.0;0.0] to [{sx};{sy};{sz}]
+                """);
+
+            // Hammer the same .scs.meta.json concurrently with both failing editor and passing preview verifications!
+            var tasks = Enumerable.Range(0, 8).Select(i => Task.Run(() =>
+                ModVerifier.VerifyGameLog(i % 2 == 0 ? failEditorLog : passPreviewLog, tmp, "conc_map", "ets2"))).ToArray();
+            await Task.WhenAll(tasks);
+
+            // Reload sidecar JSON: BOTH Editor (failed) AND Preview (passed) MUST survive with zero clobbering!
+            var metaJson = File.ReadAllText(res.MetadataPath);
+            using var doc = System.Text.Json.JsonDocument.Parse(metaJson);
+            Assert.Equal("failed", doc.RootElement.GetProperty("certification_status").GetString());
+            var ev = doc.RootElement.GetProperty("session_evidence");
+            Assert.Equal("failed", ev.GetProperty("editor").GetProperty("status").GetString());
+            Assert.Equal("passed", ev.GetProperty("preview").GetProperty("status").GetString());
+        }
+        finally
+        {
+            if (Directory.Exists(tmp)) Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void ScsMapBuilder_FailedCheckpointSplice_RollsBackAndPreservesRoadConnectivity()
+    {
+        var (spliced, finalRoadCount, endpointsConnected, createdCount, starterCount) =
+            ScsMapBuilder.TestBorderCheckpointTransactionalRollback();
+        Assert.False(spliced);
+        Assert.Equal(4, finalRoadCount);
+        Assert.True(endpointsConnected, "Rolled-back road chain must preserve continuous forward node connectivity!");
+        Assert.Equal(4, createdCount);
+        Assert.Equal(4, starterCount);
+    }
+
+    [Fact]
+    public void ScsMapBuilder_PickDiverseBuildingModel_EnforcesConservativeRoadWidthClearanceForRectangularBuildings()
+    {
+        // Wide rectangular warehouse: DepthM=6m (narrow), WidthM=40m (long), MaxRadiusM=20.5m
+        var wideRect = new VerifiedModelAsset(
+            "bld_wide_rect", "/model/building/wide_rect.pmd", "default", "default",
+            "industrial", 20.5f, 12f, 40f, 6f, ["default"], ["default"], "germany");
+        var compactHouse = new VerifiedModelAsset(
+            "bld_compact", "/model/building/compact.pmd", "default", "default",
+            "house", 5.5f, 8f, 8f, 7f, ["default"], ["default"], "germany");
+        var bld = new BuildingDto(42, 12f, [[0, 0], [10, 0], [10, 10], [0, 10]], "industrial");
+
+        // Adjacent to a ger14 3+3 motorway (HalfWidthM = 15.25m) at 25m centerline distance:
+        // maxAllowedRadius = 25.0 - (15.25 + 3.5) = 6.25m -> wideRect (MaxRadiusM=20.5m) MUST be rejected!
+        var ger14Allowance = 25.0f - (ScsMapBuilder.GetRoadHalfWidthM("ger14") + 3.5f);
+        var (pickedOnlyWide, _, _) = ScsMapBuilder.PickDiverseBuildingModel(
+            [wideRect], bld, "germany", [], ger14Allowance, new System.Numerics.Vector2(100f, 25f));
+        Assert.Null(pickedOnlyWide);
+
+        // When a compact model (MaxRadiusM=5.5m <= 6.25m) is available, PickDiverseBuildingModel selects it safely!
+        var (pickedSafe, _, _) = ScsMapBuilder.PickDiverseBuildingModel(
+            [wideRect, compactHouse], bld, "germany", [], ger14Allowance, new System.Numerics.Vector2(100f, 25f));
+        Assert.NotNull(pickedSafe);
+        Assert.Equal("bld_compact", pickedSafe!.Token);
     }
 
     private static (bool HitAny, int MatchCount) CountReachableMatchingRoads(

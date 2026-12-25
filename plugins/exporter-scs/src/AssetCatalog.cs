@@ -12,7 +12,13 @@ public sealed record VerifiedModelAsset(
     string Variant,
     string Look,
     string Category,
-    float MaxRadiusM = 12f);
+    float MaxRadiusM = 12f,
+    float HeightM = 10f,
+    float WidthM = 12f,
+    float DepthM = 10f,
+    List<string>? AllLooks = null,
+    List<string>? AllVariants = null,
+    string StyleTag = "general");
 
 public sealed record VerifiedPrefabAsset(
     string Token,
@@ -104,7 +110,19 @@ public sealed record AssetCatalogInfo(
     HashSet<string>? VerifiedSignTokens = null,
     string? SpeedSignUrban30 = null,
     string? SpeedSignUrban50 = null,
-    string? SpeedSignRural90 = null);
+    string? SpeedSignRural90 = null,
+    string? TerrainDesert = null,
+    string? TerrainSnow = null,
+    string? TerrainUrbanTiles = null,
+    string? EdgeGerSidewalk = null,
+    string? EdgeGerCurb = null,
+    string? EdgeGerShoulder = null,
+    string? EdgeGerShoulderAsphalt = null,
+    string? EdgeGerDrain = null,
+    VerifiedPrefabAsset? PrefabBorder1Lane = null,
+    VerifiedPrefabAsset? PrefabBorder2Lane = null,
+    VerifiedPrefabAsset? PrefabPortCompact = null,
+    List<VerifiedModelAsset>? UrbanProps = null);
 
 public static class AssetCatalog
 {
@@ -163,7 +181,9 @@ public static class AssetCatalog
         "castle", "church", "sprite", "toilet", "air_conditioner",
         "_village", "village_", "_town", "town_", "strade", "stadium",
         "skyline", "distant", "panoram", "harbour", "harbor", "airport", "terminal",
-        "london_block"
+        "london_block", "toll_booth", "bus_stop", "busstop", "bike_parking",
+        "lime_kiln", "parking_", "restarea", "checkpoint", "billboard", "kiosk",
+        "barrier_", "gate_", "bench_", "trash_bin"
     ];
 
     // Cross-game / Academy / PoC prefixes that must NEVER leak into ETS2 catalogs
@@ -197,14 +217,16 @@ public static class AssetCatalog
         var isAts = GameProbe.NormalizeGameTarget(preferredGame) == "ats";
         var mockBuildings = new List<VerifiedModelAsset>
         {
-            new("bld_mock_h1", "/model/building/house_mock_01.pmd", "default", "default", "house", 8f),
-            new("bld_mock_a1", "/model/building/apart_mock_01.pmd", "default", "default", "apartment", 10f),
-            new("bld_mock_c1", "/model/building/office_mock_01.pmd", "default", "default", "commercial", 10f),
-            new("bld_mock_i1", "/model/building/factory_mock_01.pmd", "default", "default", "industrial", 10f),
+            new("bld_mock_h1", "/model/building/house_mock_01.pmd", "default", "default", "house", 7f, 7.5f, 10f, 8f, ["default", "look2"], ["default", "var2"], "general"),
+            new("bld_mock_h2", "/model/building/house_alpine_01.pmd", "default", "default", "house", 8f, 8.5f, 11f, 9f, ["default", "look2"], ["default"], "alpine"),
+            new("bld_mock_a1", "/model/building/apart_mock_01.pmd", "default", "default", "apartment", 10f, 14f, 15f, 10f, ["default", "look2", "look3"], ["default", "var2"], "germany"),
+            new("bld_mock_a2", "/model/building/apart_lux_01.pmd", "default", "default", "apartment", 11f, 16f, 16f, 11f, ["default", "look2"], ["default"], "benelux"),
+            new("bld_mock_c1", "/model/building/office_mock_01.pmd", "default", "default", "commercial", 11f, 22f, 16f, 12f, ["default", "look2"], ["default"], "general"),
+            new("bld_mock_i1", "/model/building/factory_mock_01.pmd", "default", "default", "industrial", 12f, 11f, 18f, 12f, ["default"], ["default"], "general"),
         };
         var mockLanedRoads = isAts
             ? new HashSet<string>(["us_hw_3", "us_hw_2", "us_city_2", "us_pri_2", "us_urb_1"], StringComparer.OrdinalIgnoreCase)
-            : new HashSet<string>(["un33_2m", "un22_2m", "un22", "un11", "un11_2m", "un11_nar", "un11_bridge"], StringComparer.OrdinalIgnoreCase);
+            : new HashSet<string>(["ger14", "ger11", "ger29", "ger7", "ger1", "ger4", "un33_2m", "un22_2m", "un22", "un11", "un11_2m", "un11_nar", "un11_bridge"], StringComparer.OrdinalIgnoreCase);
         var mockCountries = new Dictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
         if (isAts)
         {
@@ -238,9 +260,9 @@ public static class AssetCatalog
             ? new HashSet<string>(["us_speed_35", "us_speed_55", "us_speed_65", "us_border_ca", "us_border_nv", "us_border_az", "us_border_tx"], StringComparer.OrdinalIgnoreCase)
             : new HashSet<string>(["279", "283", "278", "282", "813", "812", "757", "758", "824", "823", "754", "753", "756", "755", "752", "827", "826", "759", "763", "761", "762", "825", "482", "34", "93"], StringComparer.OrdinalIgnoreCase);
         return new AssetCatalogInfo(
-            isAts ? "us_hw_2" : "un22_2m",
-            isAts ? "us_pri_2" : "un11",
-            isAts ? "us_urb_1" : "un11_nar",
+            isAts ? "us_hw_2" : "ger11",
+            isAts ? "us_pri_2" : "ger1",
+            isAts ? "us_urb_1" : "ger4",
             isAts ? "grass_01" : "2",
             isAts ? "pine_01" : "v2_13",
             mockBuildings[0].Token,
@@ -254,7 +276,7 @@ public static class AssetCatalog
             TerrainWater: isAts ? "water_01" : "7",
             RailingGuardrail: isAts ? "us_guard_1" : "140",
             RailingBridge: isAts ? "us_bridge_1" : "13",
-            RoadBridge: isAts ? "us_pri_2" : "un11",
+            RoadBridge: isAts ? "us_pri_2" : "ger1",
             CountryIds: mockCountries,
             IsAts: isAts,
             GameFound: false,
@@ -262,8 +284,8 @@ public static class AssetCatalog
                 ? ["walbert", "sellgoods", "eddy", "charged"]
                 : ["tradeaux", "stokes", "transinet"],
             LanedRoadLooks: mockLanedRoads,
-            RoadMotorway3: isAts ? "us_hw_3" : "un33_2m",
-            RoadBoulevard: isAts ? "us_city_2" : "un22",
+            RoadMotorway3: isAts ? "us_hw_3" : "ger14",
+            RoadBoulevard: isAts ? "us_city_2" : "ger29",
             EdgeSidewalk: isAts ? null : "un_sw_15",
             EdgeSidewalkLook: isAts ? null : "t00a_00a",
             EdgeCurb: isAts ? null : "un_crb_15",
@@ -283,7 +305,15 @@ public static class AssetCatalog
             VerifiedSignTokens: mockSigns,
             SpeedSignUrban30: isAts ? "us_speed_35" : "482",
             SpeedSignUrban50: isAts ? "us_speed_55" : "34",
-            SpeedSignRural90: isAts ? "us_speed_65" : "93");
+            SpeedSignRural90: isAts ? "us_speed_65" : "93",
+            TerrainDesert: isAts ? "sand_01" : "share_570",
+            TerrainSnow: isAts ? "snow_01" : "11",
+            TerrainUrbanTiles: isAts ? "asph_01" : "151",
+            EdgeGerSidewalk: isAts ? null : "ger_sw_3m_a",
+            EdgeGerCurb: isAts ? null : "ger_curb_15",
+            EdgeGerShoulder: isAts ? null : "ger_sh_15",
+            EdgeGerShoulderAsphalt: isAts ? null : "ger_sh_as_15",
+            EdgeGerDrain: isAts ? null : "ger_drain_15");
     }
 
     public static bool IsDlcToken(string tok, bool isAts = false, bool strictBaseMode = true)
@@ -354,11 +384,17 @@ public static class AssetCatalog
         if (dlcMode == "base")
         {
             if (fn.Contains("dlc_") || fn.Contains("mod_greece") || fn.Contains("mod_balkan")
-                || fn.Contains("mod_benelux") || fn.Contains("mod_switzerland")
-                || fn.Contains("mod_germany") || fn.Contains("mod_feldbinder")
+                || fn.Contains("mod_feldbinder")
                 || fn.Contains("mod_volvo") || fn.Contains("mod_scania")
                 || fn.Contains("base_vehicle") || fn.Contains("farmprops")
                 || fn.Contains("forest_harvesting") || fn.Contains("sports"))
+            {
+                return false;
+            }
+            // Allow base.scs European rework buildings (mod_germany*, mod_switzerland*, mod_benelux*)
+            // for model*.sii because VerifyBuildingModels strictly requires physical .pmd/.pmg presence in base.scs!
+            if (!fn.StartsWith("model.", StringComparison.Ordinal)
+                && (fn.Contains("mod_benelux") || fn.Contains("mod_switzerland") || fn.Contains("mod_germany")))
             {
                 return false;
             }
@@ -411,6 +447,9 @@ public static class AssetCatalog
         string? terrainFarmland = null;
         string? terrainRock = null;
         string? terrainUrban = null;
+        string? terrainUrbanTiles = null;
+        string? terrainDesert = null;
+        string? terrainSnow = null;
         string? terrainWater = null;
         string? vegetationForest = null;
         string? railingGuardrail = null;
@@ -473,7 +512,8 @@ public static class AssetCatalog
                     {
                         var tok = m.Groups[1].Value;
                         var body = m.Groups[2].Value;
-                        if (IsDlcToken(tok, isAts, strictBase)) continue;
+                        var isBaseGerRoad = !isAts && tok is "ger1" or "ger4" or "ger7" or "ger29" or "ger11" or "ger14" or "ger37";
+                        if (!isBaseGerRoad && IsDlcToken(tok, isAts, strictBase)) continue;
                         if (tok.Contains("spec", StringComparison.OrdinalIgnoreCase)
                             || tok.Contains("_in", StringComparison.OrdinalIgnoreCase)
                             || tok.Contains("tdai", StringComparison.OrdinalIgnoreCase)
@@ -580,6 +620,29 @@ public static class AssetCatalog
                                 || nm.Contains("city", StringComparison.OrdinalIgnoreCase)))
                         {
                             terrainUrban = tok;
+                        }
+                        if (terrainUrbanTiles is null
+                            && (tok.Equals("151", StringComparison.OrdinalIgnoreCase)
+                                || tok.Equals("share_545", StringComparison.OrdinalIgnoreCase)
+                                || nm.Contains("asphalt tiles eu 01", StringComparison.OrdinalIgnoreCase)
+                                || nm.Contains("artificial tiles 11 01", StringComparison.OrdinalIgnoreCase)
+                                || nm.Contains("sidewalk tiles", StringComparison.OrdinalIgnoreCase)))
+                        {
+                            terrainUrbanTiles = tok;
+                        }
+                        if (terrainDesert is null
+                            && (tok.Equals("share_570", StringComparison.OrdinalIgnoreCase)
+                                || tok.Equals("3", StringComparison.OrdinalIgnoreCase)
+                                || nm.Contains("desert sandy soil", StringComparison.OrdinalIgnoreCase)
+                                || nm.Equals("sand", StringComparison.OrdinalIgnoreCase)))
+                        {
+                            terrainDesert = tok;
+                        }
+                        if (terrainSnow is null
+                            && (tok.Equals("11", StringComparison.OrdinalIgnoreCase)
+                                || nm.Equals("snow", StringComparison.OrdinalIgnoreCase)))
+                        {
+                            terrainSnow = tok;
                         }
                         if (terrainWater is null
                             && (nm.Contains("water river", StringComparison.OrdinalIgnoreCase)
@@ -714,7 +777,8 @@ public static class AssetCatalog
                     }
                 }
 
-                // 6. Candidate building models: on ETS2 read model.sii & model.stable.sii first (base EU buildings!)
+                // 6. Candidate building models: prioritize modern base.scs EU reskin buildings (Germany/Switzerland/Benelux)
+                //    alongside model.sii & model.stable.sii — VerifyBuildingModels strictly validates physical .pmd/.pmg presence!
                 var modelFiles = files
                     .Where(f => Path.GetFileName(f).StartsWith("model", StringComparison.OrdinalIgnoreCase)
                              && f.EndsWith(".sii", StringComparison.OrdinalIgnoreCase)
@@ -722,32 +786,40 @@ public static class AssetCatalog
                     .OrderBy(f =>
                     {
                         var fn = Path.GetFileName(f);
-                        if (fn.Equals("model.sii", StringComparison.OrdinalIgnoreCase)) return 0;
+                        if (fn.Contains("mod_germany", StringComparison.OrdinalIgnoreCase)) return 0;
+                        if (fn.Contains("mod_switzerland", StringComparison.OrdinalIgnoreCase)) return 0;
+                        if (fn.Contains("mod_benelux", StringComparison.OrdinalIgnoreCase)) return 0;
                         if (fn.Equals("model.stable.sii", StringComparison.OrdinalIgnoreCase)) return 1;
-                        if (fn.Contains("base_share", StringComparison.OrdinalIgnoreCase)) return 3;
-                        return 2;
+                        if (fn.Equals("model.sii", StringComparison.OrdinalIgnoreCase)) return 2;
+                        if (fn.Contains("base_share", StringComparison.OrdinalIgnoreCase)) return 4;
+                        return 3;
                     })
                     .ToList();
 
                 foreach (var file in modelFiles)
                 {
                     var fn = Path.GetFileName(file);
-                    var prio = fn.Equals("model.sii", StringComparison.OrdinalIgnoreCase) ? 0
+                    var isModernBaseReskin = !isAts && (fn.Contains("mod_germany", StringComparison.OrdinalIgnoreCase)
+                        || fn.Contains("mod_switzerland", StringComparison.OrdinalIgnoreCase)
+                        || fn.Contains("mod_benelux", StringComparison.OrdinalIgnoreCase));
+                    var prio = isModernBaseReskin ? 0
                         : fn.Equals("model.stable.sii", StringComparison.OrdinalIgnoreCase) ? 1
-                        : 2;
+                        : fn.Equals("model.sii", StringComparison.OrdinalIgnoreCase) ? 2
+                        : 3;
                     var text = Encoding.UTF8.GetString(defReader.Extract(file)[0]);
                     foreach (Match m in ModelDefBlockRegex.Matches(text))
                     {
                         var tok = m.Groups[1].Value;
-                        if (IsDlcToken(tok, isAts, strictBase)) continue;
+                        if (!isModernBaseReskin && IsDlcToken(tok, isAts, strictBase)) continue;
+                        if (IsDlcToken(tok, isAts, strictBaseMode: false)) continue;
                         var body = m.Groups[2].Value;
                         var descMatch = ModelDescRegex.Match(body);
                         if (!descMatch.Success) continue;
                         var desc = descMatch.Groups[1].Value;
                         if (!IsBuildingPath(desc, isAts)) continue;
-                        // Prioritize authentic European /model/building/ and /model2/building/ over /asset/building/
-                        var descPrio = desc.StartsWith("/model/building/", StringComparison.OrdinalIgnoreCase) ? prio
-                            : desc.StartsWith("/model2/building/", StringComparison.OrdinalIgnoreCase) ? prio + 1
+                        // Prioritize crisp modern /model2/building/ and /model/building/ assets over /asset/building/
+                        var descPrio = desc.StartsWith("/model2/building/", StringComparison.OrdinalIgnoreCase) ? prio
+                            : desc.StartsWith("/model/building/", StringComparison.OrdinalIgnoreCase) ? prio + 1
                             : prio + 5;
                         candidateModels.Add((tok, desc, descPrio));
                     }
@@ -850,7 +922,11 @@ public static class AssetCatalog
         VerifiedPrefabAsset? prefabRound3;
         VerifiedPrefabAsset? prefabCompany;
         VerifiedPrefabAsset? prefabPort;
+        VerifiedPrefabAsset? prefabPortCompact = null;
+        VerifiedPrefabAsset? prefabBorder1Lane = null;
+        VerifiedPrefabAsset? prefabBorder2Lane = null;
         VerifiedPrefabAsset? prefabGasStation;
+        var urbanProps = new List<VerifiedModelAsset>();
         var roadStyles = new Dictionary<string, VerifiedRoadTemplateStyle>(StringComparer.OrdinalIgnoreCase);
         var universalSafeCountryIds = new HashSet<byte>();
         var verifiedSignTokens = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -861,6 +937,11 @@ public static class AssetCatalog
         string? edgeShoulder = null;
         string? edgeShoulderAsphalt = null;
         string? edgeBridgeCurb = null;
+        string? edgeGerSidewalk = null;
+        string? edgeGerCurb = null;
+        string? edgeGerShoulder = null;
+        string? edgeGerShoulderAsphalt = null;
+        string? edgeGerDrain = null;
         string? roadModelLamp = null;
         string? roadModelDelineator = null;
         string? cornerSidewalk = null;
@@ -1015,15 +1096,30 @@ public static class AssetCatalog
                         ["amsterdam_port", "port_calais", "ferry_port", "port_tyne", "/port/", "/ports/", "harbour", "harbor"],
                         excludeKeywords: portExclusions));
 
-            // Verify real PMD looks & variants for all candidate + core universal road looks
+            if (!isAts)
+            {
+                // Compact base.scs ferry pier prefabs (zero DLC required) for narrow bays and coastal towns
+                prefabPortCompact = VerifyKnownPrefab(readers, prefabCache, "dlc_no_39", "/prefab2/ports/ferry1_sc.ppd", "/prefab2/ports/ferry1_sc.pmd", true)
+                    ?? VerifyKnownPrefab(readers, prefabCache, "ferry_4f001", "/prefab2/ports/ferry_medium_01_gr.ppd", "/prefab2/ports/ferry_medium_01_gr.pmd", true)
+                    ?? prefabPort;
+
+                // Physical bidirectional 2-node inline border checkpoint prefabs (verified in base.scs, zero DLC required!)
+                prefabBorder1Lane = VerifyKnownPrefab(readers, prefabCache, "blkw_2x004", "/prefab2/border_crossing/rs/generic/border_r1_01_rs_blkw.ppd", "/prefab2/border_crossing/rs/generic/border_r1_01_rs_blkw.pmd", true)
+                    ?? VerifyKnownPrefab(readers, prefabCache, "dlc_balt_153", "/prefab2/border_crossing/border_small_road_01_func_balt.ppd", "/prefab2/border_crossing/border_small_road_01_func_balt.pmd", true);
+                prefabBorder2Lane = VerifyKnownPrefab(readers, prefabCache, "de_2x00a", "/prefab2/tollgate/de/tollgate_hw2_01_de.ppd", "/prefab2/tollgate/de/tollgate_hw2_01_de.pmd", true)
+                    ?? VerifyKnownPrefab(readers, prefabCache, "blkw_2x002", "/prefab2/border_crossing/hr/generic/border_hw2_01_hr_blkw.ppd", "/prefab2/border_crossing/hr/generic/border_hw2_01_hr_blkw.pmd", true)
+                    ?? VerifyKnownPrefab(readers, prefabCache, "94", "/prefab/border/de_at_3/de_at_03.ppd", "/prefab/border/de_at_3/de_at_03.pmd", true);
+            }
+
+            // Verify real PMD looks & variants for all candidate + core German rework & universal road looks
             var styleTargets = roadLooks.Take(40)
-                .Concat(["un33_2m", "un22_2m", "un22", "un11", "un11_nar", "un11_min", "un11_bridge"])
+                .Concat(["ger14", "ger11", "ger29", "ger7", "ger1", "ger4", "ger37", "un33_2m", "un22_2m", "un22", "un11", "un11_nar", "un11_min", "un11_bridge"])
                 .Distinct(StringComparer.OrdinalIgnoreCase);
             foreach (var tok in styleTargets)
             {
                 if (!roadTemplatePaths.TryGetValue(tok, out var paths)) continue;
-                var rightStyle = TryReadPmdStyle(readers, paths.RightPmd);
-                var leftStyle = TryReadPmdStyle(readers, paths.LeftPmd);
+                var rightStyle = TryReadPmdStyle(readers, paths.RightPmd, tok);
+                var leftStyle = TryReadPmdStyle(readers, paths.LeftPmd, tok);
                 if (rightStyle.HasValue)
                 {
                     roadStyles[tok] = new VerifiedRoadTemplateStyle(
@@ -1036,9 +1132,20 @@ public static class AssetCatalog
                 }
             }
 
-            // Verify base-game universal road edges (sidewalks, stone curbs, shoulders), roadside lamps/posts, and prefab corners
+            // Verify base-game German rework & universal road edges (sidewalks, curbs, shoulders), roadside lamps/posts, corners & urban props
             if (!isAts)
             {
+                if (readers.Any(r => r.EntryExists("road_template/ger/ger_sidewalk_15.pmd") == EntryType.File))
+                    edgeGerSidewalk = "ger_sw_3m_a";
+                if (readers.Any(r => r.EntryExists("road_template/ger/ger_curb_15.pmd") == EntryType.File))
+                    edgeGerCurb = "ger_curb_15";
+                if (readers.Any(r => r.EntryExists("road_template/ger/ger_shoulder_15.pmd") == EntryType.File))
+                    edgeGerShoulder = "ger_sh_15";
+                if (readers.Any(r => r.EntryExists("road_template/ger/ger_sh_asphalt_15.pmd") == EntryType.File))
+                    edgeGerShoulderAsphalt = "ger_sh_as_15";
+                if (readers.Any(r => r.EntryExists("road_template/ger/ger_drain_15.pmd") == EntryType.File))
+                    edgeGerDrain = "ger_drain_15";
+
                 if (readers.Any(r => r.EntryExists("road_template/un/road_edges/un_sidewalk_15.pmd") == EntryType.File))
                 {
                     edgeSidewalk = "un_sw_15";
@@ -1055,6 +1162,39 @@ public static class AssetCatalog
                     edgeShoulderAsphalt = "un_shasp_15";
                 if (readers.Any(r => r.EntryExists("road_template/un/road_edges/un_curb_special.pmd") == EntryType.File))
                     edgeBridgeCurb = "un_crb_spec";
+
+                // Verify base-game urban streetscape props (compact street trees, bus stops, benches, trash bins)
+                (string Tok, string Path, string Cat, float Rad)[] knownProps =
+                [
+                    ("1036", "/model/vegetation/tree/buk_tree_1_high_model.pmd", "tree_street", 4.5f),
+                    ("1sc", "/model/vegetation/tree/sc_single_oak_tree.pmd", "tree_park", 8.5f),
+                    ("122", "/model/vegetation/tree/single_oak_tree.pmd", "tree_park", 8.5f),
+                    ("at_2z000", "/model2/building/bus_tram_stop/bus_tram_stop_01_at.pmd", "bus_stop", 2.8f),
+                    ("lux_7e000", "/model2/building/bus_stop/bus_stop_01_nl_lux.pmd", "bus_stop", 2.5f),
+                    ("dlc_balt_605", "/model2/props/street/bench_01_balt.pmd", "bench", 1.2f),
+                    ("dlc_balt_606", "/model2/props/street/bench_02_balt.pmd", "bench", 1.2f),
+                    ("at_2t003", "/model2/props/street/trash_bin_small_01_at.pmd", "bin", 0.4f),
+                ];
+                foreach (var kp in knownProps)
+                {
+                    var rel = kp.Path.TrimStart('/');
+                    foreach (var r in readers)
+                    {
+                        if (r.EntryExists(rel) != EntryType.File) continue;
+                        try
+                        {
+                            var pmd = Model.Load(r.Extract(rel)[0], Array.Empty<byte>());
+                            var looks = pmd.Looks.Select(l => l.Name.ToString()).Where(s => !string.IsNullOrWhiteSpace(s)).ToList();
+                            var vars = pmd.Variants.Select(v => v.Name.ToString()).Where(s => !string.IsNullOrWhiteSpace(s)).ToList();
+                            if (looks.Count > 0 && vars.Count > 0)
+                            {
+                                urbanProps.Add(new VerifiedModelAsset(kp.Tok, kp.Path, vars[0], looks[0], kp.Cat, kp.Rad, 3f, kp.Rad * 2f, kp.Rad * 2f, looks, vars, "prop"));
+                                break;
+                            }
+                        }
+                        catch { }
+                    }
+                }
 
                 if (readers.Any(r => r.EntryExists("model2/lamp/lamp_05_ger.pmd") == EntryType.File))
                     roadModelLamp = "mod_ger_7";
@@ -1120,22 +1260,35 @@ public static class AssetCatalog
             foreach (var r in readers) r.Dispose();
         }
 
-        // Prefer 0m-median un11 for primary, un22 for 4-lane urban boulevards, un22_2m/un33_2m for divided motorways,
-        // and laned un11_nar for narrow urban streets — NEVER lane-less un11_sw!
-        var motorway3 = roadLooks.FirstOrDefault(r => r.Equals("un33_2m", StringComparison.OrdinalIgnoreCase))
+        // On ETS2, prefer the native base.scs German rework road family (ger14 / ger11 / ger29 / ger1 / ger4)
+        // with Look="ger_1" so EVERY road, sidewalk (ger_sw_3m_a), curb (ger_curb_15), shoulder (ger_sh_as_15),
+        // and junction (mod_ger_63/67/49/75/53/88/65/54/50/8) shares the EXACT same asphalt shader with ZERO seams
+        // and ZERO country-specific /road_template/un/<iso>/ dependencies!
+        var hasGerRoadFamily = !isAts
+            && roadStyles.ContainsKey("ger1")
+            && roadStyles.ContainsKey("ger29")
+            && !string.IsNullOrWhiteSpace(edgeGerSidewalk);
+
+        var motorway3 = (hasGerRoadFamily && roadStyles.ContainsKey("ger14") ? "ger14" : null)
+            ?? roadLooks.FirstOrDefault(r => r.Equals("un33_2m", StringComparison.OrdinalIgnoreCase))
             ?? (isAts ? roadLooks.FirstOrDefault(r => r.Contains("3-3", StringComparison.OrdinalIgnoreCase) || r.Contains("33", StringComparison.OrdinalIgnoreCase) || r.Contains("hw_3", StringComparison.OrdinalIgnoreCase) || r.Contains("frwy_3", StringComparison.OrdinalIgnoreCase)) : null);
-        var motorway = roadLooks.FirstOrDefault(r => r.Equals("un22_2m", StringComparison.OrdinalIgnoreCase))
+        var motorway = (hasGerRoadFamily && roadStyles.ContainsKey("ger11") ? "ger11" : null)
+            ?? roadLooks.FirstOrDefault(r => r.Equals("un22_2m", StringComparison.OrdinalIgnoreCase))
             ?? roadLooks.FirstOrDefault(r => r.Equals("un22", StringComparison.OrdinalIgnoreCase))
             ?? roadLooks.FirstOrDefault(r => r.Contains("22_2m", StringComparison.OrdinalIgnoreCase) || r.Contains("2-2", StringComparison.OrdinalIgnoreCase) || r.Contains("hw", StringComparison.OrdinalIgnoreCase) || r.Contains("frwy", StringComparison.OrdinalIgnoreCase))
             ?? roadLooks.FirstOrDefault();
-        var boulevard = roadLooks.FirstOrDefault(r => r.Equals("un22", StringComparison.OrdinalIgnoreCase))
+        var boulevard = (hasGerRoadFamily ? "ger29" : null)
+            ?? roadLooks.FirstOrDefault(r => r.Equals("un22", StringComparison.OrdinalIgnoreCase))
             ?? (isAts ? roadLooks.FirstOrDefault(r => r.Contains("city_2", StringComparison.OrdinalIgnoreCase) || r.Contains("2-2", StringComparison.OrdinalIgnoreCase) || r.Contains("pri_4", StringComparison.OrdinalIgnoreCase)) : null)
             ?? motorway;
-        var primary = roadLooks.FirstOrDefault(r => r.Equals("un11", StringComparison.OrdinalIgnoreCase))
+        var primary = (hasGerRoadFamily ? "ger1" : null)
+            ?? roadLooks.FirstOrDefault(r => r.Equals("un11", StringComparison.OrdinalIgnoreCase))
             ?? roadLooks.FirstOrDefault(r => r.Equals("un11_2m", StringComparison.OrdinalIgnoreCase))
             ?? roadLooks.FirstOrDefault(r => r.Contains("11_2m", StringComparison.OrdinalIgnoreCase) || r.Contains("us_2", StringComparison.OrdinalIgnoreCase))
             ?? motorway;
-        var urban = roadLooks.FirstOrDefault(r => r.Equals("un11_nar", StringComparison.OrdinalIgnoreCase))
+        var urban = (hasGerRoadFamily && roadStyles.ContainsKey("ger4") ? "ger4" : null)
+            ?? (hasGerRoadFamily ? "ger1" : null)
+            ?? roadLooks.FirstOrDefault(r => r.Equals("un11_nar", StringComparison.OrdinalIgnoreCase))
             ?? roadLooks.FirstOrDefault(r => !string.Equals(r, primary, StringComparison.OrdinalIgnoreCase)
                 && !string.Equals(r, motorway, StringComparison.OrdinalIgnoreCase)
                 && (r.Contains("nar", StringComparison.OrdinalIgnoreCase)
@@ -1144,8 +1297,6 @@ public static class AssetCatalog
                 && !r.Contains("dirt", StringComparison.OrdinalIgnoreCase)
                 && !r.Contains("bridge", StringComparison.OrdinalIgnoreCase))
             ?? primary;
-        // Use asphalt primary template (un11) + EdgeBridgeCurb (un_crb_spec) + RailingBridge (13) for bridges:
-        // un11_bridge uses metal_mesh-only un_1-1_local_special.pmd which fails road transitions when joined to asph_new_01!
         var bridgeLook = primary;
 
         if (string.Equals(terrainMeadow, terrainGrass, StringComparison.OrdinalIgnoreCase))
@@ -1228,15 +1379,28 @@ public static class AssetCatalog
             VerifiedSignTokens: verifiedSignTokens.Count > 0 ? verifiedSignTokens : null,
             SpeedSignUrban30: speedSignUrban30,
             SpeedSignUrban50: speedSignUrban50,
-            SpeedSignRural90: speedSignRural90);
+            SpeedSignRural90: speedSignRural90,
+            TerrainDesert: terrainDesert ?? (isAts ? terrainFarmland : "3"),
+            TerrainSnow: terrainSnow ?? (isAts ? terrainRock : "11"),
+            TerrainUrbanTiles: terrainUrbanTiles ?? terrainUrban ?? terrainGrass,
+            EdgeGerSidewalk: edgeGerSidewalk,
+            EdgeGerCurb: edgeGerCurb,
+            EdgeGerShoulder: edgeGerShoulder,
+            EdgeGerShoulderAsphalt: edgeGerShoulderAsphalt,
+            EdgeGerDrain: edgeGerDrain,
+            PrefabBorder1Lane: prefabBorder1Lane,
+            PrefabBorder2Lane: prefabBorder2Lane,
+            PrefabPortCompact: prefabPortCompact,
+            UrbanProps: urbanProps.Count > 0 ? urbanProps : null);
 
         return new AssetInspectionResult(info, prefabCache);
     }
 
-    private static (string Look, string Variant)? TryReadPmdStyle(List<IHashFsReader> readers, string? pmdPath)
+    private static (string Look, string Variant)? TryReadPmdStyle(List<IHashFsReader> readers, string? pmdPath, string? roadToken = null)
     {
         if (string.IsNullOrWhiteSpace(pmdPath)) return null;
         var rel = pmdPath.TrimStart('/');
+        var isGer = roadToken is not null && roadToken.StartsWith("ger", StringComparison.OrdinalIgnoreCase);
         foreach (var reader in readers)
         {
             if (reader.EntryExists(rel) != EntryType.File) continue;
@@ -1247,14 +1411,32 @@ public static class AssetCatalog
                 var looks = pmd.Looks.Select(l => l.Name.ToString()).Where(s => !string.IsNullOrWhiteSpace(s)).ToList();
                 var vars = pmd.Variants.Select(v => v.Name.ToString()).Where(s => !string.IsNullOrWhiteSpace(s)).ToList();
                 if (looks.Count == 0 || vars.Count == 0) continue;
-                var look = looks.FirstOrDefault(l => l.Equals("asph_new_01", StringComparison.OrdinalIgnoreCase))
-                    ?? looks.FirstOrDefault(l => l.Equals("default", StringComparison.OrdinalIgnoreCase))
-                    ?? looks[0];
-                var variant = vars.FirstOrDefault(v => v.Equals("broken", StringComparison.OrdinalIgnoreCase))
-                    ?? vars.FirstOrDefault(v => v.Equals("city", StringComparison.OrdinalIgnoreCase))
-                    ?? vars.FirstOrDefault(v => v.Equals("single", StringComparison.OrdinalIgnoreCase))
-                    ?? vars.FirstOrDefault(v => v.Equals("default", StringComparison.OrdinalIgnoreCase))
-                    ?? vars[0];
+                var look = isGer
+                    ? (looks.FirstOrDefault(l => l.Equals("ger_1", StringComparison.OrdinalIgnoreCase))
+                        ?? looks.FirstOrDefault(l => l.Equals("default", StringComparison.OrdinalIgnoreCase))
+                        ?? looks[0])
+                    : (looks.FirstOrDefault(l => l.Equals("asph_new_01", StringComparison.OrdinalIgnoreCase))
+                        ?? looks.FirstOrDefault(l => l.Equals("default", StringComparison.OrdinalIgnoreCase))
+                        ?? looks[0]);
+                var variant = isGer
+                    ? (string.Equals(roadToken, "ger4", StringComparison.OrdinalIgnoreCase)
+                        ? (vars.FirstOrDefault(v => v.Equals("lane_broken", StringComparison.OrdinalIgnoreCase))
+                            ?? vars.FirstOrDefault(v => v.Equals("no_lanes", StringComparison.OrdinalIgnoreCase))
+                            ?? vars[0])
+                        : string.Equals(roadToken, "ger29", StringComparison.OrdinalIgnoreCase) || string.Equals(roadToken, "ger7", StringComparison.OrdinalIgnoreCase)
+                            ? (vars.FirstOrDefault(v => v.Equals("city_de", StringComparison.OrdinalIgnoreCase))
+                                ?? vars.FirstOrDefault(v => v.Equals("city", StringComparison.OrdinalIgnoreCase))
+                                ?? vars.FirstOrDefault(v => v.Equals("default", StringComparison.OrdinalIgnoreCase))
+                                ?? vars[0])
+                            : (vars.FirstOrDefault(v => v.Equals("broken_de", StringComparison.OrdinalIgnoreCase))
+                                ?? vars.FirstOrDefault(v => v.Equals("default", StringComparison.OrdinalIgnoreCase))
+                                ?? vars.FirstOrDefault(v => v.Equals("single_de", StringComparison.OrdinalIgnoreCase))
+                                ?? vars[0]))
+                    : (vars.FirstOrDefault(v => v.Equals("broken", StringComparison.OrdinalIgnoreCase))
+                        ?? vars.FirstOrDefault(v => v.Equals("city", StringComparison.OrdinalIgnoreCase))
+                        ?? vars.FirstOrDefault(v => v.Equals("single", StringComparison.OrdinalIgnoreCase))
+                        ?? vars.FirstOrDefault(v => v.Equals("default", StringComparison.OrdinalIgnoreCase))
+                        ?? vars[0]);
                 return (look, variant);
             }
             catch
@@ -1422,6 +1604,22 @@ public static class AssetCatalog
         return "house";
     }
 
+    private static string InferBuildingStyleTag(string token, string desc)
+    {
+        var low = (token + " " + desc).ToLowerInvariant();
+        if (low.Contains("_ch") || low.Contains("ch_") || low.Contains("_at") || low.Contains("at_") || low.Contains("alpine") || low.Contains("chalet"))
+            return "alpine";
+        if (low.Contains("_lux") || low.Contains("lux_") || low.Contains("_nl") || low.Contains("_be"))
+            return "benelux";
+        if (low.Contains("_de") || low.Contains("de_") || low.Contains("ger_"))
+            return "germany";
+        if (low.Contains("_sc") || low.Contains("no_") || low.Contains("balt_"))
+            return "nordic";
+        if (low.Contains("_it") || low.Contains("_fr") || low.Contains("ibe_") || low.Contains("_es"))
+            return "mediterranean";
+        return "general";
+    }
+
     private static List<VerifiedModelAsset> VerifyBuildingModels(
         List<IHashFsReader> readers,
         List<(string Token, string ModelDesc, int Priority)> candidates)
@@ -1429,16 +1627,19 @@ public static class AssetCatalog
         var verified = new List<VerifiedModelAsset>();
         var seenTokens = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var categoryCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        const int maxPerCategory = 60;
+        const int maxTotal = 240;
 
         try
         {
             foreach (var (token, desc, _) in candidates)
             {
+                if (verified.Count >= maxTotal) break;
                 if (!seenTokens.Add(token)) continue;
-                var cat = CategorizeBuilding(desc);
-                if (categoryCounts.TryGetValue(cat, out var count) && count >= 6)
+                var initialCat = CategorizeBuilding(desc);
+                if (categoryCounts.TryGetValue(initialCat, out var preCount) && preCount >= maxPerCategory)
                 {
-                    if (categoryCounts.Count >= 4 && verified.Count >= 24) break;
+                    if (categoryCounts.Count >= 4 && verified.Count >= maxTotal) break;
                     continue;
                 }
 
@@ -1454,13 +1655,24 @@ public static class AssetCatalog
                             ? reader.Extract(relPmg)[0]
                             : Array.Empty<byte>();
                         var pmd = Model.Load(pmdBytes, pmgBytes);
-                        if (pmd.Variants.Count > 0 && pmd.Looks.Count > 0)
+                        var allLooks = pmd.Looks.Select(l => l.Name.ToString()).Where(s => !string.IsNullOrWhiteSpace(s)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+                        var allVars = pmd.Variants.Select(v => v.Name.ToString()).Where(s => !string.IsNullOrWhiteSpace(s)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+                        if (allVars.Count > 0 && allLooks.Count > 0)
                         {
-                            // Measure real 3D horizontal bounding radius from PMG vertices so giant 35-68m complexes
-                            // never stick invisible .pmc collision boxes into adjacent city streets!
+                            // Measure real 3D horizontal footprint & height from PMG vertices so cottages match low OSM houses,
+                            // tall towers match skyscrapers, and giant macro complexes never clip streets!
                             var maxRadiusM = 12f;
+                            var heightM = 10f;
+                            var widthM = 12f;
+                            var depthM = 10f;
                             if (pmgBytes.Length > 0 && pmd.Parts.Count > 0)
                             {
+                                var minX = float.MaxValue;
+                                var maxX = float.MinValue;
+                                var minY = float.MaxValue;
+                                var maxY = float.MinValue;
+                                var minZ = float.MaxValue;
+                                var maxZ = float.MinValue;
                                 var maxAbsX = 0f;
                                 var maxAbsZ = 0f;
                                 var anyVert = false;
@@ -1471,6 +1683,12 @@ public static class AssetCatalog
                                         foreach (var v in piece.Vertices)
                                         {
                                             anyVert = true;
+                                            if (v.Position.X < minX) minX = v.Position.X;
+                                            if (v.Position.X > maxX) maxX = v.Position.X;
+                                            if (v.Position.Y < minY) minY = v.Position.Y;
+                                            if (v.Position.Y > maxY) maxY = v.Position.Y;
+                                            if (v.Position.Z < minZ) minZ = v.Position.Z;
+                                            if (v.Position.Z > maxZ) maxZ = v.Position.Z;
                                             var ax = MathF.Abs(v.Position.X);
                                             var az = MathF.Abs(v.Position.Z);
                                             if (ax > maxAbsX) maxAbsX = ax;
@@ -1481,19 +1699,28 @@ public static class AssetCatalog
                                 if (anyVert)
                                 {
                                     maxRadiusM = MathF.Sqrt(maxAbsX * maxAbsX + maxAbsZ * maxAbsZ);
-                                    if (maxRadiusM > 26f)
-                                        break; // Skip oversized macro complexes (e.g. 67m hypermarkets / 45m slabs)
+                                    widthM = MathF.Max(2f, maxX - minX);
+                                    depthM = MathF.Max(2f, maxZ - minZ);
+                                    heightM = MathF.Max(2.5f, maxY - MathF.Max(0f, minY));
+                                    if (maxRadiusM < 2.2f || maxRadiusM > 26f || heightM < 3.2f || heightM > 65f)
+                                        break; // Skip tiny props or oversized macro complexes
                                 }
                             }
 
-                            var variant = pmd.Variants[0].Name.ToString();
-                            var look = pmd.Looks[0].Name.ToString();
-                            if (!string.IsNullOrWhiteSpace(variant) && !string.IsNullOrWhiteSpace(look))
-                            {
-                                verified.Add(new VerifiedModelAsset(token, desc, variant, look, cat, maxRadiusM));
-                                categoryCounts[cat] = count + 1;
-                                break;
-                            }
+                            // Refine category using actual measured 3D height so 25m blocks are never misfiled as "house"
+                            var cat = initialCat == "industrial" ? "industrial"
+                                : heightM <= 10.5f ? "house"
+                                : (initialCat == "commercial" || heightM >= 19f) ? "commercial"
+                                : "apartment";
+                            var curCatCount = categoryCounts.GetValueOrDefault(cat);
+                            if (curCatCount >= maxPerCategory) break;
+
+                            var styleTag = InferBuildingStyleTag(token, desc);
+                            verified.Add(new VerifiedModelAsset(
+                                token, desc, allVars[0], allLooks[0], cat, maxRadiusM,
+                                heightM, widthM, depthM, allLooks, allVars, styleTag));
+                            categoryCounts[cat] = curCatCount + 1;
+                            break;
                         }
                     }
                     catch

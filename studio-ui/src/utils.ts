@@ -210,7 +210,9 @@ export function formatCertificationLabel(
     case "playable_certified":
       return { text: "Playable Certified", cls: "playable" };
     case "editor_validated":
-      return { text: "Engine Validated · Drive Unverified", cls: "partial" };
+      return { text: "Editor Validated · Drive Unverified", cls: "partial" };
+    case "preview_loaded":
+      return { text: "Preview Loaded · Editor Unverified", cls: "partial" };
     case "failed":
       return { text: "Validation Failed", cls: "failed" };
     default:
@@ -227,6 +229,7 @@ export interface ValidationMetricPill {
 const VALID_CERT_STATUSES = new Set([
   "failed",
   "unverified_runtime",
+  "preview_loaded",
   "editor_validated",
   "playable_certified",
 ]);
@@ -349,6 +352,54 @@ export function summarizeValidationMetrics(
       label: "Spawn",
       value: `${spawnH >= 0 ? "+" : ""}${spawnH.toFixed(2)}m`,
       tone: grounded ? "ok" : "bad",
+    });
+  }
+
+  const cornerMismatch = num("corner_terrain_col_mismatch_count");
+  if (cornerMismatch !== null) {
+    pills.push({
+      label: "Corners",
+      value: cornerMismatch === 0 ? "0 mismatches" : `${cornerMismatch} mismatch`,
+      tone: cornerMismatch === 0 ? "ok" : "bad",
+    });
+  }
+
+  const floatRoads = num("floating_road_count");
+  const floatYards = num("floating_yard_count");
+  if (floatRoads !== null || floatYards !== null) {
+    const totalFloat = (floatRoads ?? 0) + (floatYards ?? 0);
+    pills.push({
+      label: "Terrain",
+      value: totalFloat === 0 ? "0 floating" : `${totalFloat} floating`,
+      tone: totalFloat === 0 ? "ok" : "warn",
+    });
+  }
+
+  const uniqueModels = num("unique_model_count");
+  if (uniqueModels !== null && uniqueModels > 0) {
+    pills.push({
+      label: "Diversity",
+      value: `${uniqueModels} models`,
+      tone: uniqueModels >= 20 ? "ok" : "neutral",
+    });
+  }
+
+  const rawErrs = num("ets2_raw_error_count");
+  const modErrs = num("ets2_mod_error_count");
+  if (rawErrs !== null && modErrs !== null) {
+    pills.push({
+      label: "Log Errors",
+      value: `${modErrs} mod · ${rawErrs} raw`,
+      tone: modErrs === 0 ? "ok" : "bad",
+    });
+  }
+
+  const pkgVer = metrics["package_version"];
+  if (typeof pkgVer === "string" && pkgVer.length > 0) {
+    pills.push({
+      label: "Build",
+      value: pkgVer,
+      tone: "neutral",
     });
   }
 

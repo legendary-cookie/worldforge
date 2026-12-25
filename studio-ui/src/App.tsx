@@ -254,7 +254,7 @@ export default function App() {
   const [statusLine, setStatusLine] = useState("WorldForge Studio ready.");
   const [logOpen, setLogOpen] = useState(false);
   const [activityLog, setActivityLog] = useState<LogEntry[]>([
-    { ts: formatNow(), message: "WorldForge Studio v0.5.0 ready." },
+    { ts: formatNow(), message: "WorldForge Studio v0.6.0 ready." },
   ]);
 
   const reportStatus = useCallback((message: string) => {
@@ -780,14 +780,17 @@ export default function App() {
     }
   };
 
-  const handleVerifyEts2Log = async () => {
+  const handleVerifyEts2Log = async (logKind: "game" | "editor" = "game") => {
     setBusy(true);
-    setBusyLabel(`Checking ${gameTarget.toUpperCase()} log...`);
+    setBusyLabel(
+      `Checking ${gameTarget.toUpperCase()} ${logKind === "editor" ? "editor.log.txt" : "game.log.txt"}...`
+    );
     try {
       const ev = await verifyEts2GameLog(projectId, {
         game_target: gameTarget,
-        drive_delivery_verified: driveDeliveryConfirmed,
-        save_reload_verified: saveReloadConfirmed,
+        log_kind: logKind,
+        drive_delivery_verified: logKind === "game" ? driveDeliveryConfirmed : false,
+        save_reload_verified: logKind === "game" ? saveReloadConfirmed : false,
       });
       const val = parseValidationReport(ev.data?.Validation);
       if (val) {
@@ -795,7 +798,9 @@ export default function App() {
       } else if (ev.status !== "ok") {
         setScsValidation(null);
       }
-      reportStatus(`Log check (${gameTarget.toUpperCase()}): ${ev.message}`);
+      reportStatus(
+        `${logKind === "editor" ? "Editor" : "Game"} log check (${gameTarget.toUpperCase()}): ${ev.message}`
+      );
     } catch (err) {
       setScsValidation(null);
       reportStatus(`Log check error: ${String(err)}`);
@@ -909,7 +914,7 @@ export default function App() {
           </div>
           <div className="brand-title">
             <span className="brand-name">WorldForge</span>
-            <span className="brand-tag">v0.5.0</span>
+            <span className="brand-tag">v0.6.0</span>
           </div>
         </div>
 
@@ -1871,14 +1876,24 @@ export default function App() {
                           <span>Verified save &amp; reload (0 resets)</span>
                         </label>
                       </div>
-                      <button
-                        type="button"
-                        className="btn secondary compact"
-                        onClick={() => void handleVerifyEts2Log()}
-                        disabled={busy}
-                      >
-                        Check {gameTarget.toUpperCase()} game.log.txt
-                      </button>
+                      <div className="btn-row-2">
+                        <button
+                          type="button"
+                          className="btn secondary compact"
+                          onClick={() => void handleVerifyEts2Log("editor")}
+                          disabled={busy}
+                        >
+                          Check editor.log.txt
+                        </button>
+                        <button
+                          type="button"
+                          className="btn secondary compact"
+                          onClick={() => void handleVerifyEts2Log("game")}
+                          disabled={busy}
+                        >
+                          Check game.log.txt
+                        </button>
+                      </div>
                       <div className="play-guide-box">
                         <span className="play-guide-title">How to play in {gameTarget.toUpperCase()}</span>
                         <span className="play-guide-steps">

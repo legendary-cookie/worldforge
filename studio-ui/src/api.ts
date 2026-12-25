@@ -60,6 +60,7 @@ export interface ValidationReport {
   certification_status:
     | "failed"
     | "unverified_runtime"
+    | "preview_loaded"
     | "editor_validated"
     | "playable_certified";
   playable_certified: boolean;
@@ -271,6 +272,7 @@ export async function verifyEts2GameLog(
   payload: {
     game_target?: string;
     log_path?: string;
+    log_kind?: "game" | "editor";
     drive_delivery_verified?: boolean;
     save_reload_verified?: boolean;
   }

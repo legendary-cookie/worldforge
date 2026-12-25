@@ -18,7 +18,7 @@ public sealed record ValidationLevelResult(
     [property: JsonPropertyName("detail")] string Detail);
 
 public sealed record ValidationReport(
-    [property: JsonPropertyName("certification_status")] string CertificationStatus, // "failed" | "unverified_runtime" | "editor_validated" | "playable_certified"
+    [property: JsonPropertyName("certification_status")] string CertificationStatus, // "failed" | "unverified_runtime" | "preview_loaded" | "editor_validated" | "playable_certified"
     [property: JsonPropertyName("playable_certified")] bool PlayableCertified,
     [property: JsonPropertyName("levels")] List<ValidationLevelResult> Levels,
     [property: JsonPropertyName("errors")] List<string> Errors,
@@ -31,6 +31,51 @@ public sealed record VerifyResult(
     List<string> Entries,
     ValidationReport? Validation = null);
 
+public sealed record EditorSessionEvidence(
+    [property: JsonPropertyName("status")] string Status, // "passed" | "failed"
+    [property: JsonPropertyName("detail")] string Detail,
+    [property: JsonPropertyName("mod_error_count")] int ModErrorCount,
+    [property: JsonPropertyName("raw_error_count")] int RawErrorCount,
+    [property: JsonPropertyName("notice_count")] int NoticeCount,
+    [property: JsonPropertyName("errors")] List<string> Errors,
+    [property: JsonPropertyName("warnings")] List<string> Warnings);
+
+public sealed record RuntimeSessionEvidence(
+    [property: JsonPropertyName("status")] string Status, // "passed" | "failed"
+    [property: JsonPropertyName("detail")] string Detail,
+    [property: JsonPropertyName("spawn_status")] string SpawnStatus, // "passed" | "failed" | "unverified"
+    [property: JsonPropertyName("spawn_detail")] string SpawnDetail,
+    [property: JsonPropertyName("actor_spawn")] double[]? ActorSpawn,
+    [property: JsonPropertyName("drive_status")] string DriveStatus,
+    [property: JsonPropertyName("drive_detail")] string DriveDetail,
+    [property: JsonPropertyName("save_status")] string SaveStatus,
+    [property: JsonPropertyName("save_detail")] string SaveDetail,
+    [property: JsonPropertyName("first_job_generated")] bool FirstJobGenerated,
+    [property: JsonPropertyName("user_save_reloaded")] bool UserSaveReloaded,
+    [property: JsonPropertyName("mod_error_count")] int ModErrorCount,
+    [property: JsonPropertyName("raw_error_count")] int RawErrorCount,
+    [property: JsonPropertyName("notice_count")] int NoticeCount,
+    [property: JsonPropertyName("errors")] List<string> Errors,
+    [property: JsonPropertyName("warnings")] List<string> Warnings);
+
+public sealed class SessionEvidenceStore
+{
+    [JsonPropertyName("archive_sha256")]
+    public string ArchiveSha256 { get; set; } = "";
+
+    [JsonPropertyName("package_version")]
+    public string PackageVersion { get; set; } = "";
+
+    [JsonPropertyName("editor")]
+    public EditorSessionEvidence? Editor { get; set; }
+
+    [JsonPropertyName("preview")]
+    public RuntimeSessionEvidence? Preview { get; set; }
+
+    [JsonPropertyName("career")]
+    public RuntimeSessionEvidence? Career { get; set; }
+}
+
 public static class ModVerifier
 {
     private static readonly Regex FerryConnUnitRegex = new(
@@ -42,13 +87,23 @@ public static class ModVerifier
     private static readonly Regex CompanyPrefabRegex = new(
         @"prefab\s*:\s*([a-zA-Z0-9_]+)",
         RegexOptions.Compiled);
+    private static readonly Regex ManifestPackageVersionRegex = new(
+        @"package_version\s*:\s*""([^""]+)""",
+        RegexOptions.Compiled);
     private static readonly Regex ActorTeleportRegex = new(
         @"\[actor\]\s+(?:Teleported\s+from\s+\[[^\]]+\]\s+to|Initialized\s+at)\s+\[(-?\d+(?:\.\d+)?);(-?\d+(?:\.\d+)?);(-?\d+(?:\.\d+)?)\]",
         RegexOptions.Compiled);
 
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
 
-    public static VerifyResult Verify(string outDir, string modName, string gameTarget = "ets2")
+    public static VerifyResult Verify(string outDir, string modName, string gameTarget = "ets2") =>
+        VerifyInternal(outDir, modName, gameTarget, persistToMeta: true);
+
+    private static VerifyResult VerifyInternal(
+        string outDir,
+        string modName,
+        string gameTarget,
+        bool persistToMeta)
     {
         var target = GameProbe.NormalizeGameTarget(gameTarget);
         var scsPath = Path.Combine(outDir, $"{modName}_{target}.scs");
@@ -61,13 +116,26 @@ public static class ModVerifier
         {
             var missingMsg = $"Missing {target.ToUpperInvariant()} archive: {scsPath}";
             errors.Add(missingMsg);
-            return new VerifyResult(false, missingMsg, [], BuildReport(false, false, missingMsg, "Archive missing", errors, warnings, metrics));
+            return new VerifyResult(false, missingMsg, [], BuildStaticReport(false, false, missingMsg, "Archive missing", errors, warnings, metrics));
         }
 
-        // Level 1: Archive Integrity (receipt, SHA-256, ZIP structure, zero BOM, required files)
+        // Level 1: Archive Integrity (receipt, SHA-256, manifest package_version, ZIP structure, zero BOM, required files)
         var l1Errors = new List<string>();
         var bomFiles = new List<string>();
         List<string> entries = [];
+
+        string actualSha;
+        using (var fs = File.OpenRead(scsPath))
+        {
+            actualSha = Convert.ToHexString(SHA256.HashData(fs)).ToLowerInvariant();
+        }
+        metrics["archive_sha256"] = actualSha;
+
+        var archivePkgVersion = ReadArchiveManifestPackageVersion(scsPath);
+        if (!string.IsNullOrWhiteSpace(archivePkgVersion))
+        {
+            metrics["package_version"] = archivePkgVersion;
+        }
 
         var shaVerified = false;
         if (File.Exists(metaPath))
@@ -77,6 +145,7 @@ public static class ModVerifier
                 using var doc = JsonDocument.Parse(File.ReadAllText(metaPath));
                 var metaGame = doc.RootElement.TryGetProperty("game_target", out var gProp) ? gProp.GetString() : null;
                 var metaSha = doc.RootElement.TryGetProperty("sha256", out var sProp) ? sProp.GetString() : null;
+                var metaPkgVer = doc.RootElement.TryGetProperty("package_version", out var vProp) ? vProp.GetString() : null;
                 if (!string.Equals(metaGame, target, StringComparison.OrdinalIgnoreCase))
                 {
                     l1Errors.Add($"Archive metadata targets '{metaGame}', expected '{target}'");
@@ -85,18 +154,18 @@ public static class ModVerifier
                 {
                     l1Errors.Add("Archive metadata receipt is missing a valid 64-hex SHA-256 checksum");
                 }
+                else if (!string.Equals(actualSha, metaSha, StringComparison.OrdinalIgnoreCase))
+                {
+                    l1Errors.Add("Archive SHA-256 checksum mismatch against metadata receipt");
+                }
                 else
                 {
-                    using var fs = File.OpenRead(scsPath);
-                    var actualSha = Convert.ToHexString(SHA256.HashData(fs)).ToLowerInvariant();
-                    if (!string.Equals(actualSha, metaSha, StringComparison.OrdinalIgnoreCase))
-                    {
-                        l1Errors.Add("Archive SHA-256 checksum mismatch against metadata receipt");
-                    }
-                    else
-                    {
-                        shaVerified = true;
-                    }
+                    shaVerified = true;
+                }
+                if (!string.IsNullOrWhiteSpace(metaPkgVer) && !string.IsNullOrWhiteSpace(archivePkgVersion)
+                    && !string.Equals(metaPkgVer, archivePkgVersion, StringComparison.OrdinalIgnoreCase))
+                {
+                    l1Errors.Add($"Archive manifest package_version '{archivePkgVersion}' does not match receipt '{metaPkgVer}'");
                 }
             }
             catch (Exception ex)
@@ -160,7 +229,7 @@ public static class ModVerifier
                 l1Errors.Add($"Corrupt or unreadable ZIP archive: {ex.Message}");
             }
 
-            // Level 2: Serialized Road Connectivity, Spawn Grounding, Economy & Ferry Validation
+            // Level 2: Serialized Road Connectivity, Corner Terrain Cols, Spawn Grounding, Economy & Ferry Validation
             if (l1Errors.Count == 0)
             {
                 try
@@ -197,20 +266,43 @@ public static class ModVerifier
                 ? BuildLevel2PassSummary(metrics)
                 : string.Join("; ", l2Errors);
 
-        var report = BuildReport(l1Passed, l2Passed, l1Detail, l2Detail, errors, warnings, metrics);
+        var report = BuildStaticReport(l1Passed, l2Passed, l1Detail, l2Detail, errors, warnings, metrics);
 
-        // Persist the honest validation ladder into .scs.meta.json if present
-        if (File.Exists(metaPath))
+        if (persistToMeta && File.Exists(metaPath))
         {
-            PersistValidationToMeta(metaPath, report);
+            using var metaLock = AcquireMetaLock(metaPath);
+            var persistErr = PersistValidationToMeta(metaPath, report, sessionStore: null, preserveMatchingEvidence: true, actualSha, archivePkgVersion ?? "");
+            if (persistErr is not null)
+            {
+                warnings.Add(persistErr);
+                report = BuildStaticReport(l1Passed, l2Passed, l1Detail, l2Detail, errors, warnings, metrics);
+            }
         }
 
         var ok = l1Passed && l2Passed;
         var summaryMsg = ok
-            ? $"Static checks passed (Levels 1-2 of 6; runtime ETS2 checks unverified): {modName}_{target}.scs ({entries.Count} entries)"
+            ? $"Static checks passed (Levels 1-2 of 7; runtime ETS2/editor checks unverified): {modName}_{target}.scs ({entries.Count} entries)"
             : $"Validation failed: {string.Join("; ", errors.Take(3))}";
 
         return new VerifyResult(ok, summaryMsg, entries, report);
+    }
+
+    private static string? ReadArchiveManifestPackageVersion(string scsPath)
+    {
+        try
+        {
+            using var archive = ZipFile.OpenRead(scsPath);
+            var entry = archive.GetEntry("manifest.sii");
+            if (entry is null) return null;
+            using var sr = new StreamReader(entry.Open(), Encoding.UTF8);
+            var text = sr.ReadToEnd();
+            var m = ManifestPackageVersionRegex.Match(text);
+            return m.Success ? m.Groups[1].Value.Trim() : null;
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     private static void ValidateSerializedMapAndDefs(
@@ -271,8 +363,9 @@ public static class ModVerifier
             .ToList();
         var multilaneRoadCount = roads.Count(r => ScsMapBuilder.GetRoadLaneCount(r.RoadType.ToString()) >= 2);
         var sidewalkRoadCount = roads.Count(r =>
-            r.Right.RightEdge.ToString() is "un_sw_15" or "un_crb_15"
-            || r.Right.LeftEdge.ToString() is "un_sw_15" or "un_crb_15");
+            r.Right.RightEdge.ToString() is "un_sw_15" or "un_crb_15" or "ger_sw_3m_a" or "ger_sw_3m_b" or "ger_curb_15"
+            || r.Right.LeftEdge.ToString() is "un_sw_15" or "un_crb_15" or "ger_sw_3m_a" or "ger_sw_3m_b" or "ger_curb_15"
+            || r.Left.RightEdge.ToString() is "un_sw_15" or "un_crb_15" or "ger_sw_3m_a" or "ger_sw_3m_b" or "ger_curb_15");
         var railingRoadCount = roads.Count(r =>
             r.Right.Railings.Models.Any(m => !string.IsNullOrWhiteSpace(m.Model.ToString()))
             || r.Left.Railings.Models.Any(m => !string.IsNullOrWhiteSpace(m.Model.ToString())));
@@ -319,30 +412,39 @@ public static class ModVerifier
                 }
             }
         }
-        // Also validate road-to-prefab arm lane compatibility for known ETS2 multi-lane/mixed/UK junction prefabs
         static int? GetKnownPrefabArmLaneCount(string modelTok, int nodeIdx) => modelTok.ToLowerInvariant() switch
         {
             "mod_ger_63" or "mod_ger_67" or "mod_ger_65" or "259" or "24uk" or "19uk" or "22uk"
-                or "43001" or "43002" or "dlc_it_170" or "at_0j005" or "59" => 1,
-            "mod_ger_53" or "mod_ger_88" or "mod_ger_54" or "217" => 2,
+                or "43001" or "43002" or "dlc_it_170" or "at_0j005" or "59"
+                or "blkw_2x004" or "dlc_balt_153" or "dlc_balt_269" => 1,
+            "mod_ger_53" or "mod_ger_88" or "mod_ger_54" or "217"
+                or "de_2x00a" or "blkw_2x002" or "94" => 2,
             "mod_ger_49" or "mod_ger_50" => (nodeIdx == 1 || nodeIdx == 3) ? 2 : 1,
             "mod_ger_75" => nodeIdx == 1 ? 1 : 2,
             "mod_ger_8" => nodeIdx == 0 ? 1 : 2,
             _ when modelTok.StartsWith("dealer", StringComparison.OrdinalIgnoreCase) => 1,
             _ => null,
         };
+        var roadPrefabLookMismatchCount = 0;
         foreach (var pf in reopened.MapItems.Values.OfType<Prefab>())
         {
             var mTok = pf.Model.ToString();
+            var isGerJunc = mTok.StartsWith("mod_ger_", StringComparison.OrdinalIgnoreCase);
+            var pfLook = pf.Look.ToString();
             for (var ni = 0; ni < pf.Nodes.Count; ni++)
             {
                 var expectedLanes = GetKnownPrefabArmLaneCount(mTok, ni);
-                if (!expectedLanes.HasValue) continue;
                 var n = pf.Nodes[ni];
                 foreach (var nb in new[] { n.BackwardItem, n.ForwardItem })
                 {
-                    if (nb is Road rd && ScsMapBuilder.GetRoadLaneCount(rd.RoadType.ToString()) != expectedLanes.Value)
-                        laneMismatchCount++;
+                    if (nb is Road rd)
+                    {
+                        if (expectedLanes.HasValue && ScsMapBuilder.GetRoadLaneCount(rd.RoadType.ToString()) != expectedLanes.Value)
+                            laneMismatchCount++;
+                        if (isGerJunc && rd.RoadType.ToString().StartsWith("ger", StringComparison.OrdinalIgnoreCase)
+                            && !string.Equals(rd.Right.Look.ToString(), pfLook, StringComparison.OrdinalIgnoreCase))
+                            roadPrefabLookMismatchCount++;
+                    }
                 }
             }
         }
@@ -358,6 +460,7 @@ public static class ModVerifier
         metrics["country_border_node_count"] = countryBorderNodeCount;
         metrics["lane_mismatch_count"] = laneMismatchCount;
         metrics["look_transition_mismatch_count"] = lookTransitionMismatchCount;
+        metrics["road_prefab_look_mismatch_count"] = roadPrefabLookMismatchCount;
 
         if (laneMismatchCount > 0)
         {
@@ -367,12 +470,16 @@ public static class ModVerifier
         {
             errors.Add($"{lookTransitionMismatchCount} road-to-road connection(s) join incompatible surface looks (triggers ETS2 transition errors)");
         }
+        if (roadPrefabLookMismatchCount > 0)
+        {
+            errors.Add($"{roadPrefabLookMismatchCount} German rework road-to-junction connection(s) have mismatched asphalt Look tokens");
+        }
         if (invalidCountryBorderNodes > 0)
         {
             errors.Add($"{invalidCountryBorderNodes} road node(s) have inconsistent IsCountryBorder vs BackwardCountry/ForwardCountry");
         }
 
-        // 2b. Validate ALL Prefabs have non-empty Look & Variant, zero invisible surface/prefab Boundary walls,
+        // 2b. Validate ALL Prefabs: Look & Variant, zero invisible Boundary walls, exact corner Terrain.QuadData.Cols,
         //     and ALL MapItems have computed non-default KDOP bounds
         var prefabs = reopened.MapItems.Values.OfType<Prefab>().ToList();
         var unstyledPrefabs = prefabs.Count(p =>
@@ -380,6 +487,126 @@ public static class ModVerifier
         if (unstyledPrefabs > 0)
         {
             errors.Add($"{unstyledPrefabs} serialized prefab(s) are missing Look or Variant");
+        }
+
+        var cornerTerrainColMismatchCount = 0;
+        foreach (var pf in prefabs)
+        {
+            foreach (var pn in pf.PrefabNodes)
+            {
+                var cornerTok = pn.Model.ToString();
+                if (string.IsNullOrWhiteSpace(cornerTok)) continue;
+                var expectedCols = ScsMapBuilder.GetCornerModelTerrainCols(cornerTok);
+                if (expectedCols.HasValue && pn.Terrain.QuadData.Cols != expectedCols.Value)
+                {
+                    cornerTerrainColMismatchCount++;
+                }
+            }
+        }
+        metrics["corner_terrain_col_mismatch_count"] = cornerTerrainColMismatchCount;
+        if (cornerTerrainColMismatchCount > 0)
+        {
+            errors.Add($"{cornerTerrainColMismatchCount} prefab corner node(s) have mismatched Terrain.QuadData.Cols (triggers ETS2 native editor 'Terrain point count doesn't match' errors)");
+        }
+
+        var borderCheckpointCount = prefabs.Count(p =>
+            p.Model.ToString() is "blkw_2x004" or "dlc_balt_153" or "de_2x00a" or "blkw_2x002" or "94");
+        var serializedModels = reopened.MapItems.Values.OfType<TruckLib.ScsMap.Model>().ToList();
+        var uniqueModelCount = serializedModels.Select(m => m.Name.ToString()).Distinct(StringComparer.OrdinalIgnoreCase).Count();
+        var uniqueModelLookVariantCount = serializedModels
+            .Select(m => $"{m.Name}|{m.Variant}|{m.Look}")
+            .Distinct(StringComparer.OrdinalIgnoreCase).Count();
+        metrics["border_checkpoint_count"] = borderCheckpointCount;
+        metrics["unique_model_count"] = uniqueModelCount;
+        metrics["unique_model_look_variant_count"] = uniqueModelLookVariantCount;
+
+        // 2c. Exact bicubic BezierPatch anti-float grounding check for surface roads & concrete yards!
+        var patches = reopened.MapItems.Values.OfType<BezierPatch>().ToList();
+        if (patches.Count > 0)
+        {
+            static float Bernstein3(int idx, float t)
+            {
+                var u = 1f - t;
+                return idx switch { 0 => u * u * u, 1 => 3f * t * u * u, 2 => 3f * t * t * u, _ => t * t * t };
+            }
+            var patchBounds = new List<(BezierPatch Patch, float MinX, float MaxX, float MinZ, float MaxZ)>(patches.Count);
+            foreach (var bp in patches)
+            {
+                var px = bp.Node.Position.X;
+                var pz = bp.Node.Position.Z;
+                float mnX = float.MaxValue, mxX = float.MinValue, mnZ = float.MaxValue, mxZ = float.MinValue;
+                for (var r = 0; r < 4; r++)
+                    for (var c = 0; c < 4; c++)
+                    {
+                        var wx = px + bp.ControlPoints[r, c].X;
+                        var wz = pz + bp.ControlPoints[r, c].Z;
+                        if (wx < mnX) mnX = wx; if (wx > mxX) mxX = wx;
+                        if (wz < mnZ) mnZ = wz; if (wz > mxZ) mxZ = wz;
+                    }
+                patchBounds.Add((bp, mnX, mxX, mnZ, mxZ));
+            }
+            float? SampleSerializedPatchY(float wx, float wz)
+            {
+                foreach (var (bp, mnX, mxX, mnZ, mxZ) in patchBounds)
+                {
+                    if (wx < mnX || wx > mxX || wz < mnZ || wz > mxZ) continue;
+                    var spanX = MathF.Max(1e-3f, mxX - mnX);
+                    var spanZ = MathF.Max(1e-3f, mxZ - mnZ);
+                    var u = Math.Clamp((wx - mnX) / spanX, 0f, 1f);
+                    var v = Math.Clamp((wz - mnZ) / spanZ, 0f, 1f);
+                    var sum = 0f;
+                    for (var r = 0; r < 4; r++)
+                    {
+                        var bv = Bernstein3(r, v);
+                        for (var c = 0; c < 4; c++)
+                            sum += (bp.Node.Position.Y + bp.ControlPoints[r, c].Y) * bv * Bernstein3(c, u);
+                    }
+                    return sum;
+                }
+                return null;
+            }
+
+            var floatingRoadCount = 0;
+            var maxRoadFloatGap = 0f;
+            foreach (var r in roads)
+            {
+                // Skip bridges & tunnels (Size == 0 on both sides, or bridge/tunnel railing)
+                if (r.Left.Terrain.Size == 0 && r.Right.Terrain.Size == 0) continue;
+                var mid = (r.Node.Position + r.ForwardNode.Position) * 0.5f;
+                var bzY = SampleSerializedPatchY(mid.X, mid.Z);
+                if (!bzY.HasValue) continue;
+                var gap = mid.Y - bzY.Value;
+                if (gap > maxRoadFloatGap) maxRoadFloatGap = gap;
+                if (gap > 2.5f) floatingRoadCount++;
+            }
+
+            var floatingYardCount = 0;
+            var maxYardFloatGap = 0f;
+            foreach (var pf in prefabs)
+            {
+                if (pf.SlaveItems.Count == 0 || pf.Nodes.Count == 0) continue;
+                var cx = pf.Nodes.Average(n => n.Position.X);
+                var cy = pf.Nodes.Average(n => n.Position.Y);
+                var cz = pf.Nodes.Average(n => n.Position.Z);
+                var bzY = SampleSerializedPatchY(cx, cz);
+                if (!bzY.HasValue) continue;
+                var gap = cy - bzY.Value;
+                if (gap > maxYardFloatGap) maxYardFloatGap = gap;
+                if (gap > 2.5f) floatingYardCount++;
+            }
+
+            metrics["floating_road_count"] = floatingRoadCount;
+            metrics["max_road_float_gap_m"] = Math.Round(maxRoadFloatGap, 2);
+            metrics["floating_yard_count"] = floatingYardCount;
+            metrics["max_yard_float_gap_m"] = Math.Round(maxYardFloatGap, 2);
+            if (floatingRoadCount > 0)
+            {
+                warnings.Add($"{floatingRoadCount} surface road segment(s) exceed 2.5m above BezierPatch terrain (max gap {maxRoadFloatGap:F2}m)");
+            }
+            if (floatingYardCount > 0)
+            {
+                warnings.Add($"{floatingYardCount} prefab yard(s) exceed 2.5m above BezierPatch terrain (max gap {maxYardFloatGap:F2}m)");
+            }
         }
 
         var surfaceRoadBoundaryCount = roads.Count(r => r.Boundary);
@@ -637,10 +864,8 @@ public static class ModVerifier
         }
     }
 
-    private static float? FindNearestDrivableSurfaceY(Map map, Vector3 sp, out float bestDist2D, out string surfaceKind)
-    {
-        return FindNearestDrivableSurfaceY(map, sp, out bestDist2D, out surfaceKind, out _);
-    }
+    private static float? FindNearestDrivableSurfaceY(Map map, Vector3 sp, out float bestDist2D, out string surfaceKind) =>
+        FindNearestDrivableSurfaceY(map, sp, out bestDist2D, out surfaceKind, out _);
 
     private static float? FindNearestDrivableSurfaceY(
         Map map,
@@ -750,9 +975,11 @@ public static class ModVerifier
     }
 
     /// <summary>
-    /// Level 3 (+ Level 4 spawn telemetry) validator: inspects a real ETS2/ATS `game.log.txt`
-    /// produced by `-edit` or `-preview` and separates genuine mod errors (must be 0!)
-    /// from known base-game missing-DLC / preview-mode log lines.
+    /// Export-bound runtime log validator: verifies that an ETS2/ATS <c>game.log.txt</c> or
+    /// <c>editor.log.txt</c> explicitly mounted the EXACT <c>package_version</c> embedded in the
+    /// current archive's <c>manifest.sii</c>, separates Engine Load from Native Editor Validation
+    /// (<c>-edit</c>) and Career Playability, and merges per-archive session evidence in
+    /// <c>.scs.meta.json</c> so failed editor checks are never erased by subsequent preview runs.
     /// </summary>
     public static VerifyResult VerifyGameLog(
         string logPath,
@@ -762,7 +989,7 @@ public static class ModVerifier
         bool driveDeliveryPassed = false,
         bool saveReloadPassed = false)
     {
-        var baseVerify = Verify(outDir, modName, gameTarget);
+        var baseVerify = VerifyInternal(outDir, modName, gameTarget, persistToMeta: false);
         var target = GameProbe.NormalizeGameTarget(gameTarget);
         var scsPath = Path.Combine(outDir, $"{modName}_{target}.scs");
         var metaPath = Path.Combine(outDir, $"{modName}_{target}.scs.meta.json");
@@ -778,159 +1005,453 @@ public static class ModVerifier
             return new VerifyResult(false, $"ETS2/ATS log file exceeds 16 MiB limit ({logInfo.Length} bytes)", baseVerify.Entries, baseVerify.Validation);
         }
 
+        var archiveSha = baseVerify.Validation?.Metrics.TryGetValue("archive_sha256", out var shaObj) == true
+            ? shaObj?.ToString() ?? ""
+            : "";
+        var expectedPkgVersion = baseVerify.Validation?.Metrics.TryGetValue("package_version", out var verObj) == true
+            ? verObj?.ToString() ?? ""
+            : (ReadArchiveManifestPackageVersion(scsPath) ?? "");
+
         var lines = ReadAllLinesShared(logPath, MaxLogBytes);
-        var modMounted = lines.Any(l =>
-            l.Contains($"[zipfs] {modName}_{target}.scs:", StringComparison.OrdinalIgnoreCase)
-            || (l.Contains($"{modName}_{target}.scs", StringComparison.OrdinalIgnoreCase)
-                && l.Contains("mounted", StringComparison.OrdinalIgnoreCase)));
+        var modPkgName = $"{modName}_{target}";
 
-        // Scope ALL load completion, preview/assignment flags, actor telemetry, job/save-reload state,
-        // and errors strictly to the target-map session so other maps NEVER pollute or suppress our checks!
-        var previewTokenRx = new Regex(
-            $@"(?:^|\s)-preview\s+{Regex.Escape(modName)}(?:\s|$|"")",
+        // Require a valid per-export WorldForge build tag (-wf.<hex>) on the archive manifest — never fall back to permissive matching!
+        var hasValidBuildTag = !string.IsNullOrWhiteSpace(expectedPkgVersion)
+            && Regex.IsMatch(expectedPkgVersion, @"-wf\.[0-9a-f]{8,}$", RegexOptions.IgnoreCase);
+        if (!hasValidBuildTag)
+        {
+            var shortSha = archiveSha.Length >= 12 ? archiveSha[..12] : archiveSha;
+            var missingTagReason = $"Archive manifest is missing a valid per-export WorldForge build tag (-wf.<hex>) for '{modPkgName}' (got '{expectedPkgVersion}', SHA-256 {shortSha}); re-export to bind runtime logs";
+            SessionEvidenceStore? existingStore;
+            using (var metaLock = AcquireMetaLock(metaPath))
+            {
+                existingStore = LoadMatchingSessionEvidence(metaPath, archiveSha, expectedPkgVersion);
+            }
+            var rejected = BuildMergedReport(
+                baseVerify,
+                existingStore,
+                currentSessionType: "unbound",
+                currentRawErrorCount: 0,
+                currentModErrorCount: 0,
+                currentNoticeCount: 0,
+                expectedPkgVersion: expectedPkgVersion,
+                logMountedVersion: "",
+                bindingMatched: false,
+                extraErrors: [missingTagReason]);
+            return new VerifyResult(false, missingTagReason, baseVerify.Entries, rejected);
+        }
+
+        // Parse exact mounted package_version from ETS2/ATS activation lines (note nested parens in display_name!)
+        var activeLocalModRx = new Regex(
+            $@"\[mods\]\s+Active\s+local\s+mod\s+{Regex.Escape(modPkgName)}\s*\(.*?\bversion:\s*([^,\)\s]+)",
             RegexOptions.IgnoreCase);
-        var cmdLinePreviewTarget = lines.Any(l => previewTokenRx.IsMatch(l));
-        var targetMapActive = false;
-        var targetMapStartedEver = false;
-        var anyMapStartedEver = false;
-        var sectorsLoaded = false;
-        var mapLoaded = false;
-        var sessionIsPreview = cmdLinePreviewTarget;
-        var sessionHasAssignmentErrors = false;
-        var modErrors = new List<string>();
-        var baseGameWarnings = new List<string>();
-        Vector3? actorSpawn = null;
-        var loadedFromInitialSave = false;
-        var loadedUserSave = false;
-        var userSaveLoadCompleted = false;
-        var economyResetAfterUserSave = false;
-        var firstJobGenerated = false;
-        var preMapErrors = new List<string>();
+        var mountedModRx = new Regex(
+            $@"\[mod_package_manager\].*?\bpackage_name:\s*{Regex.Escape(modPkgName)}\b.*?\bversion:\s*([^,\)\s]+)",
+            RegexOptions.IgnoreCase);
+        var editorFlagRx = new Regex(
+            $@"(?:^|\s)-edit(?:\s+(?:""?/map/)?{Regex.Escape(modName)}(?:\.mbd)?""?)?(?:\s|$)",
+            RegexOptions.IgnoreCase);
+        var previewFlagRx = new Regex(
+            $@"(?:^|\s)-preview\s+(?:""?/map/)?{Regex.Escape(modName)}(?:\.mbd)?(?:\s|$|"")",
+            RegexOptions.IgnoreCase);
 
+        // Partition combined/appended logs into distinct ETS2/ATS launch sessions so activation, session mode,
+        // target-map start, and completion MUST occur chronologically within the SAME launch session!
+        var launchSessionLines = new List<List<string>>();
+        var curLines = new List<string>();
+        var curSawCmdLine = false;
+        var curSawAnyMap = false;
         foreach (var raw in lines)
         {
-            if (raw.Contains($"Map '/map/{modName}.mbd' loading started", StringComparison.OrdinalIgnoreCase))
+            var isLogHeader = raw.Contains("************ : log created on :", StringComparison.OrdinalIgnoreCase);
+            var isCmdLine = raw.Contains("Command line:", StringComparison.OrdinalIgnoreCase);
+            if (curLines.Count > 0 && (isLogHeader || (isCmdLine && (curSawCmdLine || curSawAnyMap))))
             {
-                // Fresh target-map session: reset per-session state so a failed second load cannot reuse an earlier pass
-                targetMapActive = true;
-                targetMapStartedEver = true;
-                anyMapStartedEver = true;
-                sectorsLoaded = false;
-                mapLoaded = false;
-                sessionIsPreview = cmdLinePreviewTarget;
-                sessionHasAssignmentErrors = false;
-                actorSpawn = null;
-                loadedFromInitialSave = false;
-                loadedUserSave = false;
-                userSaveLoadCompleted = false;
-                economyResetAfterUserSave = false;
-                firstJobGenerated = false;
-                modErrors = [.. preMapErrors];
-                continue;
+                launchSessionLines.Add(curLines);
+                curLines = [];
+                curSawCmdLine = false;
+                curSawAnyMap = false;
             }
-            if (raw.Contains("Map '/map/", StringComparison.OrdinalIgnoreCase)
-                && raw.Contains("loading started", StringComparison.OrdinalIgnoreCase))
+            curLines.Add(raw);
+            if (isCmdLine) curSawCmdLine = true;
+            if (raw.Contains("Map '/map/", StringComparison.OrdinalIgnoreCase))
             {
-                // A different map started loading: deactivate target-map session and freeze startup errors
-                targetMapActive = false;
-                anyMapStartedEver = true;
-                continue;
+                curSawAnyMap = true;
             }
+        }
+        if (curLines.Count > 0) launchSessionLines.Add(curLines);
+        if (launchSessionLines.Count == 0) launchSessionLines.Add([]);
 
-            if (targetMapActive)
+        var parsedSessions = new List<ParsedLaunchSession>(launchSessionLines.Count);
+        var allObservedVersions = new List<string>();
+        foreach (var sLines in launchSessionLines)
+        {
+            var distinctVersions = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            string? lastVer = null;
+            var modMountedSoFar = false;
+            string? mountedVerBeforeTargetMap = null;
+            var modMountedBeforeTargetMap = false;
+            var conflictingVersionsBeforeTargetMap = false;
+            var cmdLineEditor = false;
+            var hasEditorTag = false;
+            var cmdLinePreview = false;
+            var hasPreviewTag = false;
+            var hasPositiveCareer = false;
+            var targetMapActive = false;
+            var sTargetMapStartedEver = false;
+            var anyMapStartedEver = false;
+            var sSectorsLoaded = false;
+            var sMapLoaded = false;
+            var sessionHasAssignmentErrors = false;
+            var sModErrors = new List<string>();
+            var sBaseGameWarnings = new List<string>();
+            var sRawErrorCount = 0;
+            var preMapRawErrorCount = 0;
+            var preMapErrors = new List<string>();
+            var preMapWarnings = new List<string>();
+            Vector3? sActorSpawn = null;
+            var loadedFromInitialSave = false;
+            var sLoadedUserSave = false;
+            var sUserSaveLoadCompleted = false;
+            var sEconomyResetAfterUserSave = false;
+            var sFirstJobGenerated = false;
+
+            // Pre-scan command line & mode markers strictly inside THIS launch session
+            foreach (var raw in sLines)
             {
+                if (raw.Contains("Command line:", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (editorFlagRx.IsMatch(raw)) cmdLineEditor = true;
+                    if (previewFlagRx.IsMatch(raw)) cmdLinePreview = true;
+                }
+                if (raw.Contains("[editor]", StringComparison.OrdinalIgnoreCase)
+                    || raw.Contains("Opening content browser", StringComparison.OrdinalIgnoreCase))
+                {
+                    hasEditorTag = true;
+                }
                 if (raw.Contains("/def/initial_save/preview/", StringComparison.OrdinalIgnoreCase)
-                    || raw.Contains("preview_profiles", StringComparison.OrdinalIgnoreCase))
+                    || raw.Contains("preview_profiles", StringComparison.OrdinalIgnoreCase)
+                    || raw.Contains("Profile type: Preview", StringComparison.OrdinalIgnoreCase))
                 {
-                    sessionIsPreview = true;
+                    hasPreviewTag = true;
                 }
-                if (raw.Contains("Company item without company assignment", StringComparison.OrdinalIgnoreCase)
-                    || raw.Contains("Garage item without city assignment", StringComparison.OrdinalIgnoreCase))
-                {
-                    sessionHasAssignmentErrors = true;
-                }
-                if (raw.Contains("Map base sectors successfully loaded", StringComparison.OrdinalIgnoreCase))
-                    sectorsLoaded = true;
-                if (raw.Contains("Map loaded", StringComparison.OrdinalIgnoreCase))
-                    mapLoaded = true;
-                if (raw.Contains("Loading game state from initial save", StringComparison.OrdinalIgnoreCase))
-                    loadedFromInitialSave = true;
-                if (raw.Contains("Loading save.", StringComparison.OrdinalIgnoreCase))
-                {
-                    loadedUserSave = true;
-                    loadedFromInitialSave = false;
-                    userSaveLoadCompleted = false;
-                }
-                if (loadedUserSave && (raw.Contains("Cached navigation loaded", StringComparison.OrdinalIgnoreCase)
-                    || raw.Contains("Garage update finished", StringComparison.OrdinalIgnoreCase)))
-                {
-                    userSaveLoadCompleted = true;
-                }
-                if (raw.Contains("First job selected from:", StringComparison.OrdinalIgnoreCase))
-                    firstJobGenerated = true;
+            }
+            var isEditorCandidate = (cmdLineEditor || hasEditorTag) && !cmdLinePreview && !hasPreviewTag;
 
-                // Record the INITIAL non-zero actor spawn in this target-map session so a later recovery
-                // teleport cannot mask an airborne or off-road initial spawn!
-                var mTel = ActorTeleportRegex.Match(raw);
-                if (!actorSpawn.HasValue && mTel.Success
-                    && float.TryParse(mTel.Groups[1].Value, CultureInfo.InvariantCulture, out var tx)
-                    && float.TryParse(mTel.Groups[2].Value, CultureInfo.InvariantCulture, out var ty)
-                    && float.TryParse(mTel.Groups[3].Value, CultureInfo.InvariantCulture, out var tz)
-                    && (MathF.Abs(tx) > 1e-3f || MathF.Abs(ty) > 1e-3f || MathF.Abs(tz) > 1e-3f))
+            foreach (var raw in sLines)
+            {
+                var mMounted = mountedModRx.Match(raw);
+                if (mMounted.Success)
                 {
-                    actorSpawn = new Vector3(tx, ty, tz);
-                }
-
-                if (raw.Contains("Economy reset - company mismatch", StringComparison.OrdinalIgnoreCase))
-                {
-                    // Fresh -preview OR first-ever standalone career boot from vanilla initial_save always triggers
-                    // one-time economy initialization; NEVER suppress an economy reset after a user save reload!
-                    if (!loadedUserSave && (sessionIsPreview || loadedFromInitialSave) && !sessionHasAssignmentErrors)
+                    var v = mMounted.Groups[1].Value.Trim();
+                    lastVer = v;
+                    modMountedSoFar = true;
+                    if (!string.IsNullOrWhiteSpace(v))
                     {
-                        baseGameWarnings.Add(TrimLogLine(raw) + " (initial standalone economy boot)");
-                    }
-                    else
-                    {
-                        if (loadedUserSave) economyResetAfterUserSave = true;
-                        modErrors.Add(TrimLogLine(raw));
+                        distinctVersions.Add(v);
+                        allObservedVersions.Add(v);
                     }
                     continue;
                 }
-
-                if (raw.Contains("<ERROR>", StringComparison.OrdinalIgnoreCase))
+                var mActive = activeLocalModRx.Match(raw);
+                if (mActive.Success)
                 {
-                    if (IsKnownBaseGameOrPreviewNoise(raw))
-                        baseGameWarnings.Add(TrimLogLine(raw));
-                    else
-                        modErrors.Add(TrimLogLine(raw));
+                    var v = mActive.Groups[1].Value.Trim();
+                    lastVer = v;
+                    modMountedSoFar = true;
+                    if (!string.IsNullOrWhiteSpace(v))
+                    {
+                        distinctVersions.Add(v);
+                        allObservedVersions.Add(v);
+                    }
+                    continue;
+                }
+                if (raw.Contains($"[zipfs] {modPkgName}.scs:", StringComparison.OrdinalIgnoreCase)
+                    || (raw.Contains($"{modPkgName}.scs", StringComparison.OrdinalIgnoreCase)
+                        && raw.Contains("mounted", StringComparison.OrdinalIgnoreCase)))
+                {
+                    modMountedSoFar = true;
+                }
+
+                if (raw.Contains($"Map '/map/{modName}.mbd' loading started", StringComparison.OrdinalIgnoreCase))
+                {
+                    // Fresh target-map load inside THIS launch session: bind to the exact version mounted BEFORE load!
+                    targetMapActive = true;
+                    sTargetMapStartedEver = true;
+                    anyMapStartedEver = true;
+                    modMountedBeforeTargetMap = modMountedSoFar;
+                    mountedVerBeforeTargetMap = lastVer;
+                    conflictingVersionsBeforeTargetMap = distinctVersions.Count > 1;
+                    sSectorsLoaded = false;
+                    sMapLoaded = false;
+                    sessionHasAssignmentErrors = false;
+                    sActorSpawn = null;
+                    loadedFromInitialSave = false;
+                    sLoadedUserSave = false;
+                    sUserSaveLoadCompleted = false;
+                    sEconomyResetAfterUserSave = false;
+                    sFirstJobGenerated = false;
+                    sModErrors = [.. preMapErrors];
+                    sBaseGameWarnings = [.. preMapWarnings];
+                    sRawErrorCount = preMapRawErrorCount;
+                    continue;
+                }
+                if (raw.Contains("Map '/map/", StringComparison.OrdinalIgnoreCase)
+                    && raw.Contains("loading started", StringComparison.OrdinalIgnoreCase))
+                {
+                    targetMapActive = false;
+                    anyMapStartedEver = true;
+                    continue;
+                }
+
+                if (raw.Contains("Selected profile:", StringComparison.OrdinalIgnoreCase)
+                    || raw.Contains("Profile type: Normal", StringComparison.OrdinalIgnoreCase)
+                    || raw.Contains("Game save completed", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (!cmdLinePreview && !hasPreviewTag) hasPositiveCareer = true;
+                }
+
+                if (targetMapActive)
+                {
+                    if (raw.Contains("Company item without company assignment", StringComparison.OrdinalIgnoreCase)
+                        || raw.Contains("Garage item without city assignment", StringComparison.OrdinalIgnoreCase))
+                    {
+                        sessionHasAssignmentErrors = true;
+                    }
+                    if (raw.Contains("Map base sectors successfully loaded", StringComparison.OrdinalIgnoreCase))
+                        sSectorsLoaded = true;
+                    if (raw.Contains("Map loaded", StringComparison.OrdinalIgnoreCase))
+                        sMapLoaded = true;
+                    if (raw.Contains("Loading game state from initial save", StringComparison.OrdinalIgnoreCase))
+                    {
+                        loadedFromInitialSave = true;
+                        if (!cmdLinePreview && !hasPreviewTag) hasPositiveCareer = true;
+                    }
+                    if (raw.Contains("Loading save.", StringComparison.OrdinalIgnoreCase))
+                    {
+                        sLoadedUserSave = true;
+                        loadedFromInitialSave = false;
+                        sUserSaveLoadCompleted = false;
+                        if (!cmdLinePreview && !hasPreviewTag) hasPositiveCareer = true;
+                    }
+                    if (sLoadedUserSave && (raw.Contains("Cached navigation loaded", StringComparison.OrdinalIgnoreCase)
+                        || raw.Contains("Garage update finished", StringComparison.OrdinalIgnoreCase)))
+                    {
+                        sUserSaveLoadCompleted = true;
+                    }
+                    if (raw.Contains("First job selected from:", StringComparison.OrdinalIgnoreCase))
+                    {
+                        sFirstJobGenerated = true;
+                        if (!cmdLinePreview && !hasPreviewTag) hasPositiveCareer = true;
+                    }
+                    if (raw.Contains("[actor] Initialized at", StringComparison.OrdinalIgnoreCase)
+                        && !cmdLinePreview && !hasPreviewTag)
+                    {
+                        hasPositiveCareer = true;
+                    }
+
+                    // Record the INITIAL non-zero actor spawn in this target-map session so a later recovery
+                    // teleport cannot mask an airborne or off-road initial spawn!
+                    var mTel = ActorTeleportRegex.Match(raw);
+                    if (!sActorSpawn.HasValue && mTel.Success
+                        && float.TryParse(mTel.Groups[1].Value, CultureInfo.InvariantCulture, out var tx)
+                        && float.TryParse(mTel.Groups[2].Value, CultureInfo.InvariantCulture, out var ty)
+                        && float.TryParse(mTel.Groups[3].Value, CultureInfo.InvariantCulture, out var tz)
+                        && (MathF.Abs(tx) > 1e-3f || MathF.Abs(ty) > 1e-3f || MathF.Abs(tz) > 1e-3f))
+                    {
+                        sActorSpawn = new Vector3(tx, ty, tz);
+                    }
+
+                    if (raw.Contains("Economy reset - company mismatch", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (!sLoadedUserSave && (cmdLinePreview || hasPreviewTag || loadedFromInitialSave) && !sessionHasAssignmentErrors)
+                        {
+                            sBaseGameWarnings.Add(TrimLogLine(raw) + " (initial standalone economy boot)");
+                        }
+                        else
+                        {
+                            if (sLoadedUserSave) sEconomyResetAfterUserSave = true;
+                            sModErrors.Add(TrimLogLine(raw));
+                        }
+                        continue;
+                    }
+
+                    if (raw.Contains("<ERROR>", StringComparison.OrdinalIgnoreCase))
+                    {
+                        sRawErrorCount++;
+                        if (IsKnownBaseGameOrPreviewNoise(raw)
+                            || (isEditorCandidate && IsKnownEditorStartupNotice(raw, modName)))
+                        {
+                            sBaseGameWarnings.Add(TrimLogLine(raw));
+                        }
+                        else
+                        {
+                            sModErrors.Add(TrimLogLine(raw));
+                        }
+                    }
+                }
+                else if (!anyMapStartedEver)
+                {
+                    if (raw.Contains("<ERROR>", StringComparison.OrdinalIgnoreCase))
+                    {
+                        preMapRawErrorCount++;
+                        if (IsKnownBaseGameOrPreviewNoise(raw)
+                            || (isEditorCandidate && IsKnownEditorStartupNotice(raw, modName)))
+                        {
+                            preMapWarnings.Add(TrimLogLine(raw));
+                        }
+                        else
+                        {
+                            preMapErrors.Add(TrimLogLine(raw));
+                        }
+                    }
                 }
             }
-            else if (!anyMapStartedEver)
+
+            if (!sTargetMapStartedEver)
             {
-                // Pre-map startup errors ONLY before any map loads (never errors from an earlier unrelated map!)
-                if (raw.Contains("<ERROR>", StringComparison.OrdinalIgnoreCase))
-                {
-                    if (IsKnownBaseGameOrPreviewNoise(raw))
-                        baseGameWarnings.Add(TrimLogLine(raw));
-                    else
-                        preMapErrors.Add(TrimLogLine(raw));
-                }
+                sModErrors.AddRange(preMapErrors);
+                sBaseGameWarnings.AddRange(preMapWarnings);
+                sRawErrorCount = preMapRawErrorCount;
             }
+
+            var hasConflictingVersions = distinctVersions.Count > 1 || conflictingVersionsBeforeTargetMap;
+            var isAmbiguous = false;
+            var ambiguityReason = "";
+            if (hasConflictingVersions)
+            {
+                isAmbiguous = true;
+                ambiguityReason = $"Ambiguous launch session mounted multiple versions of '{modPkgName}': {string.Join(", ", distinctVersions)}";
+            }
+            else if ((cmdLineEditor || hasEditorTag) && (cmdLinePreview || hasPreviewTag))
+            {
+                isAmbiguous = true;
+                ambiguityReason = "Ambiguous launch session mixes native editor markers (-edit/[editor]) with preview markers; cannot certify session type";
+            }
+            else if ((cmdLineEditor || hasEditorTag) && (sLoadedUserSave || sFirstJobGenerated))
+            {
+                isAmbiguous = true;
+                ambiguityReason = "Ambiguous launch session mixes editor markers with career save/job events; cannot certify session type";
+            }
+
+            parsedSessions.Add(new ParsedLaunchSession(
+                ModMounted: sTargetMapStartedEver ? modMountedBeforeTargetMap : modMountedSoFar,
+                MountedVersion: sTargetMapStartedEver ? mountedVerBeforeTargetMap : lastVer,
+                HasConflictingVersions: hasConflictingVersions,
+                CmdLineEditor: cmdLineEditor,
+                HasEditorTag: hasEditorTag,
+                CmdLinePreview: cmdLinePreview,
+                HasPreviewTag: hasPreviewTag,
+                HasPositiveCareer: hasPositiveCareer,
+                TargetMapStarted: sTargetMapStartedEver,
+                SectorsLoaded: sSectorsLoaded,
+                MapLoaded: sMapLoaded,
+                ActorSpawn: sActorSpawn,
+                LoadedUserSave: sLoadedUserSave,
+                UserSaveLoadCompleted: sUserSaveLoadCompleted,
+                EconomyResetAfterUserSave: sEconomyResetAfterUserSave,
+                FirstJobGenerated: sFirstJobGenerated,
+                ModErrors: sModErrors,
+                BaseGameWarnings: sBaseGameWarnings,
+                RawErrorCount: sRawErrorCount,
+                IsAmbiguous: isAmbiguous,
+                AmbiguityReason: ambiguityReason));
         }
-        if (!targetMapStartedEver)
+
+        // Select the latest launch session bound to the current archive's exact package_version!
+        var matchingSessions = parsedSessions
+            .Where(s => s.ModMounted
+                && !s.HasConflictingVersions
+                && string.Equals(s.MountedVersion, expectedPkgVersion, StringComparison.OrdinalIgnoreCase))
+            .ToList();
+
+        if (matchingSessions.Count == 0)
         {
-            modErrors.AddRange(preMapErrors);
+            var shortSha = archiveSha.Length >= 12 ? archiveSha[..12] : archiveSha;
+            var lastSeenVer = allObservedVersions.LastOrDefault();
+            var conflicting = parsedSessions.FirstOrDefault(s => s.HasConflictingVersions);
+            var mismatchReason = conflicting is not null
+                ? conflicting.AmbiguityReason
+                : !string.IsNullOrWhiteSpace(lastSeenVer)
+                    ? (string.Equals(lastSeenVer, expectedPkgVersion, StringComparison.OrdinalIgnoreCase)
+                        ? $"Unbound session order: '{modPkgName}' version '{expectedPkgVersion}' was not mounted prior to loading '/map/{modName}.mbd' in the same launch session"
+                        : $"Stale/mismatched log: log mounted '{modPkgName}' version '{lastSeenVer}', but current archive is '{expectedPkgVersion}' (SHA-256 {shortSha})")
+                    : $"Unbound log: log did not report mounted package_version '{expectedPkgVersion}' for '{modPkgName}' (cannot confirm this log belongs to current archive {shortSha})";
+
+            SessionEvidenceStore? existingStore;
+            using (var metaLock = AcquireMetaLock(metaPath))
+            {
+                existingStore = LoadMatchingSessionEvidence(metaPath, archiveSha, expectedPkgVersion);
+            }
+            var rejectedReport = BuildMergedReport(
+                baseVerify,
+                existingStore,
+                currentSessionType: "unbound",
+                currentRawErrorCount: 0,
+                currentModErrorCount: 0,
+                currentNoticeCount: 0,
+                expectedPkgVersion: expectedPkgVersion,
+                logMountedVersion: lastSeenVer ?? "",
+                bindingMatched: false,
+                extraErrors: [mismatchReason]);
+
+            // Never clobber valid stored session evidence for the current archive with a stale/unbound log!
+            return new VerifyResult(false, mismatchReason, baseVerify.Entries, rejectedReport);
         }
 
-        var l3Passed = modMounted && targetMapStartedEver && sectorsLoaded && mapLoaded && modErrors.Count == 0;
-        var l3Detail = l3Passed
-            ? $"Map '/map/{modName}.mbd' loaded with 0 mod errors ({baseGameWarnings.Count} inherited base-game/preview notice(s))"
-            : $"ETS2 log check failed: mounted={modMounted}, targetMapStarted={targetMapStartedEver}, sectorsLoaded={sectorsLoaded}, mapLoaded={mapLoaded}, modErrors={modErrors.Count}";
+        var chosen = matchingSessions[^1];
+        if (chosen.IsAmbiguous)
+        {
+            SessionEvidenceStore? existingStore;
+            using (var metaLock = AcquireMetaLock(metaPath))
+            {
+                existingStore = LoadMatchingSessionEvidence(metaPath, archiveSha, expectedPkgVersion);
+            }
+            var rejectedReport = BuildMergedReport(
+                baseVerify,
+                existingStore,
+                currentSessionType: "ambiguous",
+                currentRawErrorCount: chosen.RawErrorCount,
+                currentModErrorCount: chosen.ModErrors.Count,
+                currentNoticeCount: chosen.BaseGameWarnings.Count,
+                expectedPkgVersion: expectedPkgVersion,
+                logMountedVersion: chosen.MountedVersion ?? "",
+                bindingMatched: false,
+                extraErrors: [chosen.AmbiguityReason]);
+            return new VerifyResult(false, chosen.AmbiguityReason, baseVerify.Entries, rejectedReport);
+        }
 
-        var l4Status = "unverified";
-        var l4Detail = "Vehicle spawn not observed in target map session";
+        var logMountedVersion = chosen.MountedVersion;
+        var modMounted = chosen.ModMounted;
+        var targetMapStartedEver = chosen.TargetMapStarted;
+        var sectorsLoaded = chosen.SectorsLoaded;
+        var mapLoaded = chosen.MapLoaded;
+        var actorSpawn = chosen.ActorSpawn;
+        var loadedUserSave = chosen.LoadedUserSave;
+        var userSaveLoadCompleted = chosen.UserSaveLoadCompleted;
+        var economyResetAfterUserSave = chosen.EconomyResetAfterUserSave;
+        var firstJobGenerated = chosen.FirstJobGenerated;
+        var modErrors = chosen.ModErrors;
+        var baseGameWarnings = chosen.BaseGameWarnings;
+        var rawErrorCount = chosen.RawErrorCount;
+
+        // Require positive evidence for editor, preview, or career; unrecognized sessions NEVER default to career!
+        var sessionType = (chosen.CmdLineEditor || chosen.HasEditorTag)
+            ? "editor"
+            : (chosen.CmdLinePreview || chosen.HasPreviewTag)
+                ? "preview"
+                : chosen.HasPositiveCareer
+                    ? "career"
+                    : "unidentified";
+        var runLoadedClean = modMounted && targetMapStartedEver && sectorsLoaded && mapLoaded && modErrors.Count == 0;
+
+        // Compute grounded spawn check for preview/career/unidentified runs
+        var spawnStatus = "unverified";
+        var spawnDetail = "Vehicle spawn not observed in target map session";
+        double[]? actorSpawnArr = null;
         if (actorSpawn.HasValue)
         {
+            actorSpawnArr = [Math.Round(actorSpawn.Value.X, 1), Math.Round(actorSpawn.Value.Y, 1), Math.Round(actorSpawn.Value.Z, 1)];
             var surface = baseVerify.Valid ? TryFindRuntimeSurfaceInScs(scsPath, modName, actorSpawn.Value) : null;
             if (surface.HasValue)
             {
@@ -940,98 +1461,367 @@ public static class ModVerifier
                 var maxY = surface.Value.SurfaceKind == "road" ? 4.0f : 4.5f;
                 if (surface.Value.HorizDist <= maxHoriz && deltaSurfY >= minY && deltaSurfY <= maxY)
                 {
-                    l4Status = l3Passed ? "passed" : "failed";
-                    l4Detail = $"Actor spawned at [{actorSpawn.Value.X:F1}; {actorSpawn.Value.Y:F1}; {actorSpawn.Value.Z:F1}] (grounded on {surface.Value.SurfaceKind}, {surface.Value.HorizDist:F1}m horiz, ΔY={deltaSurfY:+0.0;-0.0;0.0}m)";
+                    spawnStatus = runLoadedClean ? "passed" : "failed";
+                    spawnDetail = $"Actor spawned at [{actorSpawn.Value.X:F1}; {actorSpawn.Value.Y:F1}; {actorSpawn.Value.Z:F1}] (grounded on {surface.Value.SurfaceKind}, {surface.Value.HorizDist:F1}m horiz, ΔY={deltaSurfY:+0.0;-0.0;0.0}m)";
                 }
                 else
                 {
-                    l4Status = "failed";
-                    l4Detail = $"Actor spawn [{actorSpawn.Value.X:F1}; {actorSpawn.Value.Y:F1}; {actorSpawn.Value.Z:F1}] is off-road or airborne (nearest {surface.Value.SurfaceKind} {surface.Value.HorizDist:F1}m horiz, ΔY={deltaSurfY:+0.0;-0.0;0.0}m)";
+                    spawnStatus = "failed";
+                    spawnDetail = $"Actor spawn [{actorSpawn.Value.X:F1}; {actorSpawn.Value.Y:F1}; {actorSpawn.Value.Z:F1}] is off-road or airborne (nearest {surface.Value.SurfaceKind} {surface.Value.HorizDist:F1}m horiz, ΔY={deltaSurfY:+0.0;-0.0;0.0}m)";
                 }
             }
             else
             {
-                l4Status = "unverified";
-                l4Detail = $"Actor spawned at [{actorSpawn.Value.X:F1}; {actorSpawn.Value.Y:F1}; {actorSpawn.Value.Z:F1}] (unable to resolve serialized surface for grounding check)";
+                spawnStatus = "unverified";
+                spawnDetail = $"Actor spawned at [{actorSpawn.Value.X:F1}; {actorSpawn.Value.Y:F1}; {actorSpawn.Value.Z:F1}] (unable to resolve serialized surface for grounding check)";
             }
         }
 
-        var l5Status = driveDeliveryPassed ? "passed" : "unverified";
-        var l5Detail = driveDeliveryPassed
-            ? "Verified driving, cargo job pickup, and delivery in ETS2"
-            : "Unverified: requires live drive, job pickup, and delivery test in ETS2";
-        var l6Status = economyResetAfterUserSave
-            ? "failed"
-            : (saveReloadPassed && (!loadedUserSave || userSaveLoadCompleted) && l3Passed)
-                ? "passed"
-                : (loadedUserSave && !userSaveLoadCompleted)
-                    ? "failed"
-                    : "unverified";
-        var l6Detail = economyResetAfterUserSave
-            ? "Economy reset occurred while reloading a user save!"
-            : (loadedUserSave && !userSaveLoadCompleted)
-                ? "User save reload started in log but did not finish cleanly"
-                : l6Status == "passed"
-                    ? "Verified save and reload without economy reset or corruption"
-                    : "Unverified: requires live save and reload test in ETS2";
+        // Serialize read-modify-write of per-archive session evidence under a cross-process lock so concurrent
+        // editor/preview/career verifications NEVER clobber each other!
+        ValidationReport report;
+        string? persistError = null;
+        using (var metaLock = AcquireMetaLock(metaPath))
+        {
+            var priorStore = LoadMatchingSessionEvidence(metaPath, archiveSha, expectedPkgVersion);
+            var store = priorStore ?? new SessionEvidenceStore
+            {
+                ArchiveSha256 = archiveSha,
+                PackageVersion = expectedPkgVersion,
+            };
+            store.ArchiveSha256 = archiveSha;
+            store.PackageVersion = expectedPkgVersion;
 
+            if (sessionType == "editor")
+            {
+                var edDetail = runLoadedClean
+                    ? $"Native ETS2 editor loaded '/map/{modName}.mbd' with 0 mod errors ({rawErrorCount} raw error line(s), {baseGameWarnings.Count} known startup/base-game notice(s))"
+                    : $"Native ETS2 editor validation failed: mounted={modMounted}, targetMapStarted={targetMapStartedEver}, sectorsLoaded={sectorsLoaded}, mapLoaded={mapLoaded}, modErrors={modErrors.Count} (rawErrors={rawErrorCount})";
+                store.Editor = new EditorSessionEvidence(
+                    runLoadedClean ? "passed" : "failed",
+                    edDetail,
+                    modErrors.Count,
+                    rawErrorCount,
+                    baseGameWarnings.Count,
+                    modErrors.Take(25).ToList(),
+                    baseGameWarnings.Take(25).ToList());
+            }
+            else if (sessionType is "preview" or "unidentified")
+            {
+                var modeLabel = sessionType == "preview" ? "-preview" : "unidentified runtime";
+                var prevDetail = runLoadedClean
+                    ? $"ETS2 {modeLabel} loaded '/map/{modName}.mbd' with 0 mod errors ({rawErrorCount} raw error line(s), {baseGameWarnings.Count} known notice(s))"
+                    : $"ETS2 {modeLabel} load failed: mounted={modMounted}, targetMapStarted={targetMapStartedEver}, sectorsLoaded={sectorsLoaded}, mapLoaded={mapLoaded}, modErrors={modErrors.Count} (rawErrors={rawErrorCount})";
+                var driveDetail = driveDeliveryPassed
+                    ? $"Requires a bound career game.log.txt with positive career evidence (cannot certify drive/delivery from {modeLabel})"
+                    : "Unverified: requires live career drive, job pickup, and delivery in ETS2/ATS";
+                var saveStatus = economyResetAfterUserSave
+                    ? "failed"
+                    : (loadedUserSave && !userSaveLoadCompleted)
+                        ? "failed"
+                        : "unverified";
+                var saveDetail = economyResetAfterUserSave
+                    ? "Economy reset occurred while reloading a user save!"
+                    : (loadedUserSave && !userSaveLoadCompleted)
+                        ? "User save reload started in log but did not finish cleanly"
+                        : saveReloadPassed
+                            ? $"Requires a bound career game.log.txt with positive career evidence and user save reload (cannot certify from {modeLabel})"
+                            : "Unverified: requires live career save and reload test in ETS2/ATS";
+
+                store.Preview = new RuntimeSessionEvidence(
+                    runLoadedClean ? "passed" : "failed",
+                    prevDetail,
+                    spawnStatus,
+                    spawnDetail,
+                    actorSpawnArr,
+                    "unverified",
+                    driveDetail,
+                    saveStatus,
+                    saveDetail,
+                    firstJobGenerated,
+                    false,
+                    modErrors.Count,
+                    rawErrorCount,
+                    baseGameWarnings.Count,
+                    modErrors.Take(25).ToList(),
+                    baseGameWarnings.Take(25).ToList());
+            }
+            else // career (verified by positive career evidence!)
+            {
+                // A genuine career game.log.txt supersedes a prior unidentified game.log.txt (while preserving explicit -preview & -edit slots!)
+                if (store.Preview is not null
+                    && store.Preview.Detail.Contains("unidentified runtime", StringComparison.OrdinalIgnoreCase))
+                {
+                    store.Preview = null;
+                }
+                var careerDetail = runLoadedClean
+                    ? $"ETS2 career loaded '/map/{modName}.mbd' with 0 mod errors ({rawErrorCount} raw error line(s), {baseGameWarnings.Count} known base-game notice(s))"
+                    : $"ETS2 career load failed: mounted={modMounted}, targetMapStarted={targetMapStartedEver}, sectorsLoaded={sectorsLoaded}, mapLoaded={mapLoaded}, modErrors={modErrors.Count} (rawErrors={rawErrorCount})";
+
+                var driveStatus = (driveDeliveryPassed && runLoadedClean && spawnStatus == "passed")
+                    ? "passed"
+                    : "unverified";
+                var driveDetail = driveStatus == "passed"
+                    ? "Verified career driving, cargo job pickup, and delivery in ETS2/ATS"
+                    : driveDeliveryPassed
+                        ? "Drive/delivery attestation requires a clean career load and grounded vehicle spawn"
+                        : "Unverified: requires live career drive, job pickup, and delivery in ETS2/ATS";
+
+                var userSaveReloadedClean = loadedUserSave && userSaveLoadCompleted && !economyResetAfterUserSave;
+                var saveStatus = economyResetAfterUserSave
+                    ? "failed"
+                    : (loadedUserSave && !userSaveLoadCompleted)
+                        ? "failed"
+                        : (saveReloadPassed && userSaveReloadedClean && runLoadedClean)
+                            ? "passed"
+                            : "unverified";
+                var saveDetail = economyResetAfterUserSave
+                    ? "Economy reset occurred while reloading a user save!"
+                    : (loadedUserSave && !userSaveLoadCompleted)
+                        ? "User save reload started in log but did not finish cleanly"
+                        : saveStatus == "passed"
+                            ? "Verified career save and reload with 0 economy resets"
+                            : saveReloadPassed
+                                ? "Save/reload attestation requires observed user save reload ('Loading save.' + completion) in career game.log.txt"
+                                : "Unverified: requires live career save and reload test in ETS2/ATS";
+
+                store.Career = new RuntimeSessionEvidence(
+                    runLoadedClean ? "passed" : "failed",
+                    careerDetail,
+                    spawnStatus,
+                    spawnDetail,
+                    actorSpawnArr,
+                    driveStatus,
+                    driveDetail,
+                    saveStatus,
+                    saveDetail,
+                    firstJobGenerated,
+                    userSaveReloadedClean,
+                    modErrors.Count,
+                    rawErrorCount,
+                    baseGameWarnings.Count,
+                    modErrors.Take(25).ToList(),
+                    baseGameWarnings.Take(25).ToList());
+            }
+
+            report = BuildMergedReport(
+                baseVerify,
+                store,
+                currentSessionType: sessionType,
+                currentRawErrorCount: rawErrorCount,
+                currentModErrorCount: modErrors.Count,
+                currentNoticeCount: baseGameWarnings.Count,
+                expectedPkgVersion: expectedPkgVersion,
+                logMountedVersion: logMountedVersion ?? "",
+                bindingMatched: true,
+                extraErrors: null);
+
+            if (File.Exists(metaPath))
+            {
+                persistError = PersistValidationToMeta(metaPath, report, store, preserveMatchingEvidence: false, archiveSha, expectedPkgVersion);
+                if (persistError is not null)
+                {
+                    report = BuildMergedReport(
+                        baseVerify,
+                        store,
+                        currentSessionType: sessionType,
+                        currentRawErrorCount: rawErrorCount,
+                        currentModErrorCount: modErrors.Count,
+                        currentNoticeCount: baseGameWarnings.Count,
+                        expectedPkgVersion: expectedPkgVersion,
+                        logMountedVersion: logMountedVersion ?? "",
+                        bindingMatched: true,
+                        extraErrors: [persistError]);
+                }
+            }
+        }
+
+        var anyFailed = report.Levels.Any(l => l.Status == "failed") || persistError is not null;
+        var overallValid = baseVerify.Valid && runLoadedClean && !anyFailed;
+        var msg = overallValid
+            ? $"ETS2 {sessionType} log verified (0 mod errors; status: {report.CertificationStatus})"
+            : persistError is not null
+                ? $"ETS2 {sessionType} evidence persistence failed: {persistError}"
+                : $"ETS2 {sessionType} validation failed: {string.Join("; ", report.Levels.Where(l => l.Status == "failed").Select(l => l.Detail))}";
+
+        return new VerifyResult(overallValid, msg, baseVerify.Entries, report);
+    }
+
+    private sealed record ParsedLaunchSession(
+        bool ModMounted,
+        string? MountedVersion,
+        bool HasConflictingVersions,
+        bool CmdLineEditor,
+        bool HasEditorTag,
+        bool CmdLinePreview,
+        bool HasPreviewTag,
+        bool HasPositiveCareer,
+        bool TargetMapStarted,
+        bool SectorsLoaded,
+        bool MapLoaded,
+        Vector3? ActorSpawn,
+        bool LoadedUserSave,
+        bool UserSaveLoadCompleted,
+        bool EconomyResetAfterUserSave,
+        bool FirstJobGenerated,
+        List<string> ModErrors,
+        List<string> BaseGameWarnings,
+        int RawErrorCount,
+        bool IsAmbiguous,
+        string AmbiguityReason);
+
+    private static ValidationReport BuildMergedReport(
+        VerifyResult baseVerify,
+        SessionEvidenceStore? store,
+        string currentSessionType,
+        int currentRawErrorCount,
+        int currentModErrorCount,
+        int currentNoticeCount,
+        string expectedPkgVersion,
+        string logMountedVersion,
+        bool bindingMatched,
+        List<string>? extraErrors)
+    {
         var oldLevels = baseVerify.Validation?.Levels ?? [];
         var l1 = oldLevels.FirstOrDefault(x => x.Id == "archive_integrity")
             ?? new ValidationLevelResult("archive_integrity", "1. Archive Integrity", baseVerify.Valid ? "passed" : "failed", baseVerify.Message);
         var l2 = oldLevels.FirstOrDefault(x => x.Id == "serialized_connectivity")
             ?? new ValidationLevelResult("serialized_connectivity", "2. Serialized Road & Economy", baseVerify.Valid ? "passed" : "failed", baseVerify.Message);
 
+        // Level 3: ETS2 Engine Load — any runtime load failure (career/preview) wins over prior passing runs
+        var l3Status = "unverified";
+        var l3Detail = "Run ETS2/ATS preview, career, or editor to verify clean map loading";
+        if (store is not null)
+        {
+            if (store.Career?.Status == "failed")
+            {
+                l3Status = "failed"; l3Detail = store.Career.Detail;
+            }
+            else if (store.Preview?.Status == "failed")
+            {
+                l3Status = "failed"; l3Detail = store.Preview.Detail;
+            }
+            else if (store.Career?.Status == "passed")
+            {
+                l3Status = "passed"; l3Detail = store.Career.Detail;
+            }
+            else if (store.Preview?.Status == "passed")
+            {
+                l3Status = "passed"; l3Detail = store.Preview.Detail;
+            }
+            else if (store.Editor?.Status == "passed")
+            {
+                l3Status = "passed"; l3Detail = store.Editor.Detail;
+            }
+            else if (store.Editor?.Status == "failed")
+            {
+                l3Status = "failed"; l3Detail = store.Editor.Detail;
+            }
+        }
+
+        // Level 4: Native ETS2 Editor Validation (-edit ONLY! Preview/career NEVER passes or erases this!)
+        var l4Status = store?.Editor?.Status ?? "unverified";
+        var l4Detail = store?.Editor?.Detail ?? "Run native ETS2 Map Editor (-edit) and verify editor.log.txt";
+
+        // Level 5: Grounded Vehicle Spawn (career or preview; preserve failures!)
+        var l5Status = "unverified";
+        var l5Detail = "Requires vehicle spawn telemetry from ETS2/ATS preview or career";
+        if (store?.Career is not null && store.Career.SpawnStatus is "passed" or "failed")
+        {
+            l5Status = store.Career.SpawnStatus;
+            l5Detail = store.Career.SpawnDetail;
+        }
+        else if (store?.Preview is not null && store.Preview.SpawnStatus is "passed" or "failed")
+        {
+            l5Status = store.Preview.SpawnStatus;
+            l5Detail = store.Preview.SpawnDetail;
+        }
+        if (store?.Career?.SpawnStatus == "failed" || store?.Preview?.SpawnStatus == "failed")
+        {
+            l5Status = "failed";
+            l5Detail = store.Career?.SpawnStatus == "failed" ? store.Career.SpawnDetail : store.Preview!.SpawnDetail;
+        }
+
+        // Level 6: Drive & Cargo Delivery (career ONLY!)
+        var l6Status = store?.Career?.DriveStatus ?? "unverified";
+        var l6Detail = store?.Career?.DriveDetail
+            ?? store?.Preview?.DriveDetail
+            ?? "Unverified: requires live career drive, job pickup, and delivery in ETS2/ATS";
+
+        // Level 7: Save & Reload (career ONLY; ANY save-reload failure wins over prior passing runs!)
+        var l7Status = (store?.Career?.SaveStatus == "failed" || store?.Preview?.SaveStatus == "failed")
+            ? "failed"
+            : (store?.Career?.SaveStatus ?? "unverified");
+        var l7Detail = store?.Career?.SaveStatus == "failed"
+            ? store.Career.SaveDetail
+            : store?.Preview?.SaveStatus == "failed"
+                ? store.Preview.SaveDetail
+                : (store?.Career?.SaveDetail
+                    ?? store?.Preview?.SaveDetail
+                    ?? "Unverified: requires live career save and reload test in ETS2/ATS");
+
         var levels = new List<ValidationLevelResult>
         {
             l1,
             l2,
-            new("ets2_editor_validation", "3. ETS2 Engine / Editor Validation", l3Passed ? "passed" : "failed", l3Detail),
-            new("vehicle_spawn", "4. Grounded Vehicle Spawn", l4Status, l4Detail),
-            new("drive_and_delivery", "5. Drive & Cargo Delivery", l5Status, l5Detail),
-            new("save_and_reload", "6. Save & Reload", l6Status, l6Detail),
+            new("ets2_engine_load", "3. ETS2 Engine Load", l3Status, l3Detail),
+            new("ets2_editor_validation", "4. Native ETS2 Editor Validation", l4Status, l4Detail),
+            new("vehicle_spawn", "5. Grounded Vehicle Spawn", l5Status, l5Detail),
+            new("drive_and_delivery", "6. Drive & Cargo Delivery", l6Status, l6Detail),
+            new("save_and_reload", "7. Save & Reload", l7Status, l7Detail),
         };
 
-        var allSixPassed = levels.All(x => x.Status == "passed");
         var anyFailed = levels.Any(x => x.Status == "failed");
+        var allSevenPassed = levels.All(x => x.Status == "passed");
         var certStatus = anyFailed
             ? "failed"
-            : allSixPassed
+            : allSevenPassed
                 ? "playable_certified"
-                : l3Passed
+                : (baseVerify.Valid && l3Status == "passed" && l4Status == "passed")
                     ? "editor_validated"
-                    : "unverified_runtime";
+                    : (baseVerify.Valid && l3Status == "passed")
+                        ? "preview_loaded"
+                        : "unverified_runtime";
 
         var allErrors = new List<string>(baseVerify.Validation?.Errors ?? []);
-        allErrors.AddRange(modErrors.Take(25));
+        if (extraErrors is { Count: > 0 }) allErrors.AddRange(extraErrors);
+        if (store?.Editor is { Status: "failed" }) allErrors.AddRange(store.Editor.Errors);
+        if (store?.Preview is { Status: "failed" }) allErrors.AddRange(store.Preview.Errors);
+        if (store?.Career is { Status: "failed" }) allErrors.AddRange(store.Career.Errors);
+        allErrors = allErrors.Distinct().Take(40).ToList();
+
         var allWarnings = new List<string>(baseVerify.Validation?.Warnings ?? []);
-        allWarnings.AddRange(baseGameWarnings.Take(25));
+        if (store?.Editor is not null) allWarnings.AddRange(store.Editor.Warnings);
+        if (store?.Preview is not null) allWarnings.AddRange(store.Preview.Warnings);
+        if (store?.Career is not null) allWarnings.AddRange(store.Career.Warnings);
+        allWarnings = allWarnings.Distinct().Take(40).ToList();
+
         var metrics = new Dictionary<string, object>(baseVerify.Validation?.Metrics ?? [])
         {
-            ["ets2_mod_error_count"] = modErrors.Count,
-            ["ets2_base_game_notice_count"] = baseGameWarnings.Count,
-            ["ets2_map_loaded"] = mapLoaded,
-            ["ets2_first_job_generated"] = firstJobGenerated,
-            ["ets2_user_save_reloaded"] = loadedUserSave && userSaveLoadCompleted && !economyResetAfterUserSave,
+            ["export_package_version"] = expectedPkgVersion,
+            ["log_mounted_package_version"] = logMountedVersion,
+            ["log_export_binding_matched"] = bindingMatched,
+            ["ets2_session_type"] = currentSessionType,
+            ["ets2_raw_error_count"] = currentRawErrorCount,
+            ["ets2_mod_error_count"] = currentModErrorCount,
+            ["ets2_base_game_notice_count"] = currentNoticeCount,
+            ["ets2_map_loaded"] = l3Status == "passed",
+            ["ets2_editor_validated"] = l4Status == "passed",
+            ["ets2_first_job_generated"] = store?.Career?.FirstJobGenerated ?? store?.Preview?.FirstJobGenerated ?? false,
+            ["ets2_user_save_reloaded"] = store?.Career?.UserSaveReloaded ?? false,
         };
-        if (actorSpawn.HasValue)
+        if (store?.Editor is not null)
         {
-            metrics["ets2_actor_spawn"] = new[] { Math.Round(actorSpawn.Value.X, 1), Math.Round(actorSpawn.Value.Y, 1), Math.Round(actorSpawn.Value.Z, 1) };
+            metrics["ets2_editor_mod_error_count"] = store.Editor.ModErrorCount;
+            metrics["ets2_editor_raw_error_count"] = store.Editor.RawErrorCount;
+        }
+        var spawnCoords = store?.Career?.ActorSpawn ?? store?.Preview?.ActorSpawn;
+        if (spawnCoords is not null)
+        {
+            metrics["ets2_actor_spawn"] = spawnCoords;
         }
 
-        var report = new ValidationReport(certStatus, allSixPassed, levels, allErrors, allWarnings, metrics);
-        if (File.Exists(metaPath))
-        {
-            PersistValidationToMeta(metaPath, report);
-        }
-
-        var overallValid = baseVerify.Valid && l3Passed && !anyFailed;
-        return new VerifyResult(
-            overallValid,
-            overallValid
-                ? $"ETS2 log verified (0 mod errors; status: {certStatus})"
-                : (l3Passed ? $"ETS2 runtime check failed: {string.Join("; ", levels.Where(l => l.Status == "failed").Select(l => l.Detail))}" : l3Detail),
-            baseVerify.Entries,
-            report);
+        return new ValidationReport(certStatus, allSevenPassed, levels, allErrors, allWarnings, metrics);
     }
 
     public static bool IsKnownBaseGameOrPreviewNoise(string line)
@@ -1043,7 +1833,18 @@ public static class ModVerifier
             || line.Contains("[traffic_trailer] Cannot find cargo", StringComparison.OrdinalIgnoreCase)
             || line.Contains("No dealer found for brand", StringComparison.OrdinalIgnoreCase)
             || line.Contains("/def/initial_save/preview/info.sii", StringComparison.OrdinalIgnoreCase)
+            || line.Contains("/material/ui/driver/small/empty.mat", StringComparison.OrdinalIgnoreCase)
             || line.Contains("'cheat fuel' - unknown command", StringComparison.OrdinalIgnoreCase);
+    }
+
+    public static bool IsKnownEditorStartupNotice(string line, string modName)
+    {
+        // Known harmless ETS2 native Map Editor first-run startup notices on an isolated homedir
+        // (never suppresses Terrain point count, prefab, road, model, company, garage, or ferry errors!).
+        return line.Contains("/home/editor/storages/default.sii", StringComparison.OrdinalIgnoreCase)
+            || line.Contains("/home/editor/defaults.ini", StringComparison.OrdinalIgnoreCase)
+            || line.Contains("/def/background_map_legends.sii", StringComparison.OrdinalIgnoreCase)
+            || line.Contains($"/home/editor/{modName}.mbd", StringComparison.OrdinalIgnoreCase);
     }
 
     private static string TrimLogLine(string raw)
@@ -1067,23 +1868,7 @@ public static class ModVerifier
         return list.ToArray();
     }
 
-    private static Vector3? ReadExpectedSpawnPosition(string metaPath)
-    {
-        if (!File.Exists(metaPath)) return null;
-        try
-        {
-            using var doc = JsonDocument.Parse(File.ReadAllText(metaPath));
-            if (doc.RootElement.TryGetProperty("spawn_position", out var arr)
-                && arr.ValueKind == JsonValueKind.Array && arr.GetArrayLength() >= 3)
-            {
-                return new Vector3(arr[0].GetSingle(), arr[1].GetSingle(), arr[2].GetSingle());
-            }
-        }
-        catch { }
-        return null;
-    }
-
-    private static ValidationReport BuildReport(
+    private static ValidationReport BuildStaticReport(
         bool l1Passed,
         bool l2Passed,
         string l1Detail,
@@ -1096,14 +1881,15 @@ public static class ModVerifier
         {
             new("archive_integrity", "1. Archive Integrity", l1Passed ? "passed" : "failed", l1Detail),
             new("serialized_connectivity", "2. Serialized Road & Economy", l2Passed ? "passed" : "failed", l2Detail),
-            new("ets2_editor_validation", "3. ETS2 Engine / Editor Validation", "unverified", "Run ETS2 editor/preview validation to verify 0 engine errors"),
-            new("vehicle_spawn", "4. Grounded Vehicle Spawn", "unverified", "Requires runtime verification inside ETS2/ATS"),
-            new("drive_and_delivery", "5. Drive & Cargo Delivery", "unverified", "Requires live cargo pickup and delivery inside ETS2/ATS"),
-            new("save_and_reload", "6. Save & Reload", "unverified", "Requires save/reload check inside ETS2/ATS"),
+            new("ets2_engine_load", "3. ETS2 Engine Load", "unverified", "Run ETS2/ATS preview, career, or editor to verify clean map loading"),
+            new("ets2_editor_validation", "4. Native ETS2 Editor Validation", "unverified", "Run native ETS2 Map Editor (-edit) and verify editor.log.txt"),
+            new("vehicle_spawn", "5. Grounded Vehicle Spawn", "unverified", "Requires runtime verification inside ETS2/ATS"),
+            new("drive_and_delivery", "6. Drive & Cargo Delivery", "unverified", "Requires live career cargo pickup and delivery inside ETS2/ATS"),
+            new("save_and_reload", "7. Save & Reload", "unverified", "Requires live career save/reload check inside ETS2/ATS"),
         };
 
         var status = (l1Passed && l2Passed) ? "unverified_runtime" : "failed";
-        // Static checks alone NEVER award playable_certified!
+        // Static checks alone NEVER award playable_certified or editor_validated!
         return new ValidationReport(status, false, levels, errors, warnings, metrics);
     }
 
@@ -1113,23 +1899,105 @@ public static class ModVerifier
         var reachC = m.TryGetValue("companies_reachable_from_garage", out var c) ? c : 0;
         var totalC = m.TryGetValue("total_company_depots", out var tc) ? tc : 0;
         var dy = m.TryGetValue("spawn_height_above_surface_m", out var y) ? y : 0;
-        return $"{roads} laned roads, {reachC}/{totalC} depots reachable from garage, 0 unassigned items, spawn +{dy}m above surface";
+        return $"{roads} laned roads, {reachC}/{totalC} depots reachable from garage, 0 unassigned items, 0 corner terrain mismatches, spawn +{dy}m above surface";
     }
 
-    private static void PersistValidationToMeta(string metaPath, ValidationReport report)
+    private static SessionEvidenceStore? LoadMatchingSessionEvidence(string metaPath, string archiveSha, string expectedPkgVersion)
     {
+        if (!File.Exists(metaPath) || string.IsNullOrWhiteSpace(archiveSha)) return null;
         try
         {
-            var node = JsonNode.Parse(File.ReadAllText(metaPath))?.AsObject();
-            if (node is null) return;
-            node["certification_status"] = report.CertificationStatus;
-            node["playable_certified"] = report.PlayableCertified;
-            node["validation"] = JsonSerializer.SerializeToNode(report);
-            File.WriteAllText(metaPath, node.ToJsonString(new JsonSerializerOptions { WriteIndented = true }), Utf8NoBom);
+            using var doc = JsonDocument.Parse(File.ReadAllText(metaPath));
+            if (!doc.RootElement.TryGetProperty("session_evidence", out var evProp) || evProp.ValueKind != JsonValueKind.Object)
+                return null;
+            var store = JsonSerializer.Deserialize<SessionEvidenceStore>(evProp.GetRawText());
+            if (store is null) return null;
+            if (!string.Equals(store.ArchiveSha256, archiveSha, StringComparison.OrdinalIgnoreCase))
+                return null;
+            if (!string.IsNullOrWhiteSpace(expectedPkgVersion) && !string.IsNullOrWhiteSpace(store.PackageVersion)
+                && !string.Equals(store.PackageVersion, expectedPkgVersion, StringComparison.OrdinalIgnoreCase))
+                return null;
+            return store;
         }
         catch
         {
-            // Non-fatal if metadata sidecar is read-only
+            return null;
+        }
+    }
+
+    private static FileStream? AcquireMetaLock(string metaPath)
+    {
+        var dir = Path.GetDirectoryName(metaPath);
+        if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir))
+            return null;
+        var lockPath = metaPath + ".lock";
+        var deadline = DateTime.UtcNow.AddSeconds(5);
+        while (true)
+        {
+            try
+            {
+                return new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+            }
+            catch (IOException) when (DateTime.UtcNow < deadline)
+            {
+                Thread.Sleep(25);
+            }
+            catch
+            {
+                return null;
+            }
+        }
+    }
+
+    private static string? PersistValidationToMeta(
+        string metaPath,
+        ValidationReport report,
+        SessionEvidenceStore? sessionStore,
+        bool preserveMatchingEvidence,
+        string archiveSha,
+        string packageVersion)
+    {
+        string? tmpPath = null;
+        try
+        {
+            var node = JsonNode.Parse(File.ReadAllText(metaPath))?.AsObject();
+            if (node is null) return $"Failed to parse metadata sidecar '{metaPath}'";
+            node["certification_status"] = report.CertificationStatus;
+            node["playable_certified"] = report.PlayableCertified;
+            node["validation"] = JsonSerializer.SerializeToNode(report);
+            if (sessionStore is not null)
+            {
+                node["session_evidence"] = JsonSerializer.SerializeToNode(sessionStore);
+            }
+            else if (!preserveMatchingEvidence)
+            {
+                node.Remove("session_evidence");
+            }
+            else if (node["session_evidence"] is JsonObject existingEv)
+            {
+                var evSha = existingEv["archive_sha256"]?.GetValue<string>();
+                var evVer = existingEv["package_version"]?.GetValue<string>();
+                if (!string.Equals(evSha, archiveSha, StringComparison.OrdinalIgnoreCase)
+                    || (!string.IsNullOrWhiteSpace(packageVersion) && !string.IsNullOrWhiteSpace(evVer)
+                        && !string.Equals(evVer, packageVersion, StringComparison.OrdinalIgnoreCase)))
+                {
+                    node.Remove("session_evidence");
+                }
+            }
+            var json = node.ToJsonString(new JsonSerializerOptions { WriteIndented = true });
+            tmpPath = metaPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            File.WriteAllText(tmpPath, json, Utf8NoBom);
+            File.Move(tmpPath, metaPath, overwrite: true);
+            tmpPath = null;
+            return null;
+        }
+        catch (Exception ex)
+        {
+            if (tmpPath is not null)
+            {
+                try { File.Delete(tmpPath); } catch { }
+            }
+            return $"Failed to persist validation evidence to '{metaPath}': {ex.Message}";
         }
     }
 }

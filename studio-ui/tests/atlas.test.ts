@@ -182,13 +182,17 @@ test("defaultBuildingBudgetForTier maps every performance tier", () => {
   assert.equal(defaultBuildingBudgetForTier("unknown"), 1200);
 });
 
-test("formatCertificationLabel clearly separates static vs playable certification", () => {
+test("formatCertificationLabel clearly separates static, preview, editor, and playable certification", () => {
   assert.deepEqual(formatCertificationLabel("unverified_runtime"), {
     text: "Static Only · Runtime Unverified",
     cls: "unverified",
   });
+  assert.deepEqual(formatCertificationLabel("preview_loaded"), {
+    text: "Preview Loaded · Editor Unverified",
+    cls: "partial",
+  });
   assert.deepEqual(formatCertificationLabel("editor_validated"), {
-    text: "Engine Validated · Drive Unverified",
+    text: "Editor Validated · Drive Unverified",
     cls: "partial",
   });
   assert.deepEqual(formatCertificationLabel("playable_certified"), {
@@ -201,7 +205,7 @@ test("formatCertificationLabel clearly separates static vs playable certificatio
   });
 });
 
-test("summarizeValidationMetrics extracts unified road graph, zero walls, and grounded spawn", () => {
+test("summarizeValidationMetrics extracts unified road graph, zero walls, corners, raw/mod errors, and build ID", () => {
   const okPills = summarizeValidationMetrics({
     serialized_road_count: 70,
     connected_component_count: 1,
@@ -212,12 +216,20 @@ test("summarizeValidationMetrics extracts unified road graph, zero walls, and gr
     companies_reachable_from_garage: 2,
     total_company_depots: 2,
     spawn_height_above_surface_m: 0.15,
+    corner_terrain_col_mismatch_count: 0,
+    ets2_raw_error_count: 10,
+    ets2_mod_error_count: 0,
+    package_version: "0.5.1-wf.abcdef012345",
   });
-  assert.equal(okPills.length, 5);
-  assert.ok(okPills.every((p) => p.tone === "ok"));
+  assert.equal(okPills.length, 8);
+  assert.ok(okPills.slice(0, 7).every((p) => p.tone === "ok"));
   assert.equal(okPills[0].value, "70 · 100% unified");
   assert.equal(okPills[1].value, "0 walls");
   assert.equal(okPills[4].value, "+0.15m");
+  assert.equal(okPills[5].value, "0 mismatches");
+  assert.equal(okPills[6].value, "0 mod · 10 raw");
+  assert.equal(okPills[7].value, "0.5.1-wf.abcdef012345");
+  assert.equal(okPills[7].tone, "neutral");
 
   const badPills = summarizeValidationMetrics({
     serialized_road_count: 40,
@@ -229,6 +241,9 @@ test("summarizeValidationMetrics extracts unified road graph, zero walls, and gr
     companies_reachable_from_garage: 0,
     total_company_depots: 2,
     spawn_height_above_surface_m: 120,
+    corner_terrain_col_mismatch_count: 4,
+    ets2_raw_error_count: 14,
+    ets2_mod_error_count: 4,
   });
   assert.equal(badPills[0].tone, "bad");
   assert.equal(badPills[1].value, "5 wall(s)");
@@ -236,6 +251,8 @@ test("summarizeValidationMetrics extracts unified road graph, zero walls, and gr
   assert.equal(badPills[2].tone, "bad");
   assert.equal(badPills[3].tone, "warn");
   assert.equal(badPills[4].tone, "bad");
+  assert.equal(badPills[5].tone, "bad");
+  assert.equal(badPills[6].tone, "bad");
 });
 
 test("parseValidationReport rejects malformed receipts safely", () => {
@@ -252,6 +269,18 @@ test("parseValidationReport rejects malformed receipts safely", () => {
     }),
     null
   );
+  const prev = parseValidationReport({
+    certification_status: "preview_loaded",
+    playable_certified: false,
+    levels: [
+      { id: "archive_integrity", label: "1. Archive", status: "passed", detail: "ok" },
+    ],
+    errors: [],
+    warnings: [],
+  });
+  assert.ok(prev !== null);
+  assert.equal(prev!.certification_status, "preview_loaded");
+
   const valid = parseValidationReport({
     certification_status: "playable_certified",
     playable_certified: true,

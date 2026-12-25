@@ -322,6 +322,8 @@ pub struct VerifyLogRequest {
     #[serde(default)]
     pub log_path: Option<String>,
     #[serde(default)]
+    pub log_kind: Option<String>,
+    #[serde(default)]
     pub drive_delivery_verified: bool,
     #[serde(default)]
     pub save_reload_verified: bool,
@@ -2452,6 +2454,17 @@ async fn verify_ets2_game_log(
         .join(&id)
         .join("export");
     const MAX_LOG_BYTES: u64 = 16 * 1024 * 1024;
+    let normalized_log_kind = match req.log_kind.as_deref().map(str::trim) {
+        Some(k) if k.eq_ignore_ascii_case("editor") => "editor",
+        Some(k) if k.is_empty() || k.eq_ignore_ascii_case("game") => "game",
+        None => "game",
+        Some(other) => {
+            return Err(json_err(
+                StatusCode::BAD_REQUEST,
+                format!("Unsupported log_kind '{other}'; expected 'game' or 'editor'"),
+            ));
+        }
+    };
     let log_path = if let Some(custom) = req
         .log_path
         .as_deref()
@@ -2489,7 +2502,12 @@ async fn verify_ets2_game_log(
         } else {
             "Euro Truck Simulator 2"
         };
-        docs.join(game_folder).join("game.log.txt")
+        let log_file = if normalized_log_kind == "editor" {
+            "editor.log.txt"
+        } else {
+            "game.log.txt"
+        };
+        docs.join(game_folder).join(log_file)
     };
     let meta = std::fs::metadata(&log_path).map_err(|_| {
         json_err(
