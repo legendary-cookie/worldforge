@@ -13,7 +13,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{BufReader, Read};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use tokio::sync::broadcast;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::services::ServeDir;
@@ -183,6 +183,9 @@ pub struct ProjectSummary {
     pub exported_files: Vec<String>,
     pub road_count: usize,
     pub building_count: usize,
+    pub spawn_lat: Option<f64>,
+    pub spawn_lon: Option<f64>,
+    pub spawn_label: Option<String>,
 }
 
 pub fn generate_session_token() -> String {
@@ -245,6 +248,12 @@ pub struct BuildProjectRequest {
     pub max_tiles: Option<usize>,
     #[serde(default)]
     pub pbf_path: Option<String>,
+    #[serde(default)]
+    pub spawn_lat: Option<f64>,
+    #[serde(default)]
+    pub spawn_lon: Option<f64>,
+    #[serde(default)]
+    pub spawn_label: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -451,7 +460,7 @@ fn is_allowed_host(host: &str, allowed_origin: Option<&str>) -> bool {
     port.is_none_or(|p| !p.is_empty() && p.parse::<u16>().is_ok())
 }
 
-const STUDIO_CSP_HEADER: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://tiles.openfreemap.org https://*.openfreemap.org; connect-src 'self' http://127.0.0.1:* ws://127.0.0.1:* https://tiles.openfreemap.org https://*.openfreemap.org; worker-src 'self' blob:; font-src 'self' data:;";
+const STUDIO_CSP_HEADER: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://tiles.openfreemap.org https://*.openfreemap.org; connect-src 'self' blob: http://127.0.0.1:* ws://127.0.0.1:* https://tiles.openfreemap.org https://*.openfreemap.org; worker-src 'self' blob:; font-src 'self' data:;";
 
 fn is_mutating_method(m: &Method) -> bool {
     matches!(
@@ -617,6 +626,10 @@ pub fn build_router(state: AppState) -> Router {
             post(launch_ets2_editor),
         )
         .route(
+            "/api/projects/{id}/validate-ets2-editor",
+            post(validate_ets2_editor_oneshot),
+        )
+        .route(
             "/api/projects/{id}/preview-world.glb",
             get(preview_world_glb),
         )
@@ -688,7 +701,11 @@ async fn atlas_search(
     }
 
     let Ok(client) = reqwest::Client::builder()
-        .user_agent("WorldForge/0.4.0 (+https://github.com/worldforge)")
+        .user_agent(concat!(
+            "WorldForge/",
+            env!("CARGO_PKG_VERSION"),
+            " (+https://github.com/legendary-cookie/worldforge)"
+        ))
         .timeout(std::time::Duration::from_secs(12))
         .build()
     else {
@@ -936,6 +953,7 @@ async fn list_projects(State(state): State<AppState>) -> Json<Vec<ProjectSummary
             for ee in exp_entries.flatten() {
                 if ee.path().is_file()
                     && let Some(name) = ee.file_name().to_str()
+                    && !name.ends_with(".lock")
                 {
                     exported_files.push(name.to_string());
                 }
@@ -951,6 +969,16 @@ async fn list_projects(State(state): State<AppState>) -> Json<Vec<ProjectSummary
             .as_ref()
             .and_then(|m| m.get("building_count").and_then(|v| v.as_u64()))
             .unwrap_or(0) as usize;
+        let spawn_lat = meta
+            .as_ref()
+            .and_then(|m| m.get("spawn_lat").and_then(|v| v.as_f64()));
+        let spawn_lon = meta
+            .as_ref()
+            .and_then(|m| m.get("spawn_lon").and_then(|v| v.as_f64()));
+        let spawn_label = meta
+            .as_ref()
+            .and_then(|m| m.get("spawn_label").and_then(|v| v.as_str()))
+            .map(str::to_string);
         out.push(ProjectSummary {
             id,
             selection_name,
@@ -965,6 +993,9 @@ async fn list_projects(State(state): State<AppState>) -> Json<Vec<ProjectSummary
             exported_files,
             road_count,
             building_count,
+            spawn_lat,
+            spawn_lon,
+            spawn_label,
         });
     }
     out.sort_by_key(|a| std::cmp::Reverse(a.updated_at_unix));
@@ -1220,6 +1251,31 @@ async fn build_project(
                 for b in &mut vecs.buildings {
                     b.id += id_base;
                 }
+                if tile_idx == 0 && req.spawn_lat.is_some() && req.spawn_lon.is_some() {
+                    let label = req
+                        .spawn_label
+                        .as_deref()
+                        .unwrap_or("My Home")
+                        .trim()
+                        .chars()
+                        .take(40)
+                        .collect::<String>();
+                    vecs.props.push(wf_ir::schema::PropFeature {
+                        id: (5u64 << 60) | 1,
+                        kind: "user_home_spawn".to_string(),
+                        x: 2000.0,
+                        y: 12.0,
+                        z: 2000.0,
+                        heading_rad: 0.0,
+                        subkind: if label.is_empty() {
+                            "My Home".to_string()
+                        } else {
+                            label
+                        },
+                        points_xy: Vec::new(),
+                        z_layer: 0,
+                    });
+                }
                 TileInput {
                     tile_id: tid.clone(),
                     rasters: base_rasters.clone(),
@@ -1259,17 +1315,27 @@ async fn build_project(
             + 1;
 
         let total_span_lat = (f64::from(side_rows) * tile_span_m) / 111_320.0;
+        let anchor_lat = req
+            .spawn_lat
+            .filter(|v| v.is_finite())
+            .unwrap_or(req.origin_lat);
+        let anchor_lon = req
+            .spawn_lon
+            .filter(|v| v.is_finite())
+            .unwrap_or(req.origin_lon);
         let total_span_lon = (f64::from(side_cols) * tile_span_m)
-            / (111_320.0 * req.origin_lat.to_radians().cos().max(0.1));
+            / (111_320.0 * anchor_lat.to_radians().cos().max(0.1));
         let (south, west) = if let Some([bs, bw, bn, be]) = req.bbox
             && (bn - bs).abs() <= total_span_lat * 1.15
             && (be - bw).abs() <= total_span_lon * 1.15
         {
             (bs.clamp(-85.0, 85.0), bw.clamp(-180.0, 180.0))
         } else {
+            // Center the max_tiles slice on the pinned home coordinates (when provided) so
+            // a pin near the edge of a large city is always covered by the generated tiles!
             (
-                (req.origin_lat - total_span_lat * 0.5).clamp(-85.0, 85.0),
-                (req.origin_lon - total_span_lon * 0.5).clamp(-180.0, 180.0),
+                (anchor_lat - total_span_lat * 0.5).clamp(-85.0, 85.0),
+                (anchor_lon - total_span_lon * 0.5).clamp(-180.0, 180.0),
             )
         };
 
@@ -1539,6 +1605,7 @@ async fn build_project(
         let base_elev = if min_elev.is_finite() { min_elev } else { 0.0 };
 
         let mut built_inputs = Vec::with_capacity(tile_dems.len());
+        let mut home_spawn_injected = false;
         let grid_w = dem_res as usize;
         let grid_h = dem_res as usize;
         for (tid, tx, ty, mut elev) in tile_dems {
@@ -1637,21 +1704,217 @@ async fn build_project(
                 tv.buildings.push(bf);
             }
 
+            // Recompute heading from transformed local (x, z) coordinates after Z-reflection
+            // (using the longest edge for closed polygons so non-axis-aligned paths & plazas keep accurate yaw).
+            let recompute_local_heading = |pts: &[[f64; 2]]| -> f32 {
+                if pts.len() < 2 {
+                    return 0.0;
+                }
+                let closed = (pts[0][0] - pts[pts.len() - 1][0])
+                    .hypot(pts[0][1] - pts[pts.len() - 1][1])
+                    < 0.5;
+                if closed || pts.len() >= 3 {
+                    let mut best_l2 = 0.0;
+                    let mut best_h = 0.0f32;
+                    for w in pts.windows(2) {
+                        let dx = w[1][0] - w[0][0];
+                        let dz = w[1][1] - w[0][1];
+                        let l2 = dx * dx + dz * dz;
+                        if l2 > best_l2 {
+                            best_l2 = l2;
+                            best_h = dx.atan2(dz) as f32;
+                        }
+                    }
+                    return best_h;
+                }
+                let dx = pts[pts.len() - 1][0] - pts[0][0];
+                let dz = pts[pts.len() - 1][1] - pts[0][1];
+                dx.atan2(dz) as f32
+            };
+
             for prop in &raw_vectors.props {
-                let p_tx = (prop.x / tile_span_m).floor() as i32;
-                let p_ty = (prop.z / tile_span_m).floor() as i32;
-                if p_tx != tx || p_ty != ty {
-                    continue;
+                let is_area_prop = matches!(
+                    prop.kind.as_str(),
+                    "park" | "playground" | "pitch" | "plaza" | "parking" | "parking_lot"
+                ) && prop.points_xy.len() >= 3;
+                let is_line_prop = matches!(
+                    prop.kind.as_str(),
+                    "walkway"
+                        | "footbridge"
+                        | "walkway_tunnel"
+                        | "driveway"
+                        | "garden_hedge"
+                        | "garden_fence"
+                        | "street_sign"
+                        | "highway_sign"
+                ) && prop.points_xy.len() >= 2;
+
+                if is_area_prop {
+                    let clipped = clip_polygon_to_box(&prop.points_xy, min_x, max_x, min_y, max_y);
+                    if clipped.len() < 3 || polygon_area_abs(&clipped) < 4.0 {
+                        continue;
+                    }
+                    let mut pf = prop.clone();
+                    pf.points_xy = clipped
+                        .into_iter()
+                        .map(|p| [p[0] - min_x, tile_span_m - (p[1] - min_y)])
+                        .collect();
+                    let n = pf.points_xy.len() as f64;
+                    pf.x = pf.points_xy.iter().map(|p| p[0]).sum::<f64>() / n;
+                    pf.z = pf.points_xy.iter().map(|p| p[1]).sum::<f64>() / n;
+                    pf.y = sample_grid_elev(&elev, dem_res, dem_res, tile_span_m, pf.x, pf.z);
+                    pf.heading_rad = recompute_local_heading(&pf.points_xy);
+                    if tx != 0 || ty != 0 {
+                        pf.id = mix_fragment_id(pf.id, tx, ty, 0);
+                    }
+                    tv.props.push(pf);
+                } else if is_line_prop {
+                    let mut current_pts: Vec<[f64; 2]> = Vec::new();
+                    let mut frag_idx = 0u64;
+                    for win in prop.points_xy.windows(2) {
+                        if let Some(((x0, y0), (x1, y1))) = clip_segment_to_box(
+                            (win[0][0], win[0][1]),
+                            (win[1][0], win[1][1]),
+                            min_x,
+                            max_x,
+                            min_y,
+                            max_y,
+                        ) {
+                            let lx0 = x0 - min_x;
+                            let lz0 = tile_span_m - (y0 - min_y);
+                            let lx1 = x1 - min_x;
+                            let lz1 = tile_span_m - (y1 - min_y);
+                            if current_pts.is_empty() {
+                                current_pts.push([lx0, lz0]);
+                            } else if let Some(last) = current_pts.last()
+                                && (last[0] - lx0).hypot(last[1] - lz0) > 1.0
+                            {
+                                if current_pts.len() >= 2 {
+                                    let mut pf = prop.clone();
+                                    pf.points_xy = std::mem::take(&mut current_pts);
+                                    let n = pf.points_xy.len() as f64;
+                                    pf.x = pf.points_xy.iter().map(|p| p[0]).sum::<f64>() / n;
+                                    pf.z = pf.points_xy.iter().map(|p| p[1]).sum::<f64>() / n;
+                                    pf.y = sample_grid_elev(
+                                        &elev,
+                                        dem_res,
+                                        dem_res,
+                                        tile_span_m,
+                                        pf.x,
+                                        pf.z,
+                                    );
+                                    pf.heading_rad = recompute_local_heading(&pf.points_xy);
+                                    if frag_idx > 0 || tx != 0 || ty != 0 {
+                                        pf.id = mix_fragment_id(pf.id, tx, ty, frag_idx);
+                                    }
+                                    tv.props.push(pf);
+                                    frag_idx += 1;
+                                } else {
+                                    current_pts.clear();
+                                }
+                                current_pts.push([lx0, lz0]);
+                            }
+                            current_pts.push([lx1, lz1]);
+                        } else if current_pts.len() >= 2 {
+                            let mut pf = prop.clone();
+                            pf.points_xy = std::mem::take(&mut current_pts);
+                            let n = pf.points_xy.len() as f64;
+                            pf.x = pf.points_xy.iter().map(|p| p[0]).sum::<f64>() / n;
+                            pf.z = pf.points_xy.iter().map(|p| p[1]).sum::<f64>() / n;
+                            pf.y =
+                                sample_grid_elev(&elev, dem_res, dem_res, tile_span_m, pf.x, pf.z);
+                            pf.heading_rad = recompute_local_heading(&pf.points_xy);
+                            if frag_idx > 0 || tx != 0 || ty != 0 {
+                                pf.id = mix_fragment_id(pf.id, tx, ty, frag_idx);
+                            }
+                            tv.props.push(pf);
+                            frag_idx += 1;
+                        } else {
+                            current_pts.clear();
+                        }
+                    }
+                    if current_pts.len() >= 2 {
+                        let mut pf = prop.clone();
+                        pf.points_xy = current_pts;
+                        let n = pf.points_xy.len() as f64;
+                        pf.x = pf.points_xy.iter().map(|p| p[0]).sum::<f64>() / n;
+                        pf.z = pf.points_xy.iter().map(|p| p[1]).sum::<f64>() / n;
+                        pf.y = sample_grid_elev(&elev, dem_res, dem_res, tile_span_m, pf.x, pf.z);
+                        pf.heading_rad = recompute_local_heading(&pf.points_xy);
+                        if frag_idx > 0 || tx != 0 || ty != 0 {
+                            pf.id = mix_fragment_id(pf.id, tx, ty, frag_idx);
+                        }
+                        tv.props.push(pf);
+                    }
+                } else {
+                    let p_tx = (prop.x / tile_span_m).floor() as i32;
+                    let p_ty = (prop.z / tile_span_m).floor() as i32;
+                    if p_tx != tx || p_ty != ty {
+                        continue;
+                    }
+                    let mut pf = prop.clone();
+                    pf.x -= min_x;
+                    pf.z = tile_span_m - (pf.z - min_y);
+                    for pt in &mut pf.points_xy {
+                        pt[0] -= min_x;
+                        pt[1] = tile_span_m - (pt[1] - min_y);
+                    }
+                    pf.y = sample_grid_elev(&elev, dem_res, dem_res, tile_span_m, pf.x, pf.z);
+                    tv.props.push(pf);
                 }
-                let mut pf = prop.clone();
-                pf.x -= min_x;
-                pf.z = tile_span_m - (pf.z - min_y);
-                for pt in &mut pf.points_xy {
-                    pt[0] -= min_x;
-                    pt[1] = tile_span_m - (pt[1] - min_y);
+            }
+
+            // Inject exact user-pinned "Spawn Outside My Home" anchor into the containing tile!
+            // Handle exact outer northern/eastern boundary pins cleanly without out-of-range index drops.
+            if !home_spawn_injected
+                && let (Some(slat), Some(slon)) = (req.spawn_lat, req.spawn_lon)
+                && slat.is_finite()
+                && slon.is_finite()
+            {
+                let (sx_w, sy_w) = proj.project(slat, slon);
+                let max_world_x = f64::from(side_cols) * tile_span_m;
+                let max_world_y = f64::from(side_rows) * tile_span_m;
+                let adj_x = if (sx_w - max_world_x).abs() < 1e-3 {
+                    max_world_x - 1e-3
+                } else {
+                    sx_w
+                };
+                let adj_y = if (sy_w - max_world_y).abs() < 1e-3 {
+                    max_world_y - 1e-3
+                } else {
+                    sy_w
+                };
+                let s_tx = (adj_x / tile_span_m).floor() as i32;
+                let s_ty = (adj_y / tile_span_m).floor() as i32;
+                if s_tx == tx && s_ty == ty {
+                    let lx = (adj_x - min_x).clamp(8.0, tile_span_m - 8.0);
+                    let lz = (tile_span_m - (adj_y - min_y)).clamp(8.0, tile_span_m - 8.0);
+                    let ly = sample_grid_elev(&elev, dem_res, dem_res, tile_span_m, lx, lz);
+                    let label = req
+                        .spawn_label
+                        .as_deref()
+                        .unwrap_or("My Home")
+                        .trim()
+                        .chars()
+                        .take(40)
+                        .collect::<String>();
+                    tv.props.push(wf_ir::schema::PropFeature {
+                        id: (5u64 << 60) | 1,
+                        kind: "user_home_spawn".to_string(),
+                        x: lx,
+                        y: ly,
+                        z: lz,
+                        heading_rad: 0.0,
+                        subkind: if label.is_empty() {
+                            "My Home".to_string()
+                        } else {
+                            label
+                        },
+                        points_xy: Vec::new(),
+                        z_layer: 0,
+                    });
+                    home_spawn_injected = true;
                 }
-                pf.y = sample_grid_elev(&elev, dem_res, dem_res, tile_span_m, pf.x, pf.z);
-                tv.props.push(pf);
             }
 
             for ea in &raw_vectors.economy_admin {
@@ -1860,6 +2123,12 @@ async fn build_project(
                 vectors: tv,
             });
         }
+        if req.spawn_lat.is_some() && req.spawn_lon.is_some() && !home_spawn_injected {
+            return Err(json_err(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Pinned home spawn coordinates fall outside the generated tile area. Clear the pin or increase the sector budget.",
+            ));
+        }
         built_inputs
     };
 
@@ -1922,6 +2191,9 @@ async fn build_project(
     let proj_dir_meta = state.workspace_root.join("projects").join(&id);
     let id_meta = id.clone();
     let selection_name_meta = selection_name.clone();
+    let spawn_lat_meta = req.spawn_lat.filter(|v| v.is_finite());
+    let spawn_lon_meta = req.spawn_lon.filter(|v| v.is_finite());
+    let spawn_label_meta = req.spawn_label.clone();
     let compile_summary = tokio::task::spawn_blocking(move || {
         // Hold build_guard inside the blocking worker so client disconnect cannot release lock early
         let _guard = build_guard;
@@ -1934,7 +2206,7 @@ async fn build_project(
         if cancel_for_compile.load(Ordering::Relaxed) {
             anyhow::bail!("Build cancelled by user");
         }
-        // Persist lightweight project metadata sidecar for GET /api/projects
+        // Persist lightweight project metadata sidecar for GET /api/projects (including optional home pin!)
         let _ = std::fs::write(
             proj_dir_meta.join("project.json"),
             serde_json::json!({
@@ -1943,6 +2215,9 @@ async fn build_project(
                 "bbox": built_bbox,
                 "road_count": summary.total_roads,
                 "building_count": summary.total_buildings,
+                "spawn_lat": spawn_lat_meta,
+                "spawn_lon": spawn_lon_meta,
+                "spawn_label": spawn_label_meta,
             })
             .to_string(),
         );
@@ -2010,6 +2285,134 @@ async fn build_project(
         },
         built_bbox,
     }))
+}
+
+fn mix_fragment_id(base_id: u64, tx: i32, ty: i32, frag_idx: u64) -> u64 {
+    let mut h = 0xcbf29ce484222325u64;
+    for word in [base_id, tx as i64 as u64, ty as i64 as u64, frag_idx] {
+        h ^= word;
+        h = h.wrapping_mul(0x100000001b3u64);
+    }
+    h
+}
+
+/// Sutherland-Hodgman polygon clipping against an axis-aligned tile rectangle `[min_x, max_x] x [min_y, max_y]`.
+fn clip_polygon_to_box(
+    pts: &[[f64; 2]],
+    min_x: f64,
+    max_x: f64,
+    min_y: f64,
+    max_y: f64,
+) -> Vec<[f64; 2]> {
+    if pts.len() < 3 {
+        return Vec::new();
+    }
+    let mut poly: Vec<[f64; 2]> = pts.to_vec();
+    if poly.len() >= 2
+        && (poly[0][0] - poly[poly.len() - 1][0]).hypot(poly[0][1] - poly[poly.len() - 1][1]) < 1e-6
+    {
+        poly.pop();
+    }
+    for edge in 0..4 {
+        if poly.is_empty() {
+            return Vec::new();
+        }
+        let inside = |p: [f64; 2]| -> bool {
+            match edge {
+                0 => p[0] >= min_x,
+                1 => p[0] <= max_x,
+                2 => p[1] >= min_y,
+                _ => p[1] <= max_y,
+            }
+        };
+        let intersect = |a: [f64; 2], b: [f64; 2]| -> [f64; 2] {
+            let dx = b[0] - a[0];
+            let dy = b[1] - a[1];
+            match edge {
+                0 => {
+                    let t = if dx.abs() > 1e-12 {
+                        (min_x - a[0]) / dx
+                    } else {
+                        0.0
+                    };
+                    [min_x, a[1] + t.clamp(0.0, 1.0) * dy]
+                }
+                1 => {
+                    let t = if dx.abs() > 1e-12 {
+                        (max_x - a[0]) / dx
+                    } else {
+                        0.0
+                    };
+                    [max_x, a[1] + t.clamp(0.0, 1.0) * dy]
+                }
+                2 => {
+                    let t = if dy.abs() > 1e-12 {
+                        (min_y - a[1]) / dy
+                    } else {
+                        0.0
+                    };
+                    [a[0] + t.clamp(0.0, 1.0) * dx, min_y]
+                }
+                _ => {
+                    let t = if dy.abs() > 1e-12 {
+                        (max_y - a[1]) / dy
+                    } else {
+                        0.0
+                    };
+                    [a[0] + t.clamp(0.0, 1.0) * dx, max_y]
+                }
+            }
+        };
+        let mut out = Vec::with_capacity(poly.len() + 2);
+        let mut prev = poly[poly.len() - 1];
+        let mut prev_in = inside(prev);
+        for &curr in &poly {
+            let curr_in = inside(curr);
+            if curr_in {
+                if !prev_in {
+                    out.push(intersect(prev, curr));
+                }
+                out.push(curr);
+            } else if prev_in {
+                out.push(intersect(prev, curr));
+            }
+            prev = curr;
+            prev_in = curr_in;
+        }
+        // Deduplicate near-identical consecutive clipped vertices
+        let mut dedup: Vec<[f64; 2]> = Vec::with_capacity(out.len());
+        for p in out {
+            if dedup
+                .last()
+                .map(|last| (last[0] - p[0]).hypot(last[1] - p[1]) > 1e-4)
+                .unwrap_or(true)
+            {
+                dedup.push(p);
+            }
+        }
+        if dedup.len() >= 2
+            && (dedup[0][0] - dedup[dedup.len() - 1][0])
+                .hypot(dedup[0][1] - dedup[dedup.len() - 1][1])
+                < 1e-4
+        {
+            dedup.pop();
+        }
+        poly = dedup;
+    }
+    poly
+}
+
+fn polygon_area_abs(pts: &[[f64; 2]]) -> f64 {
+    if pts.len() < 3 {
+        return 0.0;
+    }
+    let mut sum = 0.0;
+    for i in 0..pts.len() {
+        let a = pts[i];
+        let b = pts[(i + 1) % pts.len()];
+        sum += a[0] * b[1] - b[0] * a[1];
+    }
+    0.5 * sum.abs()
 }
 
 fn clip_segment_to_box(
@@ -3175,6 +3578,226 @@ async fn launch_ets2_editor(
     }))
 }
 
+static EDITOR_VALIDATION_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+struct ChildKillGuard(Option<std::process::Child>);
+
+impl ChildKillGuard {
+    fn terminate(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while std::time::Instant::now() < deadline {
+                match child.try_wait() {
+                    Ok(Some(_)) | Err(_) => break,
+                    Ok(None) => std::thread::sleep(std::time::Duration::from_millis(80)),
+                }
+            }
+        }
+    }
+}
+
+impl Drop for ChildKillGuard {
+    fn drop(&mut self) {
+        self.terminate();
+    }
+}
+
+fn log_contains_marker_bounded(
+    path: &std::path::Path,
+    marker: &str,
+    max_bytes: usize,
+) -> (bool, bool) {
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return (false, false);
+    };
+    let mut buf = Vec::new();
+    let mut handle = f.by_ref().take((max_bytes + 1) as u64);
+    if handle.read_to_end(&mut buf).is_err() {
+        return (false, false);
+    }
+    let exceeded = buf.len() > max_bytes;
+    if exceeded {
+        buf.truncate(max_bytes);
+    }
+    let text = String::from_utf8_lossy(&buf);
+    (text.contains(marker), exceeded)
+}
+
+async fn validate_ets2_editor_oneshot(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<GameTargetQuery>,
+) -> Result<Json<PluginEvent>, (StatusCode, Json<PluginEvent>)> {
+    if !is_safe_segment(&id) {
+        return Err(json_err(StatusCode::BAD_REQUEST, "Invalid project id"));
+    }
+    let game = parse_game_target(&q.game)?;
+    let plugin = state
+        .registry
+        .get("scs")
+        .cloned()
+        .ok_or_else(|| json_err(StatusCode::NOT_FOUND, "SCS exporter plugin not registered"))?;
+    let lock_key = active_build_key(&id);
+    let proj_guard = {
+        let mut map = state
+            .active_builds
+            .lock()
+            .map_err(|_| json_err(StatusCode::INTERNAL_SERVER_ERROR, "Build lock poisoned"))?;
+        if map.contains_key(&lock_key) {
+            return Err(json_err(
+                StatusCode::CONFLICT,
+                format!("Project '{id}' is currently busy with a build, delete, or validation"),
+            ));
+        }
+        map.insert(lock_key.clone(), Arc::new(AtomicBool::new(false)));
+        ActiveBuildGuard {
+            builds: state.active_builds.clone(),
+            key: lock_key,
+        }
+    };
+    let export_dir = state
+        .workspace_root
+        .join("projects")
+        .join(&id)
+        .join("export");
+    let id_clone = id.clone();
+    let dlc_clone = q.dlc_mode.clone();
+    let perf_clone = q.perf_tier.clone();
+    let budget_opt = q.building_budget;
+
+    let ev = tokio::task::spawn_blocking(
+        move || -> Result<PluginEvent, (StatusCode, Json<PluginEvent>)> {
+            let _proj_guard = proj_guard;
+            let editor_lock = EDITOR_VALIDATION_LOCK.get_or_init(|| Mutex::new(()));
+            let _editor_guard = editor_lock.try_lock().map_err(|_| {
+                json_err(
+                    StatusCode::CONFLICT,
+                    "Another ETS2/ATS Map Editor validation is already running; wait for it to finish.",
+                )
+            })?;
+
+            let (src_scs, expected_sha) = verify_scs_artifact_for_game(
+                &export_dir,
+                &id_clone,
+                game,
+                dlc_clone.as_deref(),
+                perf_clone.as_deref(),
+                budget_opt,
+            )?;
+            let game_folder = if game == "ats" {
+                "American Truck Simulator"
+            } else {
+                "Euro Truck Simulator 2"
+            };
+
+            let exe = find_steam_game_exe(game).ok_or_else(|| {
+                json_err(
+                    StatusCode::NOT_FOUND,
+                    format!(
+                        "{} executable not found across Steam libraries",
+                        game.to_uppercase()
+                    ),
+                )
+            })?;
+
+            // Run native editor in an exclusively created RAII TempDir so the user's real profiles are never touched
+            // and cleanup + child termination are guaranteed on every error or unwind!
+            let iso_tmp = tempfile::Builder::new()
+                .prefix(&format!("wf_edit_{id_clone}_"))
+                .tempdir()
+                .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?;
+            let iso_home = iso_tmp.path();
+            let iso_game_home = iso_home.join(game_folder);
+            let iso_mod_dir = iso_game_home.join("mod");
+            let _ = install_verified_scs_atomic(
+                &src_scs,
+                &expected_sha,
+                &iso_mod_dir,
+                &id_clone,
+                game,
+            )?;
+
+            let log_path = iso_game_home.join("editor.log.txt");
+            let mut cmd = std::process::Command::new(&exe);
+            if let Some(parent) = exe.parent() {
+                cmd.current_dir(parent);
+            }
+            cmd.env(
+                "SteamAppId",
+                if game == "ats" { "270880" } else { "227300" },
+            );
+            cmd.args([
+                "-homedir",
+                &iso_home.to_string_lossy(),
+                "-noworkshop",
+                "-nointro",
+                "-windowed",
+                "-unlimitedlog",
+                "-edit",
+                &id_clone,
+            ]);
+            let child = cmd.spawn().map_err(|e| {
+                json_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Failed to start editor: {e}"),
+                )
+            })?;
+            let mut child_guard = ChildKillGuard(Some(child));
+
+            const MAX_LOG_BYTES: usize = 16 * 1024 * 1024;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(65);
+            while std::time::Instant::now() < deadline {
+                if let Some(ref mut ch) = child_guard.0
+                    && let Ok(Some(_)) = ch.try_wait()
+                {
+                    break;
+                }
+                let (loaded, exceeded) =
+                    log_contains_marker_bounded(&log_path, "Map loaded", MAX_LOG_BYTES);
+                if loaded {
+                    std::thread::sleep(std::time::Duration::from_secs(2));
+                    break;
+                }
+                if exceeded {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(600));
+            }
+            child_guard.terminate();
+
+            // Re-verify artifact SHA-256 right before persisting validation evidence
+            let cur_sha = compute_file_sha256(&src_scs)?;
+            if cur_sha != expected_sha {
+                return Err(json_err(
+                    StatusCode::CONFLICT,
+                    "Exported archive changed while editor validation was running; rerun validation.",
+                ));
+            }
+
+            let out_str = export_dir.to_string_lossy().to_string();
+            let log_str = log_path.to_string_lossy().to_string();
+            run_plugin_command_structured(
+                &plugin,
+                "verify-log",
+                &[
+                    "--log", &log_str, "--out", &out_str, "--name", &id_clone, "--game", game,
+                ],
+            )
+            .map_err(|e| json_err(StatusCode::BAD_REQUEST, format!("{e}")))
+        },
+    )
+    .await
+    .map_err(|_| {
+        json_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Editor validation worker panicked",
+        )
+    })??;
+
+    Ok(Json(ev))
+}
+
 async fn export_haulpack(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -3531,5 +4154,26 @@ mod tests {
         assert_eq!(active_build_key("Demo"), active_build_key("demo"));
         #[cfg(not(windows))]
         assert_ne!(active_build_key("Demo"), active_build_key("demo"));
+    }
+
+    #[test]
+    fn clip_polygon_to_box_rejects_disjoint_triangle_and_clips_overlap() {
+        use super::{clip_polygon_to_box, mix_fragment_id, polygon_area_abs};
+        // Triangle whose bbox overlaps [0,100]x[0,100] at the corner without actually intersecting the tile!
+        let disjoint = [[-20.0, 80.0], [20.0, 120.0], [-20.0, 120.0]];
+        let clipped_none = clip_polygon_to_box(&disjoint, 0.0, 100.0, 0.0, 100.0);
+        assert!(
+            clipped_none.len() < 3 || polygon_area_abs(&clipped_none) < 1e-6,
+            "disjoint corner triangle must not fabricate polygon inside tile"
+        );
+
+        // Square straddling eastern tile boundary clips cleanly to exact 50x40=2000 m² rectangle
+        let straddle = [[50.0, 20.0], [150.0, 20.0], [150.0, 60.0], [50.0, 60.0]];
+        let clipped = clip_polygon_to_box(&straddle, 0.0, 100.0, 0.0, 100.0);
+        assert_eq!(clipped.len(), 4);
+        assert!((polygon_area_abs(&clipped) - 2000.0).abs() < 1e-3);
+
+        // Fragment ID mixing avoids (0,0,1) vs (0,1,0) XOR collisions
+        assert_ne!(mix_fragment_id(42, 0, 0, 1), mix_fragment_id(42, 0, 1, 0));
     }
 }

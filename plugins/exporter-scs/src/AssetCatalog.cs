@@ -149,7 +149,12 @@ public sealed record AssetCatalogInfo(
     string? SignParkingDe = null,
     string? SignParkingUk = null,
     string? SignWalkwayDe = null,
-    HashSet<string>? DefinedBuildingSchemes = null);
+    HashSet<string>? DefinedBuildingSchemes = null,
+    List<string>? PedestrianMovers = null,
+    List<string>? CyclistMovers = null,
+    List<string>? TrainMovers = null,
+    List<string>? BoatMovers = null,
+    bool HasEditableStreetSigns = false);
 
 public static class AssetCatalog
 {
@@ -1037,9 +1042,12 @@ public static class AssetCatalog
             .OrderBy(c => c.Priority)
             .ToList();
 
-        // Collect candidate sign tokens -> model_desc from def/world/sign*.sii AND active building_scheme definitions
+        // Collect candidate sign tokens -> model_desc from def/world/sign*.sii, active building_scheme definitions,
+        // and base-verified living movers (pedestrians, cyclists, trains, boats) + editable sign templates!
         var candidateSigns = new Dictionary<string, (string ModelDesc, string SignName)>(StringComparer.OrdinalIgnoreCase);
         var definedBuildingSchemes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var candidateMovers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var hasSignTemplSii = false;
         string? atsTunnelRailing = null;
         string? atsLampModel = null;
         string? atsDelineatorModel = null;
@@ -1047,9 +1055,31 @@ public static class AssetCatalog
         try
         {
             using var defReader = HashFsReader.Open(defPath);
+            if (defReader.EntryExists("def/sign/templates.sii") == EntryType.File)
+            {
+                var tmplTxt = Encoding.UTF8.GetString(defReader.Extract("def/sign/templates.sii")[0]);
+                hasSignTemplSii = tmplTxt.Contains("s_w_citypart", StringComparison.OrdinalIgnoreCase)
+                    && tmplTxt.Contains("city_start_b", StringComparison.OrdinalIgnoreCase)
+                    && tmplTxt.Contains("city_start_g", StringComparison.OrdinalIgnoreCase);
+            }
             if (defReader.EntryExists("def/world") == EntryType.Directory)
             {
                 var worldFiles = defReader.GetDirectoryListing("def/world").Files;
+                var moverFiles = worldFiles
+                    .Where(f => Path.GetFileName(f).StartsWith("mover", StringComparison.OrdinalIgnoreCase)
+                             && f.EndsWith(".sii", StringComparison.OrdinalIgnoreCase)
+                             && IsAllowedSiiFileForMode(f, dlcMode, isAts))
+                    .ToList();
+                var moverDefRx = new Regex(@"mover_model\s*:\s*mover\.([a-zA-Z0-9_]+)\s*\{([^}]+)\}", RegexOptions.Singleline | RegexOptions.Compiled);
+                foreach (var mvf in moverFiles)
+                {
+                    var mtxt = Encoding.UTF8.GetString(defReader.Extract(mvf)[0]);
+                    foreach (Match mvm in moverDefRx.Matches(mtxt))
+                    {
+                        var md = ModelDescRegex.Match(mvm.Groups[2].Value);
+                        if (md.Success) candidateMovers.TryAdd(mvm.Groups[1].Value, md.Groups[1].Value);
+                    }
+                }
                 var schemeFiles = worldFiles
                     .Where(f => Path.GetFileName(f).StartsWith("building_scheme", StringComparison.OrdinalIgnoreCase)
                              && f.EndsWith(".sii", StringComparison.OrdinalIgnoreCase)
@@ -1161,6 +1191,11 @@ public static class AssetCatalog
         string? signParkingDe = null;
         string? signParkingUk = null;
         string? signWalkwayDe = null;
+        var pedestrianMovers = new List<string>();
+        var cyclistMovers = new List<string>();
+        var trainMovers = new List<string>();
+        var boatMovers = new List<string>();
+        var hasEditableStreetSigns = false;
         var roadStyles = new Dictionary<string, VerifiedRoadTemplateStyle>(StringComparer.OrdinalIgnoreCase);
         var universalSafeCountryIds = new HashSet<byte>();
         var verifiedSignTokens = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -1669,6 +1704,32 @@ public static class AssetCatalog
                 if (HasSign("437", "model/sign/traffic/parking.pmd")) signParkingUk = "437";
                 if (HasSign("5g05k", "model/sign/traffic/de/pedestrian_bike_path_de.pmd")) signWalkwayDe = "5g05k";
 
+                // Verify base-game editable dynamic text sign models (sign_templ.s_w_citypart / city_start_b / city_start_g)
+                hasEditableStreetSigns = hasSignTemplSii
+                    && candidateSigns.TryGetValue("1443", out var s1443) && readers.Any(r => r.EntryExists(s1443.ModelDesc.TrimStart('/')) == EntryType.File)
+                    && candidateSigns.TryGetValue("1430", out var s1430) && readers.Any(r => r.EntryExists(s1430.ModelDesc.TrimStart('/')) == EntryType.File)
+                    && candidateSigns.TryGetValue("1447", out var s1447) && readers.Any(r => r.EntryExists(s1447.ModelDesc.TrimStart('/')) == EntryType.File);
+
+                // Verify base-game living movers (pedestrians, cyclists, trains, boats) against BOTH mover*.sii & PMDs!
+                void CollectVerifiedMovers(string[] tokens, List<string> dest)
+                {
+                    foreach (var tok in tokens)
+                    {
+                        if (candidateMovers.TryGetValue(tok, out var desc)
+                            && readers.Any(r => r.EntryExists(desc.TrimStart('/')) == EntryType.File))
+                        {
+                            dest.Add(tok);
+                        }
+                    }
+                }
+                CollectVerifiedMovers(
+                    ["m_walk_01", "m_walk_02", "m_walk_03", "m_walk_04", "m_walk_05", "m_walk_06", "m_walk_07", "m_walk_08",
+                     "w_walk_01", "w_walk_02", "w_walk_03", "w_walk_04", "w_walk_05", "w_walk_06", "stroller", "hotdog_walk"],
+                    pedestrianMovers);
+                CollectVerifiedMovers(["bic_man_01", "bic_man_02", "bic_man_03", "bic_man_04", "bic_man_05"], cyclistMovers);
+                CollectVerifiedMovers(["ps_train", "sp_train", "sp_train_blu", "tgv_train", "ind_train"], trainMovers);
+                CollectVerifiedMovers(["yacht_sail1", "yacht_motor1", "barge", "fiboat1", "steamer01"], boatMovers);
+
                 if (readers.Any(r => r.EntryExists("model2/lamp/lamp_05_ger.pmd") == EntryType.File))
                     roadModelLamp = "mod_ger_7";
                 if (readers.Any(r => r.EntryExists("model/sign/reflective_post.pmd") == EntryType.File))
@@ -1888,7 +1949,12 @@ public static class AssetCatalog
             SignParkingDe: signParkingDe,
             SignParkingUk: signParkingUk,
             SignWalkwayDe: signWalkwayDe,
-            DefinedBuildingSchemes: definedBuildingSchemes.Count > 0 ? definedBuildingSchemes : null);
+            DefinedBuildingSchemes: definedBuildingSchemes.Count > 0 ? definedBuildingSchemes : null,
+            PedestrianMovers: pedestrianMovers.Count > 0 ? pedestrianMovers : null,
+            CyclistMovers: cyclistMovers.Count > 0 ? cyclistMovers : null,
+            TrainMovers: trainMovers.Count > 0 ? trainMovers : null,
+            BoatMovers: boatMovers.Count > 0 ? boatMovers : null,
+            HasEditableStreetSigns: hasEditableStreetSigns);
 
         var result = new AssetInspectionResult(info, prefabCache);
         InspectionCache[archiveStamp] = result;

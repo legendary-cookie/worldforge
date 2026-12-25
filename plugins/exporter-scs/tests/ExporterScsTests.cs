@@ -2590,6 +2590,129 @@ public class ExporterScsTests(ITestOutputHelper output)
         }
     }
 
+    [Fact]
+    public void RealEts2_V080_ProceduralPmgBuildings_DynamicStreetSigns_LivingMovers_And_HomeSpawn()
+    {
+        var probe = GameProbe.Probe(null, "ets2");
+        if (!probe.Found) return;
+
+        var tmp = Path.Combine(Path.GetTempPath(), "wf_scs_v080_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tmp);
+        try
+        {
+            var manifest = new ManifestDto(
+                "1.0.0", 1.3048, 103.8318, "OneToOne", "Balanced", 4000.0, ["t+0000+0000"],
+                [new AttributionDto("OpenStreetMap", "ODbL", false)],
+                OriginSwLat: 1.290, OriginSwLon: 103.815);
+
+            var ds = new IrDataset(
+                manifest,
+                [
+                    new TileVectorsDto(
+                        "t+0000+0000",
+                        [
+                            new RoadDto(1, "primary", 2, 7.5f, [[200.0, 12.0, 900.0], [1800.0, 12.0, 900.0]]),
+                            new RoadDto(2, "residential", 2, 6.5f, [[1000.0, 12.0, 300.0], [1000.0, 12.0, 1600.0]]),
+                            new RoadDto(3, "secondary", 2, 7.0f, [[500.0, 12.0, 1300.0], [1600.0, 12.0, 1300.0]]),
+                        ],
+                        [
+                            // User's exact pinned home (L-shaped detached home with real OSM wall/roof color & gabled roof!)
+                            new BuildingDto(101, 8.5f, [[1035, 1140], [1055, 1140], [1055, 1152], [1045, 1152], [1045, 1162], [1035, 1162]],
+                                UseKind: "detached", GroundY: 12f, RoofShape: "flat", RoofColor: "wall:yellow|roof:red", Material: "plaster"),
+                            // Tall Asian HDB tower with exact footprint (clear of junction at 1000,900)
+                            new BuildingDto(102, 42.0f, [[650, 945], [695, 945], [695, 967], [650, 967]],
+                                UseKind: "apartments", GroundY: 12f, RoofShape: "flat", RoofColor: "wall:cream", Material: "concrete"),
+                            // Pitched house with gabled roof
+                            new BuildingDto(103, 7.5f, [[1220, 945], [1238, 945], [1238, 957], [1220, 957]],
+                                UseKind: "house", GroundY: 12f, RoofShape: "gabled", RoofColor: "wall:white|roof:terracotta"),
+                            // Pyramidal civic landmark
+                            new BuildingDto(104, 24.0f, [[1320, 945], [1346, 945], [1346, 971], [1320, 971]],
+                                UseKind: "civic", GroundY: 12f, Landmark: true, RoofShape: "pyramidal"),
+                        ],
+                        [
+                            new PropDto(1, "user_home_spawn", 1042.0, 12.0, 1150.0, Subkind: "Orchard Home 42"),
+                            new PropDto(2, "street_sign", 1000.0, 12.0, 1460.0, Subkind: "Orchard Road", PointsXy: [[1000, 1400], [1000, 1520]]),
+                            new PropDto(3, "highway_sign", 420.0, 12.0, 900.0, Subkind: "Changi|PIE", PointsXy: [[360, 900], [480, 900]]),
+                            new PropDto(4, "walkway", 1070.0, 12.0, 1000.0, Subkind: "footway", PointsXy: [[1070, 960], [1070, 1060], [1070, 1120]]),
+                            new PropDto(5, "walkway", 1140.0, 12.0, 1000.0, Subkind: "cycleway", PointsXy: [[1140, 960], [1140, 1080]]),
+                            new PropDto(6, "fuel", 1450.0, 12.0, 900.0),
+                        ],
+                        EconomyAdmin: [new EconomyAdminDto(1, "city", "OrchardTest", 1000.0, 900.0)],
+                        Elevation: new ElevationGridDto(8, 8, Enumerable.Repeat(12f, 64).ToArray()),
+                        Junctions: [new JunctionDto(1, "FourWay", 1000.0, 12.0, 900.0, [0, Math.PI / 2, Math.PI, -Math.PI / 2])],
+                        Water: [new WaterDto(20, true, 120f, [[200, 1600], [500, 1600], [500, 1900], [200, 1900]])],
+                        Rails: [new RailDto(30, true, 0, [[250, 12, 450], [650, 12, 450], [900, 12, 450]])])
+                ]);
+
+            var res = ScsMapBuilder.Export(ds, tmp, "v080_home", "base", "balanced", "ets2", null, true);
+            Assert.True(res.ProceduralBuildingCount >= 3, $"Expected >= 3 procedural PMG buildings, got {res.ProceduralBuildingCount}");
+            Assert.True(res.DynamicStreetSignCount >= 2, $"Expected >= 2 editable dynamic street signs, got {res.DynamicStreetSignCount}");
+            Assert.True(res.LivingMoverCount >= 2, $"Expected >= 2 living movers (pedestrians/trains/boats), got {res.LivingMoverCount}");
+            Assert.True(res.HomeSpawnAnchored, "Expected truck spawn anchored near user_home_spawn!");
+
+            var verify = ModVerifier.Verify(tmp, "v080_home", "ets2");
+            Assert.True(verify.Valid, verify.Message);
+            Assert.Empty(verify.Validation!.Errors);
+            Assert.True(Convert.ToInt32(verify.Validation.Metrics["procedural_building_count"]) >= 3);
+            Assert.True(Convert.ToInt32(verify.Validation.Metrics["dynamic_street_sign_count"]) >= 2);
+            Assert.True(Convert.ToInt32(verify.Validation.Metrics["living_mover_count"]) >= 2);
+            Assert.Equal(0, Convert.ToInt32(verify.Validation.Metrics["default_kdop_item_count"]));
+        }
+        finally
+        {
+            if (Directory.Exists(tmp)) Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void ModVerifier_RejectsTraversalAssetPaths_And_CorruptDxt1Dds()
+    {
+        var tmp = Path.Combine(Path.GetTempPath(), "wf_sec_v080_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tmp);
+        try
+        {
+            // P0-01: path traversal & disallowed prefix checks (runs without requiring ETS2 installed!)
+            Assert.Null(ModVerifier.ResolveSafeArchiveAssetPath(tmp, "/model/wf_custom/../../evil.pmd", "/model/wf_custom/"));
+            Assert.Null(ModVerifier.ResolveSafeArchiveAssetPath(tmp, "/model/other/wfb0001.pmd", "/model/wf_custom/"));
+            Assert.Null(ModVerifier.ResolveSafeArchiveAssetPath(tmp, @"C:\Windows\system.ini", "/model/wf_custom/"));
+            Assert.Null(ModVerifier.ResolveSafeArchiveAssetPath(tmp, @"/model/wf_custom\..\evil.dds", "/model/wf_custom/"));
+            var safe = ModVerifier.ResolveSafeArchiveAssetPath(tmp, "/model/wf_custom/wfb0001.pmd", "/model/wf_custom/");
+            Assert.NotNull(safe);
+            Assert.StartsWith(Path.GetFullPath(tmp), safe!, StringComparison.OrdinalIgnoreCase);
+
+            // P1-16: corrupt / truncated DDS detection
+            var badDds = Path.Combine(tmp, "bad.dds");
+            File.WriteAllBytes(badDds, new byte[64]);
+            Assert.NotNull(ModVerifier.ValidateDxt1DdsFile(badDds));
+
+            var fakeHdr = new byte[128 + 16];
+            fakeHdr[0] = (byte)'D'; fakeHdr[1] = (byte)'D'; fakeHdr[2] = (byte)'S'; fakeHdr[3] = (byte)' ';
+            BitConverter.GetBytes(124u).CopyTo(fakeHdr, 4);
+            BitConverter.GetBytes(512u).CopyTo(fakeHdr, 12);
+            BitConverter.GetBytes(512u).CopyTo(fakeHdr, 16);
+            BitConverter.GetBytes(10u).CopyTo(fakeHdr, 28);
+            System.Text.Encoding.ASCII.GetBytes("DXT1").CopyTo(fakeHdr, 84);
+            File.WriteAllBytes(badDds, fakeHdr);
+            Assert.Contains("byte length", ModVerifier.ValidateDxt1DdsFile(badDds));
+
+            // Real generated procedural asset passes DDS validation cleanly
+            var reg = new ProceduralBuildingGenerator.CustomAssetRegistry(tmp);
+            var tok = reg.EmitBuildingModel(
+                [new(-8, -5), new(8, -5), new(8, 5), new(-8, 5)],
+                18f, "flat", "asian_hdb", "roof_flat",
+                System.Drawing.Color.FromArgb(255, 128, 128, 128),
+                System.Drawing.Color.FromArgb(255, 128, 128, 128));
+            Assert.Equal("wfb0001", tok);
+            var dds = Path.Combine(tmp, "model", "wf_custom", "wf_asian_hdb.dds");
+            Assert.Null(ModVerifier.ValidateDxt1DdsFile(dds));
+            Assert.Equal(174904L, new FileInfo(dds).Length);
+        }
+        finally
+        {
+            if (Directory.Exists(tmp)) Directory.Delete(tmp, recursive: true);
+        }
+    }
+
     private static (bool HitAny, int MatchCount) CountReachableMatchingRoads(
         TruckLib.ScsMap.Prefab startPrefab,
         Predicate<TruckLib.ScsMap.Road> isMatch)

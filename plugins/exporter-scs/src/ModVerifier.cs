@@ -529,6 +529,10 @@ public static class ModVerifier
             p.Model.ToString() is "blkw_2x004" or "dlc_balt_153" or "de_2x00a" or "blkw_2x002" or "94");
         var serializedModels = reopened.MapItems.Values.OfType<TruckLib.ScsMap.Model>().ToList();
         var serializedSplines = reopened.MapItems.Values.OfType<TruckLib.ScsMap.Buildings>().ToList();
+        var serializedMovers = reopened.MapItems.Values.OfType<TruckLib.ScsMap.Mover>().ToList();
+        var serializedEditableSigns = reopened.MapItems.Values.OfType<TruckLib.ScsMap.Sign>()
+            .Count(s => !string.IsNullOrWhiteSpace(s.SignTemplate) && s.SignOverrides.Count > 0);
+        var proceduralBuildingModels = serializedModels.Count(m => m.Name.ToString().StartsWith("wfb", StringComparison.OrdinalIgnoreCase));
         var emptySplineSchemes = serializedSplines.Count(s => string.IsNullOrWhiteSpace(s.Name.ToString()));
         var serializedDirtRoads = roads.Count(r =>
             r.RoadType.ToString() is "ger37" or "un11_nar_d" or "un11_min_d" or "balt38" or "balt43" or "blke27" or "blkw1md");
@@ -542,6 +546,140 @@ public static class ModVerifier
         metrics["spline_detail_count"] = serializedSplines.Count;
         metrics["empty_spline_scheme_count"] = emptySplineSchemes;
         metrics["dirt_road_count"] = serializedDirtRoads;
+        metrics["procedural_building_count"] = proceduralBuildingModels;
+        metrics["dynamic_street_sign_count"] = serializedEditableSigns;
+        metrics["living_mover_count"] = serializedMovers.Count;
+
+        // Verify any custom procedural .pmd/.pmg/.mat/.tobj/.dds building assets packaged inside the .scs archive!
+        var customDefSii = Path.Combine(extractedDir, "def", "world", "model.wf_custom.sii");
+        if (proceduralBuildingModels > 0 || File.Exists(customDefSii))
+        {
+            if (!File.Exists(customDefSii))
+            {
+                errors.Add($"Map references {proceduralBuildingModels} procedural building(s) but def/world/model.wf_custom.sii is missing");
+            }
+            else
+            {
+                var defTxt = File.ReadAllText(customDefSii);
+                var definedCustom = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                foreach (Match dm in Regex.Matches(defTxt, @"model_def\s*:\s*model\.([a-zA-Z0-9_]+)\s*\{[^}]*model_desc\s*:\s*""([^""]+)""", RegexOptions.Singleline))
+                {
+                    definedCustom[dm.Groups[1].Value] = dm.Groups[2].Value;
+                }
+                var missingCustomFiles = 0;
+                var verifiedSharedMats = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var tok in serializedModels.Select(m => m.Name.ToString()).Where(t => t.StartsWith("wfb", StringComparison.OrdinalIgnoreCase)).Distinct(StringComparer.OrdinalIgnoreCase))
+                {
+                    if (!definedCustom.TryGetValue(tok, out var desc))
+                    {
+                        missingCustomFiles++;
+                        continue;
+                    }
+                    var pmdFile = ResolveSafeArchiveAssetPath(extractedDir, desc, "/model/wf_custom/");
+                    if (pmdFile is null || !pmdFile.EndsWith(".pmd", StringComparison.OrdinalIgnoreCase))
+                    {
+                        errors.Add($"Custom procedural building {tok} references unsafe or disallowed path '{desc}'");
+                        continue;
+                    }
+                    var pmgFile = Path.ChangeExtension(pmdFile, ".pmg");
+                    if (!File.Exists(pmdFile) || !File.Exists(pmgFile))
+                    {
+                        missingCustomFiles++;
+                        continue;
+                    }
+                    try
+                    {
+                        var loadedCustom = TruckLib.Models.Model.Open(pmdFile);
+                        if (loadedCustom.Looks.Count == 0 || loadedCustom.Looks[0].Materials.Count == 0)
+                        {
+                            errors.Add($"Custom procedural building {tok} has 0 materials in Looks[0] (ETS2 rejects as 'Missing model item geometry data!')");
+                        }
+                        if (loadedCustom.Variants.Count == 0
+                            || loadedCustom.Variants[0].Attributes.Count != loadedCustom.Parts.Count
+                            || loadedCustom.Variants[0].Attributes.Any(a => !string.Equals(a.Tag.ToString(), "visible", StringComparison.OrdinalIgnoreCase) || a.Value != 1))
+                        {
+                            errors.Add($"Custom procedural building {tok} has invalid Variant visibility attributes");
+                        }
+                        var totalTris = 0;
+                        foreach (var part in loadedCustom.Parts)
+                        {
+                            foreach (var pc in part.Pieces)
+                            {
+                                totalTris += pc.Triangles.Count;
+                                var vCount = pc.Vertices.Count;
+                                foreach (var v in pc.Vertices)
+                                {
+                                    if (!float.IsFinite(v.Position.X) || !float.IsFinite(v.Position.Y) || !float.IsFinite(v.Position.Z))
+                                    {
+                                        errors.Add($"Custom procedural building {tok} contains non-finite vertex position");
+                                        break;
+                                    }
+                                }
+                                foreach (var tri in pc.Triangles)
+                                {
+                                    if (tri.A >= vCount || tri.B >= vCount || tri.C >= vCount)
+                                    {
+                                        errors.Add($"Custom procedural building {tok} has out-of-range triangle index");
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if (totalTris == 0)
+                        {
+                            errors.Add($"Custom procedural building {tok} has 0 geometry triangles");
+                        }
+                        foreach (var matRel in loadedCustom.Looks.SelectMany(l => l.Materials).Distinct(StringComparer.OrdinalIgnoreCase))
+                        {
+                            if (!verifiedSharedMats.Add(matRel)) continue;
+                            var matFile = ResolveSafeArchiveAssetPath(extractedDir, matRel, "/model/wf_custom/");
+                            if (matFile is null || !matFile.EndsWith(".mat", StringComparison.OrdinalIgnoreCase))
+                            {
+                                errors.Add($"Custom procedural building {tok} references unsafe material path '{matRel}'");
+                                continue;
+                            }
+                            if (!File.Exists(matFile)) { missingCustomFiles++; continue; }
+                            var mtxt = File.ReadAllText(matFile);
+                            var tm = Regex.Match(mtxt, @"source\s*:\s*""([^""]+\.tobj)""");
+                            if (!tm.Success)
+                            {
+                                errors.Add($"Custom material '{matRel}' is missing a valid .tobj texture source declaration");
+                                continue;
+                            }
+                            var tobjRel = tm.Groups[1].Value;
+                            var tobjFile = ResolveSafeArchiveAssetPath(extractedDir, tobjRel, "/model/wf_custom/");
+                            if (tobjFile is null)
+                            {
+                                errors.Add($"Custom material '{matRel}' references unsafe .tobj path '{tobjRel}'");
+                                continue;
+                            }
+                            if (!File.Exists(tobjFile)) { missingCustomFiles++; continue; }
+                            var tobj = TruckLib.Models.Tobj.Open(tobjFile);
+                            var ddsFile = ResolveSafeArchiveAssetPath(extractedDir, tobj.TexturePath, "/model/wf_custom/");
+                            if (ddsFile is null || !ddsFile.EndsWith(".dds", StringComparison.OrdinalIgnoreCase))
+                            {
+                                errors.Add($"Custom .tobj '{tobjRel}' references unsafe .dds path '{tobj.TexturePath}'");
+                                continue;
+                            }
+                            if (!File.Exists(ddsFile)) { missingCustomFiles++; continue; }
+                            var ddsErr = ValidateDxt1DdsFile(ddsFile);
+                            if (ddsErr is not null)
+                            {
+                                errors.Add($"Custom texture '{tobj.TexturePath}' failed DDS validation: {ddsErr}");
+                            }
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        errors.Add($"Custom procedural building {tok} failed TruckLib.Models.Model.Open: {ex.Message}");
+                    }
+                }
+                if (missingCustomFiles > 0)
+                {
+                    errors.Add($"{missingCustomFiles} custom procedural building asset file(s) (.pmd/.pmg/.mat/.tobj/.dds) missing inside archive");
+                }
+            }
+        }
         if (emptySplineSchemes > 0)
         {
             errors.Add($"{emptySplineSchemes} serialized spline detail item(s) have an empty building_scheme token");
@@ -958,6 +1096,55 @@ public static class ModVerifier
     private static float? FindNearestDrivableSurfaceY(Map map, Vector3 sp, out float bestDist2D, out string surfaceKind) =>
         FindNearestDrivableSurfaceY(map, sp, out bestDist2D, out surfaceKind, out _);
 
+    internal static string? ResolveSafeArchiveAssetPath(string extractedRoot, string relAssetPath, string requiredPrefix)
+    {
+        if (string.IsNullOrWhiteSpace(relAssetPath)) return null;
+        if (relAssetPath.Contains('\\') || relAssetPath.Contains(':') || relAssetPath.Contains('\0')) return null;
+        if (!relAssetPath.StartsWith(requiredPrefix, StringComparison.OrdinalIgnoreCase)) return null;
+        var trimmed = relAssetPath.TrimStart('/');
+        var segments = trimmed.Split('/');
+        if (segments.Any(s => string.IsNullOrEmpty(s) || s is "." or "..")) return null;
+        var rootFull = Path.GetFullPath(extractedRoot);
+        if (!rootFull.EndsWith(Path.DirectorySeparatorChar)) rootFull += Path.DirectorySeparatorChar;
+        var candidate = Path.GetFullPath(Path.Combine(rootFull, Path.Combine(segments)));
+        if (!candidate.StartsWith(rootFull, StringComparison.OrdinalIgnoreCase)) return null;
+        return candidate;
+    }
+
+    internal static string? ValidateDxt1DdsFile(string path)
+    {
+        var info = new FileInfo(path);
+        if (!info.Exists || info.Length < 128) return $"file too small ({info.Length} bytes)";
+        var hdr = new byte[128];
+        using (var fs = File.OpenRead(path))
+        {
+            if (fs.Read(hdr, 0, 128) < 128) return "short header read";
+        }
+        if (hdr[0] != 'D' || hdr[1] != 'D' || hdr[2] != 'S' || hdr[3] != ' ') return "missing DDS magic";
+        var headerSize = BitConverter.ToUInt32(hdr, 4);
+        var height = BitConverter.ToUInt32(hdr, 12);
+        var width = BitConverter.ToUInt32(hdr, 16);
+        var mipCount = Math.Max(1u, BitConverter.ToUInt32(hdr, 28));
+        var fourCc = Encoding.ASCII.GetString(hdr, 84, 4);
+        if (headerSize != 124) return $"unexpected header size {headerSize}";
+        if (width == 0 || height == 0 || width > 4096 || height > 4096) return $"invalid dimensions {width}x{height}";
+        if (fourCc != "DXT1") return $"unexpected FourCC '{fourCc}'";
+        long expectedPayload = 0;
+        var mw = width;
+        var mh = height;
+        for (var m = 0u; m < mipCount; m++)
+        {
+            var bx = Math.Max(1u, (mw + 3u) / 4u);
+            var by = Math.Max(1u, (mh + 3u) / 4u);
+            expectedPayload += (long)bx * by * 8L;
+            mw = Math.Max(1u, mw / 2u);
+            mh = Math.Max(1u, mh / 2u);
+        }
+        if (info.Length != 128L + expectedPayload)
+            return $"byte length {info.Length} != expected {128L + expectedPayload} ({width}x{height}, {mipCount} mips)";
+        return null;
+    }
+
     private static float? FindNearestDrivableSurfaceY(
         Map map,
         Vector3 sp,
@@ -973,21 +1160,28 @@ public static class ModVerifier
 
         foreach (var rd in map.MapItems.Values.OfType<Road>())
         {
-            var a = rd.Node.Position;
-            var b = rd.ForwardNode.Position;
-            var a2 = new Vector2(a.X, a.Z);
-            var b2 = new Vector2(b.X, b.Z);
-            var ab = b2 - a2;
-            var lenSq = ab.LengthSquared();
-            var t = lenSq > 1e-4f ? Math.Clamp(Vector2.Dot(sp2 - a2, ab) / lenSq, 0f, 1f) : 0f;
-            var proj2 = a2 + ab * t;
-            var d = Vector2.Distance(sp2, proj2);
-            if (d < bestDist2D)
+            // Sample the exact SCS cubic Hermite road spline (8 sub-segments) so curved-road spawn
+            // generation and surface verification agree 100%!
+            var prev = ScsMapBuilder.EvaluateRoadSpline(rd, 0f).Pos;
+            var hw = ScsMapBuilder.GetRoadHalfWidthM(rd.RoadType.ToString()) + 2.5f;
+            for (var s = 1; s <= 8; s++)
             {
-                bestDist2D = d;
-                bestY = a.Y + (b.Y - a.Y) * t;
-                surfaceKind = "road";
-                maxAllowedHoriz = ScsMapBuilder.GetRoadHalfWidthM(rd.RoadType.ToString()) + 2.5f;
+                var cur = ScsMapBuilder.EvaluateRoadSpline(rd, s / 8f).Pos;
+                var a2 = new Vector2(prev.X, prev.Z);
+                var b2 = new Vector2(cur.X, cur.Z);
+                var ab = b2 - a2;
+                var lenSq = ab.LengthSquared();
+                var t = lenSq > 1e-4f ? Math.Clamp(Vector2.Dot(sp2 - a2, ab) / lenSq, 0f, 1f) : 0f;
+                var proj2 = a2 + ab * t;
+                var d = Vector2.Distance(sp2, proj2);
+                if (d < bestDist2D)
+                {
+                    bestDist2D = d;
+                    bestY = prev.Y + (cur.Y - prev.Y) * t;
+                    surfaceKind = "road";
+                    maxAllowedHoriz = hw;
+                }
+                prev = cur;
             }
         }
 

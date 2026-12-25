@@ -84,6 +84,9 @@ export interface ProjectSummary {
   exported_files: string[];
   road_count?: number;
   building_count?: number;
+  spawn_lat?: number | null;
+  spawn_lon?: number | null;
+  spawn_label?: string | null;
 }
 
 export interface ProgressFrame {
@@ -188,6 +191,9 @@ export async function buildProject(
     bbox?: [number, number, number, number];
     max_tiles?: number;
     pbf_path?: string;
+    spawn_lat?: number;
+    spawn_lon?: number;
+    spawn_label?: string;
   }
 ): Promise<BuildProjectResponse> {
   const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/build`, {
@@ -342,6 +348,30 @@ export async function launchEts2Editor(
   if (!res.ok)
     throw new Error(
       await readApiError(res, `Launch ${gameTarget.toUpperCase()} Editor failed`)
+    );
+  return res.json();
+}
+
+export async function validateEts2EditorOneShot(
+  projectId: string,
+  gameTarget = "ets2",
+  dlcMode?: string,
+  perfTier?: string,
+  buildingBudget?: number
+): Promise<PluginEvent> {
+  const params = new URLSearchParams({ game: gameTarget });
+  if (dlcMode) params.set("dlc_mode", dlcMode);
+  if (perfTier) params.set("perf_tier", perfTier);
+  if (typeof buildingBudget === "number") {
+    params.set("building_budget", String(buildingBudget));
+  }
+  const res = await fetch(
+    `/api/projects/${encodeURIComponent(projectId)}/validate-ets2-editor?${params.toString()}`,
+    { method: "POST", headers: authHeaders() }
+  );
+  if (!res.ok)
+    throw new Error(
+      await readApiError(res, `Auto-validate in ${gameTarget.toUpperCase()} Editor failed`)
     );
   return res.json();
 }

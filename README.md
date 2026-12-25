@@ -6,6 +6,41 @@ Convert any real-world city, region, country, multi-country combo, continent, or
 
 ---
 
+## What's New in v0.8.0 (Exact Real-World Procedural `.pmg`/`.pmd` Buildings, Spawn Outside My Home, Live Dynamic Street & Highway Signs, Living Pedestrians/Cyclists/Trains/Boats, One-Click ETS2 Editor Validation & Full-Color 3D Preview)
+
+**Zero paid map DLCs required**: Every generated custom binary `.pmd`/`.pmg`/`.mat`/`.tobj`/DXT1 `.dds` building, dynamic editable street/highway/home sign, and living pedestrian/cyclist/train/boat mover runs natively on base ETS2 `1.62.4.2s` (`base.scs` + `base_share.scs` + `def.scs`).
+
+- **Exact Real-World Procedural 3D Buildings (`ProceduralBuildingGenerator.cs` + `ModVerifier.cs`)**:
+  - Generates native binary SCS `.pmd`/`.pmg` models, `eut2.dif.spec.rfx` materials, `.tobj` descriptors, and mipmapped `512×512` DXT1 (`BC1`) `.dds` textures directly from real OSM building polygons, heights, roof shapes (`gabled`, `hipped`, `pyramidal`, and concave ear-clipped `flat` + parapet + interior-verified rooftop penthouse), and real OSM `building:colour` / `roof:colour` vertex tinting.
+  - Ships **10 HDR-calibrated regional architectural wall packs** (`asian_hdb`, `asian_shop`, `us_glass`, `us_brick`, `eu_classic`, `alpine`, `tropical`, `home_suburb`, `civic_stone`, `industrial`) + **4 roof packs** (`roof_terracotta`, `roof_slate`, `roof_flat`, `roof_copper`), repeating multi-story vertical UV tiling for 30–150m skyscrapers, continuous horizontal UV accumulation for circular towers/rotundas, strict exact polygon-to-circle yard/spawn clearance and `<= 4m` perimeter road clearance, and `def/world/model.wf_custom.sii` registration (`wfb0001`..`wfb9999`).
+  - `ModVerifier` deeply verifies every referenced custom `.pmd`/`.pmg`/`.mat`/`.tobj`/`.dds` inside the `.scs` archive with strict path-traversal confinement (`/model/wf_custom/`), `Model.Open` Look/Material/Variant/triangle-index checks, and exact DXT1 DDS header/mipmap byte-length validation.
+- **"Spawn Outside My Home" Exact Address Pin & Hermite Spline Grounded Spawns (`App.tsx` + `api.rs` + `ScsMapBuilder.cs`)**:
+  - Pin any real-world street address, landmark, or `lat, lon` coordinate in Studio (`Spawn Outside My Home`) — coordinates default to a privacy-safe neutral `"My Home"` label so street-level coordinates are never leaked into exported signs or HaulPack titles.
+  - Centers multi-tile slices around the pin, anchors the surface-street backbone (excluding tunnels & bridges), fuses nearby road components pre-hub while reserving starter attachments, and places the truck dead-center in the active driving lane (RHD/LHD) evaluated on the **exact SCS cubic Hermite spline** (shared between `ScsMapBuilder` and `ModVerifier` — `0%` spawn damage across curved avenues!).
+  - Clears `28–34m` building/prop/terrain pads around every `Company.SpawnPoints` trailer Load/Unload bay and matches verified `at_0j005` trailer bay lengths to base ETS2 `europe.mbd` so depots have `>= 30m` unobstructed trailer clearance.
+- **Real Dynamic Editable Street/Highway Signs, Living Movers & 100% Street-Facing Facades (`osm.rs` + `LivingCityBuilder.cs`)**:
+  - Extracts real OSM street names, highway routes, and destinations (`street_sign` / `highway_sign`) with namespaced IDs and renders readable roadside boards via base-verified `sign_templ.s_w_citypart`, `sign_templ.city_start_b`, and `sign_templ.city_start_g` templates (verified live in-game, e.g. `St Martins Lane` in London Westminster!).
+  - Populates living base-verified `Mover` pedestrians, strollers, cyclists, trains on OSM rails, and water-polygon-contained boats on wide rivers/harbors (with gap-splitting and `4m` continuous segment clearance so movers never cross highways or dry land).
+  - Fixed street-facing building rotation using true building-to-road normal vectors, added Sutherland–Hodgman multi-tile polygon clipping (`clip_polygon_to_box`), and added mega-CBD one-way Fallback 2b bridging (boosting São Paulo Paulista from `87 -> 173` roads and Sydney CBD from `203 -> 314` roads!).
+- **One-Click Isolated ETS2 Editor Validation & Studio UI Polish (`api.rs` + `App.tsx` + `tauri.conf.json`)**:
+  - Added `POST /api/projects/{id}/validate-ets2-editor` and the one-click **Auto-Validate in ETS2 Editor** button running native `-edit` in an RAII-cleaned `tempfile::TempDir` with checksum-verified staging, concurrency locking, and process cleanup without touching user profiles.
+  - Added `blob:` to CSP `connect-src` restoring full-color textured 3D GLB previews with `0` console errors, fixed saved-project build-key matching & home-pin restoration on reopen, hid `.lock` files from Saved Projects cards, and surfaced `Custom Homes`, `Street Signs`, and `Living World` pills in the Validation Ladder.
+
+### Live ETS2 `1.62.4.2s` Verification Showcase (v0.8.0, Base Game Only — Zero Paid DLCs)
+
+| Showcase Region | Roads (`Unified`) | Depots | Buildings (`Custom .pmg`) | Live Street Signs | Living Movers | Home Spawn | Native `-edit` + Live `-preview` (`mod_errors`) |
+| --- | ---: | ---: | ---: | ---: | ---: | :---: | --- |
+| **Singapore Orchard Home** (SG, LHT) | `85` (`100%`) | `4/4` | `1,800` (`37`) | `3` | `28` | **Pinned** | **PASS** — `editor_validated` (`0` edit / `0` preview, `0%` dmg, visual shot verified) |
+| **Berlin Mitte Home** (DE) | `449` (`100%`) | `4/4` | `1,800` (`150`) | `13` | `23` | **Pinned** | **PASS** — `editor_validated` (`0` edit / `0` preview, `0%` dmg, visual shot verified) |
+| **Paris Tuileries** (FR) | `880` (`100%`) | `4/4` | `1,600` (`130`) | `23` | `19` | — | **PASS** — `editor_validated` (`0` edit / `0` preview, `0%` dmg, visual shot verified) |
+| **London Westminster** (UK, LHT) | `811` (`100%`) | `4/4` | `1,600` (`150`) | `26` | `24` | — | **PASS** — `editor_validated` (`0` edit / `0` preview, `0%` dmg, visual shot verified) |
+| **São Paulo Paulista CBD** (BR) | `173` (`100%`) | `4/4` | `1,800` (`130`) | `5` | `23` | — | **PASS** — `editor_validated` (`0` edit / `0` preview, `0%` dmg, visual shot verified) |
+| **Sydney CBD** (AU, LHT) | `314` (`100%`) | `4/4` | `1,600` (`150`) | `22` | `29` | — | **PASS** — `editor_validated` (`0` edit / `0` preview, `0%` dmg, visual shot verified) |
+| **Swiss Alps Gotthard** (CH) | `285` (`100%`) | `2/2` | `442` (`150`) | `14` | `23` | — | **PASS** — `editor_validated` (`0` edit / `0` preview, `0%` dmg, visual shot verified) |
+| **New York Midtown** (US) | `791` (`100%`) | `4/4` | `1,800` (`150`) | `19` | `23` | — | **PASS** — `editor_validated` (`0` edit / `0` preview, `0%` dmg, visual shot verified) |
+
+> **Honest Certification Note**: All 8 regions above passed Levels 1–5 (`Archive Integrity`, `Serialized Road & Economy`, `ETS2 Engine Load`, `Native ETS2 Editor Validation`, and `Grounded Vehicle Spawn` with `0` walls, `0` detached prefabs, `0` mod errors, and `>= 30m` clear depot trailer bays). Levels 6–7 (`Interactive Career Drive & Cargo Delivery` and `Save & Reload`) remain explicitly marked `unverified` in the Validation Ladder until driven interactively in Career Mode (`playable_certified`).
+
 ## What's New in v0.7.0 (Living Cities, Non-Generic Real-World Neighborhoods, Landmarks, Parks, Playgrounds, Walkways, Tunnels, Seamless 1500m Horizon Floor & CBD Road Connectivity)
 
 **Zero paid map DLCs required**: Every landmark, corner block, 700-model architectural catalog, park, playground, sports pitch, cobblestone plaza, footbridge, walkway underpass, residential hedge/fence, tunnel portal, dirt lane, and 1500m horizon terrain patch is physically verified inside base ETS2 1.62 (`base.scs` + `base_share.scs` + `def.scs`).

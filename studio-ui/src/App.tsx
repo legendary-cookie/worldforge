@@ -12,12 +12,15 @@ import {
   Export,
   FolderOpen,
   Hammer,
+  House,
   ListBullets,
   MagnifyingGlass,
+  MapPin,
   MapTrifold,
   Moon,
   Play,
   RocketLaunch,
+  ShieldCheck,
   SidebarSimple,
   SlidersHorizontal,
   SpinnerGap,
@@ -54,6 +57,7 @@ import {
   pickPbfFile,
   probePlugin,
   searchAtlas,
+  validateEts2EditorOneShot,
   verifyEts2GameLog,
 } from "./api";
 import {
@@ -147,6 +151,28 @@ function shortExporterName(p: PluginManifest): string {
   }
 }
 
+function makeBuildKey(
+  projectId: string,
+  bbox: [number, number, number, number],
+  scale: ScaleMode,
+  preset: DataPreset,
+  maxTiles: number,
+  offlineDemo: boolean,
+  effectivePbfPath: string,
+  homePin: { lat: number; lon: number; label: string } | null
+): string {
+  return JSON.stringify([
+    projectId,
+    bbox,
+    scale,
+    preset,
+    maxTiles,
+    offlineDemo,
+    effectivePbfPath,
+    homePin ? [homePin.lat, homePin.lon, homePin.label] : null,
+  ]);
+}
+
 function exporterExtension(id: string): string {
   switch (id) {
     case "scs":
@@ -222,6 +248,15 @@ export default function App() {
   const [pbfPath, setPbfPath] = useState("");
   const [sourceKind, setSourceKind] = useState<DataSourceKind>("live");
   const [maxTiles, setMaxTiles] = useState(4);
+  const [homeQuery, setHomeQuery] = useState("");
+  const [homeSearching, setHomeSearching] = useState(false);
+  const [homePin, setHomePin] = useState<{
+    lat: number;
+    lon: number;
+    label: string;
+  } | null>(null);
+  const homeSearchAbortRef = useRef<AbortController | null>(null);
+  const homeSearchSeqRef = useRef(0);
 
   const [supportedGeofabrik, setSupportedGeofabrik] = useState<string[]>([]);
   const [plugins, setPlugins] = useState<PluginManifest[]>([]);
@@ -254,7 +289,7 @@ export default function App() {
   const [statusLine, setStatusLine] = useState("WorldForge Studio ready.");
   const [logOpen, setLogOpen] = useState(false);
   const [activityLog, setActivityLog] = useState<LogEntry[]>([
-    { ts: formatNow(), message: "WorldForge Studio v0.7.0 ready." },
+    { ts: formatNow(), message: "WorldForge Studio v0.8.0 ready." },
   ]);
 
   const reportStatus = useCallback((message: string) => {
@@ -322,7 +357,7 @@ export default function App() {
   );
   const desiredBuildKey = useMemo(
     () =>
-      JSON.stringify([
+      makeBuildKey(
         projectId,
         selectedPlace.bbox,
         scale,
@@ -330,11 +365,25 @@ export default function App() {
         maxTiles,
         offlineDemo,
         effectivePbfPath,
-      ]),
-    [projectId, selectedPlace.bbox, scale, preset, maxTiles, offlineDemo, effectivePbfPath]
+        homePin
+      ),
+    [
+      projectId,
+      selectedPlace.bbox,
+      scale,
+      preset,
+      maxTiles,
+      offlineDemo,
+      effectivePbfPath,
+      homePin,
+    ]
   );
   const hasFreshBuild = lastBuildKey !== null && lastBuildKey === desiredBuildKey;
   const currentScsExportKey = `${desiredBuildKey}|${gameTarget}|${dlcMode}|${perfTier}|${buildingBudget}`;
+  const currentScsExportKeyRef = useRef(currentScsExportKey);
+  currentScsExportKeyRef.current = currentScsExportKey;
+  const selectedPlaceBboxRef = useRef(selectedPlace.bbox);
+  selectedPlaceBboxRef.current = selectedPlace.bbox;
   const hasExportedCurrentGame =
     hasFreshBuild && lastExportedScsKey === currentScsExportKey;
   const plannedSectors = Math.min(gridStats.totalSectors, maxTiles);
@@ -495,7 +544,22 @@ export default function App() {
     return ATLAS_PLACES.filter((p) => p.scope === scopeTab);
   }, [scopeTab, searchQuery, remoteResults]);
 
-  const selectPlace = (place: AtlasPlace, preserveScale = false) => {
+  const cancelPendingHomeSearch = useCallback(() => {
+    homeSearchSeqRef.current += 1;
+    homeSearchAbortRef.current?.abort();
+    homeSearchAbortRef.current = null;
+    setHomeSearching(false);
+  }, []);
+
+  const selectPlace = (
+    place: AtlasPlace,
+    preserveScale = false,
+    preserveHomePin = false
+  ) => {
+    if (!preserveHomePin) {
+      cancelPendingHomeSearch();
+      setHomePin(null);
+    }
     setOpenedProjectId(null);
     setSelectedPlaces([place]);
     if (!preserveScale) {
@@ -515,6 +579,8 @@ export default function App() {
   };
 
   const togglePlace = (place: AtlasPlace) => {
+    cancelPendingHomeSearch();
+    setHomePin(null);
     setOpenedProjectId(null);
     setPbfPath("");
     if (sourceKind === "pbf") setSourceKind("live");
@@ -536,6 +602,77 @@ export default function App() {
     setOpenedProjectId(null);
     setSourceKind(next);
     setOfflineDemo(next === "demo");
+  };
+
+  const applyHomePin = (lat: number, lon: number, label: string) => {
+    const cleanLabel = label.trim().slice(0, 48) || "My Home";
+    setHomePin({ lat, lon, label: cleanLabel });
+    setScsValidation(null);
+    setLastExportedScsKey(null);
+    const [south, west, north, east] = selectedPlaceBboxRef.current;
+    const insideCurrent =
+      lat >= south && lat <= north && lon >= west && lon <= east;
+    if (!insideCurrent) {
+      const bbox = scaleAwareClickBbox(lat, lon, "OneToOne");
+      const custom: AtlasPlace = {
+        id: `home_${lat.toFixed(4)}_${lon.toFixed(4)}`,
+        // Privacy (P0-02): keep public project/export name neutral rather than embedding street-level lat/lon!
+        name: cleanLabel,
+        scope: "city",
+        areaKm2: 16,
+        recommendedScale: "OneToOne",
+        bbox,
+        center: [lat, lon],
+      };
+      setScale("OneToOne");
+      selectPlace(custom, true, true);
+    }
+    reportStatus(
+      `Home spawn pinned ("${cleanLabel}") — starter garage & truck spawn will anchor here.`
+    );
+  };
+
+  const handlePinHomeAddress = async () => {
+    if (busy || homeSearching) return;
+    const q = homeQuery.trim();
+    if (!q) return;
+    cancelPendingHomeSearch();
+    const coordMatch = q.match(
+      /^\s*(-?\d+(?:\.\d+)?)\s*[,;\s]\s*(-?\d+(?:\.\d+)?)\s*$/
+    );
+    if (coordMatch) {
+      const lat = Number(coordMatch[1]);
+      const lon = Number(coordMatch[2]);
+      if (lat >= -85 && lat <= 85 && lon >= -180 && lon <= 180) {
+        // Privacy (P0-02): never embed raw home coordinates in exported sign/mod/HaulPack labels!
+        applyHomePin(lat, lon, "My Home");
+        return;
+      }
+    }
+    const seq = ++homeSearchSeqRef.current;
+    const controller = new AbortController();
+    homeSearchAbortRef.current = controller;
+    setHomeSearching(true);
+    try {
+      const items = await searchAtlas(q, controller.signal);
+      if (seq !== homeSearchSeqRef.current || controller.signal.aborted) return;
+      if (items.length === 0) {
+        reportStatus(
+          `No address match for "${q}". Try a street + city or paste "lat, lon" coordinates.`
+        );
+        return;
+      }
+      const best = items[0];
+      applyHomePin(best.center[0], best.center[1], best.name || "My Home");
+    } catch (err) {
+      if (seq !== homeSearchSeqRef.current || controller.signal.aborted) return;
+      reportStatus(`Address lookup failed: ${String(err)}`);
+    } finally {
+      if (seq === homeSearchSeqRef.current) {
+        homeSearchAbortRef.current = null;
+        setHomeSearching(false);
+      }
+    }
   };
 
   const handleMapClick = (lat: number, lon: number) => {
@@ -578,6 +715,7 @@ export default function App() {
   };
 
   const handleOpenProject = (proj: ProjectSummary) => {
+    cancelPendingHomeSearch();
     const fallbackBbox = scaleAwareClickBbox(proj.origin_lat, proj.origin_lon, proj.scale);
     const bbox = proj.bbox ?? fallbackBbox;
     const center: [number, number] = [(bbox[0] + bbox[2]) * 0.5, (bbox[1] + bbox[3]) * 0.5];
@@ -590,9 +728,21 @@ export default function App() {
       bbox,
       center,
     };
+    const restoredPin =
+      typeof proj.spawn_lat === "number" &&
+      typeof proj.spawn_lon === "number" &&
+      Number.isFinite(proj.spawn_lat) &&
+      Number.isFinite(proj.spawn_lon)
+        ? {
+            lat: proj.spawn_lat,
+            lon: proj.spawn_lon,
+            label: proj.spawn_label?.trim() || "My Home",
+          }
+        : null;
     const nextMaxTiles = Math.max(maxTiles, proj.tiles.length || 1);
     setOpenedProjectId(proj.id);
     setSelectedPlaces([restoredPlace]);
+    setHomePin(restoredPin);
     setScale(proj.scale);
     setPreset(proj.preset);
     setMaxTiles(nextMaxTiles);
@@ -609,12 +759,24 @@ export default function App() {
     setActiveTile(proj.tiles.length > 1 ? ALL_SECTORS_TILE_ID : (proj.tiles[0] ?? "t+0000+0000"));
     setGlbVersion(Date.now());
     setLastBuildKey(
-      JSON.stringify([proj.id, bbox, proj.scale, proj.preset, nextMaxTiles, false, ""])
+      makeBuildKey(
+        proj.id,
+        bbox,
+        proj.scale,
+        proj.preset,
+        nextMaxTiles,
+        false,
+        "",
+        restoredPin
+      )
     );
     setViewMode("3d");
     setInspectorTab("export");
     reportStatus(`Opened saved project "${proj.selection_name}" (${proj.tiles.length} sector(s))`);
-    void getProjectValidation(proj.id, gameTarget).then((ev) => {
+    const openedId = proj.id;
+    const openedGame = gameTarget;
+    void getProjectValidation(openedId, openedGame).then((ev) => {
+      if (openedId !== proj.id) return;
       const val = parseValidationReport(ev?.data?.validation);
       if (val) setScsValidation(val);
     });
@@ -678,6 +840,9 @@ export default function App() {
         bbox: selectedPlace.bbox,
         max_tiles: maxTiles,
         pbf_path: effectivePbfPath || undefined,
+        spawn_lat: homePin?.lat,
+        spawn_lon: homePin?.lon,
+        spawn_label: homePin?.label,
       });
       setBuiltProjectId(res.project_id);
       setBuiltTiles(res.tiles);
@@ -781,17 +946,20 @@ export default function App() {
   };
 
   const handleVerifyEts2Log = async (logKind: "game" | "editor" = "game") => {
+    const reqExportKey = currentScsExportKey;
+    const reqTarget = gameTarget;
     setBusy(true);
     setBusyLabel(
-      `Checking ${gameTarget.toUpperCase()} ${logKind === "editor" ? "editor.log.txt" : "game.log.txt"}...`
+      `Checking ${reqTarget.toUpperCase()} ${logKind === "editor" ? "editor.log.txt" : "game.log.txt"}...`
     );
     try {
       const ev = await verifyEts2GameLog(projectId, {
-        game_target: gameTarget,
+        game_target: reqTarget,
         log_kind: logKind,
         drive_delivery_verified: logKind === "game" ? driveDeliveryConfirmed : false,
         save_reload_verified: logKind === "game" ? saveReloadConfirmed : false,
       });
+      if (currentScsExportKeyRef.current !== reqExportKey) return;
       const val = parseValidationReport(ev.data?.Validation);
       if (val) {
         setScsValidation(val);
@@ -799,11 +967,46 @@ export default function App() {
         setScsValidation(null);
       }
       reportStatus(
-        `${logKind === "editor" ? "Editor" : "Game"} log check (${gameTarget.toUpperCase()}): ${ev.message}`
+        `${logKind === "editor" ? "Editor" : "Game"} log check (${reqTarget.toUpperCase()}): ${ev.message}`
       );
     } catch (err) {
-      setScsValidation(null);
+      if (currentScsExportKeyRef.current === reqExportKey) {
+        setScsValidation(null);
+      }
       reportStatus(`Log check error: ${String(err)}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleAutoValidateEditor = async () => {
+    const reqExportKey = currentScsExportKey;
+    const reqTarget = gameTarget;
+    setBusy(true);
+    setBusyLabel(`Auto-validating in ${reqTarget.toUpperCase()} Editor...`);
+    try {
+      const ev = await validateEts2EditorOneShot(
+        projectId,
+        reqTarget,
+        dlcMode,
+        perfTier,
+        buildingBudget
+      );
+      if (currentScsExportKeyRef.current !== reqExportKey) return;
+      const val = parseValidationReport(ev.data?.Validation);
+      if (val) {
+        setScsValidation(val);
+      } else if (ev.status !== "ok") {
+        setScsValidation(null);
+      }
+      reportStatus(
+        `One-Click ${reqTarget.toUpperCase()} Editor Check: ${ev.message}`
+      );
+    } catch (err) {
+      if (currentScsExportKeyRef.current === reqExportKey) {
+        setScsValidation(null);
+      }
+      reportStatus(`Auto-Validate error: ${String(err)}`);
     } finally {
       setBusy(false);
     }
@@ -914,7 +1117,7 @@ export default function App() {
           </div>
           <div className="brand-title">
             <span className="brand-name">WorldForge</span>
-            <span className="brand-tag">v0.7.0</span>
+            <span className="brand-tag">v0.8.0</span>
           </div>
         </div>
 
@@ -1557,6 +1760,85 @@ export default function App() {
                 )}
               </div>
 
+              <div className="field-group">
+                <div className="field-head">
+                  <span>Spawn Outside My Home</span>
+                  <span className="field-hint">
+                    {homePin ? "Pinned" : "Optional"}
+                  </span>
+                </div>
+                <div className="pbf-row">
+                  <input
+                    type="text"
+                    className="text-input"
+                    aria-label="Home address or lat, lon"
+                    placeholder="Street address or lat, lon (e.g. 1.3048, 103.8318)"
+                    value={homeQuery}
+                    onChange={(e) => setHomeQuery(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        void handlePinHomeAddress();
+                      }
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className="btn secondary compact"
+                    disabled={busy || homeSearching || homeQuery.trim().length === 0}
+                    onClick={() => void handlePinHomeAddress()}
+                    title="Geocode address or coordinates and pin truck spawn outside your home"
+                  >
+                    {homeSearching ? (
+                      <SpinnerGap size={13} className="spin" />
+                    ) : (
+                      <MapPin size={13} />
+                    )}
+                    Pin
+                  </button>
+                </div>
+                {homePin ? (
+                  <div className="banner ok">
+                    <House size={15} weight="fill" />
+                    <span>
+                      <strong>{homePin.label}</strong>{" "}
+                      <span className="mono">
+                        ({homePin.lat.toFixed(4)}, {homePin.lon.toFixed(4)})
+                      </span>
+                    </span>
+                    <button
+                      type="button"
+                      className="banner-action"
+                      onClick={() => {
+                        cancelPendingHomeSearch();
+                        setHomePin(null);
+                        setScsValidation(null);
+                        setLastExportedScsKey(null);
+                      }}
+                      aria-label="Clear home spawn pin"
+                    >
+                      Clear
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    className="btn secondary compact"
+                    disabled={busy}
+                    onClick={() =>
+                      applyHomePin(
+                        selectedPlace.center[0],
+                        selectedPlace.center[1],
+                        `${selectedPlace.name} Center`
+                      )
+                    }
+                  >
+                    <House size={13} />
+                    Pin Current Map Center as Home Spawn
+                  </button>
+                )}
+              </div>
+
               {gridStats.totalSectors > maxTiles && (
                 <div className="banner warn">
                   <WarningCircle size={15} weight="fill" />
@@ -1679,6 +1961,7 @@ export default function App() {
                     <div className="segmented-track cols-2">
                       <button
                         type="button"
+                        disabled={busy}
                         aria-pressed={gameTarget === "ets2"}
                         className={`segmented-btn ${gameTarget === "ets2" ? "active-accent" : ""}`}
                         onClick={() => {
@@ -1692,6 +1975,7 @@ export default function App() {
                       </button>
                       <button
                         type="button"
+                        disabled={busy}
                         aria-pressed={gameTarget === "ats"}
                         className={`segmented-btn ${gameTarget === "ats" ? "active-accent" : ""}`}
                         onClick={() => {
@@ -1876,6 +2160,16 @@ export default function App() {
                           <span>Verified save &amp; reload (0 resets)</span>
                         </label>
                       </div>
+                      <button
+                        type="button"
+                        className="btn compact"
+                        onClick={() => void handleAutoValidateEditor()}
+                        disabled={busy || !hasExportedCurrentGame}
+                        title={`Runs ${gameTarget.toUpperCase()} Map Editor headlessly in an isolated temporary profile and certifies zero mod errors`}
+                      >
+                        <ShieldCheck size={14} weight="bold" />
+                        Auto-Validate in {gameTarget.toUpperCase()} Editor
+                      </button>
                       <div className="btn-row-2">
                         <button
                           type="button"
@@ -2136,7 +2430,9 @@ export default function App() {
           title="Toggle Activity Log drawer"
         >
           {busy && <SpinnerGap size={12} className="spin" style={{ color: "var(--accent)" }} />}
-          <span className="status-feed-text">{statusLine}</span>
+          <span className="status-feed-text" role="status" aria-live="polite">
+            {statusLine}
+          </span>
           <span className="hud-count">{activityLog.length}</span>
         </button>
       </footer>

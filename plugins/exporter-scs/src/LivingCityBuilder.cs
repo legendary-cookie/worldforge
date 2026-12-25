@@ -1041,4 +1041,366 @@ internal static class LivingCityBuilder
 
         return count;
     }
+
+    private static string SanitizeSignLabel(string raw, int maxLen = 18)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return "";
+        // Transliterate common European diacritics cleanly for SCS sign fonts & strip control chars
+        var sb = new System.Text.StringBuilder(Math.Min(raw.Length, maxLen));
+        foreach (var ch in raw.Trim())
+        {
+            if (sb.Length >= maxLen) break;
+            if (ch >= 32 && ch <= 126)
+            {
+                sb.Append(ch);
+            }
+            else
+            {
+                var mapped = ch switch
+                {
+                    'ä' or 'à' or 'á' or 'â' or 'ã' or 'å' => "a",
+                    'Ä' or 'À' or 'Á' or 'Â' or 'Ã' or 'Å' => "A",
+                    'ö' or 'ò' or 'ó' or 'ô' or 'õ' => "o",
+                    'Ö' or 'Ò' or 'Ó' or 'Ô' or 'Õ' => "O",
+                    'ü' or 'ù' or 'ú' or 'û' => "u",
+                    'Ü' or 'Ù' or 'Ú' or 'Û' => "U",
+                    'é' or 'è' or 'ê' or 'ë' => "e",
+                    'É' or 'È' or 'Ê' or 'Ë' => "E",
+                    'í' or 'ì' or 'î' or 'ï' => "i",
+                    'ç' => "c",
+                    'Ç' => "C",
+                    'ñ' => "n",
+                    'ß' => "ss",
+                    _ => "",
+                };
+                if (mapped.Length > 0 && sb.Length + mapped.Length <= maxLen)
+                    sb.Append(mapped);
+            }
+        }
+        return sb.ToString().Trim();
+    }
+
+    /// <summary>
+    /// Places real dynamic-text ETS2 1.62 roadside signs displaying actual OSM street names,
+    /// highway route/destination boards, neighborhood district signs, and the user's pinned Home board
+    /// using verified base.scs editable templates (sign_templ.s_w_citypart / city_start_b / city_start_g).
+    /// </summary>
+    public static int PlaceDynamicStreetAndHighwaySigns(
+        Map map,
+        AssetCatalogInfo assets,
+        TileVectorsDto tile,
+        float offX,
+        float offZ,
+        RoadSpatialIndex roadIndex,
+        List<(Vector2 Center, float Radius)> reservedZones,
+        Vector2 spawnPos2D,
+        Vector2? userHomePos2D,
+        string? userHomeLabel,
+        Func<float, float, float>? sampleConformedSurfaceY,
+        bool isLeftHandTraffic)
+    {
+        if (!assets.HasEditableStreetSigns) return 0;
+
+        var placed = 0;
+        var placedPts = new List<Vector2>();
+        var usedLabels = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        bool TryAddEditableSign(Vector2 rawPt, string labelText, string modelTok, string templateTok, uint textId, string areaName, float minSpacing = 95f)
+        {
+            var clean = SanitizeSignLabel(labelText, 18);
+            if (clean.Length < 2) return false;
+            if (!IsInsideTile(rawPt, offX, offZ, 20f) || IsWaterAt(tile.Landcover, rawPt, offX, offZ)) return false;
+
+            var (rDist, _, roadDir, roadProj, roadHalfW) = roadIndex.Query(rawPt, 60f);
+            if (rDist > 38f || roadDir.LengthSquared() < 0.25f) return false;
+
+            var perp = new Vector2(-roadDir.Y, roadDir.X) * (isLeftHandTraffic ? -1f : 1f);
+            foreach (var sMul in new[] { 1f, -1f })
+            {
+                var signPt = roadProj + perp * sMul * (roadHalfW + 3.4f);
+                if (!IsInsideTile(signPt, offX, offZ, 18f)) continue;
+                if (Vector2.DistanceSquared(signPt, spawnPos2D) < 16f * 16f) continue;
+                if (HitsReservedZone(signPt, 2.0f, reservedZones)) continue;
+                // Validate final offset position against ALL nearby parallel roads so the sign never intrudes on an adjacent lane!
+                var (finalDist, _, _, _, finalHalfW) = roadIndex.Query(signPt, 30f);
+                if (finalDist < finalHalfW + 2.4f) continue;
+                var sp2 = minSpacing * minSpacing;
+                if (placedPts.Any(p => Vector2.DistanceSquared(p, signPt) < sp2)) continue;
+
+                var sy = SampleGroundedY(signPt.X, signPt.Y, offX, offZ, 0f, sampleConformedSurfaceY, tile.Elevation);
+                var sg = Sign.Add(map, new Vector3(signPt.X, sy, signPt.Y), new Token(modelTok), templateTok);
+                var faceDir = sMul > 0f ? roadDir : -roadDir;
+                sg.Node.Rotation = Quaternion.CreateFromAxisAngle(Vector3.UnitY, MathF.Atan2(-faceDir.X, -faceDir.Y));
+                sg.Collision = false;
+                sg.ViewDistance = 320;
+                sg.SignOverrides.Add(new SignOverride
+                {
+                    Id = textId,
+                    AreaName = new Token(areaName),
+                    Attributes = [new SignOverrideAttribute<string> { Index = 0, Value = clean }],
+                });
+                placedPts.Add(signPt);
+                placed++;
+                return true;
+            }
+            return false;
+        }
+
+        // 1. User-pinned Home welcome sign right outside their pinned house!
+        if (userHomePos2D.HasValue && !string.IsNullOrWhiteSpace(userHomeLabel))
+        {
+            TryAddEditableSign(userHomePos2D.Value, userHomeLabel, "1430", "sign_templ.city_start_b", 1347026944u, "ml4", minSpacing: 20f);
+        }
+
+        // 2. Real OSM highway direction / route signs (green board: sign_templ.city_start_g, model 1447)
+        foreach (var p in tile.Props.Where(pr => pr.Kind == "highway_sign" && !string.IsNullOrWhiteSpace(pr.Subkind)))
+        {
+            if (placed >= 12) break;
+            var pt = new Vector2((float)p.X + offX, (float)p.Z + offZ);
+            var parts = p.Subkind!.Split('|', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            if (parts.Length == 0) continue;
+            var primary = SanitizeSignLabel(parts[0], 18);
+            var refPart = parts.Length >= 2 ? SanitizeSignLabel(parts[1], 8) : "";
+            var text = (primary.Length >= 2 && refPart.Length >= 1) ? $"{refPart} {primary}"
+                : (primary.Length >= 2 ? primary : refPart);
+            if (text.Length < 2 || !usedLabels.Add(text)) continue;
+            TryAddEditableSign(pt, text, "1447", "sign_templ.city_start_g", 1347026944u, "ml4", minSpacing: 95f);
+        }
+
+        // 3. Real OSM neighborhood & suburb entry signs (blue board: sign_templ.city_start_b, model 1430)
+        if (tile.EconomyAdmin is not null)
+        {
+            foreach (var ea in tile.EconomyAdmin.Where(e => !string.IsNullOrWhiteSpace(e.Name)).Take(16))
+            {
+                if (placed >= 18) break;
+                var pt = new Vector2((float)ea.X + offX, (float)ea.Y + offZ);
+                if (!usedLabels.Add(ea.Name)) continue;
+                TryAddEditableSign(pt, ea.Name, "1430", "sign_templ.city_start_b", 1347026944u, "ml4", minSpacing: 110f);
+            }
+        }
+
+        // 4. Real OSM street-name signs along urban avenues & residential streets (white board: sign_templ.s_w_citypart, model 1443)
+        var streetSigns = tile.Props
+            .Where(pr => pr.Kind == "street_sign" && !string.IsNullOrWhiteSpace(pr.Subkind))
+            .OrderBy(pr => Vector2.DistanceSquared(new Vector2((float)pr.X + offX, (float)pr.Z + offZ), spawnPos2D))
+            .Take(120)
+            .ToList();
+        foreach (var p in streetSigns)
+        {
+            if (placed >= 36) break;
+            var pt = new Vector2((float)p.X + offX, (float)p.Z + offZ);
+            var nameOnly = p.Subkind!.Split('|')[0].Trim();
+            if (!usedLabels.Add(nameOnly)) continue;
+            TryAddEditableSign(pt, nameOnly, "1443", "sign_templ.s_w_citypart", 2332557311u, "ml4", minSpacing: 72f);
+        }
+
+        return placed;
+    }
+
+    /// <summary>
+    /// Populates living base-verified ETS2 1.62 Movers across each tile: walking pedestrians &amp; strollers
+    /// along OSM walkways &amp; parks, cyclists on cycleways, moving passenger/high-speed trains on OSM rails,
+    /// and sailing yachts/barges on wide rivers &amp; harbors (strictly clear of vehicle lanes!).
+    /// </summary>
+    public static int PlaceLivingMovers(
+        Map map,
+        AssetCatalogInfo assets,
+        TileVectorsDto tile,
+        float offX,
+        float offZ,
+        RoadSpatialIndex roadIndex,
+        List<(Vector2 Center, float Radius)> reservedZones,
+        Vector2 spawnPos2D,
+        Func<float, float, float>? sampleConformedSurfaceY)
+    {
+        var pedPool = assets.PedestrianMovers ?? [];
+        var cycPool = assets.CyclistMovers ?? [];
+        var trainPool = assets.TrainMovers ?? [];
+        var boatPool = assets.BoatMovers ?? [];
+        if (pedPool.Count == 0 && cycPool.Count == 0 && trainPool.Count == 0 && boatPool.Count == 0)
+            return 0;
+
+        var placed = 0;
+        var placedCenters = new List<Vector2>();
+
+        bool IsMoverPointSafe(Vector2 p, bool checkRoads)
+        {
+            if (!IsInsideTile(p, offX, offZ, 24f)) return false;
+            if (!checkRoads) return true;
+            if (IsWaterAt(tile.Landcover, p, offX, offZ)) return false;
+            if (Vector2.DistanceSquared(p, spawnPos2D) < 24f * 24f) return false;
+            if (HitsReservedZone(p, 2.5f, reservedZones)) return false;
+            var (_, allow, _, _, _) = roadIndex.Query(p, 45f);
+            return allow >= 0.5f;
+        }
+
+        bool IsMoverSegmentSafe(Vector2 a, Vector2 b, bool checkRoads, List<Vector2>? containPoly = null)
+        {
+            var dist = Vector2.Distance(a, b);
+            var steps = Math.Max(2, (int)MathF.Ceiling(dist / 4.0f));
+            for (var s = 0; s <= steps; s++)
+            {
+                var probe = Vector2.Lerp(a, b, s / (float)steps);
+                if (!IsMoverPointSafe(probe, checkRoads)) return false;
+                if (containPoly is not null && !ProceduralBuildingGenerator.PointInPolygon2D(probe, containPoly)) return false;
+            }
+            return true;
+        }
+
+        bool TryAddMoverPath(List<Vector2> pts2D, string moverTok, float speed, uint count, float width, ushort viewDist, float yBias, bool checkRoads, List<Vector2>? containPoly = null)
+        {
+            if (pts2D.Count < 2) return false;
+            // Split paths at unsafe gaps instead of bridging across highways, buildings, or dry land!
+            List<Vector3> bestChain = [];
+            float bestLen = 0f;
+            var curChain = new List<Vector3>();
+            float curLen = 0f;
+
+            void FlushChain()
+            {
+                if (curChain.Count >= 2 && curLen > bestLen)
+                {
+                    bestChain = [.. curChain];
+                    bestLen = curLen;
+                }
+                curChain.Clear();
+                curLen = 0f;
+            }
+
+            foreach (var p in pts2D)
+            {
+                if (!IsMoverPointSafe(p, checkRoads) || (containPoly is not null && !ProceduralBuildingGenerator.PointInPolygon2D(p, containPoly)))
+                {
+                    FlushChain();
+                    continue;
+                }
+                if (curChain.Count > 0)
+                {
+                    var prev2 = new Vector2(curChain[^1].X, curChain[^1].Z);
+                    var segLen = Vector2.Distance(prev2, p);
+                    if (segLen < 8f) continue;
+                    if (!IsMoverSegmentSafe(prev2, p, checkRoads, containPoly))
+                    {
+                        FlushChain();
+                        var yStart = SampleGroundedY(p.X, p.Y, offX, offZ, 0f, sampleConformedSurfaceY, tile.Elevation) + yBias;
+                        curChain.Add(new Vector3(p.X, yStart, p.Y));
+                        continue;
+                    }
+                    curLen += segLen;
+                }
+                var y = SampleGroundedY(p.X, p.Y, offX, offZ, 0f, sampleConformedSurfaceY, tile.Elevation) + yBias;
+                curChain.Add(new Vector3(p.X, y, p.Y));
+                if (curChain.Count >= 6)
+                {
+                    FlushChain();
+                    break;
+                }
+            }
+            FlushChain();
+
+            var clean3D = bestChain;
+            if (clean3D.Count < 2 || bestLen < 18f) return false;
+            var mid = new Vector2((clean3D[0].X + clean3D[^1].X) * 0.5f, (clean3D[0].Z + clean3D[^1].Z) * 0.5f);
+            if (placedCenters.Any(c => Vector2.DistanceSquared(c, mid) < 40f * 40f)) return false;
+
+            var mv = Mover.Add(map, clean3D, new Token(moverTok), "default", "");
+            mv.Speed = speed;
+            mv.Count = count;
+            mv.Width = width;
+            mv.BounceAtEnd = true;
+            mv.FollowDir = true;
+            mv.UseCurvedPath = false;
+            mv.ViewDistance = viewDist;
+            mv.ActiveDuringDay = true;
+            mv.ActiveDuringNight = true;
+            mv.ActiveDuringNiceWeather = true;
+            mv.ActiveDuringBadWeather = true;
+            mv.Lengths.Clear();
+            for (var i = 0; i < clean3D.Count - 1; i++)
+                mv.Lengths.Add(Vector3.Distance(clean3D[i], clean3D[i + 1]));
+
+            placedCenters.Add(mid);
+            placed++;
+            return true;
+        }
+
+        // 1. Walking pedestrians & strollers along OSM walkways & park paths (nearest spawn first!)
+        if (pedPool.Count > 0)
+        {
+            var pedCount = 0;
+            var walkways = tile.Props
+                .Where(p => p.Kind == "walkway" && p.Subkind != "cycleway" && p.PointsXy is { Count: >= 2 })
+                .OrderBy(p => Vector2.DistanceSquared(new Vector2((float)p.X + offX, (float)p.Z + offZ), spawnPos2D))
+                .Take(45);
+            foreach (var wk in walkways)
+            {
+                if (pedCount >= 14) break;
+                var pts = wk.PointsXy!.Where(p => p is { Length: >= 2 }).Select(p => new Vector2((float)p[0] + offX, (float)p[1] + offZ)).ToList();
+                var tok = pedPool[(int)((wk.Id + (ulong)pedCount) % (ulong)pedPool.Count)];
+                if (TryAddMoverPath(pts, tok, speed: 1.35f, count: 2, width: 1.4f, viewDist: 260, yBias: 0.05f, checkRoads: true))
+                    pedCount++;
+            }
+            // Also place park strollers inside OSM parks when few walkways exist
+            foreach (var pk in tile.Props.Where(p => p.Kind == "park" && p.PointsXy is { Count: >= 3 }).Take(10))
+            {
+                if (pedCount >= 18) break;
+                var (c, rad, _, _) = PolygonBounds(pk.PointsXy!, offX, offZ);
+                var span = Math.Clamp(rad * 0.45f, 16f, 45f);
+                var pts = new List<Vector2> { c + new Vector2(-span, 0), c + new Vector2(0, span * 0.5f), c + new Vector2(span, 0) };
+                var tok = pedPool[(int)((pk.Id + (ulong)pedCount) % (ulong)pedPool.Count)];
+                if (TryAddMoverPath(pts, tok, speed: 1.25f, count: 2, width: 1.8f, viewDist: 260, yBias: 0.05f, checkRoads: true))
+                    pedCount++;
+            }
+        }
+
+        // 2. Cyclists on OSM cycleways
+        if (cycPool.Count > 0)
+        {
+            var cycCount = 0;
+            foreach (var cw in tile.Props.Where(p => p.Kind == "walkway" && p.Subkind == "cycleway" && p.PointsXy is { Count: >= 2 }).Take(20))
+            {
+                if (cycCount >= 6) break;
+                var pts = cw.PointsXy!.Where(p => p is { Length: >= 2 }).Select(p => new Vector2((float)p[0] + offX, (float)p[1] + offZ)).ToList();
+                var tok = cycPool[(int)((cw.Id + (ulong)cycCount) % (ulong)cycPool.Count)];
+                if (TryAddMoverPath(pts, tok, speed: 4.2f, count: 1, width: 1.0f, viewDist: 280, yBias: 0.05f, checkRoads: true))
+                    cycCount++;
+            }
+        }
+
+        // 3. Moving passenger/high-speed trains along OSM rail tracks
+        if (trainPool.Count > 0 && tile.Rails is { Count: > 0 })
+        {
+            var trCount = 0;
+            foreach (var rl in tile.Rails.Where(r => r.ZLayer == 0 && r.PointsXyz.Count >= 2).OrderByDescending(r => r.PointsXyz.Count).Take(12))
+            {
+                if (trCount >= 4) break;
+                var pts = rl.PointsXyz.Where(p => p is { Length: >= 3 }).Select(p => new Vector2((float)p[0] + offX, (float)p[2] + offZ)).ToList();
+                var tok = trainPool[(int)((rl.Id + (ulong)trCount) % (ulong)trainPool.Count)];
+                if (TryAddMoverPath(pts, tok, speed: 16.0f, count: 1, width: 0f, viewDist: 700, yBias: 0.1f, checkRoads: true))
+                    trCount++;
+            }
+        }
+
+        // 4. Sailing boats & barges on wide rivers / harbors (strictly contained inside the actual water polygon!)
+        if (boatPool.Count > 0 && tile.Water is { Count: > 0 })
+        {
+            var bCount = 0;
+            foreach (var w in tile.Water.Where(w => w.IsPolygon && w.PointsXy.Count >= 3).Take(16))
+            {
+                if (bCount >= 4) break;
+                var poly2D = w.PointsXy.Where(p => p is { Length: >= 2 }).Select(p => new Vector2((float)p[0] + offX, (float)p[1] + offZ)).ToList();
+                if (poly2D.Count < 3) continue;
+                var (c, rad, ww, wd) = PolygonBounds(w.PointsXy, offX, offZ);
+                if (MathF.Min(ww, wd) < 75f) continue;
+                var dir = ww >= wd ? Vector2.UnitX : Vector2.UnitY;
+                var half = MathF.Min(MathF.Max(ww, wd) * 0.22f, 110f);
+                var pts = new List<Vector2> { c - dir * half, c, c + dir * half };
+                var tok = boatPool[(int)((w.Id + (ulong)bCount) % (ulong)boatPool.Count)];
+                if (TryAddMoverPath(pts, tok, speed: 3.2f, count: 1, width: 4f, viewDist: 650, yBias: -0.25f, checkRoads: false, containPoly: poly2D))
+                    bCount++;
+            }
+        }
+
+        return placed;
+    }
 }

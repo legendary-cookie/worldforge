@@ -420,6 +420,33 @@ export function summarizeValidationMetrics(
     });
   }
 
+  const procBld = num("procedural_building_count");
+  if (procBld !== null && procBld > 0) {
+    pills.push({
+      label: "Custom Homes",
+      value: `${procBld} exact 3D`,
+      tone: "ok",
+    });
+  }
+
+  const streetSigns = num("dynamic_street_sign_count");
+  if (streetSigns !== null && streetSigns > 0) {
+    pills.push({
+      label: "Street Signs",
+      value: `${streetSigns} live text`,
+      tone: "ok",
+    });
+  }
+
+  const movers = num("living_mover_count");
+  if (movers !== null && movers > 0) {
+    pills.push({
+      label: "Living World",
+      value: `${movers} movers`,
+      tone: "ok",
+    });
+  }
+
   const rawErrs = num("ets2_raw_error_count");
   const modErrs = num("ets2_mod_error_count");
   if (rawErrs !== null && modErrs !== null) {

@@ -173,20 +173,6 @@ fn infer_z_layer(tags: &HashMap<String, String>) -> i8 {
     }
 }
 
-fn make_point_prop(id: u64, kind: &str, subkind: &str, x: f64, z: f64) -> PropFeature {
-    PropFeature {
-        id,
-        kind: kind.to_string(),
-        x,
-        y: 0.0,
-        z,
-        heading_rad: 0.0,
-        subkind: subkind.to_string(),
-        points_xy: Vec::new(),
-        z_layer: 0,
-    }
-}
-
 fn make_geom_prop(
     id: u64,
     kind: &str,
@@ -505,8 +491,110 @@ pub fn assemble_multipolygon_rings(segments: &[Vec<[f64; 2]>]) -> Vec<Vec<[f64; 
     rings
 }
 
+const PROP_ID_NODE: u64 = 1u64 << 60;
+const PROP_ID_WAY: u64 = 2u64 << 60;
+const PROP_ID_REL: u64 = 3u64 << 60;
+const PROP_ID_SIGN: u64 = 4u64 << 60;
+
+fn make_point_prop(id: u64, kind: &str, subkind: &str, x: f64, y: f64) -> PropFeature {
+    PropFeature {
+        id: PROP_ID_NODE | (id & 0x0FFF_FFFF_FFFF_FFFF),
+        kind: kind.to_string(),
+        x,
+        y: 0.0,
+        z: y,
+        heading_rad: 0.0,
+        subkind: subkind.to_string(),
+        points_xy: Vec::new(),
+        z_layer: 0,
+    }
+}
+
+fn push_road_name_sign_prop(
+    props: &mut Vec<PropFeature>,
+    id: u64,
+    highway: &str,
+    tags: &HashMap<String, String>,
+    pts_xy: &[[f64; 2]],
+) {
+    if pts_xy.len() < 2 {
+        return;
+    }
+    let name = tags
+        .get("name:en")
+        .or_else(|| tags.get("int_name"))
+        .or_else(|| tags.get("name"))
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+    let route_ref = tags
+        .get("ref")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.split(';').next().unwrap_or(s).trim());
+    let dest = tags
+        .get("destination")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.split(';').next().unwrap_or(s).trim());
+
+    let is_highway = matches!(
+        highway,
+        "motorway" | "motorway_link" | "trunk" | "trunk_link" | "primary" | "primary_link"
+    );
+    let label = if is_highway {
+        dest.or(name).or(route_ref)
+    } else {
+        name.or(route_ref)
+    };
+    let Some(lbl) = label else {
+        return;
+    };
+    // Keep clean short readable sign labels (<= 26 chars) and strip '|' separator so Split('|') never fails!
+    let clean_lbl: String = lbl.replace('|', " ").trim().chars().take(26).collect();
+    let clean_ref: String = route_ref
+        .unwrap_or("")
+        .replace('|', " ")
+        .trim()
+        .chars()
+        .take(10)
+        .collect();
+    if clean_lbl.is_empty() && clean_ref.is_empty() {
+        return;
+    }
+    let subkind = if clean_lbl.is_empty() {
+        clean_ref
+    } else if clean_ref.is_empty() || clean_ref.eq_ignore_ascii_case(&clean_lbl) {
+        clean_lbl
+    } else {
+        format!("{clean_lbl}|{clean_ref}")
+    };
+    let kind = if is_highway {
+        "highway_sign"
+    } else {
+        "street_sign"
+    };
+    let mid_idx = pts_xy.len() / 2;
+    let p0 = pts_xy[mid_idx.saturating_sub(1)];
+    let p1 = pts_xy[mid_idx.min(pts_xy.len() - 1)];
+    let cx = (p0[0] + p1[0]) * 0.5;
+    let cz = (p0[1] + p1[1]) * 0.5;
+    let heading = ((p1[0] - p0[0]).atan2(p1[1] - p0[1])) as f32;
+    props.push(PropFeature {
+        id: PROP_ID_SIGN | (id & 0x0FFF_FFFF_FFFF_FFFF),
+        kind: kind.to_string(),
+        x: cx,
+        y: 0.0,
+        z: cz,
+        heading_rad: heading,
+        subkind,
+        points_xy: vec![p0, p1],
+        z_layer: infer_z_layer(tags),
+    });
+}
+
 fn push_road_from_tags(
     roads: &mut Vec<RoadFeature>,
+    props: &mut Vec<PropFeature>,
     id: u64,
     highway: &str,
     tags: &HashMap<String, String>,
@@ -515,6 +603,7 @@ fn push_road_from_tags(
     if !is_drivable_highway(highway) {
         return;
     }
+    push_road_name_sign_prop(props, id, highway, tags, &pts_xy);
     let lanes = parse_lanes(tags.get("lanes").map(String::as_str));
     let speed_kph = parse_maxspeed_kph(tags.get("maxspeed").map(String::as_str), highway);
     let z_layer = infer_z_layer(tags);
@@ -755,9 +844,21 @@ pub fn parse_overpass_json_full(raw: &str, proj: &LocalProjector) -> Result<OsmE
                 }
                 if let Some(highway) = tags.get("highway") {
                     if is_decorative_service_way(highway, &tags) || is_walkway_highway(highway) {
-                        push_walkway_or_area_prop(&mut vectors.props, id, &tags, pts_xy);
+                        push_walkway_or_area_prop(
+                            &mut vectors.props,
+                            PROP_ID_WAY | (id & 0x0FFF_FFFF_FFFF_FFFF),
+                            &tags,
+                            pts_xy,
+                        );
                     } else {
-                        push_road_from_tags(&mut vectors.roads, id, highway, &tags, pts_xy);
+                        push_road_from_tags(
+                            &mut vectors.roads,
+                            &mut vectors.props,
+                            id,
+                            highway,
+                            &tags,
+                            pts_xy,
+                        );
                     }
                 } else if tags.contains_key("building") {
                     vectors
@@ -794,7 +895,12 @@ pub fn parse_overpass_json_full(raw: &str, proj: &LocalProjector) -> Result<OsmE
                             points_xy: pts_xy.clone(),
                         });
                     }
-                    push_walkway_or_area_prop(&mut vectors.props, id, &tags, pts_xy);
+                    push_walkway_or_area_prop(
+                        &mut vectors.props,
+                        PROP_ID_WAY | (id & 0x0FFF_FFFF_FFFF_FFFF),
+                        &tags,
+                        pts_xy,
+                    );
                 }
             }
             OverpassElement::Relation { id, members, tags } => {
@@ -854,7 +960,12 @@ pub fn parse_overpass_json_full(raw: &str, proj: &LocalProjector) -> Result<OsmE
                     });
                 }
                 if is_area_prop {
-                    push_walkway_or_area_prop(&mut vectors.props, out_id, &tags, ring);
+                    push_walkway_or_area_prop(
+                        &mut vectors.props,
+                        PROP_ID_REL | (out_id & 0x0FFF_FFFF_FFFF_FFFF),
+                        &tags,
+                        ring,
+                    );
                 }
             }
         }
@@ -877,6 +988,8 @@ fn record_pbf_node_features<'a>(
     let mut place_name = None;
     let mut country_code = String::new();
     let mut poi_kind: Option<(&'static str, String)> = None;
+    let mut is_crossing = false;
+    let mut crossing_sub: Option<String> = None;
     for (k, v) in tags {
         if k == "place"
             && matches!(
@@ -914,9 +1027,17 @@ fn record_pbf_node_features<'a>(
             poi_kind = Some(("bike_parking", "bike_parking".to_string()));
         } else if k == "shop" && v == "kiosk" && poi_kind.is_none() {
             poi_kind = Some(("kiosk", "kiosk".to_string()));
-        } else if k == "highway" && v == "crossing" && poi_kind.is_none() {
-            poi_kind = Some(("crosswalk", "zebra".to_string()));
+        } else if k == "highway" && v == "crossing" {
+            is_crossing = true;
+        } else if k == "crossing" && !v.trim().is_empty() {
+            crossing_sub = Some(v.trim().to_string());
         }
+    }
+    if poi_kind.is_none() && is_crossing {
+        poi_kind = Some((
+            "crosswalk",
+            crossing_sub.unwrap_or_else(|| "zebra".to_string()),
+        ));
     }
     if let (Some(kind), Some(name)) = (place_kind, place_name) {
         let side = driving_side_for_country(&country_code).to_string();
@@ -1146,9 +1267,21 @@ pub fn read_osm_pbf_bbox_full(
     for (id, pts_xy, tags) in raw_ways {
         if let Some(highway) = tags.get("highway") {
             if is_decorative_service_way(highway, &tags) || is_walkway_highway(highway) {
-                push_walkway_or_area_prop(&mut vectors.props, id, &tags, pts_xy);
+                push_walkway_or_area_prop(
+                    &mut vectors.props,
+                    PROP_ID_WAY | (id & 0x0FFF_FFFF_FFFF_FFFF),
+                    &tags,
+                    pts_xy,
+                );
             } else {
-                push_road_from_tags(&mut vectors.roads, id, highway, &tags, pts_xy);
+                push_road_from_tags(
+                    &mut vectors.roads,
+                    &mut vectors.props,
+                    id,
+                    highway,
+                    &tags,
+                    pts_xy,
+                );
             }
         } else if tags.contains_key("building") {
             vectors
@@ -1185,7 +1318,12 @@ pub fn read_osm_pbf_bbox_full(
                     points_xy: pts_xy.clone(),
                 });
             }
-            push_walkway_or_area_prop(&mut vectors.props, id, &tags, pts_xy);
+            push_walkway_or_area_prop(
+                &mut vectors.props,
+                PROP_ID_WAY | (id & 0x0FFF_FFFF_FFFF_FFFF),
+                &tags,
+                pts_xy,
+            );
         }
     }
 
@@ -1235,7 +1373,12 @@ pub fn read_osm_pbf_bbox_full(
                     });
                 }
                 if is_area_prop {
-                    push_walkway_or_area_prop(&mut vectors.props, out_id, &tags, ring);
+                    push_walkway_or_area_prop(
+                        &mut vectors.props,
+                        PROP_ID_REL | (out_id & 0x0FFF_FFFF_FFFF_FFFF),
+                        &tags,
+                        ring,
+                    );
                 }
             }
         }
@@ -1451,7 +1594,7 @@ pub async fn fetch_osm_bbox_full(
     cache: &DiskCache,
     proj: &LocalProjector,
 ) -> Result<OsmExtract> {
-    let key = format!("v6:{south:.5},{west:.5},{north:.5},{east:.5}");
+    let key = format!("v7:{south:.5},{west:.5},{north:.5},{east:.5}");
     if let Some(cached) = cache.get_bytes("overpass", &key)? {
         let raw = String::from_utf8(cached)?;
         return parse_overpass_json_full(&raw, proj);
@@ -1463,11 +1606,11 @@ pub async fn fetch_osm_bbox_full(
         )
     } else {
         format!(
-            "[out:json][timeout:35];(way[\"highway\"~\"motorway|motorway_link|trunk|trunk_link|primary|primary_link|secondary|secondary_link|tertiary|tertiary_link|residential|unclassified|living_street|service|pedestrian|footway|cycleway|steps\"]({south},{west},{north},{east});way[\"building\"]({south},{west},{north},{east});relation[\"building\"]({south},{west},{north},{east});way[\"railway\"]({south},{west},{north},{east});way[\"waterway\"]({south},{west},{north},{east});way[\"natural\"~\"water|wood|scrub|heath|bare_rock|sand|beach|glacier|wetland|grassland\"]({south},{west},{north},{east});relation[\"natural\"=\"water\"]({south},{west},{north},{east});way[\"landuse\"~\"forest|farmland|residential|industrial|commercial|meadow|grass|recreation_ground|quarry|vineyard|orchard\"]({south},{west},{north},{east});way[\"leisure\"~\"park|garden|playground|pitch|recreation_ground|nature_reserve|stadium\"]({south},{west},{north},{east});relation[\"leisure\"~\"park|garden|recreation_ground\"]({south},{west},{north},{east});way[\"barrier\"~\"hedge|fence\"]({south},{west},{north},{east});way[\"amenity\"=\"parking\"]({south},{west},{north},{east});way[\"place\"=\"square\"]({south},{west},{north},{east});node[\"place\"~\"city|town|village|suburb|quarter|neighbourhood\"]({south},{west},{north},{east});node[\"amenity\"~\"fuel|ferry_terminal|fountain|cafe|bicycle_parking\"]({south},{west},{north},{east});node[\"highway\"~\"services|rest_area|bus_stop|crossing\"]({south},{west},{north},{east});node[\"historic\"~\"monument|memorial\"]({south},{west},{north},{east});node[\"tourism\"~\"monument|artwork\"]({south},{west},{north},{east});node[\"leisure\"=\"playground\"]({south},{west},{north},{east});node[\"shop\"=\"kiosk\"]({south},{west},{north},{east}););(._;>;);out body;"
+            "[out:json][timeout:35];(way[\"highway\"~\"motorway|motorway_link|trunk|trunk_link|primary|primary_link|secondary|secondary_link|tertiary|tertiary_link|residential|unclassified|living_street|service|pedestrian|footway|cycleway|steps\"]({south},{west},{north},{east});way[\"building\"]({south},{west},{north},{east});relation[\"building\"]({south},{west},{north},{east});way[\"railway\"]({south},{west},{north},{east});way[\"waterway\"]({south},{west},{north},{east});way[\"natural\"~\"water|wood|scrub|heath|bare_rock|sand|beach|glacier|wetland|grassland\"]({south},{west},{north},{east});relation[\"natural\"=\"water\"]({south},{west},{north},{east});way[\"landuse\"~\"forest|farmland|residential|industrial|commercial|meadow|grass|recreation_ground|quarry|vineyard|orchard\"]({south},{west},{north},{east});way[\"leisure\"~\"park|garden|playground|pitch|recreation_ground|nature_reserve|stadium\"]({south},{west},{north},{east});relation[\"leisure\"~\"park|garden|playground|pitch|recreation_ground|nature_reserve\"]({south},{west},{north},{east});way[\"barrier\"~\"hedge|fence|wall\"]({south},{west},{north},{east});way[\"amenity\"=\"parking\"]({south},{west},{north},{east});relation[\"amenity\"=\"parking\"]({south},{west},{north},{east});way[\"place\"=\"square\"]({south},{west},{north},{east});relation[\"place\"=\"square\"]({south},{west},{north},{east});node[\"place\"~\"city|town|village|suburb|quarter|neighbourhood|hamlet\"]({south},{west},{north},{east});node[\"amenity\"~\"fuel|ferry_terminal|fountain|cafe|bicycle_parking\"]({south},{west},{north},{east});node[\"highway\"~\"services|rest_area|bus_stop|crossing\"]({south},{west},{north},{east});node[\"historic\"~\"monument|memorial\"]({south},{west},{north},{east});node[\"tourism\"~\"monument|artwork\"]({south},{west},{north},{east});node[\"leisure\"=\"playground\"]({south},{west},{north},{east});node[\"shop\"=\"kiosk\"]({south},{west},{north},{east}););(._;>;);out body;"
         )
     };
     let client = reqwest::Client::builder()
-        .user_agent("WorldForge/0.7.0 (+https://github.com/legendary-cookie/worldforge)")
+        .user_agent("WorldForge/0.8.0 (+https://github.com/legendary-cookie/worldforge)")
         .timeout(std::time::Duration::from_secs(30))
         .build()?;
     let endpoints = [
@@ -1572,7 +1715,7 @@ pub async fn download_geofabrik_pbf(
     let out_clone = out_path.clone();
     let len = tokio::task::spawn_blocking(move || -> Result<u64> {
         let client = reqwest::blocking::Client::builder()
-            .user_agent("WorldForge/0.7.0 (+https://github.com/legendary-cookie/worldforge)")
+            .user_agent("WorldForge/0.8.0 (+https://github.com/legendary-cookie/worldforge)")
             .timeout(std::time::Duration::from_secs(600))
             .build()?;
         let mut resp = client.get(url).send()?.error_for_status()?;
@@ -1630,5 +1773,57 @@ mod tests {
         assert_eq!(props.len(), 1);
         assert_eq!(props[0].kind, "driveway");
         assert_eq!(props[0].subkind, "driveway");
+    }
+
+    #[test]
+    fn road_name_signs_and_namespaced_ids_and_pbf_crossing_parity() {
+        let mut roads = Vec::new();
+        let mut props = Vec::new();
+        let street_tags = HashMap::from([
+            ("highway".to_string(), "residential".to_string()),
+            ("name".to_string(), "Friedrichstrasse".to_string()),
+        ]);
+        push_road_from_tags(
+            &mut roads,
+            &mut props,
+            100,
+            "residential",
+            &street_tags,
+            vec![[0.0, 0.0], [80.0, 0.0]],
+        );
+        let hw_tags = HashMap::from([
+            ("highway".to_string(), "motorway".to_string()),
+            ("ref".to_string(), "A2".to_string()),
+            ("destination".to_string(), "Gotthard".to_string()),
+        ]);
+        push_road_from_tags(
+            &mut roads,
+            &mut props,
+            100,
+            "motorway",
+            &hw_tags,
+            vec![[0.0, 100.0], [120.0, 100.0]],
+        );
+        assert_eq!(props.len(), 2);
+        assert_eq!(props[0].kind, "street_sign");
+        assert_eq!(props[0].subkind, "Friedrichstrasse");
+        assert_eq!(props[1].kind, "highway_sign");
+        assert_eq!(props[1].subkind, "Gotthard|A2");
+
+        // Namespaced prop IDs prevent node/way/sign collisions for identical numeric ID 100
+        let mut ea = Vec::new();
+        let mut pbf_props = Vec::new();
+        record_pbf_node_features(
+            100,
+            10.0,
+            20.0,
+            [("crossing", "traffic_signals"), ("highway", "crossing")].into_iter(),
+            &mut ea,
+            &mut pbf_props,
+        );
+        assert_eq!(pbf_props.len(), 1);
+        assert_eq!(pbf_props[0].kind, "crosswalk");
+        assert_eq!(pbf_props[0].subkind, "traffic_signals");
+        assert_ne!(pbf_props[0].id, props[0].id);
     }
 }
