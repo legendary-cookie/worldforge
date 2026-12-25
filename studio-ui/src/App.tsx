@@ -18,6 +18,7 @@ import {
   MapPin,
   MapTrifold,
   Moon,
+  Path as PathIcon,
   Play,
   RocketLaunch,
   ShieldCheck,
@@ -55,6 +56,7 @@ import {
   listProjects,
   openExportFolder,
   pickPbfFile,
+  planAtlasRoute,
   probePlugin,
   searchAtlas,
   validateEts2EditorOneShot,
@@ -79,6 +81,7 @@ import {
   parseValidationReport,
   parseWsMessage,
   scaleAwareClickBbox,
+  shortHash,
   slugify,
   summarizeValidationMetrics,
 } from "./utils";
@@ -110,9 +113,9 @@ const PRESET_OPTIONS: { id: DataPreset; label: string; spec: string }[] = [
 const MINECRAFT_SCALES = [1, 2, 4, 8] as const;
 const SECTOR_BUDGETS = [1, 4, 9, 16, 36, 64] as const;
 const BUILDING_BUDGET_PRESETS = [
-  { value: 400, label: "400" },
-  { value: 1200, label: "1.2k" },
-  { value: 3000, label: "3k" },
+  { value: 600, label: "600" },
+  { value: 1800, label: "1.8k" },
+  { value: 3500, label: "3.5k" },
   { value: 6000, label: "6k" },
 ] as const;
 
@@ -159,7 +162,8 @@ function makeBuildKey(
   maxTiles: number,
   offlineDemo: boolean,
   effectivePbfPath: string,
-  homePin: { lat: number; lon: number; label: string } | null
+  homePin: { lat: number; lon: number; label: string } | null,
+  routePoints: [number, number][] | null = null
 ): string {
   return JSON.stringify([
     projectId,
@@ -170,6 +174,11 @@ function makeBuildKey(
     offlineDemo,
     effectivePbfPath,
     homePin ? [homePin.lat, homePin.lon, homePin.label] : null,
+    routePoints && routePoints.length >= 2
+      ? shortHash(
+          routePoints.map(([a, b]) => `${a.toFixed(5)},${b.toFixed(5)}`).join(";")
+        )
+      : null,
   ]);
 }
 
@@ -258,12 +267,27 @@ export default function App() {
   const homeSearchAbortRef = useRef<AbortController | null>(null);
   const homeSearchSeqRef = useRef(0);
 
+  const [routeFromQuery, setRouteFromQuery] = useState("");
+  const [routeToQuery, setRouteToQuery] = useState("");
+  const [routePlanning, setRoutePlanning] = useState(false);
+  const routePlanAbortRef = useRef<AbortController | null>(null);
+  const routePlanSeqRef = useRef(0);
+  const [activeRoute, setActiveRoute] = useState<{
+    fromLabel: string;
+    toLabel: string;
+    points: [number, number][];
+    distanceKm: number;
+    corridorTiles: number;
+    estimatedTiles: number;
+    usedLiveOsrm: boolean;
+  } | null>(null);
+
   const [supportedGeofabrik, setSupportedGeofabrik] = useState<string[]>([]);
   const [plugins, setPlugins] = useState<PluginManifest[]>([]);
   const [selectedPlugin, setSelectedPlugin] = useState("gltf");
   const [dlcMode, setDlcMode] = useState("base");
   const [perfTier, setPerfTier] = useState("balanced");
-  const [buildingBudget, setBuildingBudget] = useState<number>(1200);
+  const [buildingBudget, setBuildingBudget] = useState<number>(1800);
   const [gameTarget, setGameTarget] = useState<"ets2" | "ats">("ets2");
   const [minecraftScale, setMinecraftScale] = useState<number>(4);
 
@@ -289,7 +313,7 @@ export default function App() {
   const [statusLine, setStatusLine] = useState("WorldForge Studio ready.");
   const [logOpen, setLogOpen] = useState(false);
   const [activityLog, setActivityLog] = useState<LogEntry[]>([
-    { ts: formatNow(), message: "WorldForge Studio v0.8.0 ready." },
+    { ts: formatNow(), message: "WorldForge Studio v0.9.0 ready." },
   ]);
 
   const reportStatus = useCallback((message: string) => {
@@ -365,7 +389,8 @@ export default function App() {
         maxTiles,
         offlineDemo,
         effectivePbfPath,
-        homePin
+        homePin,
+        activeRoute?.points ?? null
       ),
     [
       projectId,
@@ -376,6 +401,7 @@ export default function App() {
       offlineDemo,
       effectivePbfPath,
       homePin,
+      activeRoute,
     ]
   );
   const hasFreshBuild = lastBuildKey !== null && lastBuildKey === desiredBuildKey;
@@ -551,14 +577,26 @@ export default function App() {
     setHomeSearching(false);
   }, []);
 
+  const cancelPendingRoutePlan = useCallback(() => {
+    routePlanSeqRef.current += 1;
+    routePlanAbortRef.current?.abort();
+    routePlanAbortRef.current = null;
+    setRoutePlanning(false);
+  }, []);
+
   const selectPlace = (
     place: AtlasPlace,
     preserveScale = false,
-    preserveHomePin = false
+    preserveHomePin = false,
+    preserveRoute = false
   ) => {
     if (!preserveHomePin) {
       cancelPendingHomeSearch();
       setHomePin(null);
+    }
+    if (!preserveRoute) {
+      cancelPendingRoutePlan();
+      setActiveRoute(null);
     }
     setOpenedProjectId(null);
     setSelectedPlaces([place]);
@@ -580,7 +618,9 @@ export default function App() {
 
   const togglePlace = (place: AtlasPlace) => {
     cancelPendingHomeSearch();
+    cancelPendingRoutePlan();
     setHomePin(null);
+    setActiveRoute(null);
     setOpenedProjectId(null);
     setPbfPath("");
     if (sourceKind === "pbf") setSourceKind("live");
@@ -714,8 +754,108 @@ export default function App() {
     );
   };
 
+  const resolvePointInput = async (
+    raw: string,
+    signal?: AbortSignal
+  ): Promise<{ lat: number; lon: number; label: string } | null> => {
+    const q = raw.trim();
+    if (!q) return null;
+    const coordMatch = q.match(
+      /^\s*(-?\d+(?:\.\d+)?)\s*[,;\s]\s*(-?\d+(?:\.\d+)?)\s*$/
+    );
+    if (coordMatch) {
+      const lat = Number(coordMatch[1]);
+      const lon = Number(coordMatch[2]);
+      if (lat >= -85 && lat <= 85 && lon >= -180 && lon <= 180) {
+        return { lat, lon, label: `${lat.toFixed(3)}, ${lon.toFixed(3)}` };
+      }
+    }
+    const items = await searchAtlas(q, signal);
+    if (items.length === 0) return null;
+    return {
+      lat: items[0].center[0],
+      lon: items[0].center[1],
+      label: items[0].name || q,
+    };
+  };
+
+  const handlePlanRoute = async () => {
+    if (busy || routePlanning) return;
+    if (!routeFromQuery.trim() || !routeToQuery.trim()) return;
+    cancelPendingRoutePlan();
+    const seq = ++routePlanSeqRef.current;
+    const controller = new AbortController();
+    routePlanAbortRef.current = controller;
+    setRoutePlanning(true);
+    try {
+      const [fromPt, toPt] = await Promise.all([
+        resolvePointInput(routeFromQuery, controller.signal),
+        resolvePointInput(routeToQuery, controller.signal),
+      ]);
+      if (seq !== routePlanSeqRef.current || controller.signal.aborted) return;
+      if (!fromPt || !toPt) {
+        reportStatus(
+          "Could not locate From or To address. Try city/landmark names or 'lat, lon' coordinates."
+        );
+        return;
+      }
+      const res = await planAtlasRoute(
+        {
+          from_lat: fromPt.lat,
+          from_lon: fromPt.lon,
+          to_lat: toPt.lat,
+          to_lon: toPt.lon,
+          scale,
+          max_tiles: maxTiles,
+        },
+        controller.signal
+      );
+      if (seq !== routePlanSeqRef.current || controller.signal.aborted) return;
+      const routeName = `${fromPt.label.slice(0, 18)} to ${toPt.label.slice(0, 18)}`;
+      setActiveRoute({
+        fromLabel: fromPt.label,
+        toLabel: toPt.label,
+        points: res.points,
+        distanceKm: res.distance_km,
+        corridorTiles: res.corridor_tiles,
+        estimatedTiles: res.estimated_tiles,
+        usedLiveOsrm: res.used_live_osrm,
+      });
+      const corridorPlace: AtlasPlace = {
+        id: `route_${slugify(routeName, res.bbox)}`,
+        name: routeName,
+        scope: res.distance_km > 60 ? "region" : "city",
+        areaKm2: Math.max(16, Math.round(res.corridor_tiles * 16)),
+        recommendedScale: scale,
+        bbox: res.bbox,
+        center: [
+          (res.bbox[0] + res.bbox[2]) * 0.5,
+          (res.bbox[1] + res.bbox[3]) * 0.5,
+        ],
+      };
+      setHomePin({
+        lat: fromPt.lat,
+        lon: fromPt.lon,
+        label: fromPt.label.slice(0, 40),
+      });
+      selectPlace(corridorPlace, true, true, true);
+      reportStatus(
+        `Route corridor planned: ${fromPt.label} → ${toPt.label} (${res.distance_km.toFixed(1)} km · ${res.corridor_tiles}/${res.estimated_tiles} corridor sectors${res.used_live_osrm ? " · OSRM" : " · direct"})`
+      );
+    } catch (err) {
+      if (seq !== routePlanSeqRef.current || controller.signal.aborted) return;
+      reportStatus(`Route plan error: ${String(err)}`);
+    } finally {
+      if (seq === routePlanSeqRef.current) {
+        routePlanAbortRef.current = null;
+        setRoutePlanning(false);
+      }
+    }
+  };
+
   const handleOpenProject = (proj: ProjectSummary) => {
     cancelPendingHomeSearch();
+    cancelPendingRoutePlan();
     const fallbackBbox = scaleAwareClickBbox(proj.origin_lat, proj.origin_lon, proj.scale);
     const bbox = proj.bbox ?? fallbackBbox;
     const center: [number, number] = [(bbox[0] + bbox[2]) * 0.5, (bbox[1] + bbox[3]) * 0.5];
@@ -739,10 +879,29 @@ export default function App() {
             label: proj.spawn_label?.trim() || "My Home",
           }
         : null;
-    const nextMaxTiles = Math.max(maxTiles, proj.tiles.length || 1);
+    const restoredRoutePoints =
+      Array.isArray(proj.route_waypoints) && proj.route_waypoints.length >= 2
+        ? proj.route_waypoints
+        : null;
+    const restoredRoute = restoredRoutePoints
+      ? {
+          fromLabel: proj.spawn_label?.trim() || "Start",
+          toLabel: proj.selection_name,
+          points: restoredRoutePoints,
+          distanceKm: 0,
+          corridorTiles: proj.tiles.length,
+          estimatedTiles: proj.tiles.length,
+          usedLiveOsrm: true,
+        }
+      : null;
+    const nextMaxTiles =
+      typeof proj.max_tiles === "number" && proj.max_tiles >= 1
+        ? proj.max_tiles
+        : Math.max(maxTiles, proj.tiles.length || 1);
     setOpenedProjectId(proj.id);
     setSelectedPlaces([restoredPlace]);
     setHomePin(restoredPin);
+    setActiveRoute(restoredRoute);
     setScale(proj.scale);
     setPreset(proj.preset);
     setMaxTiles(nextMaxTiles);
@@ -767,7 +926,8 @@ export default function App() {
         nextMaxTiles,
         false,
         "",
-        restoredPin
+        restoredPin,
+        restoredRoutePoints
       )
     );
     setViewMode("3d");
@@ -843,6 +1003,7 @@ export default function App() {
         spawn_lat: homePin?.lat,
         spawn_lon: homePin?.lon,
         spawn_label: homePin?.label,
+        route_waypoints: activeRoute?.points,
       });
       setBuiltProjectId(res.project_id);
       setBuiltTiles(res.tiles);
@@ -1117,7 +1278,7 @@ export default function App() {
           </div>
           <div className="brand-title">
             <span className="brand-name">WorldForge</span>
-            <span className="brand-tag">v0.8.0</span>
+            <span className="brand-tag">v0.9.0</span>
           </div>
         </div>
 
@@ -1194,6 +1355,7 @@ export default function App() {
             scale={scale}
             maxTiles={maxTiles}
             geojson={selectedPlace.geojson}
+            routePoints={activeRoute?.points ?? null}
             theme={theme}
             leftHudOpen={leftHudOpen}
             rightHudOpen={rightHudOpen}
@@ -1836,6 +1998,85 @@ export default function App() {
                     <House size={13} />
                     Pin Current Map Center as Home Spawn
                   </button>
+                )}
+              </div>
+
+              <div className="field-group">
+                <div className="field-head">
+                  <span>Point-to-Point Route Drive</span>
+                  <span className="field-hint">
+                    {activeRoute
+                      ? `${activeRoute.corridorTiles} sectors`
+                      : "Corridor"}
+                  </span>
+                </div>
+                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                  <input
+                    type="text"
+                    className="text-input"
+                    aria-label="Route start address or lat, lon"
+                    placeholder="From (e.g. Times Square, NY or lat, lon)"
+                    value={routeFromQuery}
+                    onChange={(e) => setRouteFromQuery(e.target.value)}
+                  />
+                  <div className="pbf-row">
+                    <input
+                      type="text"
+                      className="text-input"
+                      aria-label="Route destination address or lat, lon"
+                      placeholder="To (e.g. Brooklyn Bridge, NY or lat, lon)"
+                      value={routeToQuery}
+                      onChange={(e) => setRouteToQuery(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          void handlePlanRoute();
+                        }
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className="btn secondary compact"
+                      disabled={
+                        busy ||
+                        routePlanning ||
+                        routeFromQuery.trim().length === 0 ||
+                        routeToQuery.trim().length === 0
+                      }
+                      onClick={() => void handlePlanRoute()}
+                      aria-label="Plan Route"
+                    >
+                      {routePlanning ? (
+                        <SpinnerGap size={13} className="spin" />
+                      ) : (
+                        <PathIcon size={13} />
+                      )}
+                      Route
+                    </button>
+                  </div>
+                </div>
+                {activeRoute && (
+                  <div className="banner ok">
+                    <PathIcon size={15} weight="bold" />
+                    <span>
+                      <strong>{activeRoute.distanceKm.toFixed(1)} km</strong> ·{" "}
+                      {activeRoute.corridorTiles}/{activeRoute.estimatedTiles}{" "}
+                      corridor sectors
+                    </span>
+                    <button
+                      type="button"
+                      className="banner-action"
+                      onClick={() => {
+                        cancelPendingRoutePlan();
+                        setActiveRoute(null);
+                        setScsValidation(null);
+                        setLastExportedScsKey(null);
+                      }}
+                      aria-label="Clear route corridor"
+                    >
+                      Clear
+                    </button>
+                  </div>
                 )}
               </div>
 

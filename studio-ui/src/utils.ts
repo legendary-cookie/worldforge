@@ -193,13 +193,13 @@ export function estimateBuildingRetention(
 export function defaultBuildingBudgetForTier(tier: string): number {
   switch (tier) {
     case "ultra-light":
-      return 400;
+      return 600;
     case "high":
-      return 3000;
+      return 3500;
     case "ultra":
       return 6000;
     default:
-      return 1200;
+      return 1800;
   }
 }
 
@@ -421,10 +421,50 @@ export function summarizeValidationMetrics(
   }
 
   const procBld = num("procedural_building_count");
+  const procBlocks = num("procedural_block_count");
   if (procBld !== null && procBld > 0) {
     pills.push({
       label: "Custom Homes",
-      value: `${procBld} exact 3D`,
+      value:
+        procBlocks !== null && procBlocks > 0
+          ? `${procBld} in ${procBlocks} blocks`
+          : `${procBld} exact 3D`,
+      tone: "ok",
+    });
+  }
+
+  const walkDraped = num("walk_path_segments_draped");
+  if (walkDraped !== null && walkDraped > 0) {
+    pills.push({
+      label: "Walk Paths",
+      value: `${walkDraped} draped`,
+      tone: "ok",
+    });
+  }
+
+  const zebras = num("zebra_crosswalk_count");
+  if (zebras !== null && zebras > 0) {
+    pills.push({
+      label: "Crosswalks",
+      value: `${zebras} zebra`,
+      tone: "ok",
+    });
+  }
+
+  const aprons = num("sidewalk_apron_count");
+  if (aprons !== null && aprons > 0) {
+    pills.push({
+      label: "Sidewalks",
+      value: `${aprons} curb aprons`,
+      tone: "ok",
+    });
+  }
+
+  const stepped = num("stepped_part_count");
+  if (stepped !== null && stepped > 0) {
+    pills.push({
+      label: "3D Towers",
+      value: `${stepped} tiers`,
       tone: "ok",
     });
   }

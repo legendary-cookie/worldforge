@@ -2695,6 +2695,11 @@ public class ExporterScsTests(ITestOutputHelper output)
             File.WriteAllBytes(badDds, fakeHdr);
             Assert.Contains("byte length", ModVerifier.ValidateDxt1DdsFile(badDds));
 
+            // P1-9: bogus huge mipCount (e.g. uint.MaxValue) must fail immediately without billion-iteration DoS!
+            BitConverter.GetBytes(uint.MaxValue).CopyTo(fakeHdr, 28);
+            File.WriteAllBytes(badDds, fakeHdr);
+            Assert.Contains("invalid mip count", ModVerifier.ValidateDxt1DdsFile(badDds));
+
             // Real generated procedural asset passes DDS validation cleanly
             var reg = new ProceduralBuildingGenerator.CustomAssetRegistry(tmp);
             var tok = reg.EmitBuildingModel(
@@ -2706,6 +2711,115 @@ public class ExporterScsTests(ITestOutputHelper output)
             var dds = Path.Combine(tmp, "model", "wf_custom", "wf_asian_hdb.dds");
             Assert.Null(ModVerifier.ValidateDxt1DdsFile(dds));
             Assert.Equal(174904L, new FileInfo(dds).Length);
+        }
+        finally
+        {
+            if (Directory.Exists(tmp)) Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void RealEts2_V090_BlockBatchedUniqueCity_SteppedParts_NightWindows_And_GoogleMapsGround()
+    {
+        var probe = GameProbe.Probe(null, "ets2");
+        if (!probe.Found) return;
+
+        var tmp = Path.Combine(Path.GetTempPath(), "wf_scs_v090_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tmp);
+        try
+        {
+            var manifest = new ManifestDto(
+                "1.0.0", 40.7549, -73.9840, "OneToOne", "Balanced", 4000.0, ["t+0000+0000"],
+                [new AttributionDto("OpenStreetMap", "ODbL", false)],
+                OriginSwLat: 40.740, OriginSwLon: -74.000);
+
+            var buildings = new List<BuildingDto>();
+            ulong bid = 1;
+            // 24 dense unique Manhattan buildings inside a real 115m Midtown block between 42nd St (z=900) & 43rd St (z=1030)!
+            for (var r = 0; r < 4; r++)
+            {
+                for (var c = 0; c < 6; c++)
+                {
+                    var bx = 620.0 + c * 22.0;
+                    var bz = 924.0 + r * 22.0;
+                    buildings.Add(new BuildingDto(
+                        bid++, 18f + (r + c) * 6f,
+                        [[bx, bz], [bx + 17, bz], [bx + 17, bz + 16], [bx, bz + 16]],
+                        UseKind: c % 2 == 0 ? "commercial" : "apartments",
+                        GroundY: 14f,
+                        RoofShape: "flat",
+                        Material: c % 3 == 0 ? "glass" : "brick"));
+                }
+            }
+            // Stepped 3D skyscraper podium + cantilevered upper tower (building:part with min_height_m = 30m)
+            buildings.Add(new BuildingDto(
+                (1UL << 61) | 500UL, 30f,
+                [[420, 960], [475, 960], [475, 1015], [420, 1015]],
+                UseKind: "office", GroundY: 14f, Landmark: true, RoofShape: "flat", Material: "stone", MinHeightM: 0f));
+            buildings.Add(new BuildingDto(
+                (1UL << 61) | 501UL, 185f,
+                [[435, 975], [460, 975], [460, 1000], [435, 1000]],
+                UseKind: "office", GroundY: 14f, Landmark: true, RoofShape: "flat", Material: "glass", MinHeightM: 30f));
+
+            var props = new List<PropDto>
+            {
+                new(1, "walkway", 650, 14, 922, Subkind: "footway", PointsXy: [[610, 922], [790, 922]]),
+                new(2, "walkway", 650, 14, 1055, Subkind: "cycleway", PointsXy: [[610, 1055], [790, 1055]]),
+                new(3, "crosswalk", 720, 14, 900, Subkind: "zebra"),
+                new(4, "crosswalk", 1000, 14, 980, Subkind: "zebra"),
+                new(5, "plaza", 1100, 14, 960, Subkind: "square", PointsXy: [[1060, 935], [1140, 935], [1140, 985], [1060, 985]]),
+                new(6, "parking", 1220, 14, 960, Subkind: "surface", PointsXy: [[1180, 935], [1260, 935], [1260, 985], [1180, 985]]),
+                new(7, "pitch", 1340, 14, 960, Subkind: "tennis", PointsXy: [[1310, 935], [1370, 935], [1370, 985], [1310, 985]]),
+                new(8, "shop_sign", 700, 14, 918, Subkind: "Bryant Bakery|cafe"),
+                new(9, "shop_sign", 840, 14, 918, Subkind: "Midtown Hotel|hotel"),
+                new(10, "street_sign", 750, 14, 900, Subkind: "5th Avenue", PointsXy: [[600, 900], [900, 900]]),
+                new(11, "fuel", 1480, 14, 900),
+            };
+
+            var ds = new IrDataset(
+                manifest,
+                [
+                    new TileVectorsDto(
+                        "t+0000+0000",
+                        [
+                            new RoadDto(1, "primary", 4, 14.0f, [[200.0, 14.0, 900.0], [1800.0, 14.0, 900.0]]),
+                            new RoadDto(2, "secondary", 2, 7.5f, [[1000.0, 14.0, 300.0], [1000.0, 14.0, 1600.0]]),
+                            new RoadDto(3, "residential", 2, 6.5f, [[200.0, 14.0, 1035.0], [1000.0, 14.0, 1035.0]]),
+                        ],
+                        buildings,
+                        props,
+                        EconomyAdmin: [new EconomyAdminDto(1, "city", "MidtownTest", 1000.0, 900.0)],
+                        Elevation: new ElevationGridDto(8, 8, Enumerable.Repeat(14f, 64).ToArray()),
+                        Junctions: [new JunctionDto(1, "FourWay", 1000.0, 14.0, 900.0, [0, Math.PI / 2, Math.PI, -Math.PI / 2])])
+                ]);
+
+            var res = ScsMapBuilder.Export(ds, tmp, "v090_nyc", "base", "balanced", "ets2", null, true);
+            Assert.True(res.ProceduralBuildingCount >= 22, $"Expected >= 22 unique block-batched buildings, got {res.ProceduralBuildingCount}");
+            Assert.True(res.ProceduralBlockCount >= 1 && res.ProceduralBlockCount < res.ProceduralBuildingCount,
+                $"Expected buildings batched into fewer .pmd blocks ({res.ProceduralBlockCount} blocks for {res.ProceduralBuildingCount} buildings)");
+            Assert.True(res.SteppedPartCount >= 2, $"Expected >= 2 stepped 3D building:part tiers, got {res.SteppedPartCount}");
+            Assert.True(res.GroundBlockCount >= 1, $"Expected >= 1 wfg* Google Maps ground block, got {res.GroundBlockCount}");
+            Assert.True(res.SidewalkApronCount >= 15, $"Expected >= 15 curb-to-building concrete sidewalk aprons, got {res.SidewalkApronCount}");
+            Assert.True(res.WalkPathSegmentsDraped >= 2, $"Expected >= 2 draped walk paths, got {res.WalkPathSegmentsDraped}");
+            Assert.True(res.ZebraCrosswalkCount >= 1, $"Expected >= 1 painted zebra crosswalk, got {res.ZebraCrosswalkCount}");
+
+            var verify = ModVerifier.Verify(tmp, "v090_nyc", "ets2");
+            Assert.True(verify.Valid, verify.Message);
+            Assert.Empty(verify.Validation!.Errors);
+
+            var ext = Path.Combine(tmp, "ext");
+            System.IO.Compression.ZipFile.ExtractToDirectory(res.ScsArchivePath, ext);
+            Assert.True(File.Exists(Path.Combine(ext, "model", "wf_custom", "wf_windows_night.mat")));
+            Assert.Contains("eut2.lightmap.night.rfx", File.ReadAllText(Path.Combine(ext, "model", "wf_custom", "wf_windows_night.mat")));
+            Assert.True(File.Exists(Path.Combine(ext, "model", "wf_custom", "wf_gnd_sidewalk.mat")));
+            Assert.Contains("eut2.dif.decal.over.rfx", File.ReadAllText(Path.Combine(ext, "model", "wf_custom", "wf_gnd_sidewalk.mat")));
+            Assert.Contains("eut2.dif.spec.add.env.rfx", File.ReadAllText(Path.Combine(ext, "model", "wf_custom", "wf_us_glass.mat")));
+
+            var map = TruckLib.ScsMap.Map.Open(Path.Combine(ext, "map", "v090_nyc.mbd"));
+            var wfgModels = map.MapItems.Values.OfType<TruckLib.ScsMap.Model>()
+                .Where(m => m.Name.ToString().StartsWith("wfg", StringComparison.OrdinalIgnoreCase)).ToList();
+            Assert.NotEmpty(wfgModels);
+            Assert.All(wfgModels, m => Assert.False(m.Collision));
         }
         finally
         {

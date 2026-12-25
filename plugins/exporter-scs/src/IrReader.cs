@@ -47,7 +47,8 @@ public sealed record BuildingDto(
     [property: JsonPropertyName("roof_shape")] string? RoofShape = null,
     [property: JsonPropertyName("roof_color")] string? RoofColor = null,
     [property: JsonPropertyName("material")] string? Material = null,
-    [property: JsonPropertyName("floors")] ushort Floors = 2);
+    [property: JsonPropertyName("floors")] ushort Floors = 2,
+    [property: JsonPropertyName("min_height_m")] float MinHeightM = 0f);
 
 public sealed record PropDto(
     [property: JsonPropertyName("id")] ulong Id,

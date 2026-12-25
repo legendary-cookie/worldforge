@@ -104,6 +104,7 @@ mod tests {
         let mut buildings = vec![BuildingFeature {
             id: 1,
             height_m: 10.0,
+            min_height_m: 0.0,
             ground_y: 0.0,
             floors: 3,
             roof_shape: "flat".to_string(),
@@ -115,6 +116,23 @@ mod tests {
         }];
         clear_and_align_buildings(&roads, &mut buildings, 2.0);
         assert!(buildings[0].footprint_xy[0][1] >= 7.0);
+
+        // Elevated building:part (min_height_m >= 5.5m skybridge) must NOT be displaced off its supports!
+        let mut elevated = vec![BuildingFeature {
+            id: 2,
+            height_m: 40.0,
+            min_height_m: 12.0,
+            ground_y: 0.0,
+            floors: 8,
+            roof_shape: "flat".to_string(),
+            roof_color: "#555555".to_string(),
+            material: "glass".to_string(),
+            use_kind: "yes".to_string(),
+            landmark: false,
+            footprint_xy: vec![[40.0, -4.0], [50.0, -4.0], [50.0, 4.0], [40.0, 4.0]],
+        }];
+        clear_and_align_buildings(&roads, &mut elevated, 2.0);
+        assert!((elevated[0].footprint_xy[0][1] - (-4.0)).abs() < 1e-6);
     }
 
     #[test]
@@ -231,6 +249,7 @@ mod tests {
                     buildings: vec![BuildingFeature {
                         id: 10,
                         height_m,
+                        min_height_m: 0.0,
                         ground_y: 0.0,
                         floors: 4,
                         roof_shape: "flat".to_string(),
@@ -462,6 +481,7 @@ mod tests {
         let mut buildings = vec![BuildingFeature {
             id: 1,
             height_m: 10.0,
+            min_height_m: 0.0,
             ground_y: 0.0,
             floors: 3,
             roof_shape: "flat".to_string(),

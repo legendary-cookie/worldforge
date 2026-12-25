@@ -104,6 +104,7 @@ mod tests {
             buildings: vec![BuildingFeature {
                 id: 20,
                 height_m: 15.0,
+                min_height_m: 0.0,
                 ground_y: 0.0,
                 floors: 4,
                 roof_shape: "gabled".to_string(),

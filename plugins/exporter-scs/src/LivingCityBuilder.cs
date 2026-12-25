@@ -293,9 +293,16 @@ internal static class LivingCityBuilder
         var tokenPlacementCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         var categoryPositions = new Dictionary<string, List<Vector2>>(StringComparer.OrdinalIgnoreCase);
 
-        // 1. OSM landmark buildings (churches, castles, towers, stadiums, train stations, museums, wikidata)
+        // 1. OSM landmark buildings (explicit churches, castles, towers, stadiums, train stations)
+        //    Skip stepped 3D building:part IDs (bit 61) and generic civic/skyscraper buildings so exact custom .pmg renders them!
+        const ulong buildingPartIdBit = 1UL << 61;
         var lmBuildings = tile.Buildings
-            .Where(b => b.Landmark && b.FootprintXy.Count >= 3)
+            .Where(b => b.Landmark
+                && (b.Id & buildingPartIdBit) == 0
+                && b.FootprintXy.Count >= 3
+                && (b.UseKind ?? "").ToLowerInvariant() is
+                    "church" or "cathedral" or "chapel" or "basilica" or "mosque" or "temple"
+                    or "castle" or "palace" or "tower" or "stadium" or "station" or "train_station")
             .OrderByDescending(b => b.HeightM)
             .ThenBy(b => b.Id)
             .ToList();
@@ -446,7 +453,8 @@ internal static class LivingCityBuilder
         Func<float, float, float>? sampleConformedSurfaceY,
         bool isLeftHandTraffic,
         HashSet<string> outUniqueModels,
-        HashSet<string> outUniqueLookVariants)
+        HashSet<string> outUniqueLookVariants,
+        bool skipSurfaceWalkwaySplines = false)
     {
         var parkAreaCount = 0;
         var playgroundPropCount = 0;
@@ -684,9 +692,9 @@ internal static class LivingCityBuilder
             }
         }
 
-        // 4. OSM SURFACE WALKWAYS (footway/pedestrian/cycleway) rendered via verified 3m tiled pavement splines (non-drivable!)
+        // 4. OSM SURFACE WALKWAYS (skipped when v0.9.0 CityGroundDecalBuilder already drapes 100% of walk paths as crisp .pmg ribbons!)
         var walkwayScheme = assets.SchemeWalkwayPavement ?? assets.SchemeWalkwayHex;
-        if (!string.IsNullOrWhiteSpace(walkwayScheme))
+        if (!skipSurfaceWalkwaySplines && !string.IsNullOrWhiteSpace(walkwayScheme))
         {
             var walkways = tile.Props.Where(p => p.Kind == "walkway" && p.PointsXy is { Count: >= 2 }).Take(90).ToList();
             const int maxWalkwaySegsPerTile = 160;
@@ -1183,15 +1191,38 @@ internal static class LivingCityBuilder
         var streetSigns = tile.Props
             .Where(pr => pr.Kind == "street_sign" && !string.IsNullOrWhiteSpace(pr.Subkind))
             .OrderBy(pr => Vector2.DistanceSquared(new Vector2((float)pr.X + offX, (float)pr.Z + offZ), spawnPos2D))
-            .Take(120)
+            .Take(140)
             .ToList();
         foreach (var p in streetSigns)
         {
-            if (placed >= 36) break;
+            if (placed >= 38) break;
             var pt = new Vector2((float)p.X + offX, (float)p.Z + offZ);
             var nameOnly = p.Subkind!.Split('|')[0].Trim();
             if (!usedLabels.Add(nameOnly)) continue;
-            TryAddEditableSign(pt, nameOnly, "1443", "sign_templ.s_w_citypart", 2332557311u, "ml4", minSpacing: 72f);
+            TryAddEditableSign(pt, nameOnly, "1443", "sign_templ.s_w_citypart", 2332557311u, "ml4", minSpacing: 65f);
+        }
+
+        // 5. v0.9.0 Street-View Real OSM Shop / Restaurant / Hotel / Museum / Landmark Place Signs!
+        var shopSigns = tile.Props
+            .Where(pr => pr.Kind == "shop_sign" && !string.IsNullOrWhiteSpace(pr.Subkind))
+            .OrderBy(pr => Vector2.DistanceSquared(new Vector2((float)pr.X + offX, (float)pr.Z + offZ), spawnPos2D))
+            .Take(160)
+            .ToList();
+        var shopPlaced = 0;
+        foreach (var p in shopSigns)
+        {
+            if (shopPlaced >= 24) break;
+            var pt = new Vector2((float)p.X + offX, (float)p.Z + offZ);
+            var parts = p.Subkind!.Split('|', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            if (parts.Length == 0) continue;
+            var shopName = parts[0];
+            var cat = parts.Length >= 2 ? parts[1] : "shop";
+            if (!usedLabels.Add(shopName)) continue;
+            var useBlueBoard = cat is "hotel" or "museum" or "hospital" or "school";
+            var added = useBlueBoard
+                ? TryAddEditableSign(pt, shopName, "1430", "sign_templ.city_start_b", 1347026944u, "ml4", minSpacing: 52f)
+                : TryAddEditableSign(pt, shopName, "1443", "sign_templ.s_w_citypart", 2332557311u, "ml4", minSpacing: 48f);
+            if (added) shopPlaced++;
         }
 
         return placed;
@@ -1301,7 +1332,7 @@ internal static class LivingCityBuilder
             var clean3D = bestChain;
             if (clean3D.Count < 2 || bestLen < 18f) return false;
             var mid = new Vector2((clean3D[0].X + clean3D[^1].X) * 0.5f, (clean3D[0].Z + clean3D[^1].Z) * 0.5f);
-            if (placedCenters.Any(c => Vector2.DistanceSquared(c, mid) < 40f * 40f)) return false;
+            if (placedCenters.Any(c => Vector2.DistanceSquared(c, mid) < 28f * 28f)) return false;
 
             var mv = Mover.Add(map, clean3D, new Token(moverTok), "default", "");
             mv.Speed = speed;
@@ -1331,24 +1362,24 @@ internal static class LivingCityBuilder
             var walkways = tile.Props
                 .Where(p => p.Kind == "walkway" && p.Subkind != "cycleway" && p.PointsXy is { Count: >= 2 })
                 .OrderBy(p => Vector2.DistanceSquared(new Vector2((float)p.X + offX, (float)p.Z + offZ), spawnPos2D))
-                .Take(45);
+                .Take(120);
             foreach (var wk in walkways)
             {
-                if (pedCount >= 14) break;
+                if (pedCount >= 30) break;
                 var pts = wk.PointsXy!.Where(p => p is { Length: >= 2 }).Select(p => new Vector2((float)p[0] + offX, (float)p[1] + offZ)).ToList();
                 var tok = pedPool[(int)((wk.Id + (ulong)pedCount) % (ulong)pedPool.Count)];
-                if (TryAddMoverPath(pts, tok, speed: 1.35f, count: 2, width: 1.4f, viewDist: 260, yBias: 0.05f, checkRoads: true))
+                if (TryAddMoverPath(pts, tok, speed: 1.35f, count: 2, width: 1.4f, viewDist: 280, yBias: 0.05f, checkRoads: true))
                     pedCount++;
             }
             // Also place park strollers inside OSM parks when few walkways exist
-            foreach (var pk in tile.Props.Where(p => p.Kind == "park" && p.PointsXy is { Count: >= 3 }).Take(10))
+            foreach (var pk in tile.Props.Where(p => p.Kind == "park" && p.PointsXy is { Count: >= 3 }).Take(16))
             {
-                if (pedCount >= 18) break;
+                if (pedCount >= 36) break;
                 var (c, rad, _, _) = PolygonBounds(pk.PointsXy!, offX, offZ);
                 var span = Math.Clamp(rad * 0.45f, 16f, 45f);
                 var pts = new List<Vector2> { c + new Vector2(-span, 0), c + new Vector2(0, span * 0.5f), c + new Vector2(span, 0) };
                 var tok = pedPool[(int)((pk.Id + (ulong)pedCount) % (ulong)pedPool.Count)];
-                if (TryAddMoverPath(pts, tok, speed: 1.25f, count: 2, width: 1.8f, viewDist: 260, yBias: 0.05f, checkRoads: true))
+                if (TryAddMoverPath(pts, tok, speed: 1.25f, count: 2, width: 1.8f, viewDist: 280, yBias: 0.05f, checkRoads: true))
                     pedCount++;
             }
         }
@@ -1357,12 +1388,12 @@ internal static class LivingCityBuilder
         if (cycPool.Count > 0)
         {
             var cycCount = 0;
-            foreach (var cw in tile.Props.Where(p => p.Kind == "walkway" && p.Subkind == "cycleway" && p.PointsXy is { Count: >= 2 }).Take(20))
+            foreach (var cw in tile.Props.Where(p => p.Kind == "walkway" && p.Subkind == "cycleway" && p.PointsXy is { Count: >= 2 }).Take(40))
             {
-                if (cycCount >= 6) break;
+                if (cycCount >= 12) break;
                 var pts = cw.PointsXy!.Where(p => p is { Length: >= 2 }).Select(p => new Vector2((float)p[0] + offX, (float)p[1] + offZ)).ToList();
                 var tok = cycPool[(int)((cw.Id + (ulong)cycCount) % (ulong)cycPool.Count)];
-                if (TryAddMoverPath(pts, tok, speed: 4.2f, count: 1, width: 1.0f, viewDist: 280, yBias: 0.05f, checkRoads: true))
+                if (TryAddMoverPath(pts, tok, speed: 4.2f, count: 1, width: 1.0f, viewDist: 300, yBias: 0.05f, checkRoads: true))
                     cycCount++;
             }
         }

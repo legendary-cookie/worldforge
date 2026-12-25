@@ -29,6 +29,15 @@ export interface AtlasSearchResult {
   geojson?: unknown;
 }
 
+export interface AtlasRouteResponse {
+  points: [number, number][];
+  distance_km: number;
+  bbox: [number, number, number, number];
+  estimated_tiles: number;
+  corridor_tiles: number;
+  used_live_osrm: boolean;
+}
+
 export interface BuildProjectResponse {
   project_id: string;
   tiles: string[];
@@ -87,6 +96,8 @@ export interface ProjectSummary {
   spawn_lat?: number | null;
   spawn_lon?: number | null;
   spawn_label?: string | null;
+  route_waypoints?: [number, number][] | null;
+  max_tiles?: number | null;
 }
 
 export interface ProgressFrame {
@@ -152,6 +163,27 @@ export async function searchAtlas(
   return res.json();
 }
 
+export async function planAtlasRoute(
+  payload: {
+    from_lat: number;
+    from_lon: number;
+    to_lat: number;
+    to_lon: number;
+    scale: ScaleMode;
+    max_tiles?: number;
+  },
+  signal?: AbortSignal
+): Promise<AtlasRouteResponse> {
+  const res = await fetch("/api/atlas/route", {
+    method: "POST",
+    headers: authHeaders({ "Content-Type": "application/json" }),
+    body: JSON.stringify(payload),
+    signal,
+  });
+  if (!res.ok) throw new Error(await readApiError(res, "Route planning failed"));
+  return res.json();
+}
+
 export async function getSupportedGeofabrikCountries(): Promise<string[]> {
   try {
     const res = await fetch("/api/sources/geofabrik/supported");
@@ -194,6 +226,7 @@ export async function buildProject(
     spawn_lat?: number;
     spawn_lon?: number;
     spawn_label?: string;
+    route_waypoints?: [number, number][];
   }
 ): Promise<BuildProjectResponse> {
   const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/build`, {

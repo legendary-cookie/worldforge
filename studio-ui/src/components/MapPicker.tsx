@@ -5,7 +5,7 @@ import type { ScaleMode } from "../api";
 import { computeSectorGrid, scaleDivisor } from "../data/atlas";
 import { computeGridSlice, normalizeBbox } from "../utils";
 
-export type BasemapStyleId = "fiord" | "dark" | "positron" | "liberty";
+export type BasemapStyleId = "satellite" | "fiord" | "dark" | "positron" | "liberty";
 
 interface MapPickerProps {
   bbox: [number, number, number, number];
@@ -13,6 +13,7 @@ interface MapPickerProps {
   scale: ScaleMode;
   maxTiles: number;
   geojson?: unknown;
+  routePoints?: [number, number][] | null;
   theme: "dark" | "light";
   leftHudOpen: boolean;
   rightHudOpen: boolean;
@@ -20,11 +21,38 @@ interface MapPickerProps {
   onDrawBbox: (bbox: [number, number, number, number]) => void;
 }
 
-const BASEMAP_OPTIONS: { id: BasemapStyleId; label: string; url: string }[] = [
-  { id: "fiord", label: "Fiord", url: "https://tiles.openfreemap.org/styles/fiord" },
-  { id: "dark", label: "Obsidian", url: "https://tiles.openfreemap.org/styles/dark" },
-  { id: "positron", label: "Light", url: "https://tiles.openfreemap.org/styles/positron" },
-  { id: "liberty", label: "Atlas", url: "https://tiles.openfreemap.org/styles/liberty" },
+const SATELLITE_RASTER_STYLE: maplibregl.StyleSpecification = {
+  version: 8,
+  sources: {
+    "esri-world-imagery": {
+      type: "raster",
+      tiles: [
+        "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+      ],
+      tileSize: 256,
+      maxzoom: 18,
+      attribution: "Imagery © Esri, Maxar, Earthstar Geographics",
+    },
+  },
+  layers: [
+    {
+      id: "esri-imagery-layer",
+      type: "raster",
+      source: "esri-world-imagery",
+    },
+  ],
+};
+
+const BASEMAP_OPTIONS: {
+  id: BasemapStyleId;
+  label: string;
+  style: string | maplibregl.StyleSpecification;
+}[] = [
+  { id: "satellite", label: "Satellite", style: SATELLITE_RASTER_STYLE },
+  { id: "fiord", label: "Fiord", style: "https://tiles.openfreemap.org/styles/fiord" },
+  { id: "dark", label: "Obsidian", style: "https://tiles.openfreemap.org/styles/dark" },
+  { id: "positron", label: "Light", style: "https://tiles.openfreemap.org/styles/positron" },
+  { id: "liberty", label: "Atlas", style: "https://tiles.openfreemap.org/styles/liberty" },
 ];
 
 const EMPTY_FC = {
@@ -155,15 +183,42 @@ function makeSectorGridGeoJson(
   };
 }
 
+function makeRouteGeoJson(routePoints?: [number, number][] | null) {
+  if (!routePoints || routePoints.length < 2) {
+    return { type: "FeatureCollection" as const, features: [] };
+  }
+  const coords = routePoints.map(([lat, lon]) => [lon, lat]);
+  return {
+    type: "FeatureCollection" as const,
+    features: [
+      {
+        type: "Feature" as const,
+        properties: { role: "line" },
+        geometry: { type: "LineString" as const, coordinates: coords },
+      },
+      {
+        type: "Feature" as const,
+        properties: { role: "start" },
+        geometry: { type: "Point" as const, coordinates: coords[0] },
+      },
+      {
+        type: "Feature" as const,
+        properties: { role: "end" },
+        geometry: { type: "Point" as const, coordinates: coords[coords.length - 1] },
+      },
+    ],
+  };
+}
+
 function getOverlayColors(styleId: BasemapStyleId) {
   const isLightMap = styleId === "positron" || styleId === "liberty";
   return {
-    accent: isLightMap ? "#0f766e" : "#2dd4bf",
-    glow: isLightMap ? "#14b8a6" : "#5eead4",
+    accent: styleId === "satellite" ? "#38bdf8" : isLightMap ? "#0f766e" : "#2dd4bf",
+    glow: styleId === "satellite" ? "#7dd3fc" : isLightMap ? "#14b8a6" : "#5eead4",
     gridLine: isLightMap ? "#0f172a" : "#e2e8f0",
     drawColor: isLightMap ? "#d97706" : "#fbbf24",
-    fillOpacity: isLightMap ? 0.14 : 0.11,
-    gridFillOpacity: isLightMap ? 0.08 : 0.09,
+    fillOpacity: styleId === "satellite" ? 0.08 : isLightMap ? 0.14 : 0.11,
+    gridFillOpacity: styleId === "satellite" ? 0.06 : isLightMap ? 0.08 : 0.09,
   };
 }
 
@@ -173,6 +228,7 @@ export default function MapPicker({
   scale,
   maxTiles,
   geojson,
+  routePoints,
   theme,
   leftHudOpen,
   rightHudOpen,
@@ -198,6 +254,7 @@ export default function MapPicker({
     scale,
     maxTiles,
     geojson,
+    routePoints,
     basemap,
     theme,
     drawMode,
@@ -211,6 +268,7 @@ export default function MapPicker({
     scale,
     maxTiles,
     geojson,
+    routePoints,
     basemap,
     theme,
     drawMode,
@@ -350,14 +408,61 @@ export default function MapPicker({
         },
       });
     }
+
+    if (!map.getSource("wf-route")) {
+      map.addSource("wf-route", {
+        type: "geojson",
+        data: makeRouteGeoJson(latestPropsRef.current.routePoints) as never,
+      });
+      map.addLayer({
+        id: "wf-route-glow",
+        type: "line",
+        source: "wf-route",
+        filter: ["==", ["get", "role"], "line"],
+        paint: {
+          "line-color": "#38bdf8",
+          "line-width": 9,
+          "line-blur": 4,
+          "line-opacity": 0.45,
+        },
+      });
+      map.addLayer({
+        id: "wf-route-line",
+        type: "line",
+        source: "wf-route",
+        filter: ["==", ["get", "role"], "line"],
+        paint: {
+          "line-color": "#22d3ee",
+          "line-width": 3.5,
+        },
+      });
+      map.addLayer({
+        id: "wf-route-pins",
+        type: "circle",
+        source: "wf-route",
+        filter: ["!=", ["get", "role"], "line"],
+        paint: {
+          "circle-radius": 6,
+          "circle-color": [
+            "match",
+            ["get", "role"],
+            "start",
+            "#10b981",
+            "#f43f5e",
+          ],
+          "circle-stroke-width": 2,
+          "circle-stroke-color": "#ffffff",
+        },
+      });
+    }
   };
 
   useEffect(() => {
     if (!containerRef.current || mapRef.current) return;
 
     const initialStyle =
-      BASEMAP_OPTIONS.find((b) => b.id === latestPropsRef.current.basemap)?.url ??
-      BASEMAP_OPTIONS[0].url;
+      BASEMAP_OPTIONS.find((b) => b.id === latestPropsRef.current.basemap)?.style ??
+      BASEMAP_OPTIONS[1].style;
 
     const map = new maplibregl.Map({
       container: containerRef.current,
@@ -509,11 +614,11 @@ export default function MapPicker({
     }
     const map = mapRef.current;
     if (!map) return;
-    const styleUrl = BASEMAP_OPTIONS.find((b) => b.id === basemap)?.url;
-    if (!styleUrl) return;
+    const styleDef = BASEMAP_OPTIONS.find((b) => b.id === basemap)?.style;
+    if (!styleDef) return;
     fallbackAppliedRef.current = false;
     loadedRef.current = false;
-    map.setStyle(styleUrl, { diff: false });
+    map.setStyle(styleDef, { diff: false });
   }, [basemap]);
 
   useEffect(() => {
@@ -528,6 +633,10 @@ export default function MapPicker({
     if (gSrc) {
       gSrc.setData(makeSectorGridGeoJson(bbox, scale, maxTiles) as never);
     }
+    const rSrc = map.getSource("wf-route") as maplibregl.GeoJSONSource | undefined;
+    if (rSrc) {
+      rSrc.setData(makeRouteGeoJson(routePoints) as never);
+    }
 
     const [south, west, north, east] = bbox;
     map.fitBounds(
@@ -537,7 +646,7 @@ export default function MapPicker({
       ],
       { padding: computePadding(), duration: 600 }
     );
-  }, [bbox, scale, maxTiles, geojson]);
+  }, [bbox, scale, maxTiles, geojson, routePoints]);
 
   const handleFitSelection = () => {
     const map = mapRef.current;

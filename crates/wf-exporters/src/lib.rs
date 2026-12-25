@@ -315,6 +315,7 @@ mod tests {
                 buildings: vec![BuildingFeature {
                     id: 2,
                     height_m: 12.0,
+                    min_height_m: 0.0,
                     ground_y: 8.0,
                     floors: 3,
                     roof_shape: "flat".to_string(),
@@ -625,6 +626,7 @@ mod tests {
         let shared = BuildingFeature {
             id: 777,
             height_m: 12.0,
+            min_height_m: 0.0,
             ground_y: 0.0,
             floors: 3,
             roof_shape: "flat".to_string(),
@@ -710,6 +712,7 @@ mod tests {
                 buildings: vec![BuildingFeature {
                     id: 9,
                     height_m: 10.0,
+                    min_height_m: 0.0,
                     ground_y: 0.0,
                     floors: 3,
                     roof_shape: "flat".to_string(),
@@ -947,6 +950,7 @@ mod tests {
                 buildings: vec![BuildingFeature {
                     id: 99,
                     height_m: 15.0,
+                    min_height_m: 0.0,
                     ground_y: 40.0,
                     floors: 4,
                     roof_shape: "flat".to_string(),

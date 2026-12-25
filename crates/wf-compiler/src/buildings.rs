@@ -48,7 +48,9 @@ pub fn clear_and_align_buildings(
     let tree = RTree::bulk_load(segs);
 
     for b in buildings.iter_mut() {
-        if b.footprint_xy.is_empty() {
+        // Elevated building:part tiers (e.g. skybridges / cantilevered crowns >= 5.5m above street)
+        // clear trucks naturally and must not be displaced away from their supporting podium/towers.
+        if b.footprint_xy.is_empty() || b.min_height_m >= 5.5 {
             continue;
         }
         let min_x = b
@@ -269,6 +271,7 @@ pub fn synthesize_sparse_buildings_with_seed(
                 buildings.push(BuildingFeature {
                     id: next_id,
                     height_m: if is_major { 16.0 } else { 8.0 },
+                    min_height_m: 0.0,
                     ground_y: 0.0,
                     floors: if is_major { 5 } else { 2 },
                     roof_shape: "flat".to_string(),

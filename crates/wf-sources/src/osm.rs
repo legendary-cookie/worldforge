@@ -495,6 +495,173 @@ const PROP_ID_NODE: u64 = 1u64 << 60;
 const PROP_ID_WAY: u64 = 2u64 << 60;
 const PROP_ID_REL: u64 = 3u64 << 60;
 const PROP_ID_SIGN: u64 = 4u64 << 60;
+const PROP_ID_SHOP: u64 = 6u64 << 60;
+const BUILDING_PART_ID_BIT: u64 = 1u64 << 61;
+
+fn is_active_building_part(tags: &HashMap<String, String>) -> bool {
+    tags.get("building:part")
+        .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "" | "no" | "false"))
+        .unwrap_or(false)
+}
+
+pub fn parse_min_height_m(tags: &HashMap<String, String>, height_m: f32) -> f32 {
+    let raw = if let Some(mh) = tags
+        .get("min_height")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        let lower = mh.to_ascii_lowercase();
+        if let Some(v) = lower
+            .strip_suffix("ft")
+            .or_else(|| lower.strip_suffix('\''))
+        {
+            v.trim().parse::<f32>().ok().map(|ft| ft * 0.3048)
+        } else if let Some(v) = lower.strip_suffix('m') {
+            v.trim().parse::<f32>().ok()
+        } else {
+            lower.parse::<f32>().ok()
+        }
+    } else {
+        tags.get("building:min_level")
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .map(|ml| ml * 3.2)
+    };
+    raw.unwrap_or(0.0).clamp(0.0, (height_m - 1.5).max(0.0))
+}
+
+fn classify_shop_or_poi_category(tags: &HashMap<String, String>) -> Option<&'static str> {
+    if let Some(shop) = tags.get("shop").map(|s| s.trim())
+        && !shop.is_empty()
+        && shop != "no"
+    {
+        return Some(match shop {
+            "supermarket" | "convenience" | "department_store" | "mall" => "market",
+            "bakery" | "coffee" | "tea" | "confectionery" => "cafe",
+            _ => "shop",
+        });
+    }
+    if let Some(amen) = tags.get("amenity").map(String::as_str) {
+        return match amen {
+            "restaurant" | "cafe" | "fast_food" | "pub" | "bar" | "food_court" => Some("food"),
+            "bank" | "pharmacy" | "cinema" | "theatre" | "library" | "post_office" => Some("civic"),
+            "hospital" | "clinic" => Some("hospital"),
+            "school" | "university" | "college" => Some("school"),
+            _ => None,
+        };
+    }
+    if let Some(tour) = tags.get("tourism").map(String::as_str) {
+        return match tour {
+            "hotel" | "motel" | "hostel" | "guest_house" => Some("hotel"),
+            "museum" | "gallery" | "attraction" => Some("museum"),
+            _ => None,
+        };
+    }
+    None
+}
+
+fn push_shop_sign_prop(
+    props: &mut Vec<PropFeature>,
+    id: u64,
+    x: f64,
+    y: f64,
+    tags: &HashMap<String, String>,
+) {
+    let Some(cat) = classify_shop_or_poi_category(tags) else {
+        return;
+    };
+    let Some(name) = pick_display_name(tags) else {
+        return;
+    };
+    let clean: String = name.replace('|', " ").trim().chars().take(22).collect();
+    if clean.len() < 2 {
+        return;
+    }
+    props.push(PropFeature {
+        id: PROP_ID_SHOP | (id & 0x0FFF_FFFF_FFFF_FFFF),
+        kind: "shop_sign".to_string(),
+        x,
+        y: 0.0,
+        z: y,
+        heading_rad: 0.0,
+        subkind: format!("{clean}|{cat}"),
+        points_xy: Vec::new(),
+        z_layer: 0,
+    });
+}
+
+/// Applies the OSM Simple 3D Buildings rule: when a full-height outer `building=*` shell contains
+/// `>= 2` stepped `building:part` centroids inside its footprint, drop the redundant outer box so
+/// multi-tier landmarks (Empire State, Marina Bay Sands, One WTC) render their real 3D silhouettes.
+pub fn dedup_building_parts(buildings: &mut Vec<BuildingFeature>) {
+    const CELL_M: f64 = 100.0;
+    let mut part_grid: HashMap<(i32, i32), Vec<[f64; 2]>> = HashMap::new();
+    let mut part_count = 0usize;
+    for b in buildings.iter() {
+        if (b.id & BUILDING_PART_ID_BIT) == 0 || b.footprint_xy.len() < 3 {
+            continue;
+        }
+        let n = b.footprint_xy.len() as f64;
+        let cx = b.footprint_xy.iter().map(|p| p[0]).sum::<f64>() / n;
+        let cy = b.footprint_xy.iter().map(|p| p[1]).sum::<f64>() / n;
+        let gx = (cx / CELL_M).floor() as i32;
+        let gy = (cy / CELL_M).floor() as i32;
+        part_grid.entry((gx, gy)).or_default().push([cx, cy]);
+        part_count += 1;
+    }
+    if part_count < 2 {
+        return;
+    }
+    buildings.retain(|b| {
+        if (b.id & BUILDING_PART_ID_BIT) != 0 || b.footprint_xy.len() < 3 {
+            return true;
+        }
+        let min_x = b
+            .footprint_xy
+            .iter()
+            .map(|p| p[0])
+            .fold(f64::INFINITY, f64::min);
+        let max_x = b
+            .footprint_xy
+            .iter()
+            .map(|p| p[0])
+            .fold(f64::NEG_INFINITY, f64::max);
+        let min_y = b
+            .footprint_xy
+            .iter()
+            .map(|p| p[1])
+            .fold(f64::INFINITY, f64::min);
+        let max_y = b
+            .footprint_xy
+            .iter()
+            .map(|p| p[1])
+            .fold(f64::NEG_INFINITY, f64::max);
+        let gx0 = (min_x / CELL_M).floor() as i32;
+        let gx1 = (max_x / CELL_M).floor() as i32;
+        let gy0 = (min_y / CELL_M).floor() as i32;
+        let gy1 = (max_y / CELL_M).floor() as i32;
+        let mut inside_parts = 0usize;
+        for gy in gy0..=gy1 {
+            for gx in gx0..=gx1 {
+                if let Some(cell) = part_grid.get(&(gx, gy)) {
+                    for c in cell {
+                        if c[0] >= min_x
+                            && c[0] <= max_x
+                            && c[1] >= min_y
+                            && c[1] <= max_y
+                            && point_in_poly_2d(c[0], c[1], &b.footprint_xy)
+                        {
+                            inside_parts += 1;
+                            if inside_parts >= 2 {
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        true
+    });
+}
 
 fn make_point_prop(id: u64, kind: &str, subkind: &str, x: f64, y: f64) -> PropFeature {
     PropFeature {
@@ -646,9 +813,11 @@ fn make_building_from_tags(
         .and_then(|v| v.parse::<u16>().ok())
         .unwrap_or(2);
     let height_m = parse_height_m(tags.get("height").map(String::as_str), floors);
+    let min_height_m = parse_min_height_m(tags, height_m);
     let landmark_cls = classify_landmark_use_kind(tags);
     let raw_use = tags
         .get("building")
+        .or_else(|| tags.get("building:part"))
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_else(|| "yes".to_string());
     let use_kind = if let Some(lm) = landmark_cls {
@@ -703,6 +872,7 @@ fn make_building_from_tags(
     BuildingFeature {
         id,
         height_m,
+        min_height_m,
         ground_y: 0.0,
         floors,
         roof_shape: tags
@@ -811,6 +981,7 @@ pub fn parse_overpass_json_full(raw: &str, proj: &LocalProjector) -> Result<OsmE
                     y,
                 ));
             }
+            push_shop_sign_prop(&mut vectors.props, *id, x, y, tags);
         }
     }
 
@@ -831,6 +1002,7 @@ pub fn parse_overpass_json_full(raw: &str, proj: &LocalProjector) -> Result<OsmE
                     continue;
                 }
                 let is_poly_candidate = tags.contains_key("building")
+                    || is_active_building_part(&tags)
                     || tags.contains_key("waterway")
                     || tags.contains_key("natural")
                     || tags.contains_key("landuse")
@@ -860,10 +1032,18 @@ pub fn parse_overpass_json_full(raw: &str, proj: &LocalProjector) -> Result<OsmE
                             pts_xy,
                         );
                     }
-                } else if tags.contains_key("building") {
+                } else if tags.contains_key("building") || is_active_building_part(&tags) {
+                    let is_part = !tags.contains_key("building") && is_active_building_part(&tags);
+                    let bid = if is_part {
+                        BUILDING_PART_ID_BIT | (id & 0x1FFF_FFFF_FFFF_FFFF)
+                    } else {
+                        id
+                    };
+                    let (cx, cy, _) = centroid_and_heading(&pts_xy);
+                    push_shop_sign_prop(&mut vectors.props, id, cx, cy, &tags);
                     vectors
                         .buildings
-                        .push(make_building_from_tags(id, &tags, pts_xy));
+                        .push(make_building_from_tags(bid, &tags, pts_xy));
                 } else if tags.contains_key("railway") {
                     vectors.rails.push(RailFeature {
                         id,
@@ -913,7 +1093,8 @@ pub fn parse_overpass_json_full(raw: &str, proj: &LocalProjector) -> Result<OsmE
     for (id, members, tags) in relations {
         let is_water = tags.get("natural").map(|v| v == "water").unwrap_or(false)
             || tags.contains_key("waterway");
-        let is_building = tags.contains_key("building");
+        let is_bpart = !tags.contains_key("building") && is_active_building_part(&tags);
+        let is_building = tags.contains_key("building") || is_bpart;
         let is_area_prop = matches!(
             tags.get("leisure").map(String::as_str),
             Some(
@@ -946,7 +1127,12 @@ pub fn parse_overpass_json_full(raw: &str, proj: &LocalProjector) -> Result<OsmE
                     points_xy: ring,
                 });
             } else if is_building {
-                let mut bf = make_building_from_tags(out_id, &tags, ring);
+                let bid = if is_bpart {
+                    BUILDING_PART_ID_BIT | (out_id & 0x1FFF_FFFF_FFFF_FFFF)
+                } else {
+                    out_id
+                };
+                let mut bf = make_building_from_tags(bid, &tags, ring);
                 if !tags.contains_key("building:levels") && !tags.contains_key("height") {
                     bf.floors = 3;
                     bf.height_m = 10.0;
@@ -970,6 +1156,7 @@ pub fn parse_overpass_json_full(raw: &str, proj: &LocalProjector) -> Result<OsmE
             }
         }
     }
+    dedup_building_parts(&mut vectors.buildings);
     Ok(OsmExtract {
         vectors,
         landcover_polygons,
@@ -988,6 +1175,7 @@ fn record_pbf_node_features<'a>(
     let mut place_name = None;
     let mut country_code = String::new();
     let mut poi_kind: Option<(&'static str, String)> = None;
+    let mut shop_cat: Option<&'static str> = None;
     let mut is_crossing = false;
     let mut crossing_sub: Option<String> = None;
     for (k, v) in tags {
@@ -1023,14 +1211,38 @@ fn record_pbf_node_features<'a>(
             poi_kind = Some(("bus_stop", "bus_stop".to_string()));
         } else if k == "amenity" && v == "cafe" && poi_kind.is_none() {
             poi_kind = Some(("cafe", "cafe".to_string()));
+            shop_cat = Some("food");
         } else if k == "amenity" && v == "bicycle_parking" && poi_kind.is_none() {
             poi_kind = Some(("bike_parking", "bike_parking".to_string()));
         } else if k == "shop" && v == "kiosk" && poi_kind.is_none() {
             poi_kind = Some(("kiosk", "kiosk".to_string()));
+            shop_cat = Some("shop");
         } else if k == "highway" && v == "crossing" {
             is_crossing = true;
         } else if k == "crossing" && !v.trim().is_empty() {
             crossing_sub = Some(v.trim().to_string());
+        } else if k == "shop" && !v.trim().is_empty() && v != "no" && shop_cat.is_none() {
+            shop_cat = Some(match v {
+                "supermarket" | "convenience" | "department_store" | "mall" => "market",
+                "bakery" | "coffee" | "tea" | "confectionery" => "cafe",
+                _ => "shop",
+            });
+        } else if k == "amenity" && shop_cat.is_none() {
+            shop_cat = match v {
+                "restaurant" | "cafe" | "fast_food" | "pub" | "bar" | "food_court" => Some("food"),
+                "bank" | "pharmacy" | "cinema" | "theatre" | "library" | "post_office" => {
+                    Some("civic")
+                }
+                "hospital" | "clinic" => Some("hospital"),
+                "school" | "university" | "college" => Some("school"),
+                _ => None,
+            };
+        } else if k == "tourism" && shop_cat.is_none() {
+            shop_cat = match v {
+                "hotel" | "motel" | "hostel" | "guest_house" => Some("hotel"),
+                "museum" | "gallery" | "attraction" => Some("museum"),
+                _ => None,
+            };
         }
     }
     if poi_kind.is_none() && is_crossing {
@@ -1038,6 +1250,22 @@ fn record_pbf_node_features<'a>(
             "crosswalk",
             crossing_sub.unwrap_or_else(|| "zebra".to_string()),
         ));
+    }
+    if let (Some(cat), Some(name)) = (shop_cat, place_name.as_deref()) {
+        let clean: String = name.replace('|', " ").trim().chars().take(22).collect();
+        if clean.len() >= 2 {
+            props.push(PropFeature {
+                id: PROP_ID_SHOP | (id & 0x0FFF_FFFF_FFFF_FFFF),
+                kind: "shop_sign".to_string(),
+                x,
+                y: 0.0,
+                z: y,
+                heading_rad: 0.0,
+                subkind: format!("{clean}|{cat}"),
+                points_xy: Vec::new(),
+                z_layer: 0,
+            });
+        }
     }
     if let (Some(kind), Some(name)) = (place_kind, place_name) {
         let side = driving_side_for_country(&country_code).to_string();
@@ -1083,6 +1311,7 @@ where
             is_railway = true;
             is_interesting = true;
         } else if k == "building"
+            || (k == "building:part" && !matches!(v, "" | "no" | "false"))
             || k == "waterway"
             || (k == "natural" && v == "water")
             || (k == "leisure"
@@ -1208,7 +1437,9 @@ pub fn read_osm_pbf_bbox_full(
             for (k, v) in rel.tags() {
                 if (k == "natural" && v == "water") || k == "waterway" {
                     is_water = true;
-                } else if k == "building" {
+                } else if k == "building"
+                    || (k == "building:part" && !matches!(v, "" | "no" | "false"))
+                {
                     is_building = true;
                 } else if (k == "leisure"
                     && matches!(
@@ -1283,10 +1514,18 @@ pub fn read_osm_pbf_bbox_full(
                     pts_xy,
                 );
             }
-        } else if tags.contains_key("building") {
+        } else if tags.contains_key("building") || is_active_building_part(&tags) {
+            let is_part = !tags.contains_key("building") && is_active_building_part(&tags);
+            let bid = if is_part {
+                BUILDING_PART_ID_BIT | (id & 0x1FFF_FFFF_FFFF_FFFF)
+            } else {
+                id
+            };
+            let (cx, cy, _) = centroid_and_heading(&pts_xy);
+            push_shop_sign_prop(&mut vectors.props, id, cx, cy, &tags);
             vectors
                 .buildings
-                .push(make_building_from_tags(id, &tags, pts_xy));
+                .push(make_building_from_tags(bid, &tags, pts_xy));
         } else if tags.contains_key("railway") {
             vectors.rails.push(RailFeature {
                 id,
@@ -1330,7 +1569,8 @@ pub fn read_osm_pbf_bbox_full(
     for (id, outer_ids, tags) in raw_relations {
         let is_water = tags.get("natural").map(|v| v == "water").unwrap_or(false)
             || tags.contains_key("waterway");
-        let is_building = tags.contains_key("building");
+        let is_bpart = !tags.contains_key("building") && is_active_building_part(&tags);
+        let is_building = tags.contains_key("building") || is_bpart;
         let is_area_prop = matches!(
             tags.get("leisure").map(String::as_str),
             Some(
@@ -1359,7 +1599,12 @@ pub fn read_osm_pbf_bbox_full(
                     points_xy: ring,
                 });
             } else if is_building {
-                let mut bf = make_building_from_tags(out_id, &tags, ring);
+                let bid = if is_bpart {
+                    BUILDING_PART_ID_BIT | (out_id & 0x1FFF_FFFF_FFFF_FFFF)
+                } else {
+                    out_id
+                };
+                let mut bf = make_building_from_tags(bid, &tags, ring);
                 if !tags.contains_key("building:levels") && !tags.contains_key("height") {
                     bf.floors = 3;
                     bf.height_m = 10.0;
@@ -1383,6 +1628,7 @@ pub fn read_osm_pbf_bbox_full(
             }
         }
     }
+    dedup_building_parts(&mut vectors.buildings);
     Ok(OsmExtract {
         vectors,
         landcover_polygons,
@@ -1594,7 +1840,7 @@ pub async fn fetch_osm_bbox_full(
     cache: &DiskCache,
     proj: &LocalProjector,
 ) -> Result<OsmExtract> {
-    let key = format!("v7:{south:.5},{west:.5},{north:.5},{east:.5}");
+    let key = format!("v8:{south:.5},{west:.5},{north:.5},{east:.5}");
     if let Some(cached) = cache.get_bytes("overpass", &key)? {
         let raw = String::from_utf8(cached)?;
         return parse_overpass_json_full(&raw, proj);
@@ -1606,11 +1852,11 @@ pub async fn fetch_osm_bbox_full(
         )
     } else {
         format!(
-            "[out:json][timeout:35];(way[\"highway\"~\"motorway|motorway_link|trunk|trunk_link|primary|primary_link|secondary|secondary_link|tertiary|tertiary_link|residential|unclassified|living_street|service|pedestrian|footway|cycleway|steps\"]({south},{west},{north},{east});way[\"building\"]({south},{west},{north},{east});relation[\"building\"]({south},{west},{north},{east});way[\"railway\"]({south},{west},{north},{east});way[\"waterway\"]({south},{west},{north},{east});way[\"natural\"~\"water|wood|scrub|heath|bare_rock|sand|beach|glacier|wetland|grassland\"]({south},{west},{north},{east});relation[\"natural\"=\"water\"]({south},{west},{north},{east});way[\"landuse\"~\"forest|farmland|residential|industrial|commercial|meadow|grass|recreation_ground|quarry|vineyard|orchard\"]({south},{west},{north},{east});way[\"leisure\"~\"park|garden|playground|pitch|recreation_ground|nature_reserve|stadium\"]({south},{west},{north},{east});relation[\"leisure\"~\"park|garden|playground|pitch|recreation_ground|nature_reserve\"]({south},{west},{north},{east});way[\"barrier\"~\"hedge|fence|wall\"]({south},{west},{north},{east});way[\"amenity\"=\"parking\"]({south},{west},{north},{east});relation[\"amenity\"=\"parking\"]({south},{west},{north},{east});way[\"place\"=\"square\"]({south},{west},{north},{east});relation[\"place\"=\"square\"]({south},{west},{north},{east});node[\"place\"~\"city|town|village|suburb|quarter|neighbourhood|hamlet\"]({south},{west},{north},{east});node[\"amenity\"~\"fuel|ferry_terminal|fountain|cafe|bicycle_parking\"]({south},{west},{north},{east});node[\"highway\"~\"services|rest_area|bus_stop|crossing\"]({south},{west},{north},{east});node[\"historic\"~\"monument|memorial\"]({south},{west},{north},{east});node[\"tourism\"~\"monument|artwork\"]({south},{west},{north},{east});node[\"leisure\"=\"playground\"]({south},{west},{north},{east});node[\"shop\"=\"kiosk\"]({south},{west},{north},{east}););(._;>;);out body;"
+            "[out:json][timeout:35];(way[\"highway\"~\"motorway|motorway_link|trunk|trunk_link|primary|primary_link|secondary|secondary_link|tertiary|tertiary_link|residential|unclassified|living_street|service|pedestrian|footway|cycleway|steps\"]({south},{west},{north},{east});way[\"building\"]({south},{west},{north},{east});way[\"building:part\"]({south},{west},{north},{east});relation[\"building\"]({south},{west},{north},{east});relation[\"building:part\"]({south},{west},{north},{east});way[\"railway\"]({south},{west},{north},{east});way[\"waterway\"]({south},{west},{north},{east});way[\"natural\"~\"water|wood|scrub|heath|bare_rock|sand|beach|glacier|wetland|grassland\"]({south},{west},{north},{east});relation[\"natural\"=\"water\"]({south},{west},{north},{east});way[\"landuse\"~\"forest|farmland|residential|industrial|commercial|meadow|grass|recreation_ground|quarry|vineyard|orchard\"]({south},{west},{north},{east});way[\"leisure\"~\"park|garden|playground|pitch|recreation_ground|nature_reserve|stadium\"]({south},{west},{north},{east});relation[\"leisure\"~\"park|garden|playground|pitch|recreation_ground|nature_reserve\"]({south},{west},{north},{east});way[\"barrier\"~\"hedge|fence|wall\"]({south},{west},{north},{east});way[\"amenity\"=\"parking\"]({south},{west},{north},{east});relation[\"amenity\"=\"parking\"]({south},{west},{north},{east});way[\"place\"=\"square\"]({south},{west},{north},{east});relation[\"place\"=\"square\"]({south},{west},{north},{east});node[\"place\"~\"city|town|village|suburb|quarter|neighbourhood|hamlet\"]({south},{west},{north},{east});node[\"amenity\"~\"fuel|ferry_terminal|fountain|cafe|bicycle_parking|restaurant|bank|pharmacy|cinema|hospital|school|university|theatre|pub\"]({south},{west},{north},{east});node[\"highway\"~\"services|rest_area|bus_stop|crossing\"]({south},{west},{north},{east});node[\"historic\"~\"monument|memorial\"]({south},{west},{north},{east});node[\"tourism\"~\"monument|artwork|hotel|museum\"]({south},{west},{north},{east});node[\"leisure\"=\"playground\"]({south},{west},{north},{east});node[\"shop\"][\"name\"]({south},{west},{north},{east});node[\"shop\"=\"kiosk\"]({south},{west},{north},{east}););(._;>;);out body;"
         )
     };
     let client = reqwest::Client::builder()
-        .user_agent("WorldForge/0.8.0 (+https://github.com/legendary-cookie/worldforge)")
+        .user_agent("WorldForge/0.9.0 (+https://github.com/legendary-cookie/worldforge)")
         .timeout(std::time::Duration::from_secs(30))
         .build()?;
     let endpoints = [
@@ -1715,7 +1961,7 @@ pub async fn download_geofabrik_pbf(
     let out_clone = out_path.clone();
     let len = tokio::task::spawn_blocking(move || -> Result<u64> {
         let client = reqwest::blocking::Client::builder()
-            .user_agent("WorldForge/0.8.0 (+https://github.com/legendary-cookie/worldforge)")
+            .user_agent("WorldForge/0.9.0 (+https://github.com/legendary-cookie/worldforge)")
             .timeout(std::time::Duration::from_secs(600))
             .build()?;
         let mut resp = client.get(url).send()?.error_for_status()?;
@@ -1825,5 +2071,44 @@ mod tests {
         assert_eq!(pbf_props[0].kind, "crosswalk");
         assert_eq!(pbf_props[0].subkind, "traffic_signals");
         assert_ne!(pbf_props[0].id, props[0].id);
+    }
+
+    #[test]
+    fn building_parts_parse_min_height_dedup_outer_shell_and_emit_shop_signs() {
+        let proj = LocalProjector::new(40.748, -73.986);
+        let raw = r#"{
+            "elements": [
+                {"type":"node","id":1,"lat":40.7480,"lon":-73.9860},
+                {"type":"node","id":2,"lat":40.7480,"lon":-73.9850},
+                {"type":"node","id":3,"lat":40.7488,"lon":-73.9850},
+                {"type":"node","id":4,"lat":40.7488,"lon":-73.9860},
+                {"type":"node","id":5,"lat":40.7482,"lon":-73.9858},
+                {"type":"node","id":6,"lat":40.7482,"lon":-73.9852},
+                {"type":"node","id":7,"lat":40.7486,"lon":-73.9852},
+                {"type":"node","id":8,"lat":40.7486,"lon":-73.9858},
+                {"type":"node","id":9,"lat":40.7481,"lon":-73.9859,"tags":{"shop":"coffee","name":"Blue Bottle|Cafe"}},
+                {"type":"way","id":10,"nodes":[1,2,3,4,1],"tags":{"building":"commercial","height":"381m","name":"Empire State"}},
+                {"type":"way","id":11,"nodes":[1,2,3,4,1],"tags":{"building:part":"yes","height":"30m","min_height":"0m"}},
+                {"type":"way","id":12,"nodes":[5,6,7,8,5],"tags":{"building:part":"yes","height":"381m","min_height":"30m"}}
+            ]
+        }"#;
+        let ext = parse_overpass_json_full(raw, &proj).unwrap();
+        // Outer shell way 10 contains >= 2 building:part centroids -> deduped in favor of the 2 stepped parts!
+        assert_eq!(ext.vectors.buildings.len(), 2);
+        let upper = ext
+            .vectors
+            .buildings
+            .iter()
+            .find(|b| b.height_m > 300.0)
+            .expect("upper skyscraper tier");
+        assert!((upper.min_height_m - 30.0).abs() < 0.01);
+
+        let shop = ext
+            .vectors
+            .props
+            .iter()
+            .find(|p| p.kind == "shop_sign")
+            .expect("shop_sign extracted");
+        assert_eq!(shop.subkind, "Blue Bottle Cafe|cafe");
     }
 }

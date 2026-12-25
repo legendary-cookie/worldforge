@@ -143,6 +143,7 @@ mod tests {
             buildings: vec![BuildingFeature {
                 id: 1,
                 height_m: 10.0,
+                min_height_m: 0.0,
                 ground_y: 0.0,
                 floors: 3,
                 roof_shape: "flat".to_string(),

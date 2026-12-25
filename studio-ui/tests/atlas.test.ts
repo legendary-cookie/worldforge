@@ -175,11 +175,11 @@ test("estimateBuildingRetention reports accurate pre-export retention percentage
 });
 
 test("defaultBuildingBudgetForTier maps every performance tier", () => {
-  assert.equal(defaultBuildingBudgetForTier("ultra-light"), 400);
-  assert.equal(defaultBuildingBudgetForTier("balanced"), 1200);
-  assert.equal(defaultBuildingBudgetForTier("high"), 3000);
+  assert.equal(defaultBuildingBudgetForTier("ultra-light"), 600);
+  assert.equal(defaultBuildingBudgetForTier("balanced"), 1800);
+  assert.equal(defaultBuildingBudgetForTier("high"), 3500);
   assert.equal(defaultBuildingBudgetForTier("ultra"), 6000);
-  assert.equal(defaultBuildingBudgetForTier("unknown"), 1200);
+  assert.equal(defaultBuildingBudgetForTier("unknown"), 1800);
 });
 
 test("formatCertificationLabel clearly separates static, preview, editor, and playable certification", () => {
@@ -249,7 +249,7 @@ test("summarizeValidationMetrics extracts unified road graph, zero walls, corner
   assert.equal(badPills[1].value, "5 wall(s)");
   assert.equal(badPills[1].tone, "bad");
 
-  const v080Pills = summarizeValidationMetrics({
+  const v090Pills = summarizeValidationMetrics({
     unique_model_count: 52,
     landmark_model_count: 14,
     park_area_count: 6,
@@ -258,19 +258,28 @@ test("summarizeValidationMetrics extracts unified road graph, zero walls, corner
     footbridge_count: 2,
     walkway_tunnel_count: 3,
     tunnel_portal_count: 4,
-    procedural_building_count: 120,
-    dynamic_street_sign_count: 34,
-    living_mover_count: 28,
+    procedural_building_count: 1450,
+    procedural_block_count: 48,
+    walk_path_segments_draped: 620,
+    zebra_crosswalk_count: 38,
+    sidewalk_apron_count: 1120,
+    stepped_part_count: 24,
+    dynamic_street_sign_count: 54,
+    living_mover_count: 42,
   });
-  assert.equal(v080Pills.find((p) => p.label === "Landmarks")?.value, "14 iconic");
+  assert.equal(v090Pills.find((p) => p.label === "Landmarks")?.value, "14 iconic");
   assert.equal(
-    v080Pills.find((p) => p.label === "Living City")?.value,
+    v090Pills.find((p) => p.label === "Living City")?.value,
     "6 parks · 4 play · 88 walkways · 5 crossings"
   );
-  assert.equal(v080Pills.find((p) => p.label === "Portals")?.value, "4 tunnel");
-  assert.equal(v080Pills.find((p) => p.label === "Custom Homes")?.value, "120 exact 3D");
-  assert.equal(v080Pills.find((p) => p.label === "Street Signs")?.value, "34 live text");
-  assert.equal(v080Pills.find((p) => p.label === "Living World")?.value, "28 movers");
+  assert.equal(v090Pills.find((p) => p.label === "Portals")?.value, "4 tunnel");
+  assert.equal(v090Pills.find((p) => p.label === "Custom Homes")?.value, "1450 in 48 blocks");
+  assert.equal(v090Pills.find((p) => p.label === "Walk Paths")?.value, "620 draped");
+  assert.equal(v090Pills.find((p) => p.label === "Crosswalks")?.value, "38 zebra");
+  assert.equal(v090Pills.find((p) => p.label === "Sidewalks")?.value, "1120 curb aprons");
+  assert.equal(v090Pills.find((p) => p.label === "3D Towers")?.value, "24 tiers");
+  assert.equal(v090Pills.find((p) => p.label === "Street Signs")?.value, "54 live text");
+  assert.equal(v090Pills.find((p) => p.label === "Living World")?.value, "42 movers");
   assert.equal(badPills[2].tone, "bad");
   assert.equal(badPills[3].tone, "warn");
   assert.equal(badPills[4].tone, "bad");

@@ -92,19 +92,22 @@ pub fn build_building_submeshes_with_uvs(
         let cz = ring.iter().map(|p| p[1]).sum::<f64>() / ring.len() as f64;
         let ground_y = sample_ground(rasters, tile_size_m, cx, cz);
         let h = b.height_m.max(3.0);
+        let min_h = b.min_height_m.clamp(0.0, (h - 1.5).max(0.0));
+        let base_y = ground_y + min_h;
         let roof_y = ground_y + h;
+        let wall_h = (roof_y - base_y).max(1.5);
 
         // Extrude walls with architectural facade UVs (1 tile = 12m wide x 12m tall = 4 floors)
         let n = ring.len();
-        let v_top = h / 12.0;
+        let v_top = wall_h / 12.0;
         for i in 0..n {
             let p0 = ring[i];
             let p1 = ring[(i + 1) % n];
             let seg_len = ((p1[0] - p0[0]).hypot(p1[1] - p0[1]) as f32).max(0.5);
             let u1 = seg_len / 12.0;
             let base = wall_positions.len() as u32;
-            wall_positions.push([p0[0] as f32, ground_y, p0[1] as f32]);
-            wall_positions.push([p1[0] as f32, ground_y, p1[1] as f32]);
+            wall_positions.push([p0[0] as f32, base_y, p0[1] as f32]);
+            wall_positions.push([p1[0] as f32, base_y, p1[1] as f32]);
             wall_positions.push([p1[0] as f32, roof_y, p1[1] as f32]);
             wall_positions.push([p0[0] as f32, roof_y, p0[1] as f32]);
             wall_uvs.push([0.0, v_top]);

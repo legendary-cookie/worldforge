@@ -167,7 +167,10 @@ public static class ModVerifier
                         "playground_prop_count", "pitch_prop_count", "walkway_segment_count",
                         "footbridge_count", "walkway_tunnel_count", "driveway_segment_count",
                         "parking_lot_count", "plaza_area_count", "crosswalk_sign_count",
-                        "street_furniture_count", "tunnel_portal_count", "dirt_road_count"
+                        "street_furniture_count", "tunnel_portal_count", "dirt_road_count",
+                        "procedural_building_count", "procedural_block_count", "ground_block_count",
+                        "sidewalk_apron_count", "walk_path_segments_draped", "zebra_crosswalk_count",
+                        "stepped_part_count", "dynamic_street_sign_count", "living_mover_count"
                     ];
                     foreach (var k in livingCityKeys)
                     {
@@ -236,7 +239,47 @@ public static class ModVerifier
 
                 if (l1Errors.Count == 0)
                 {
-                    archive.ExtractToDirectory(tmpExtract);
+                    const int maxArchiveEntries = 20_000;
+                    const long maxExpandedBytes = 1_500_000_000L; // 1.5 GB zip-bomb ceiling
+                    if (archive.Entries.Count > maxArchiveEntries)
+                    {
+                        l1Errors.Add($"Archive entry count {archive.Entries.Count} exceeds safety ceiling ({maxArchiveEntries})");
+                    }
+                    else
+                    {
+                        Directory.CreateDirectory(tmpExtract);
+                        var extractRootFull = Path.GetFullPath(tmpExtract);
+                        if (!extractRootFull.EndsWith(Path.DirectorySeparatorChar))
+                            extractRootFull += Path.DirectorySeparatorChar;
+                        long expandedTotal = 0;
+                        var copyBuf = new byte[65536];
+                        foreach (var entry in archive.Entries)
+                        {
+                            var rel = entry.FullName.Replace('\\', '/').TrimStart('/');
+                            if (string.IsNullOrEmpty(rel) || rel.EndsWith('/')) continue;
+                            var destPath = Path.GetFullPath(Path.Combine(extractRootFull, rel));
+                            if (!destPath.StartsWith(extractRootFull, StringComparison.OrdinalIgnoreCase))
+                            {
+                                l1Errors.Add($"Archive entry '{entry.FullName}' attempts path traversal outside extraction root");
+                                break;
+                            }
+                            Directory.CreateDirectory(Path.GetDirectoryName(destPath)!);
+                            using var src = entry.Open();
+                            using var dst = File.Create(destPath);
+                            int n;
+                            while ((n = src.Read(copyBuf, 0, copyBuf.Length)) > 0)
+                            {
+                                expandedTotal += n;
+                                if (expandedTotal > maxExpandedBytes)
+                                {
+                                    l1Errors.Add($"Archive decompressed size exceeds {maxExpandedBytes / (1024 * 1024)} MB safety limit");
+                                    break;
+                                }
+                                dst.Write(copyBuf, 0, n);
+                            }
+                            if (l1Errors.Count > 0) break;
+                        }
+                    }
                 }
             }
             catch (Exception ex)
@@ -360,7 +403,23 @@ public static class ModVerifier
             string.IsNullOrWhiteSpace(r.Material.ToString())
             || string.IsNullOrWhiteSpace(r.Right.Look.ToString())
             || string.IsNullOrWhiteSpace(r.Right.Variant.ToString()));
+        var tooSmallRoads = roads.Count(r =>
+        {
+            var len2d = Vector2.Distance(
+                new Vector2(r.Node.Position.X, r.Node.Position.Z),
+                new Vector2(r.ForwardNode.Position.X, r.ForwardNode.Position.Z));
+            return len2d < 2.8f || (r.Resolution == RoadResolution.Normal && len2d < 4.5f);
+        });
+        var unsafeRoadTerrainSizeCount = roads.Count(r =>
+            (r.Left.Terrain.Size > 0f && r.Left.Terrain.Size < 10f)
+            || (r.Right.Terrain.Size > 0f && r.Right.Terrain.Size < 10f));
         metrics["serialized_road_count"] = roads.Count;
+        metrics["too_small_road_count"] = tooSmallRoads;
+        metrics["unsafe_road_terrain_size_count"] = unsafeRoadTerrainSizeCount;
+        if (unsafeRoadTerrainSizeCount > 0)
+        {
+            errors.Add($"{unsafeRoadTerrainSizeCount} serialized road segment(s) have non-zero Terrain.Size < 10m (triggers Prism3D array_t<vec4> bounds crash)");
+        }
         if (invalidLaneRoads > 0)
         {
             errors.Add($"{invalidLaneRoads} serialized road segment(s) use lane-less or empty road look (e.g. un11_sw)");
@@ -368,6 +427,10 @@ public static class ModVerifier
         if (unstyledRoads > 0)
         {
             errors.Add($"{unstyledRoads} serialized road segment(s) are missing Material, Look, or Variant");
+        }
+        if (tooSmallRoads > 0)
+        {
+            errors.Add($"{tooSmallRoads} serialized road segment(s) are below ETS2 minimum horizontal length (triggers 'Road item is too small!')");
         }
 
         // 2a. Road hierarchy, lane-count compatibility, sidewalk/railing/lamp/sign/border richness telemetry
@@ -533,6 +596,8 @@ public static class ModVerifier
         var serializedEditableSigns = reopened.MapItems.Values.OfType<TruckLib.ScsMap.Sign>()
             .Count(s => !string.IsNullOrWhiteSpace(s.SignTemplate) && s.SignOverrides.Count > 0);
         var proceduralBuildingModels = serializedModels.Count(m => m.Name.ToString().StartsWith("wfb", StringComparison.OrdinalIgnoreCase));
+        var groundDecalBlockModels = serializedModels.Count(m => m.Name.ToString().StartsWith("wfg", StringComparison.OrdinalIgnoreCase));
+        var customWfModels = proceduralBuildingModels + groundDecalBlockModels;
         var emptySplineSchemes = serializedSplines.Count(s => string.IsNullOrWhiteSpace(s.Name.ToString()));
         var serializedDirtRoads = roads.Count(r =>
             r.RoadType.ToString() is "ger37" or "un11_nar_d" or "un11_min_d" or "balt38" or "balt43" or "blke27" or "blkw1md");
@@ -546,17 +611,20 @@ public static class ModVerifier
         metrics["spline_detail_count"] = serializedSplines.Count;
         metrics["empty_spline_scheme_count"] = emptySplineSchemes;
         metrics["dirt_road_count"] = serializedDirtRoads;
-        metrics["procedural_building_count"] = proceduralBuildingModels;
+        if (!metrics.ContainsKey("procedural_building_count"))
+            metrics["procedural_building_count"] = proceduralBuildingModels;
+        metrics["procedural_block_count"] = proceduralBuildingModels;
+        metrics["ground_decal_block_count"] = groundDecalBlockModels;
         metrics["dynamic_street_sign_count"] = serializedEditableSigns;
         metrics["living_mover_count"] = serializedMovers.Count;
 
-        // Verify any custom procedural .pmd/.pmg/.mat/.tobj/.dds building assets packaged inside the .scs archive!
+        // Verify ALL custom procedural .pmd/.pmg/.mat/.tobj/.dds building (wfb*) & ground decal (wfg*) assets!
         var customDefSii = Path.Combine(extractedDir, "def", "world", "model.wf_custom.sii");
-        if (proceduralBuildingModels > 0 || File.Exists(customDefSii))
+        if (customWfModels > 0 || File.Exists(customDefSii))
         {
             if (!File.Exists(customDefSii))
             {
-                errors.Add($"Map references {proceduralBuildingModels} procedural building(s) but def/world/model.wf_custom.sii is missing");
+                errors.Add($"Map references {customWfModels} custom procedural asset(s) but def/world/model.wf_custom.sii is missing");
             }
             else
             {
@@ -568,7 +636,10 @@ public static class ModVerifier
                 }
                 var missingCustomFiles = 0;
                 var verifiedSharedMats = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                foreach (var tok in serializedModels.Select(m => m.Name.ToString()).Where(t => t.StartsWith("wfb", StringComparison.OrdinalIgnoreCase)).Distinct(StringComparer.OrdinalIgnoreCase))
+                foreach (var tok in serializedModels
+                    .Select(m => m.Name.ToString())
+                    .Where(t => t.StartsWith("wfb", StringComparison.OrdinalIgnoreCase) || t.StartsWith("wfg", StringComparison.OrdinalIgnoreCase))
+                    .Distinct(StringComparer.OrdinalIgnoreCase))
                 {
                     if (!definedCustom.TryGetValue(tok, out var desc))
                     {
@@ -578,7 +649,7 @@ public static class ModVerifier
                     var pmdFile = ResolveSafeArchiveAssetPath(extractedDir, desc, "/model/wf_custom/");
                     if (pmdFile is null || !pmdFile.EndsWith(".pmd", StringComparison.OrdinalIgnoreCase))
                     {
-                        errors.Add($"Custom procedural building {tok} references unsafe or disallowed path '{desc}'");
+                        errors.Add($"Custom procedural asset {tok} references unsafe or disallowed path '{desc}'");
                         continue;
                     }
                     var pmgFile = Path.ChangeExtension(pmdFile, ".pmg");
@@ -592,13 +663,13 @@ public static class ModVerifier
                         var loadedCustom = TruckLib.Models.Model.Open(pmdFile);
                         if (loadedCustom.Looks.Count == 0 || loadedCustom.Looks[0].Materials.Count == 0)
                         {
-                            errors.Add($"Custom procedural building {tok} has 0 materials in Looks[0] (ETS2 rejects as 'Missing model item geometry data!')");
+                            errors.Add($"Custom procedural asset {tok} has 0 materials in Looks[0] (ETS2 rejects as 'Missing model item geometry data!')");
                         }
                         if (loadedCustom.Variants.Count == 0
                             || loadedCustom.Variants[0].Attributes.Count != loadedCustom.Parts.Count
                             || loadedCustom.Variants[0].Attributes.Any(a => !string.Equals(a.Tag.ToString(), "visible", StringComparison.OrdinalIgnoreCase) || a.Value != 1))
                         {
-                            errors.Add($"Custom procedural building {tok} has invalid Variant visibility attributes");
+                            errors.Add($"Custom procedural asset {tok} has invalid Variant visibility attributes");
                         }
                         var totalTris = 0;
                         foreach (var part in loadedCustom.Parts)
@@ -611,7 +682,7 @@ public static class ModVerifier
                                 {
                                     if (!float.IsFinite(v.Position.X) || !float.IsFinite(v.Position.Y) || !float.IsFinite(v.Position.Z))
                                     {
-                                        errors.Add($"Custom procedural building {tok} contains non-finite vertex position");
+                                        errors.Add($"Custom procedural asset {tok} contains non-finite vertex position");
                                         break;
                                     }
                                 }
@@ -619,7 +690,7 @@ public static class ModVerifier
                                 {
                                     if (tri.A >= vCount || tri.B >= vCount || tri.C >= vCount)
                                     {
-                                        errors.Add($"Custom procedural building {tok} has out-of-range triangle index");
+                                        errors.Add($"Custom procedural asset {tok} has out-of-range triangle index");
                                         break;
                                     }
                                 }
@@ -627,7 +698,7 @@ public static class ModVerifier
                         }
                         if (totalTris == 0)
                         {
-                            errors.Add($"Custom procedural building {tok} has 0 geometry triangles");
+                            errors.Add($"Custom procedural asset {tok} has 0 geometry triangles");
                         }
                         foreach (var matRel in loadedCustom.Looks.SelectMany(l => l.Materials).Distinct(StringComparer.OrdinalIgnoreCase))
                         {
@@ -635,48 +706,63 @@ public static class ModVerifier
                             var matFile = ResolveSafeArchiveAssetPath(extractedDir, matRel, "/model/wf_custom/");
                             if (matFile is null || !matFile.EndsWith(".mat", StringComparison.OrdinalIgnoreCase))
                             {
-                                errors.Add($"Custom procedural building {tok} references unsafe material path '{matRel}'");
+                                errors.Add($"Custom procedural asset {tok} references unsafe material path '{matRel}'");
                                 continue;
                             }
                             if (!File.Exists(matFile)) { missingCustomFiles++; continue; }
                             var mtxt = File.ReadAllText(matFile);
-                            var tm = Regex.Match(mtxt, @"source\s*:\s*""([^""]+\.tobj)""");
-                            if (!tm.Success)
+                            var matches = Regex.Matches(mtxt, @"source\s*:\s*""([^""]+\.tobj)""");
+                            if (matches.Count == 0)
                             {
                                 errors.Add($"Custom material '{matRel}' is missing a valid .tobj texture source declaration");
                                 continue;
                             }
-                            var tobjRel = tm.Groups[1].Value;
-                            var tobjFile = ResolveSafeArchiveAssetPath(extractedDir, tobjRel, "/model/wf_custom/");
-                            if (tobjFile is null)
+                            var verifiedBase = false;
+                            foreach (Match tm in matches)
                             {
-                                errors.Add($"Custom material '{matRel}' references unsafe .tobj path '{tobjRel}'");
-                                continue;
+                                var tobjRel = tm.Groups[1].Value;
+                                // Permit verified base.scs sky reflection cubemap on eut2.dif.spec.add.env.rfx glass materials
+                                if (string.Equals(tobjRel, "/material/environment/building_reflection/building_ref.tobj", StringComparison.OrdinalIgnoreCase))
+                                    continue;
+                                var tobjFile = ResolveSafeArchiveAssetPath(extractedDir, tobjRel, "/model/wf_custom/");
+                                if (tobjFile is null)
+                                {
+                                    errors.Add($"Custom material '{matRel}' references unsafe .tobj path '{tobjRel}'");
+                                    continue;
+                                }
+                                if (!File.Exists(tobjFile)) { missingCustomFiles++; continue; }
+                                var tobj = TruckLib.Models.Tobj.Open(tobjFile);
+                                var ddsFile = ResolveSafeArchiveAssetPath(extractedDir, tobj.TexturePath, "/model/wf_custom/");
+                                if (ddsFile is null || !ddsFile.EndsWith(".dds", StringComparison.OrdinalIgnoreCase))
+                                {
+                                    errors.Add($"Custom .tobj '{tobjRel}' references unsafe .dds path '{tobj.TexturePath}'");
+                                    continue;
+                                }
+                                if (!File.Exists(ddsFile)) { missingCustomFiles++; continue; }
+                                var ddsErr = ValidateDxt1DdsFile(ddsFile);
+                                if (ddsErr is not null)
+                                {
+                                    errors.Add($"Custom texture '{tobj.TexturePath}' failed DDS validation: {ddsErr}");
+                                }
+                                else
+                                {
+                                    verifiedBase = true;
+                                }
                             }
-                            if (!File.Exists(tobjFile)) { missingCustomFiles++; continue; }
-                            var tobj = TruckLib.Models.Tobj.Open(tobjFile);
-                            var ddsFile = ResolveSafeArchiveAssetPath(extractedDir, tobj.TexturePath, "/model/wf_custom/");
-                            if (ddsFile is null || !ddsFile.EndsWith(".dds", StringComparison.OrdinalIgnoreCase))
+                            if (!verifiedBase)
                             {
-                                errors.Add($"Custom .tobj '{tobjRel}' references unsafe .dds path '{tobj.TexturePath}'");
-                                continue;
-                            }
-                            if (!File.Exists(ddsFile)) { missingCustomFiles++; continue; }
-                            var ddsErr = ValidateDxt1DdsFile(ddsFile);
-                            if (ddsErr is not null)
-                            {
-                                errors.Add($"Custom texture '{tobj.TexturePath}' failed DDS validation: {ddsErr}");
+                                errors.Add($"Custom material '{matRel}' did not verify any /model/wf_custom/*.tobj texture");
                             }
                         }
                     }
                     catch (Exception ex)
                     {
-                        errors.Add($"Custom procedural building {tok} failed TruckLib.Models.Model.Open: {ex.Message}");
+                        errors.Add($"Custom procedural asset {tok} failed TruckLib.Models.Model.Open: {ex.Message}");
                     }
                 }
                 if (missingCustomFiles > 0)
                 {
-                    errors.Add($"{missingCustomFiles} custom procedural building asset file(s) (.pmd/.pmg/.mat/.tobj/.dds) missing inside archive");
+                    errors.Add($"{missingCustomFiles} custom procedural asset file(s) (.pmd/.pmg/.mat/.tobj/.dds) missing inside archive");
                 }
             }
         }
@@ -959,7 +1045,7 @@ public static class ModVerifier
                 errors.Add($"StartPosition is {nearest2DDist:F1}m away from nearest drivable road or garage");
             }
             var blockingModel = reopened.MapItems.Values.OfType<TruckLib.ScsMap.Model>()
-                .FirstOrDefault(m => Vector2.Distance(new Vector2(m.Node.Position.X, m.Node.Position.Z), new Vector2(sp.X, sp.Z)) < 6.0f);
+                .FirstOrDefault(m => m.Collision && Vector2.Distance(new Vector2(m.Node.Position.X, m.Node.Position.Z), new Vector2(sp.X, sp.Z)) < 6.0f);
             if (blockingModel is not null)
             {
                 errors.Add($"Building model '{blockingModel.Name}' overlaps StartPosition within 6m");
@@ -1128,6 +1214,8 @@ public static class ModVerifier
         var fourCc = Encoding.ASCII.GetString(hdr, 84, 4);
         if (headerSize != 124) return $"unexpected header size {headerSize}";
         if (width == 0 || height == 0 || width > 4096 || height > 4096) return $"invalid dimensions {width}x{height}";
+        var maxValidMips = 1u + (uint)Math.Floor(Math.Log2(Math.Max(width, height)));
+        if (mipCount > maxValidMips) return $"invalid mip count {mipCount} (max {maxValidMips} for {width}x{height})";
         if (fourCc != "DXT1") return $"unexpected FourCC '{fourCc}'";
         long expectedPayload = 0;
         var mw = width;

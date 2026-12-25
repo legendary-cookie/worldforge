@@ -44,7 +44,7 @@ fn hash_str(h: &mut Sha256, s: &str) {
 
 fn compute_tile_input_hash(manifest: &WorldManifest, input: &TileInput) -> String {
     let mut hasher = Sha256::new();
-    hash_str(&mut hasher, "wf-compiler-v0.8.0");
+    hash_str(&mut hasher, "wf-compiler-v0.9.0");
     hash_str(&mut hasher, &manifest.schema_version);
     hash_str(&mut hasher, &format!("{:?}", manifest.scale));
     hash_str(&mut hasher, &format!("{:?}", manifest.preset));
@@ -103,6 +103,7 @@ fn compute_tile_input_hash(manifest: &WorldManifest, input: &TileInput) -> Strin
     for b in &input.vectors.buildings {
         hasher.update(b.id.to_le_bytes());
         hasher.update(b.height_m.to_le_bytes());
+        hasher.update(b.min_height_m.to_le_bytes());
         hasher.update(b.ground_y.to_le_bytes());
         hasher.update(b.floors.to_le_bytes());
         hash_str(&mut hasher, &b.roof_shape);

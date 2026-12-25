@@ -112,6 +112,8 @@ pub struct BuildingFeature {
     pub id: u64,
     pub height_m: f32,
     #[serde(default)]
+    pub min_height_m: f32,
+    #[serde(default)]
     pub ground_y: f32,
     pub floors: u16,
     pub roof_shape: String,

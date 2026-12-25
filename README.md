@@ -6,6 +6,39 @@ Convert any real-world city, region, country, multi-country combo, continent, or
 
 ---
 
+## What's New in v0.9.0 ("Google Maps Drive Edition" — 100% Unique Block-Batched 3D Cities, Dusk/Night Glowing Windows, Reflective Glass Skyscrapers, Complete Walk Paths/Crosswalks/Sidewalks, Real Shop Signs, Satellite Map & Point-to-Point Route Drive)
+
+**Zero paid map DLCs required**: Every block-batched `.pmd`/`.pmg` city block, Fresnel sky-reflective glass tower, dusk/night lit-window overlay, continuous curb-to-building concrete sidewalk apron, OSM walk path/cycleway/crosswalk/plaza/parking/sports court decal, real OSM shop/business sign, and living pedestrian/cyclist mover runs natively on base ETS2 `1.62.4.2s` (`base.scs` + `base_share.scs` + `def.scs`).
+
+- **100% Unique Block-Batched 3D Cities (`ProceduralBuildingGenerator.cs` + `osm.rs` + `buildings.rs`)**:
+  - Extrudes ALL real OSM buildings and stepped `building:part` architectural tiers (`min_height_m`, Simple 3D Buildings $O(N)$ spatial outer-shell deduplication, up to `1,800–6,000+` unique buildings per tile — **zero generic Bavarian house fallback**) into `180m × 180m` multi-material binary `.pmd`/`.pmg` city blocks (`wfb*` base-36 token namespace supporting 60M+ models) with exact `.pmd` `ModelBounds` propagated into 5-axis SCS KDOP volumes.
+  - Adds **12 HDR-calibrated regional architectural packs**, native ETS2 Fresnel sky-reflective glass skyscrapers (`eut2.dif.spec.add.env.rfx` using base `/material/environment/building_reflection/building_ref.tobj`), and native dusk/night illuminated windows (`eut2.lightmap.night.rfx`, invisible by day and glowing warmly at night with zero extra draw-call explosion).
+  - Studio 3D Preview (`wf-export-gltf`) also renders stepped `building:part` tiers from `ground_y + min_height_m` to `ground_y + height_m`.
+- **Google Maps Ground Layer & Real Shop/Business Signs (`CityGroundDecalBuilder.cs` + `LivingCityBuilder.cs`)**:
+  - Builds non-colliding (`Collision = false`) `250m × 250m` block-batched ground decal meshes (`wfg*`) using native `eut2.dif.decal.over.rfx`: continuous curb-to-building concrete sidewalk aprons + urban road-edge sidewalks (with 4-corner road clearance & `>= 16m` prefab clearance), **100% complete OSM walk paths** (`footway`, `pedestrian`, `cycleway`, `steps` — no 160-segment cap), painted white zebra crosswalks at OSM crossings and signalized urban intersections on exact 3D Hermite road elevation, paved plazas, lined parking lots, and marked sports courts.
+  - Dynamically suppresses elevated adjacent road embankment skirts (`RoadTerrain.Size` snapped to `0` or even `>= 10m` with `Road.Recalculate()`) whenever parallel/Y-junction carriageways run alongside each other, enforces ETS2 horizontal minimum road length against `RoadResolution`, hides overlapping secondary `CityArea` GPS labels (`ShowInUi = false`), extracts real OSM `shop_sign` business/place signs (`Bubble Bar`, `St Martin's Lane`), and raises living sidewalk mover density (`up to 48`/tile).
+- **Studio UI v0.9.0 ("Google Maps Drive" UX — `MapPicker.tsx` + `App.tsx` + `api.rs`)**:
+  - Added **Esri World Imagery `Satellite` basemap** (`Satellite | Fiord | Obsidian | Light | Atlas`) alongside `Spawn Outside My Home` pinning.
+  - Added **Point-to-Point Route Drive (`From → To`)**: `POST /api/atlas/route` queries live OSRM driving geometry (with automatic geodesic fallback), renders a glowing teal route corridor on the 2D Atlas, uses exact 2D Supercover Grid DDA (`select_corridor_tiles`) to build ONLY the traversed corridor tiles, persists/restores `route_waypoints` + `max_tiles` in `project.json`, and surfaces `Custom Homes`, `Walk Paths`, `Crosswalks`, `Sidewalks`, and `3D Towers` telemetry pills.
+
+### Live ETS2 `1.62.4.2s` Verification Showcase (v0.9.0, Base Game Only — Zero Paid DLCs)
+
+| Showcase Region | Roads (`Unified`) | Depots | Unique 3D Buildings (`Blocks` / `Stepped Parts`) | Walk Paths / Zebras (`Ground Blocks`) | Signs / Movers | Native `-edit` + Live `-preview` (`mod_errors`) |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| **New York Midtown** (US) | `791` (`100%`) | `4/4` | `2,376` (`210` / `1,966`) | `10,691` / `20` (`221`) | `25` / `37` | **PASS** — `editor_validated` (`0` edit / `0` preview, screenshot verified) |
+| **Times Sq → Brooklyn Br** (US, 3-tile 10.4 km OSRM Route) | `2,941` (`100%`) | `4/4` | `6,528` (`656` / `4,518`) | `28,276` / `119` (`634`) | `123` / `102` | **PASS** — `editor_validated` (`0` edit / `0` preview, screenshot verified) |
+| **Singapore Orchard Home** (SG, LHT, Pinned) | `85` (`100%`) | `4/4` | `2,376` (`397` / `594`) | `12,856` / `9` (`253`) | `10` / `52` | **PASS** — `editor_validated` (`0` edit / `0` preview, screenshot verified) |
+| **Tokyo Shibuya** (JP, LHT) | `701` (`100%`) | `4/4` | `2,376` (`239` / `83`) | `9,804` / `50` (`249`) | `26` / `43` | **PASS** — `editor_validated` (`0` edit / `0` preview, screenshot verified) |
+| **London Westminster** (UK, LHT) | `811` (`100%`) | `4/4` | `2,176` (`160` / `1,171`) | `8,928` / `59` (`249`) | `38` / `42` | **PASS** — `editor_validated` (`0` edit / `0` preview, screenshot verified) |
+| **Berlin Mitte Home** (DE, Pinned) | `449` (`100%`) | `4/4` | `2,176` (`359` / `1,240`) | `8,089` / `42` (`254`) | `29` / `52` | **PASS** — `editor_validated` (`0` edit / `0` preview, screenshot verified) |
+| **Paris Tuileries** (FR) | `880` (`100%`) | `4/4` | `2,176` (`331` / `373`) | `7,547` / `45` (`236`) | `31` / `32` | **PASS** — `editor_validated` (`0` edit / `0` preview, screenshot verified) |
+| **São Paulo Paulista CBD** (BR) | `173` (`100%`) | `4/4` | `2,176` (`296` / `242`) | `13,909` / `14` (`238`) | `10` / `47` | **PASS** — `editor_validated` (`0` edit / `0` preview, screenshot verified) |
+| **Swiss Alps Gotthard** (CH) | `285` (`100%`) | `2/2` | `390` (`115` / `0`) | `894` / `8` (`55`) | `28` / `39` | **PASS** — `editor_validated` (`0` edit / `0` preview, screenshot verified) |
+
+> **Honest Certification Note**: All 9 live ETS2 `1.62.4.2s` builds above passed Levels 1–5 (`Archive Integrity`, `Serialized Road & Economy`, `ETS2 Engine Load`, `Native ETS2 Editor Validation`, and `Grounded Vehicle Spawn` with `0` mod errors and visual cabin screenshot inspection). Levels 6–7 (`Interactive Career Drive & Cargo Delivery` and `Save & Reload`) remain explicitly marked `unverified` in the Validation Ladder until driven interactively in Career Mode (`playable_certified`).
+
+---
+
 ## What's New in v0.8.0 (Exact Real-World Procedural `.pmg`/`.pmd` Buildings, Spawn Outside My Home, Live Dynamic Street & Highway Signs, Living Pedestrians/Cyclists/Trains/Boats, One-Click ETS2 Editor Validation & Full-Color 3D Preview)
 
 **Zero paid map DLCs required**: Every generated custom binary `.pmd`/`.pmg`/`.mat`/`.tobj`/DXT1 `.dds` building, dynamic editable street/highway/home sign, and living pedestrian/cyclist/train/boat mover runs natively on base ETS2 `1.62.4.2s` (`base.scs` + `base_share.scs` + `def.scs`).

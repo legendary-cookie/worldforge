@@ -186,6 +186,10 @@ pub struct ProjectSummary {
     pub spawn_lat: Option<f64>,
     pub spawn_lon: Option<f64>,
     pub spawn_label: Option<String>,
+    #[serde(default)]
+    pub route_waypoints: Option<Vec<[f64; 2]>>,
+    #[serde(default)]
+    pub max_tiles: Option<usize>,
 }
 
 pub fn generate_session_token() -> String {
@@ -254,6 +258,8 @@ pub struct BuildProjectRequest {
     pub spawn_lon: Option<f64>,
     #[serde(default)]
     pub spawn_label: Option<String>,
+    #[serde(default)]
+    pub route_waypoints: Option<Vec<[f64; 2]>>,
 }
 
 #[derive(Serialize)]
@@ -278,6 +284,32 @@ pub struct BuildProjectResponse {
 #[derive(Deserialize)]
 pub struct AtlasSearchQuery {
     pub q: String,
+}
+
+#[derive(Deserialize)]
+pub struct AtlasRouteRequest {
+    pub from_lat: f64,
+    pub from_lon: f64,
+    pub to_lat: f64,
+    pub to_lon: f64,
+    #[serde(default = "default_route_scale")]
+    pub scale: ScaleMode,
+    #[serde(default)]
+    pub max_tiles: Option<usize>,
+}
+
+fn default_route_scale() -> ScaleMode {
+    ScaleMode::OneToOne
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct AtlasRouteResponse {
+    pub points: Vec<[f64; 2]>,
+    pub distance_km: f64,
+    pub bbox: [f64; 4],
+    pub estimated_tiles: usize,
+    pub corridor_tiles: usize,
+    pub used_live_osrm: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -405,6 +437,235 @@ fn compute_grid_slice(cols: usize, rows: usize, max_tiles: usize) -> (usize, usi
     (tc.max(1), tr.max(1))
 }
 
+fn haversine_km(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
+    const R_KM: f64 = 6371.0088;
+    let dlat = (lat2 - lat1).to_radians();
+    let dlon = (lon2 - lon1).to_radians();
+    let a = (dlat * 0.5).sin().powi(2)
+        + lat1.to_radians().cos() * lat2.to_radians().cos() * (dlon * 0.5).sin().powi(2);
+    2.0 * R_KM * a.sqrt().clamp(0.0, 1.0).asin()
+}
+
+const MAX_ROUTE_WAYPOINTS: usize = 512;
+const MAX_CORRIDOR_DDA_STEPS: usize = 20_000;
+
+fn validate_route_waypoints(waypoints: &[[f64; 2]]) -> Result<(), String> {
+    if waypoints.len() < 2 {
+        return Err("route_waypoints must contain at least 2 [lat, lon] points".to_string());
+    }
+    if waypoints.len() > MAX_ROUTE_WAYPOINTS {
+        return Err(format!(
+            "route_waypoints exceeds maximum of {MAX_ROUTE_WAYPOINTS} points"
+        ));
+    }
+    for (idx, &[lat, lon]) in waypoints.iter().enumerate() {
+        if !lat.is_finite()
+            || !lon.is_finite()
+            || !(-85.0..=85.0).contains(&lat)
+            || !(-180.0..=180.0).contains(&lon)
+        {
+            return Err(format!(
+                "route_waypoints[{idx}] has invalid coordinates ({lat}, {lon})"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Exact 2D Supercover Grid DDA traversal so every single tile touched by a polyline segment
+/// (including diagonal corner grazes) is visited in contiguous order without ever dropping tiles!
+fn traverse_grid_supercover_dda(
+    gx0: f64,
+    gy0: f64,
+    gx1: f64,
+    gy1: f64,
+    seen: &mut HashSet<(i32, i32)>,
+    ordered: &mut Vec<(i32, i32)>,
+    steps_remaining: &mut usize,
+) -> bool {
+    let mut cx = gx0.floor().max(0.0) as i32;
+    let mut cy = gy0.floor().max(0.0) as i32;
+    let ex = gx1.floor().max(0.0) as i32;
+    let ey = gy1.floor().max(0.0) as i32;
+
+    if seen.insert((cx, cy)) {
+        ordered.push((cx, cy));
+    }
+    if cx == ex && cy == ey {
+        return true;
+    }
+
+    let dx = gx1 - gx0;
+    let dy = gy1 - gy0;
+    let step_x = if dx > 0.0 {
+        1
+    } else if dx < 0.0 {
+        -1
+    } else {
+        0
+    };
+    let step_y = if dy > 0.0 {
+        1
+    } else if dy < 0.0 {
+        -1
+    } else {
+        0
+    };
+
+    let t_delta_x = if dx.abs() > 1e-12 {
+        (1.0 / dx).abs()
+    } else {
+        f64::INFINITY
+    };
+    let t_delta_y = if dy.abs() > 1e-12 {
+        (1.0 / dy).abs()
+    } else {
+        f64::INFINITY
+    };
+
+    let mut t_max_x = if step_x > 0 {
+        ((f64::from(cx + 1) - gx0) / dx).abs()
+    } else if step_x < 0 {
+        ((gx0 - f64::from(cx)) / dx.abs()).abs()
+    } else {
+        f64::INFINITY
+    };
+    let mut t_max_y = if step_y > 0 {
+        ((f64::from(cy + 1) - gy0) / dy).abs()
+    } else if step_y < 0 {
+        ((gy0 - f64::from(cy)) / dy.abs()).abs()
+    } else {
+        f64::INFINITY
+    };
+
+    while cx != ex || cy != ey {
+        if *steps_remaining == 0 {
+            return false;
+        }
+        *steps_remaining -= 1;
+
+        if (t_max_x - t_max_y).abs() <= 1e-9 {
+            // Exact corner crossing: add both orthogonal neighbors (supercover) so road continuity never breaks!
+            let nx = (cx + step_x).max(0);
+            let ny = (cy + step_y).max(0);
+            if seen.insert((nx, cy)) {
+                ordered.push((nx, cy));
+            }
+            if seen.insert((cx, ny)) {
+                ordered.push((cx, ny));
+            }
+            cx = nx;
+            cy = ny;
+            t_max_x += t_delta_x;
+            t_max_y += t_delta_y;
+        } else if t_max_x < t_max_y {
+            cx = (cx + step_x).max(0);
+            t_max_x += t_delta_x;
+        } else {
+            cy = (cy + step_y).max(0);
+            t_max_y += t_delta_y;
+        }
+        if seen.insert((cx, cy)) {
+            ordered.push((cx, cy));
+        }
+    }
+    true
+}
+
+/// Computes the exact ordered list of `(tx, ty)` corridor tiles intersected by a driving route
+/// polyline `[lat, lon][]` via Supercover Grid DDA, plus the tight `[south, west, north, east]`
+/// envelope of ONLY the selected (`taken`) corridor tiles (preventing huge PBF OOM on budgeted slices!).
+fn select_corridor_tiles(
+    waypoints: &[[f64; 2]],
+    scale: ScaleMode,
+    max_tiles: usize,
+) -> Result<(Vec<String>, usize, [f64; 4]), String> {
+    validate_route_waypoints(waypoints)?;
+
+    let tile_span_m = 4000.0 * scale.divisor();
+    let mut min_lat = f64::INFINITY;
+    let mut max_lat = f64::NEG_INFINITY;
+    let mut min_lon = f64::INFINITY;
+    let mut max_lon = f64::NEG_INFINITY;
+    for &[lat, lon] in waypoints {
+        min_lat = min_lat.min(lat);
+        max_lat = max_lat.max(lat);
+        min_lon = min_lon.min(lon);
+        max_lon = max_lon.max(lon);
+    }
+    let mid_lat = (min_lat + max_lat) * 0.5;
+    let pad_lat = (tile_span_m * 0.25) / 111_320.0;
+    let pad_lon = pad_lat / mid_lat.to_radians().cos().max(0.15);
+    let south = (min_lat - pad_lat).clamp(-85.0, 85.0);
+    let north = (max_lat + pad_lat).clamp(south + 1e-4, 85.0);
+    let west = (min_lon - pad_lon).clamp(-180.0, 180.0);
+    let east = (max_lon + pad_lon).clamp(west + 1e-4, 180.0);
+
+    let proj = LocalProjector::new_for_span(south, west, (east - west).abs());
+    let mut seen: HashSet<(i32, i32)> = HashSet::new();
+    let mut ordered: Vec<(i32, i32)> = Vec::new();
+    let mut steps_remaining = MAX_CORRIDOR_DDA_STEPS;
+
+    for win in waypoints.windows(2) {
+        let (x0, y0) = proj.project(win[0][0], win[0][1]);
+        let (x1, y1) = proj.project(win[1][0], win[1][1]);
+        let ok = traverse_grid_supercover_dda(
+            x0 / tile_span_m,
+            y0 / tile_span_m,
+            x1 / tile_span_m,
+            y1 / tile_span_m,
+            &mut seen,
+            &mut ordered,
+            &mut steps_remaining,
+        );
+        if !ok {
+            return Err("Route corridor exceeds maximum traversal complexity; use a coarser scale (1:5 or 1:10) or shorter route.".to_string());
+        }
+    }
+    if ordered.is_empty() {
+        ordered.push((0, 0));
+    }
+    let total_corridor = ordered.len();
+    let budget = max_tiles.clamp(1, 64);
+    let mut taken: Vec<(i32, i32)> = if ordered.len() <= budget {
+        ordered
+    } else {
+        ordered.into_iter().take(budget).collect()
+    };
+
+    // Re-origin selected corridor tiles to (0, 0) and compute the TIGHT bbox of ONLY the selected
+    // tiles so budgeted slices of long routes never ingest a whole continent's PBF into memory!
+    let min_tx = taken.iter().map(|&(tx, _)| tx).min().unwrap_or(0);
+    let min_ty = taken.iter().map(|&(_, ty)| ty).min().unwrap_or(0);
+    let max_tx = taken.iter().map(|&(tx, _)| tx).max().unwrap_or(0) + 1;
+    let max_ty = taken.iter().map(|&(_, ty)| ty).max().unwrap_or(0) + 1;
+    let (sel_s, sel_w) = proj.unproject(
+        f64::from(min_tx) * tile_span_m,
+        f64::from(min_ty) * tile_span_m,
+    );
+    let (sel_n, sel_e) = proj.unproject(
+        f64::from(max_tx) * tile_span_m,
+        f64::from(max_ty) * tile_span_m,
+    );
+    let out_bbox = [
+        sel_s.clamp(-85.0, 85.0),
+        sel_w.clamp(-180.0, 180.0),
+        sel_n.clamp(sel_s + 1e-4, 85.0),
+        sel_e.clamp(sel_w + 1e-4, 180.0),
+    ];
+    for t in &mut taken {
+        t.0 -= min_tx;
+        t.1 -= min_ty;
+    }
+    taken.sort_by_key(|&(tx, ty)| (ty, tx));
+    let ids = taken
+        .into_iter()
+        .map(|(tx, ty)| TileCoord { tx, ty }.to_id())
+        .collect();
+    let _ = (north, east);
+    Ok((ids, total_corridor, out_bbox))
+}
+
 fn is_safe_segment(s: &str) -> bool {
     !s.is_empty()
         && !s.contains("..")
@@ -460,7 +721,7 @@ fn is_allowed_host(host: &str, allowed_origin: Option<&str>) -> bool {
     port.is_none_or(|p| !p.is_empty() && p.parse::<u16>().is_ok())
 }
 
-const STUDIO_CSP_HEADER: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://tiles.openfreemap.org https://*.openfreemap.org; connect-src 'self' blob: http://127.0.0.1:* ws://127.0.0.1:* https://tiles.openfreemap.org https://*.openfreemap.org; worker-src 'self' blob:; font-src 'self' data:;";
+const STUDIO_CSP_HEADER: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://tiles.openfreemap.org https://*.openfreemap.org https://tiles.maps.eox.at https://server.arcgisonline.com; connect-src 'self' blob: http://127.0.0.1:* ws://127.0.0.1:* https://tiles.openfreemap.org https://*.openfreemap.org https://tiles.maps.eox.at https://server.arcgisonline.com; worker-src 'self' blob:; font-src 'self' data:;";
 
 fn is_mutating_method(m: &Method) -> bool {
     matches!(
@@ -600,6 +861,7 @@ pub fn build_router(state: AppState) -> Router {
     let mut router = Router::new()
         .route("/api/health", get(health))
         .route("/api/atlas/search", get(atlas_search))
+        .route("/api/atlas/route", post(atlas_route))
         .route(
             "/api/sources/geofabrik/supported",
             get(list_supported_geofabrik),
@@ -795,6 +1057,138 @@ async fn atlas_search(
     Json(results)
 }
 
+async fn atlas_route(
+    State(state): State<AppState>,
+    Json(req): Json<AtlasRouteRequest>,
+) -> Result<Json<AtlasRouteResponse>, (StatusCode, Json<PluginEvent>)> {
+    if !req.from_lat.is_finite()
+        || !req.from_lon.is_finite()
+        || !req.to_lat.is_finite()
+        || !req.to_lon.is_finite()
+        || !(-85.0..=85.0).contains(&req.from_lat)
+        || !(-85.0..=85.0).contains(&req.to_lat)
+        || !(-180.0..=180.0).contains(&req.from_lon)
+        || !(-180.0..=180.0).contains(&req.to_lon)
+    {
+        return Err(json_err(
+            StatusCode::BAD_REQUEST,
+            "Invalid From/To route coordinates",
+        ));
+    }
+
+    let max_tiles = req.max_tiles.unwrap_or(8).clamp(1, 64);
+    let cache = DiskCache::new(state.workspace_root.join("http_cache"));
+    let cache_key = format!(
+        "v1:{:.4},{:.4}->{:.4},{:.4}",
+        req.from_lat, req.from_lon, req.to_lat, req.to_lon
+    );
+
+    let mut points: Vec<[f64; 2]> = Vec::new();
+    let mut distance_km = 0.0f64;
+    let mut used_live_osrm = false;
+
+    if let Ok(Some(bytes)) = cache.get_bytes("osrm", &cache_key)
+        && let Ok((cached_pts, cached_km)) = serde_json::from_slice::<(Vec<[f64; 2]>, f64)>(&bytes)
+        && cached_pts.len() >= 2
+    {
+        points = cached_pts;
+        distance_km = cached_km;
+        used_live_osrm = true;
+    } else if let Ok(client) = reqwest::Client::builder()
+        .user_agent(concat!(
+            "WorldForge/",
+            env!("CARGO_PKG_VERSION"),
+            " (+https://github.com/legendary-cookie/worldforge)"
+        ))
+        .timeout(std::time::Duration::from_secs(8))
+        .build()
+    {
+        let url = format!(
+            "https://router.project-osrm.org/route/v1/driving/{:.6},{:.6};{:.6},{:.6}?overview=simplified&geometries=geojson",
+            req.from_lon, req.from_lat, req.to_lon, req.to_lat
+        );
+        if let Ok(resp) = client.get(&url).send().await
+            && resp.status().is_success()
+            && let Ok(val) = resp.json::<serde_json::Value>().await
+            && let Some(route0) = val
+                .get("routes")
+                .and_then(|r| r.as_array())
+                .and_then(|a| a.first())
+            && let Some(coords) = route0
+                .get("geometry")
+                .and_then(|g| g.get("coordinates"))
+                .and_then(|c| c.as_array())
+        {
+            let raw_pts: Vec<[f64; 2]> = coords
+                .iter()
+                .filter_map(|pt| {
+                    let arr = pt.as_array()?;
+                    let lon = arr.first()?.as_f64()?;
+                    let lat = arr.get(1)?.as_f64()?;
+                    if lat.is_finite() && lon.is_finite() {
+                        Some([lat, lon])
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            if raw_pts.len() >= 2 {
+                distance_km = route0
+                    .get("distance")
+                    .and_then(|d| d.as_f64())
+                    .map(|m| m / 1000.0)
+                    .unwrap_or_else(|| {
+                        raw_pts
+                            .windows(2)
+                            .map(|w| haversine_km(w[0][0], w[0][1], w[1][0], w[1][1]))
+                            .sum()
+                    });
+                // Preserve <= 480 waypoints (below MAX_ROUTE_WAYPOINTS=512) without discarding intermediate bends!
+                points = if raw_pts.len() > 480 {
+                    let step = (raw_pts.len() - 1) as f64 / 479.0;
+                    let mut thin = Vec::with_capacity(480);
+                    for i in 0..479 {
+                        thin.push(raw_pts[(i as f64 * step).round() as usize]);
+                    }
+                    thin.push(*raw_pts.last().unwrap());
+                    thin
+                } else {
+                    raw_pts
+                };
+                used_live_osrm = true;
+                if let Ok(bytes) = serde_json::to_vec(&(&points, distance_km)) {
+                    let _ = cache.put_bytes("osrm", &cache_key, &bytes);
+                }
+            }
+        }
+    }
+
+    if points.len() < 2 {
+        // Offline / water-crossing fallback: smooth geodesic corridor line
+        let steps = 20usize;
+        for i in 0..=steps {
+            let t = i as f64 / steps as f64;
+            points.push([
+                req.from_lat + (req.to_lat - req.from_lat) * t,
+                req.from_lon + (req.to_lon - req.from_lon) * t,
+            ]);
+        }
+        distance_km = haversine_km(req.from_lat, req.from_lon, req.to_lat, req.to_lon);
+    }
+
+    let (tile_ids, total_corridor, bbox) = select_corridor_tiles(&points, req.scale, max_tiles)
+        .map_err(|msg| json_err(StatusCode::BAD_REQUEST, msg))?;
+
+    Ok(Json(AtlasRouteResponse {
+        points,
+        distance_km: (distance_km * 100.0).round() / 100.0,
+        bbox,
+        estimated_tiles: total_corridor,
+        corridor_tiles: tile_ids.len(),
+        used_live_osrm,
+    }))
+}
+
 async fn fetch_geofabrik(
     State(state): State<AppState>,
     Json(req): Json<GeofabrikRequest>,
@@ -979,6 +1373,15 @@ async fn list_projects(State(state): State<AppState>) -> Json<Vec<ProjectSummary
             .as_ref()
             .and_then(|m| m.get("spawn_label").and_then(|v| v.as_str()))
             .map(str::to_string);
+        let route_waypoints = meta
+            .as_ref()
+            .and_then(|m| m.get("route_waypoints"))
+            .and_then(|v| serde_json::from_value::<Vec<[f64; 2]>>(v.clone()).ok())
+            .filter(|wps| wps.len() >= 2);
+        let saved_max_tiles = meta
+            .as_ref()
+            .and_then(|m| m.get("max_tiles").and_then(|v| v.as_u64()))
+            .map(|n| n as usize);
         out.push(ProjectSummary {
             id,
             selection_name,
@@ -996,6 +1399,8 @@ async fn list_projects(State(state): State<AppState>) -> Json<Vec<ProjectSummary
             spawn_lat,
             spawn_lon,
             spawn_label,
+            route_waypoints,
+            max_tiles: saved_max_tiles,
         });
     }
     out.sort_by_key(|a| std::cmp::Reverse(a.updated_at_unix));
@@ -1185,28 +1590,39 @@ async fn build_project(
     let tiles_root = ir_root.join("tiles");
 
     let max_tiles = req.max_tiles.unwrap_or(4).clamp(1, 64);
-    let (tile_ids, total_estimated_tiles) = if let Some([south, west, north, east]) = req.bbox {
-        let lat_mid = (south + north) * 0.5;
-        let width_m = ((east - west).abs() * 111_320.0 * lat_mid.to_radians().cos().max(0.1))
-            / req.scale.divisor();
-        let height_m = ((north - south).abs() * 111_320.0) / req.scale.divisor();
-        let cols = ((width_m / 4000.0).ceil() as usize).max(1);
-        let rows = ((height_m / 4000.0).ceil() as usize).max(1);
-        let total = cols.saturating_mul(rows);
+    let corridor_plan = match req.route_waypoints.as_deref() {
+        Some(wps) => Some(
+            select_corridor_tiles(wps, req.scale, max_tiles)
+                .map_err(|msg| json_err(StatusCode::BAD_REQUEST, msg))?,
+        ),
+        None => None,
+    };
+    let is_corridor_build = corridor_plan.is_some();
+    let (tile_ids, total_estimated_tiles, corridor_bbox) =
+        if let Some((c_ids, c_total, c_bbox)) = corridor_plan {
+            (c_ids, c_total, Some(c_bbox))
+        } else if let Some([south, west, north, east]) = req.bbox {
+            let lat_mid = (south + north) * 0.5;
+            let width_m = ((east - west).abs() * 111_320.0 * lat_mid.to_radians().cos().max(0.1))
+                / req.scale.divisor();
+            let height_m = ((north - south).abs() * 111_320.0) / req.scale.divisor();
+            let cols = ((width_m / 4000.0).ceil() as usize).max(1);
+            let rows = ((height_m / 4000.0).ceil() as usize).max(1);
+            let total = cols.saturating_mul(rows);
 
-        let (take_cols, take_rows) = compute_grid_slice(cols, rows, max_tiles);
-        let mut ids = Vec::new();
-        for ty in 0..(take_rows as i32) {
-            for tx in 0..(take_cols as i32) {
-                if ids.len() < max_tiles {
-                    ids.push(TileCoord { tx, ty }.to_id());
+            let (take_cols, take_rows) = compute_grid_slice(cols, rows, max_tiles);
+            let mut ids = Vec::new();
+            for ty in 0..(take_rows as i32) {
+                for tx in 0..(take_cols as i32) {
+                    if ids.len() < max_tiles {
+                        ids.push(TileCoord { tx, ty }.to_id());
+                    }
                 }
             }
-        }
-        (ids, total)
-    } else {
-        (vec!["t+0000+0000".to_string()], 1)
-    };
+            (ids, total, None)
+        } else {
+            (vec!["t+0000+0000".to_string()], 1, None)
+        };
 
     let selection_name = req.selection_name.clone().unwrap_or_else(|| id.clone());
     let dem_res: u32 = match req.preset {
@@ -1325,7 +1741,9 @@ async fn build_project(
             .unwrap_or(req.origin_lon);
         let total_span_lon = (f64::from(side_cols) * tile_span_m)
             / (111_320.0 * anchor_lat.to_radians().cos().max(0.1));
-        let (south, west) = if let Some([bs, bw, bn, be]) = req.bbox
+        let (south, west) = if let Some([cs, cw, _, _]) = corridor_bbox {
+            (cs.clamp(-85.0, 85.0), cw.clamp(-180.0, 180.0))
+        } else if let Some([bs, bw, bn, be]) = req.bbox
             && (bn - bs).abs() <= total_span_lat * 1.15
             && (be - bw).abs() <= total_span_lon * 1.15
         {
@@ -1339,8 +1757,8 @@ async fn build_project(
             )
         };
 
-        let span_lon_deg = req
-            .bbox
+        let span_lon_deg = corridor_bbox
+            .or(req.bbox)
             .map(|[_, bw, _, be]| (be - bw).abs())
             .unwrap_or(total_span_lon);
         let proj = LocalProjector::new_for_span(south, west, span_lon_deg);
@@ -1348,7 +1766,12 @@ async fn build_project(
             f64::from(side_cols) * tile_span_m,
             f64::from(side_rows) * tile_span_m,
         );
-        let (north, east) = if let Some([_bs, _bw, bn, be]) = req.bbox {
+        let (north, east) = if let Some([_, _, cn, ce]) = corridor_bbox {
+            (
+                proj_north.max(cn).clamp(south + 1e-4, 85.0),
+                proj_east.max(ce).clamp(west + 1e-4, 180.0),
+            )
+        } else if let Some([_bs, _bw, bn, be]) = req.bbox {
             (
                 proj_north.min(bn).clamp(south + 1e-4, 85.0),
                 proj_east.min(be).clamp(west + 1e-4, 180.0),
@@ -1400,7 +1823,7 @@ async fn build_project(
                         ));
                     }
                 }
-            } else if span_deg > 0.35 {
+            } else if span_deg > 0.35 || (is_corridor_build && tile_ids.len() > 1) {
                 let mut merged = TileVectors::default();
                 let mut merged_lc: Vec<LandcoverPolygon> = Vec::new();
                 let mut seen_roads: HashSet<u64> = HashSet::new();
@@ -2194,6 +2617,8 @@ async fn build_project(
     let spawn_lat_meta = req.spawn_lat.filter(|v| v.is_finite());
     let spawn_lon_meta = req.spawn_lon.filter(|v| v.is_finite());
     let spawn_label_meta = req.spawn_label.clone();
+    let route_waypoints_meta = req.route_waypoints.clone();
+    let max_tiles_meta = max_tiles;
     let compile_summary = tokio::task::spawn_blocking(move || {
         // Hold build_guard inside the blocking worker so client disconnect cannot release lock early
         let _guard = build_guard;
@@ -2206,7 +2631,7 @@ async fn build_project(
         if cancel_for_compile.load(Ordering::Relaxed) {
             anyhow::bail!("Build cancelled by user");
         }
-        // Persist lightweight project metadata sidecar for GET /api/projects (including optional home pin!)
+        // Persist lightweight project metadata sidecar for GET /api/projects (including home pin & route corridor!)
         let _ = std::fs::write(
             proj_dir_meta.join("project.json"),
             serde_json::json!({
@@ -2218,6 +2643,8 @@ async fn build_project(
                 "spawn_lat": spawn_lat_meta,
                 "spawn_lon": spawn_lon_meta,
                 "spawn_label": spawn_label_meta,
+                "route_waypoints": route_waypoints_meta,
+                "max_tiles": max_tiles_meta,
             })
             .to_string(),
         );
@@ -2512,6 +2939,7 @@ fn build_demo_tile_data(grid_size: u32, scale_divisor: f64) -> (TileRasters, Til
         buildings.push(BuildingFeature {
             id: (i + 100) as u64,
             height_m: 10.0 + (i as f32) * 2.5,
+            min_height_m: 0.0,
             ground_y: 0.0,
             floors: 3 + (i as u16 % 4),
             roof_shape: if i % 2 == 0 { "gabled" } else { "flat" }.to_string(),
@@ -4175,5 +4603,44 @@ mod tests {
 
         // Fragment ID mixing avoids (0,0,1) vs (0,1,0) XOR collisions
         assert_ne!(mix_fragment_id(42, 0, 0, 1), mix_fragment_id(42, 0, 1, 0));
+    }
+
+    #[test]
+    fn route_corridor_selects_only_intersected_tiles_and_csp_allows_satellite() {
+        use super::{STUDIO_CSP_HEADER, select_corridor_tiles};
+        use wf_ir::schema::ScaleMode;
+        // Diagonal 20km x 20km route (~5x5 = 25 bbox tiles) should only build ~8-11 corridor tiles!
+        let wps = [
+            [40.7000, -74.0100],
+            [40.7600, -73.9400],
+            [40.8200, -73.8700],
+        ];
+        let (tiles, total, bbox) = select_corridor_tiles(&wps, ScaleMode::OneToOne, 16).unwrap();
+        assert!(
+            tiles.len() >= 3 && tiles.len() <= 14,
+            "expected tight corridor tiles, got {}",
+            tiles.len()
+        );
+        assert_eq!(tiles.len(), total);
+        assert!(bbox[0] < 40.70 && bbox[2] > 40.82);
+        assert!(STUDIO_CSP_HEADER.contains("https://tiles.maps.eox.at"));
+        assert!(STUDIO_CSP_HEADER.contains("https://server.arcgisonline.com"));
+        // P1-3: malformed / oversized route_waypoints must be explicitly rejected (never silently dropped)
+        assert!(select_corridor_tiles(&[[40.7, -74.0]], ScaleMode::OneToOne, 4).is_err());
+        assert!(
+            select_corridor_tiles(&[[f64::NAN, -74.0], [40.8, -73.9]], ScaleMode::OneToOne, 4)
+                .is_err()
+        );
+        let too_many = vec![[40.7, -74.0]; 600];
+        assert!(select_corridor_tiles(&too_many, ScaleMode::OneToOne, 4).is_err());
+        // P1-2: budgeted slice must produce a tight envelope smaller than full route span
+        let (sliced, full_cnt, slice_bbox) =
+            select_corridor_tiles(&wps, ScaleMode::OneToOne, 2).unwrap();
+        assert_eq!(sliced.len(), 2);
+        assert!(full_cnt > 2);
+        assert!(
+            slice_bbox[2] < 40.82,
+            "budgeted corridor bbox must stay tight to selected tiles"
+        );
     }
 }
