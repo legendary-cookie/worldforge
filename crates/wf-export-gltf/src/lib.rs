@@ -2,6 +2,7 @@ pub mod buildings;
 pub mod glb;
 pub mod roads;
 pub mod terrain;
+pub mod textures;
 
 pub use glb::{
     GlbExportOptions, LodLevel, export_stitched_world_glb_bytes, export_tile_glb,
@@ -120,19 +121,45 @@ mod tests {
         );
         for node in &nodes {
             let mesh = node.mesh().unwrap();
-            let prim = mesh.primitives().next().unwrap();
-            assert!(
-                prim.get(&gltf::Semantic::Normals).is_some(),
-                "node {:?} must emit NORMAL attribute",
-                node.name()
-            );
-            if node.name() == Some("terrain") {
-                assert!(
-                    prim.get(&gltf::Semantic::Colors(0)).is_some(),
-                    "terrain must emit COLOR_0 vertex colors"
+            let prims: Vec<_> = mesh.primitives().collect();
+            assert!(!prims.is_empty());
+            if node.name() == Some("buildings") {
+                assert_eq!(
+                    prims.len(),
+                    2,
+                    "buildings mesh must split walls (facade texture) and roofs (shingle texture)"
                 );
             }
+            for prim in prims {
+                assert!(
+                    prim.get(&gltf::Semantic::Normals).is_some(),
+                    "node {:?} must emit NORMAL attribute",
+                    node.name()
+                );
+                assert!(
+                    prim.get(&gltf::Semantic::TexCoords(0)).is_some(),
+                    "node {:?} must emit TEXCOORD_0 UVs",
+                    node.name()
+                );
+                assert!(
+                    prim.material()
+                        .pbr_metallic_roughness()
+                        .base_color_texture()
+                        .is_some(),
+                    "node {:?} material must embed a procedural PBR baseColorTexture",
+                    node.name()
+                );
+                if node.name() == Some("terrain") {
+                    assert!(
+                        prim.get(&gltf::Semantic::Colors(0)).is_some(),
+                        "terrain must emit COLOR_0 vertex colors"
+                    );
+                }
+            }
         }
+        assert_eq!(parsed.samplers().count(), 1);
+        assert_eq!(parsed.images().count(), 6);
+        assert_eq!(parsed.textures().count(), 6);
         assert!(parsed.default_scene().is_some());
         assert!(dir.path().join("out/ATTRIBUTION.txt").exists());
         let (mem_bytes, _) = super::export_tile_glb_bytes(
@@ -319,5 +346,96 @@ mod tests {
             single_count,
             "duplicate building id across tiles must only be emitted once"
         );
+    }
+
+    #[test]
+    fn gltf_roofs_and_polygon_water_face_up_and_walls_face_outward_for_both_windings() {
+        let rasters = TileRasters {
+            width: 4,
+            height: 4,
+            elevation_m: vec![10.0; 16],
+            landcover: vec![1; 16],
+            canopy_m: vec![0; 16],
+            environment_rgba: vec![128; 64],
+        };
+        let cw_poly = vec![
+            [10.0, 10.0],
+            [20.0, 10.0],
+            [20.0, 20.0],
+            [10.0, 20.0],
+            [10.0, 10.0],
+        ];
+        let ccw_poly = vec![[30.0, 10.0], [30.0, 20.0], [40.0, 20.0], [40.0, 10.0]];
+        let buildings = vec![
+            BuildingFeature {
+                id: 1,
+                height_m: 12.0,
+                ground_y: 10.0,
+                floors: 4,
+                roof_shape: "flat".to_string(),
+                roof_color: "#666666".to_string(),
+                material: "concrete".to_string(),
+                use_kind: "yes".to_string(),
+                landmark: false,
+                footprint_xy: cw_poly,
+            },
+            BuildingFeature {
+                id: 2,
+                height_m: 12.0,
+                ground_y: 10.0,
+                floors: 4,
+                roof_shape: "flat".to_string(),
+                roof_color: "#666666".to_string(),
+                material: "concrete".to_string(),
+                use_kind: "yes".to_string(),
+                landmark: false,
+                footprint_xy: ccw_poly,
+            },
+        ];
+        let sub = crate::buildings::build_building_submeshes_with_uvs(&buildings, &rasters, 100.0);
+        assert!(!sub.roof_indices.is_empty());
+        for tri in sub.roof_indices.as_chunks::<3>().0 {
+            let a = sub.roof_positions[tri[0] as usize];
+            let b = sub.roof_positions[tri[1] as usize];
+            let c = sub.roof_positions[tri[2] as usize];
+            let e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+            let e2 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+            let ny = e1[2] * e2[0] - e1[0] * e2[2];
+            assert!(ny > 0.0, "roof triangle must face +Y up, got ny={ny}");
+        }
+        // Check every wall triangle points away from its building centroid (15,15) or (35,15)
+        for tri in sub.wall_indices.as_chunks::<3>().0 {
+            let a = sub.wall_positions[tri[0] as usize];
+            let b = sub.wall_positions[tri[1] as usize];
+            let c = sub.wall_positions[tri[2] as usize];
+            let e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+            let e2 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+            let nx = e1[1] * e2[2] - e1[2] * e2[1];
+            let nz = e1[0] * e2[1] - e1[1] * e2[0];
+            let mx = (a[0] + b[0] + c[0]) / 3.0;
+            let mz = (a[2] + b[2] + c[2]) / 3.0;
+            let cx = if mx < 25.0 { 15.0 } else { 35.0 };
+            let dot = nx * (mx - cx) + nz * (mz - 15.0);
+            assert!(dot > 0.0, "wall triangle must face outward, got dot={dot}");
+        }
+
+        let water = vec![wf_ir::schema::WaterFeature {
+            id: 9,
+            is_polygon: true,
+            width_m: 10.0,
+            points_xy: vec![[50.0, 50.0], [80.0, 50.0], [80.0, 80.0], [50.0, 80.0]],
+        }];
+        let (w_pos, _w_uv, w_idx) =
+            crate::roads::build_water_meshes_with_uvs(&water, &rasters, 100.0);
+        assert!(!w_idx.is_empty());
+        for tri in w_idx.as_chunks::<3>().0 {
+            let a = w_pos[tri[0] as usize];
+            let b = w_pos[tri[1] as usize];
+            let c = w_pos[tri[2] as usize];
+            let e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+            let e2 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+            let ny = e1[2] * e2[0] - e1[0] * e2[2];
+            assert!(ny > 0.0, "water polygon must face +Y up, got ny={ny}");
+        }
     }
 }

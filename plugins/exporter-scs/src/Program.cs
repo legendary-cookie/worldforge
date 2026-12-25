@@ -54,12 +54,17 @@ public static class Program
                     var gameTarget = GameProbe.NormalizeGameTarget(GetArg(args, "--game"));
                     var gameDir = GetArg(args, "--game-dir");
                     var allowSynthetic = args.Contains("--allow-synthetic-catalog");
+                    var buildingBudgetArg = GetArg(args, "--building-budget");
+                    int? buildingBudget = int.TryParse(buildingBudgetArg, out var parsedBudget) && parsedBudget > 0
+                        ? parsedBudget
+                        : null;
 
                     var irData = await IrReader.ReadAllAsync(irRoot);
                     var exportResult = ScsMapBuilder.Export(
                         irData, outDir, modName, dlcMode, perfTier, gameTarget,
                         gameDir: gameDir,
-                        requireInstalledGame: !allowSynthetic);
+                        requireInstalledGame: !allowSynthetic,
+                        buildingBudgetPerTile: buildingBudget);
                     Emit(new PluginEvent("ok", $"Exported {exportResult.ScsArchivePath} ({gameTarget.ToUpperInvariant()})", exportResult));
                     return 0;
                 }
@@ -69,6 +74,21 @@ public static class Program
                     var modName = GetArg(args, "--name") ?? "worldforge_region";
                     var gameTarget = GameProbe.NormalizeGameTarget(GetArg(args, "--game"));
                     var verifyResult = ModVerifier.Verify(outDir, modName, gameTarget);
+                    Emit(new PluginEvent(
+                        verifyResult.Valid ? "ok" : "error",
+                        verifyResult.Message,
+                        verifyResult));
+                    return verifyResult.Valid ? 0 : 1;
+                }
+                case "verify-log":
+                {
+                    var logPath = GetArg(args, "--log") ?? throw new ArgumentException("missing --log");
+                    var outDir = GetArg(args, "--out") ?? throw new ArgumentException("missing --out");
+                    var modName = GetArg(args, "--name") ?? "worldforge_region";
+                    var gameTarget = GameProbe.NormalizeGameTarget(GetArg(args, "--game"));
+                    var driveOk = args.Contains("--drive-delivery-verified");
+                    var saveOk = args.Contains("--save-reload-verified");
+                    var verifyResult = ModVerifier.VerifyGameLog(logPath, outDir, modName, gameTarget, driveOk, saveOk);
                     Emit(new PluginEvent(
                         verifyResult.Valid ? "ok" : "error",
                         verifyResult.Message,

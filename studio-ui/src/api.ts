@@ -49,6 +49,26 @@ export interface BuildProjectResponse {
   built_bbox?: [number, number, number, number] | null;
 }
 
+export interface ValidationLevelResult {
+  id: string;
+  label: string;
+  status: "passed" | "failed" | "unverified";
+  detail: string;
+}
+
+export interface ValidationReport {
+  certification_status:
+    | "failed"
+    | "unverified_runtime"
+    | "editor_validated"
+    | "playable_certified";
+  playable_certified: boolean;
+  levels: ValidationLevelResult[];
+  errors: string[];
+  warnings: string[];
+  metrics?: Record<string, unknown>;
+}
+
 export interface ProjectSummary {
   id: string;
   selection_name: string;
@@ -61,6 +81,8 @@ export interface ProjectSummary {
   disk_bytes: number;
   updated_at_unix: number;
   exported_files: string[];
+  road_count?: number;
+  building_count?: number;
 }
 
 export interface ProgressFrame {
@@ -221,6 +243,7 @@ export async function exportProject(
     perf_tier: string;
     game_target?: string;
     minecraft_scale?: number;
+    building_budget?: number;
   }
 ): Promise<PluginEvent> {
   const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/export`, {
@@ -229,6 +252,38 @@ export async function exportProject(
     body: JSON.stringify(payload),
   });
   if (!res.ok) throw new Error(await readApiError(res, "Export failed"));
+  return res.json();
+}
+
+export async function getProjectValidation(
+  projectId: string,
+  gameTarget = "ets2"
+): Promise<PluginEvent | null> {
+  const res = await fetch(
+    `/api/projects/${encodeURIComponent(projectId)}/validation?game=${encodeURIComponent(gameTarget)}`
+  );
+  if (!res.ok) return null;
+  return res.json();
+}
+
+export async function verifyEts2GameLog(
+  projectId: string,
+  payload: {
+    game_target?: string;
+    log_path?: string;
+    drive_delivery_verified?: boolean;
+    save_reload_verified?: boolean;
+  }
+): Promise<PluginEvent> {
+  const res = await fetch(
+    `/api/projects/${encodeURIComponent(projectId)}/verify-ets2-log`,
+    {
+      method: "POST",
+      headers: authHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify(payload),
+    }
+  );
+  if (!res.ok) throw new Error(await readApiError(res, "ETS2 log verification failed"));
   return res.json();
 }
 
@@ -245,11 +300,15 @@ export async function installEts2Mod(
   projectId: string,
   gameTarget = "ets2",
   dlcMode?: string,
-  perfTier?: string
+  perfTier?: string,
+  buildingBudget?: number
 ): Promise<PluginEvent> {
   const params = new URLSearchParams({ game: gameTarget });
   if (dlcMode) params.set("dlc_mode", dlcMode);
   if (perfTier) params.set("perf_tier", perfTier);
+  if (typeof buildingBudget === "number") {
+    params.set("building_budget", String(buildingBudget));
+  }
   const res = await fetch(
     `/api/projects/${encodeURIComponent(projectId)}/install-ets2?${params.toString()}`,
     { method: "POST", headers: authHeaders() }
@@ -265,11 +324,15 @@ export async function launchEts2Editor(
   projectId: string,
   gameTarget = "ets2",
   dlcMode?: string,
-  perfTier?: string
+  perfTier?: string,
+  buildingBudget?: number
 ): Promise<PluginEvent> {
   const params = new URLSearchParams({ game: gameTarget });
   if (dlcMode) params.set("dlc_mode", dlcMode);
   if (perfTier) params.set("perf_tier", perfTier);
+  if (typeof buildingBudget === "number") {
+    params.set("building_budget", String(buildingBudget));
+  }
   const res = await fetch(
     `/api/projects/${encodeURIComponent(projectId)}/launch-ets2-editor?${params.toString()}`,
     { method: "POST", headers: authHeaders() }

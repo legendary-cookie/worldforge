@@ -4,7 +4,9 @@ use crate::{
 };
 use anyhow::Result;
 use serde::Serialize;
+use std::fmt::Write as _;
 use std::path::Path;
+use wf_ir::schema::{BuildingFeature, RoadFeature, TileRasters};
 use zip::ZipWriter;
 
 #[derive(Debug, Serialize)]
@@ -13,6 +15,7 @@ pub struct Fs25Summary {
     pub dem_size: u32,
     pub road_count: usize,
     pub building_count: usize,
+    pub tree_mesh_count: usize,
     pub units_per_pixel: f64,
 }
 
@@ -44,7 +47,7 @@ fn encode_gray8_png(grid: &[u8], w: u32, h: u32) -> Result<Vec<u8>> {
 }
 
 fn encode_mod_icon_png(
-    rasters: &wf_ir::schema::TileRasters,
+    rasters: &TileRasters,
     asphalt_grid: &[u8],
     weight_size: usize,
 ) -> Result<Vec<u8>> {
@@ -105,6 +108,277 @@ fn encode_mod_icon_png(
     Ok(buf)
 }
 
+#[derive(Default)]
+struct I3dMeshBuf {
+    verts: Vec<([f32; 3], [f32; 3])>,
+    tris: Vec<[usize; 3]>,
+}
+
+impl I3dMeshBuf {
+    fn push_quad(&mut self, p0: [f32; 3], p1: [f32; 3], p2: [f32; 3], p3: [f32; 3], n: [f32; 3]) {
+        let base = self.verts.len();
+        self.verts.push((p0, n));
+        self.verts.push((p1, n));
+        self.verts.push((p2, n));
+        self.verts.push((p3, n));
+        self.tris.push([base, base + 1, base + 2]);
+        self.tris.push([base, base + 2, base + 3]);
+    }
+
+    fn write_xml(&self, out: &mut String, name: &str, shape_id: u32) {
+        if self.verts.is_empty() || self.tris.is_empty() {
+            return;
+        }
+        let _ = writeln!(
+            out,
+            "    <IndexedTriangleSet name=\"{name}\" shapeId=\"{shape_id}\">"
+        );
+        let _ = writeln!(
+            out,
+            "      <Vertices count=\"{}\" normal=\"true\">",
+            self.verts.len()
+        );
+        for (p, n) in &self.verts {
+            let _ = writeln!(
+                out,
+                "        <v p=\"{:.2} {:.2} {:.2}\" n=\"{:.3} {:.3} {:.3}\"/>",
+                p[0], p[1], p[2], n[0], n[1], n[2]
+            );
+        }
+        out.push_str("      </Vertices>\n");
+        let _ = writeln!(out, "      <Triangles count=\"{}\">", self.tris.len());
+        for t in &self.tris {
+            let _ = writeln!(out, "        <t vi=\"{} {} {}\"/>", t[0], t[1], t[2]);
+        }
+        out.push_str("      </Triangles>\n");
+        let _ = writeln!(
+            out,
+            "      <Subsets count=\"1\"><Subset firstVertex=\"0\" numVertices=\"{}\" firstIndex=\"0\" numIndices=\"{}\"/></Subsets>",
+            self.verts.len(),
+            self.tris.len() * 3
+        );
+        out.push_str("    </IndexedTriangleSet>\n");
+    }
+}
+
+struct BuildingI3dOutput {
+    walls: I3dMeshBuf,
+    roofs: I3dMeshBuf,
+    anchors: Vec<(u64, f64, f32, f64)>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_i3d_building_meshes(
+    buildings: &[BuildingFeature],
+    rasters: &TileRasters,
+    world_w: f64,
+    world_d: f64,
+    terrain_span: f64,
+    terrain_half: f64,
+    min_e: f32,
+) -> BuildingI3dOutput {
+    let mut walls = I3dMeshBuf::default();
+    let mut roofs = I3dMeshBuf::default();
+    let mut anchors = Vec::new();
+    let scale_x = terrain_span / world_w;
+    let scale_z = terrain_span / world_d;
+
+    for b in buildings.iter().take(400) {
+        if b.footprint_xy.len() < 3 {
+            continue;
+        }
+        let mut ring: Vec<[f64; 2]> = b
+            .footprint_xy
+            .iter()
+            .map(|p| [p[0] * scale_x - terrain_half, p[1] * scale_z - terrain_half])
+            .collect();
+        if ring.len() >= 2 {
+            let first = ring[0];
+            let last = ring[ring.len() - 1];
+            if (last[0] - first[0]).hypot(last[1] - first[1]) < 1e-4 {
+                ring.pop();
+            }
+        }
+        if ring.len() < 3 {
+            continue;
+        }
+        // Normalize ring orientation to negative 2D signed area in (x, z) so CCW-from-+Y wall quads
+        // `(p0_bot, p1_bot, p1_top, p0_top)` always face outward with normal `(-dz, 0, +dx)`.
+        let mut area2 = 0.0f64;
+        for i in 0..ring.len() {
+            let a = ring[i];
+            let c = ring[(i + 1) % ring.len()];
+            area2 += a[0] * c[1] - c[0] * a[1];
+        }
+        if area2 > 0.0 {
+            ring.reverse();
+        }
+        let cx_raw = b.footprint_xy.iter().map(|p| p[0]).sum::<f64>() / b.footprint_xy.len() as f64;
+        let cz_raw = b.footprint_xy.iter().map(|p| p[1]).sum::<f64>() / b.footprint_xy.len() as f64;
+        let u = (cx_raw / world_w).clamp(0.0, 1.0);
+        let v = (cz_raw / world_d).clamp(0.0, 1.0);
+        let gy = (sample_bilinear(rasters, u, v) - min_e).max(0.0);
+        let ry = gy + b.height_m.max(3.5);
+        let tx = cx_raw * scale_x - terrain_half;
+        let tz = cz_raw * scale_z - terrain_half;
+        anchors.push((b.id, tx, gy, tz));
+
+        // Extrude 3D walls in GIANTS Y-up coordinates with outward normals matching quad winding
+        let n = ring.len();
+        for i in 0..n {
+            let p0 = ring[i];
+            let p1 = ring[(i + 1) % n];
+            let dx = (p1[0] - p0[0]) as f32;
+            let dz = (p1[1] - p0[1]) as f32;
+            let len = dx.hypot(dz).max(1e-4);
+            let nrm = [-dz / len, 0.0, dx / len];
+            walls.push_quad(
+                [p0[0] as f32, gy, p0[1] as f32],
+                [p1[0] as f32, gy, p1[1] as f32],
+                [p1[0] as f32, ry, p1[1] as f32],
+                [p0[0] as f32, ry, p0[1] as f32],
+                nrm,
+            );
+        }
+
+        // Earcut-triangulated 3D roof cap
+        let mut flat = Vec::with_capacity(n * 2);
+        for pt in &ring {
+            flat.push(pt[0]);
+            flat.push(pt[1]);
+        }
+        if let Ok(tris) = earcutr::earcut(&flat, &[], 2) {
+            let rbase = roofs.verts.len();
+            for pt in &ring {
+                roofs
+                    .verts
+                    .push(([pt[0] as f32, ry, pt[1] as f32], [0.0, 1.0, 0.0]));
+            }
+            for tri in tris.as_chunks::<3>().0 {
+                roofs
+                    .tris
+                    .push([rbase + tri[0], rbase + tri[2], rbase + tri[1]]);
+            }
+        }
+    }
+    BuildingI3dOutput {
+        walls,
+        roofs,
+        anchors,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_i3d_road_mesh(
+    roads: &[RoadFeature],
+    rasters: &TileRasters,
+    world_w: f64,
+    world_d: f64,
+    terrain_span: f64,
+    terrain_half: f64,
+    min_e: f32,
+) -> I3dMeshBuf {
+    let mut mesh = I3dMeshBuf::default();
+    let scale_x = terrain_span / world_w;
+    let scale_z = terrain_span / world_d;
+    let width_scale = ((scale_x + scale_z) * 0.5) as f32;
+
+    for road in roads.iter().take(600) {
+        let hw = (road.width_m.max(4.5) * 0.5 * width_scale).clamp(2.0, 12.0);
+        for win in road.points_xyz.windows(2) {
+            let ax = (win[0][0] * scale_x - terrain_half) as f32;
+            let az = (win[0][2] * scale_z - terrain_half) as f32;
+            let bx = (win[1][0] * scale_x - terrain_half) as f32;
+            let bz = (win[1][2] * scale_z - terrain_half) as f32;
+            let dx = bx - ax;
+            let dz = bz - az;
+            let len = dx.hypot(dz);
+            if len < 0.5 {
+                continue;
+            }
+            let nx = -dz / len * hw;
+            let nz = dx / len * hw;
+            let ya = (sample_bilinear(
+                rasters,
+                (win[0][0] / world_w).clamp(0.0, 1.0),
+                (win[0][2] / world_d).clamp(0.0, 1.0),
+            ) - min_e)
+                .max(0.0)
+                + 0.12;
+            let yb = (sample_bilinear(
+                rasters,
+                (win[1][0] / world_w).clamp(0.0, 1.0),
+                (win[1][2] / world_d).clamp(0.0, 1.0),
+            ) - min_e)
+                .max(0.0)
+                + 0.12;
+            mesh.push_quad(
+                [ax + nx, ya, az + nz],
+                [bx + nx, yb, bz + nz],
+                [bx - nx, yb, bz - nz],
+                [ax - nx, ya, az - nz],
+                [0.0, 1.0, 0.0],
+            );
+        }
+    }
+    mesh
+}
+
+fn build_i3d_forest_mesh(
+    rasters: &TileRasters,
+    terrain_span: f64,
+    terrain_half: f64,
+    min_e: f32,
+) -> (I3dMeshBuf, usize) {
+    let mut mesh = I3dMeshBuf::default();
+    let rw = rasters.width.max(1) as usize;
+    let rh = rasters.height.max(1) as usize;
+    let mut cells = Vec::new();
+    for r in 0..rh {
+        for c in 0..rw {
+            if rasters.landcover.get(r * rw + c).copied() == Some(2) {
+                cells.push((r, c));
+            }
+        }
+    }
+    let mut tree_count = 0usize;
+    let max_trees = 240usize;
+    let take = cells.len().min(max_trees);
+    for i in 0..take {
+        let idx = if cells.len() <= max_trees {
+            i
+        } else {
+            ((i as u64).wrapping_mul(cells.len() as u64) / (take as u64)) as usize
+        };
+        let (r, c) = cells[idx.min(cells.len() - 1)];
+        let u = c as f64 / rw.saturating_sub(1).max(1) as f64;
+        let v = r as f64 / rh.saturating_sub(1).max(1) as f64;
+        let tx = (u * terrain_span - terrain_half) as f32;
+        let tz = (v * terrain_span - terrain_half) as f32;
+        let ty = (sample_bilinear(rasters, u, v) - min_e).max(0.0);
+        let h = 11.0 + ((r + c) % 4) as f32 * 1.8;
+        let rad = 3.2f32;
+        let base_y = ty + 2.2;
+        let tip = [tx, ty + h, tz];
+        let c0 = [tx - rad, base_y, tz - rad];
+        let c1 = [tx + rad, base_y, tz - rad];
+        let c2 = [tx + rad, base_y, tz + rad];
+        let c3 = [tx - rad, base_y, tz + rad];
+        let vb = mesh.verts.len();
+        mesh.verts.push((tip, [0.0, 1.0, 0.0]));
+        mesh.verts.push((c0, [-0.7, 0.3, -0.7]));
+        mesh.verts.push((c1, [0.7, 0.3, -0.7]));
+        mesh.verts.push((c2, [0.7, 0.3, 0.7]));
+        mesh.verts.push((c3, [-0.7, 0.3, 0.7]));
+        mesh.tris.push([vb, vb + 2, vb + 1]);
+        mesh.tris.push([vb, vb + 3, vb + 2]);
+        mesh.tris.push([vb, vb + 4, vb + 3]);
+        mesh.tris.push([vb, vb + 1, vb + 4]);
+        tree_count += 1;
+    }
+    (mesh, tree_count)
+}
+
 pub fn export_fs25_zip(ir_root: &Path, out_zip: &Path, mod_name: &str) -> Result<Fs25Summary> {
     let world = load_stitched_world(ir_root)?;
     let rasters = world.rasters;
@@ -142,16 +416,90 @@ pub fn export_fs25_zip(ir_root: &Path, out_zip: &Path, mod_name: &str) -> Result
         255.0
     };
 
+    // Build real 3D IndexedTriangleSet meshes for buildings, roads, and forests
+    let BuildingI3dOutput {
+        walls: walls_mesh,
+        roofs: roofs_mesh,
+        anchors: bldg_anchors,
+    } = build_i3d_building_meshes(
+        &vectors.buildings,
+        &rasters,
+        world_w,
+        world_d,
+        terrain_span,
+        terrain_half,
+        min_e,
+    );
+    let roads_mesh = build_i3d_road_mesh(
+        &vectors.roads,
+        &rasters,
+        world_w,
+        world_d,
+        terrain_span,
+        terrain_half,
+        min_e,
+    );
+    let (forest_mesh, tree_mesh_count) =
+        build_i3d_forest_mesh(&rasters, terrain_span, terrain_half, min_e);
+    let building_count = bldg_anchors.len();
+
+    // Place starter farmyard off the road with separate buildable pads for farmhouse, career start, and tractor,
+    // independently sampling and clamping each position to the exported terrain bounds.
+    let sample_fs_y = |x: f64, z: f64| -> f32 {
+        let u = ((x + terrain_half) / terrain_span).clamp(0.0, 1.0);
+        let v = ((z + terrain_half) / terrain_span).clamp(0.0, 1.0);
+        (sample_bilinear(&rasters, u, v) - min_e).max(0.0)
+    };
+    let clamp_pad = |v: f64| v.clamp(-terrain_half + 32.0, terrain_half - 32.0);
+    let (road_x, road_z, perp_x, perp_z) = vectors
+        .roads
+        .iter()
+        .find(|r| r.z_layer == 0 && r.points_xyz.len() >= 2)
+        .or_else(|| vectors.roads.iter().find(|r| r.points_xyz.len() >= 2))
+        .map(|r| {
+            let a = r.points_xyz[0];
+            let b = r.points_xyz[1];
+            let ax = (a[0] / world_w).clamp(0.0, 1.0) * terrain_span - terrain_half;
+            let az = (a[2] / world_d).clamp(0.0, 1.0) * terrain_span - terrain_half;
+            let bx = (b[0] / world_w).clamp(0.0, 1.0) * terrain_span - terrain_half;
+            let bz = (b[2] / world_d).clamp(0.0, 1.0) * terrain_span - terrain_half;
+            let dx = bx - ax;
+            let dz = bz - az;
+            let len = dx.hypot(dz).max(1e-3);
+            (ax, az, -dz / len, dx / len)
+        })
+        .unwrap_or((0.0, 0.0, 1.0, 0.0));
+
+    // Farmhouse sits 28m off-road; player spawns on a clear yard pad 14m off-road facing it; tractor parks beside yard.
+    let farm_x = clamp_pad(road_x + perp_x * 28.0);
+    let farm_z = clamp_pad(road_z + perp_z * 28.0);
+    let farm_y = sample_fs_y(farm_x, farm_z);
+
+    let start_x = clamp_pad(road_x + perp_x * 14.0);
+    let start_z = clamp_pad(road_z + perp_z * 14.0);
+    let start_y = sample_fs_y(start_x, start_z) + 0.25;
+
+    let tractor_x = clamp_pad(start_x - perp_z * 12.0);
+    let tractor_z = clamp_pad(start_z + perp_x * 12.0);
+    let tractor_y = sample_fs_y(tractor_x, tractor_z) + 0.35;
+
+    let shop_x = clamp_pad(start_x + 48.0);
+    let shop_z = clamp_pad(start_z + 24.0);
+    let shop_y = sample_fs_y(shop_x, shop_z);
+    let sell_x = clamp_pad(start_x - 64.0);
+    let sell_z = clamp_pad(start_z - 32.0);
+    let sell_y = sample_fs_y(sell_x, sell_z);
+
     let mod_desc = format!(
         r#"<?xml version="1.0" encoding="utf-8" standalone="no" ?>
 <modDesc descVersion="95">
     <author>WorldForge</author>
-    <version>0.4.0.0</version>
+    <version>0.6.0.0</version>
     <title>
         <en>WorldForge: {safe_name}</en>
     </title>
     <description>
-        <en>Real-world terrain, roads, farmlands, forests, and buildings generated by WorldForge Studio.</en>
+        <en>Real-world terrain, 3D road meshes, farmlands, 3D buildings, forests, and starter farm generated by WorldForge Studio.</en>
     </description>
     <iconFilename>icon.png</iconFilename>
     <multiplayer supported="true"/>
@@ -169,7 +517,7 @@ pub fn export_fs25_zip(ir_root: &Path, out_zip: &Path, mod_name: &str) -> Result
         r#"<?xml version="1.0" encoding="iso-8859-1"?>
 <i3D name="{safe_name}" version="1.6" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="http://i3d.giants.ch/schema/i3d-1.6.xsd">
   <Asset>
-    <Export program="WorldForge" version="0.4.0"/>
+    <Export program="WorldForge" version="0.6.0"/>
   </Asset>
   <Files>
     <File fileId="1" filename="map_dem.png"/>
@@ -180,6 +528,10 @@ pub fn export_fs25_zip(ir_root: &Path, out_zip: &Path, mod_name: &str) -> Result
   </Files>
   <Materials>
     <Material name="terrain_mat" materialId="1" diffuseColor="0.36 0.48 0.28 1"/>
+    <Material name="bldg_wall_mat" materialId="2" diffuseColor="0.78 0.74 0.68 1"/>
+    <Material name="bldg_roof_mat" materialId="3" diffuseColor="0.54 0.30 0.24 1"/>
+    <Material name="road_asphalt_mat" materialId="4" diffuseColor="0.20 0.21 0.23 1"/>
+    <Material name="tree_foliage_mat" materialId="5" diffuseColor="0.18 0.36 0.16 1"/>
   </Materials>
   <Shapes>
     <TerrainData name="terrainData" terrainDataId="1" heightMapId="1" heightScale="{height_scale:.2}" unitsPerPixel="{units_per_pixel:.3}" lodBlendStart="200" lodBlendEnd="300" detailLodBlendDelta="64" normalMapMaxUpdate="64" patchSize="64">
@@ -190,31 +542,71 @@ pub fn export_fs25_zip(ir_root: &Path, out_zip: &Path, mod_name: &str) -> Result
         <Layer name="farmland01" weightMapId="5"/>
       </Layers>
     </TerrainData>
-  </Shapes>
-  <Scene>
-    <TerrainTransformGroup name="terrain" nodeId="1" terrainDataId="1" materialIds="1"/>
-    <Light name="sun" nodeId="2" type="directional" color="1 0.98 0.92" emitDiffuse="true"/>
-    <Camera name="persp" nodeId="3" translation="0 150 0" rotation="-35 0 0"/>
 "#
     );
-    let mut node_id = 10u32;
-    let mut building_count = 0usize;
-    for b in vectors.buildings.iter().take(250) {
-        if b.footprint_xy.is_empty() {
-            continue;
-        }
-        let cx = b.footprint_xy.iter().map(|p| p[0]).sum::<f64>() / (b.footprint_xy.len() as f64);
-        let cz = b.footprint_xy.iter().map(|p| p[1]).sum::<f64>() / (b.footprint_xy.len() as f64);
-        // Scale building positions cleanly into [-terrain_half..+terrain_half]
-        let tx = ((cx / world_w).clamp(0.0, 1.0) * terrain_span) - terrain_half;
-        let tz = ((cz / world_d).clamp(0.0, 1.0) * terrain_span) - terrain_half;
-        let ty = (b.ground_y - min_e).max(0.0);
-        i3d.push_str(&format!(
-            "    <TransformGroup name=\"bldg_{}\" nodeId=\"{}\" translation=\"{:.2} {:.2} {:.2}\"/>\n",
-            b.id, node_id, tx, ty, tz
-        ));
+    walls_mesh.write_xml(&mut i3d, "wfBuildingsWalls", 2);
+    roofs_mesh.write_xml(&mut i3d, "wfBuildingsRoofs", 3);
+    roads_mesh.write_xml(&mut i3d, "wfRoadNetwork", 4);
+    forest_mesh.write_xml(&mut i3d, "wfForestCanopy", 5);
+    i3d.push_str("  </Shapes>\n  <Scene>\n");
+    let _ = writeln!(
+        i3d,
+        "    <TerrainTransformGroup name=\"terrain\" nodeId=\"1\" terrainDataId=\"1\" materialIds=\"1\"/>"
+    );
+    let _ = writeln!(
+        i3d,
+        "    <Light name=\"sun\" nodeId=\"2\" type=\"directional\" color=\"1 0.98 0.92\" emitDiffuse=\"true\"/>"
+    );
+    let _ = writeln!(
+        i3d,
+        "    <Camera name=\"persp\" nodeId=\"3\" translation=\"{start_x:.2} {:.2} {:.2}\" rotation=\"-35 0 0\"/>",
+        start_y + 120.0,
+        start_z + 120.0
+    );
+    let _ = writeln!(
+        i3d,
+        "    <TransformGroup name=\"careerStartPoint\" nodeId=\"4\" translation=\"{start_x:.2} {start_y:.2} {start_z:.2}\" rotation=\"0 0 0\"/>"
+    );
+    if !walls_mesh.tris.is_empty() {
+        let _ = writeln!(
+            i3d,
+            "    <Shape name=\"wfBuildingsWallsShape\" shapeId=\"2\" nodeId=\"5\" materialIds=\"2\" static=\"true\" castsShadows=\"true\" receiveShadows=\"true\"/>"
+        );
+    }
+    if !roofs_mesh.tris.is_empty() {
+        let _ = writeln!(
+            i3d,
+            "    <Shape name=\"wfBuildingsRoofsShape\" shapeId=\"3\" nodeId=\"6\" materialIds=\"3\" static=\"true\" castsShadows=\"true\" receiveShadows=\"true\"/>"
+        );
+    }
+    if !roads_mesh.tris.is_empty() {
+        let _ = writeln!(
+            i3d,
+            "    <Shape name=\"wfRoadNetworkShape\" shapeId=\"4\" nodeId=\"7\" materialIds=\"4\" static=\"true\" receiveShadows=\"true\"/>"
+        );
+    }
+    if !forest_mesh.tris.is_empty() {
+        let _ = writeln!(
+            i3d,
+            "    <Shape name=\"wfForestCanopyShape\" shapeId=\"5\" nodeId=\"8\" materialIds=\"5\" static=\"true\" castsShadows=\"true\" receiveShadows=\"true\"/>"
+        );
+    }
+    let _ = writeln!(
+        i3d,
+        "    <TransformGroup name=\"vehicleShopPoint\" nodeId=\"9\" translation=\"{shop_x:.2} {shop_y:.2} {shop_z:.2}\"/>"
+    );
+    let _ = writeln!(
+        i3d,
+        "    <TransformGroup name=\"grainSellPoint\" nodeId=\"10\" translation=\"{sell_x:.2} {sell_y:.2} {sell_z:.2}\"/>"
+    );
+
+    let mut node_id = 20u32;
+    for (bid, tx, ty, tz) in &bldg_anchors {
+        let _ = writeln!(
+            i3d,
+            "    <TransformGroup name=\"bldg_{bid}\" nodeId=\"{node_id}\" translation=\"{tx:.2} {ty:.2} {tz:.2}\"/>"
+        );
         node_id += 1;
-        building_count += 1;
     }
     i3d.push_str("  </Scene>\n</i3D>\n");
 
@@ -225,7 +617,10 @@ pub fn export_fs25_zip(ir_root: &Path, out_zip: &Path, mod_name: &str) -> Result
     <base>
         <filename>maps/map.i3d</filename>
     </base>
-    <hotspots/>
+    <hotspots>
+        <placeableHotspot type="SHOP" worldPosition="{shop_x:.1} {shop_z:.1}" teleportWorldPosition="{shop_x:.1} {shop_y:.1} {shop_z:.1}" text="Vehicle Dealer"/>
+        <placeableHotspot type="UNLOADING" worldPosition="{sell_x:.1} {sell_z:.1}" teleportWorldPosition="{sell_x:.1} {sell_y:.1} {sell_z:.1}" text="Grain Elevator"/>
+    </hotspots>
     <farmlands filename="maps/farmlands.xml"/>
 </map>
 "#,
@@ -236,11 +631,29 @@ pub fn export_fs25_zip(ir_root: &Path, out_zip: &Path, mod_name: &str) -> Result
     <farmlands densityMapFilename="maps/data/infoLayer_farmland.png" numChannels="8" pricePerHa="15000">
         <farmland id="1" priceScale="1.0" npcName="NPC_DEFAULT" defaultFarmProperty="true"/>
         <farmland id="2" priceScale="1.2" npcName="NPC_DEFAULT"/>
+        <farmland id="3" priceScale="0.9" npcName="NPC_DEFAULT"/>
+        <farmland id="4" priceScale="1.1" npcName="NPC_DEFAULT"/>
     </farmlands>
 </map>
 "#;
-    let empty_items_xml =
-        "<?xml version=\"1.0\" encoding=\"utf-8\" standalone=\"no\" ?>\n<items/>\n";
+    let placeables_xml = format!(
+        r#"<?xml version="1.0" encoding="utf-8" standalone="no" ?>
+<placeables>
+    <placeable mapBoundId="wfStarterFarmhouse" filename="$data/placeables/mapUS/farmBuildings/farmHouse01/farmHouse01.xml" position="{farm_x:.2} {farm_y:.2} {farm_z:.2}" rotation="0 0 0" defaultFarmProperty="true" farmId="1"/>
+    <placeable mapBoundId="wfVehicleShop" filename="$data/placeables/mapUS/sellingStationVehicles/sellingStationVehicles.xml" position="{shop_x:.2} {shop_y:.2} {shop_z:.2}" rotation="0 0 0" farmId="0"/>
+    <placeable mapBoundId="wfGrainSellpoint" filename="$data/placeables/mapUS/sellingStationGeneric/sellingStationGeneric.xml" position="{sell_x:.2} {sell_y:.2} {sell_z:.2}" rotation="0 0 0" farmId="0"/>
+</placeables>
+"#
+    );
+    let vehicles_xml = format!(
+        r#"<?xml version="1.0" encoding="utf-8" standalone="no" ?>
+<vehicles>
+    <vehicle filename="$data/vehicles/johnDeere/series6M/series6M.xml" isAbsolute="true" defaultFarmProperty="true" farmId="1">
+        <component1 position="{tractor_x:.2} {tractor_y:.2} {tractor_z:.2}" rotation="0 0 0"/>
+    </vehicle>
+</vehicles>
+"#
+    );
 
     const WSIZE: usize = 512;
     let mut asphalt_grid = vec![0u8; WSIZE * WSIZE];
@@ -257,12 +670,22 @@ pub fn export_fs25_zip(ir_root: &Path, out_zip: &Path, mod_name: &str) -> Result
             let lx = ((col as f64 / (WSIZE - 1) as f64) * (rw - 1) as f64).round() as usize;
             let idx = row * WSIZE + col;
             match rasters.landcover.get(ly * rw + lx).copied().unwrap_or(1) {
-                2 => forest_grid[idx] = 255,
+                2 => {
+                    forest_grid[idx] = 255;
+                    info_farmland[idx] = 3;
+                }
                 3 => {
                     farmland_grid[idx] = 255;
                     info_farmland[idx] = 2;
                 }
-                _ => grass_grid[idx] = 255,
+                _ => {
+                    grass_grid[idx] = 255;
+                    info_farmland[idx] = if row < WSIZE / 2 && col < WSIZE / 2 {
+                        1
+                    } else {
+                        4
+                    };
+                }
             }
         }
     }
@@ -319,8 +742,8 @@ pub fn export_fs25_zip(ir_root: &Path, out_zip: &Path, mod_name: &str) -> Result
     write_zip_entry(&mut zip, "maps/map.i3d", i3d.as_bytes())?;
     write_zip_entry(&mut zip, "maps/map.xml", map_xml.as_bytes())?;
     write_zip_entry(&mut zip, "maps/farmlands.xml", farmlands_xml.as_bytes())?;
-    write_zip_entry(&mut zip, "maps/vehicles.xml", empty_items_xml.as_bytes())?;
-    write_zip_entry(&mut zip, "maps/placeables.xml", empty_items_xml.as_bytes())?;
+    write_zip_entry(&mut zip, "maps/vehicles.xml", vehicles_xml.as_bytes())?;
+    write_zip_entry(&mut zip, "maps/placeables.xml", placeables_xml.as_bytes())?;
     write_zip_entry(&mut zip, "maps/data/grass01_weight.png", &grass_buf)?;
     write_zip_entry(&mut zip, "maps/data/asphalt01_weight.png", &asphalt_buf)?;
     write_zip_entry(&mut zip, "maps/data/forest01_weight.png", &forest_buf)?;
@@ -338,6 +761,7 @@ pub fn export_fs25_zip(ir_root: &Path, out_zip: &Path, mod_name: &str) -> Result
         dem_size: DEM_SIZE,
         road_count: vectors.roads.len(),
         building_count,
+        tree_mesh_count,
         units_per_pixel,
     })
 }

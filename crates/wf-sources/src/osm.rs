@@ -279,10 +279,21 @@ fn push_road_from_tags(
     }
     let lanes = parse_lanes(tags.get("lanes").map(String::as_str));
     let speed_kph = parse_maxspeed_kph(tags.get("maxspeed").map(String::as_str), highway);
-    let z_layer = tags
-        .get("layer")
-        .and_then(|v| v.parse::<i8>().ok())
-        .unwrap_or(0);
+    let explicit_layer = tags.get("layer").and_then(|v| v.parse::<i8>().ok());
+    let is_tunnel = tags
+        .get("tunnel")
+        .map(|v| !matches!(v.as_str(), "no" | "false" | "0" | ""))
+        .unwrap_or(false);
+    let is_bridge = tags
+        .get("bridge")
+        .map(|v| !matches!(v.as_str(), "no" | "false" | "0" | ""))
+        .unwrap_or(false);
+    let z_layer = match explicit_layer {
+        Some(l) if l != 0 => l,
+        _ if is_tunnel => -1,
+        _ if is_bridge => 1,
+        _ => 0,
+    };
     let oneway_tag = tags.get("oneway").map(String::as_str).unwrap_or("");
     let oneway = match oneway_tag {
         "yes" | "true" | "1" | "-1" => true,
@@ -385,6 +396,15 @@ pub fn parse_overpass_json_full(raw: &str, proj: &LocalProjector) -> Result<OsmE
                 vectors.props.push(PropFeature {
                     id: *id,
                     kind: "fuel".to_string(),
+                    x,
+                    y: 0.0,
+                    z: y,
+                    heading_rad: 0.0,
+                });
+            } else if tags.get("amenity").map(String::as_str) == Some("ferry_terminal") {
+                vectors.props.push(PropFeature {
+                    id: *id,
+                    kind: "ferry_terminal".to_string(),
                     x,
                     y: 0.0,
                     z: y,
@@ -547,6 +567,8 @@ fn record_pbf_node_features<'a>(
             country_code = v.trim().to_string();
         } else if k == "amenity" && v == "fuel" {
             poi_kind = Some("fuel");
+        } else if k == "amenity" && v == "ferry_terminal" {
+            poi_kind = Some("ferry_terminal");
         } else if k == "highway" && matches!(v, "services" | "rest_area") && poi_kind.is_none() {
             poi_kind = Some("rest_area");
         }
@@ -1042,7 +1064,7 @@ pub async fn fetch_osm_bbox_full(
     cache: &DiskCache,
     proj: &LocalProjector,
 ) -> Result<OsmExtract> {
-    let key = format!("v3:{south:.5},{west:.5},{north:.5},{east:.5}");
+    let key = format!("v4:{south:.5},{west:.5},{north:.5},{east:.5}");
     if let Some(cached) = cache.get_bytes("overpass", &key)? {
         let raw = String::from_utf8(cached)?;
         return parse_overpass_json_full(&raw, proj);
@@ -1050,15 +1072,15 @@ pub async fn fetch_osm_bbox_full(
     let span = (north - south).abs().max((east - west).abs());
     let query = if span > 0.40 {
         format!(
-            "[out:json][timeout:35];(way[\"highway\"~\"motorway|motorway_link|trunk|trunk_link|primary|primary_link|secondary|secondary_link\"]({south},{west},{north},{east});way[\"waterway\"~\"river\"]({south},{west},{north},{east});node[\"place\"~\"city|town\"]({south},{west},{north},{east}););(._;>;);out body;"
+            "[out:json][timeout:35];(way[\"highway\"~\"motorway|motorway_link|trunk|trunk_link|primary|primary_link|secondary|secondary_link\"]({south},{west},{north},{east});way[\"waterway\"~\"river\"]({south},{west},{north},{east});node[\"place\"~\"city|town\"]({south},{west},{north},{east});node[\"amenity\"=\"ferry_terminal\"]({south},{west},{north},{east}););(._;>;);out body;"
         )
     } else {
         format!(
-            "[out:json][timeout:35];(way[\"highway\"~\"motorway|motorway_link|trunk|trunk_link|primary|primary_link|secondary|secondary_link|tertiary|tertiary_link|residential|unclassified|living_street\"]({south},{west},{north},{east});way[\"building\"]({south},{west},{north},{east});relation[\"building\"]({south},{west},{north},{east});way[\"railway\"]({south},{west},{north},{east});way[\"waterway\"]({south},{west},{north},{east});way[\"natural\"~\"water|wood|scrub|heath|bare_rock|sand|beach|glacier|wetland\"]({south},{west},{north},{east});relation[\"natural\"=\"water\"]({south},{west},{north},{east});way[\"landuse\"~\"forest|farmland|residential|industrial|commercial|meadow|quarry|vineyard|orchard\"]({south},{west},{north},{east});node[\"place\"~\"city|town|village|suburb\"]({south},{west},{north},{east});node[\"amenity\"=\"fuel\"]({south},{west},{north},{east});node[\"highway\"~\"services|rest_area\"]({south},{west},{north},{east}););(._;>;);out body;"
+            "[out:json][timeout:35];(way[\"highway\"~\"motorway|motorway_link|trunk|trunk_link|primary|primary_link|secondary|secondary_link|tertiary|tertiary_link|residential|unclassified|living_street\"]({south},{west},{north},{east});way[\"building\"]({south},{west},{north},{east});relation[\"building\"]({south},{west},{north},{east});way[\"railway\"]({south},{west},{north},{east});way[\"waterway\"]({south},{west},{north},{east});way[\"natural\"~\"water|wood|scrub|heath|bare_rock|sand|beach|glacier|wetland\"]({south},{west},{north},{east});relation[\"natural\"=\"water\"]({south},{west},{north},{east});way[\"landuse\"~\"forest|farmland|residential|industrial|commercial|meadow|quarry|vineyard|orchard\"]({south},{west},{north},{east});node[\"place\"~\"city|town|village|suburb\"]({south},{west},{north},{east});node[\"amenity\"~\"fuel|ferry_terminal\"]({south},{west},{north},{east});node[\"highway\"~\"services|rest_area\"]({south},{west},{north},{east}););(._;>;);out body;"
         )
     };
     let client = reqwest::Client::builder()
-        .user_agent("WorldForge/0.4.0 (+https://github.com/worldforge)")
+        .user_agent("WorldForge/0.5.0 (+https://github.com/worldforge)")
         .timeout(std::time::Duration::from_secs(30))
         .build()?;
     let endpoints = [

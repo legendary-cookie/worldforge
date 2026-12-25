@@ -1,4 +1,4 @@
-import type { ProgressFrame, ScaleMode } from "./api";
+import type { ProgressFrame, ScaleMode, ValidationReport } from "./api";
 
 /** Short deterministic FNV-1a 32-bit hex hash to prevent project slug collisions. */
 export function shortHash(input: string): string {
@@ -162,4 +162,195 @@ export function computeGridSlice(
     tr = Math.min(r, Math.floor(budget / tc));
   }
   return [Math.max(1, tc), Math.max(1, tr)];
+}
+
+/**
+ * Computes pre-export building retention estimate given source buildings, built sectors,
+ * and per-tile building budget (matching ScsMapBuilder.ResolveBuildingBudget).
+ */
+export function estimateBuildingRetention(
+  sourceBuildings: number,
+  tileCount: number,
+  budgetPerTile: number
+): { plannedCount: number; totalBudget: number; retentionPct: number; capped: boolean } {
+  const tiles = Math.max(1, tileCount);
+  const clampedBudget = Math.max(50, Math.min(10000, Math.round(budgetPerTile)));
+  const totalBudget = clampedBudget * tiles;
+  const source = Math.max(0, Math.round(sourceBuildings));
+  if (source === 0) {
+    return { plannedCount: 0, totalBudget, retentionPct: 100, capped: false };
+  }
+  const plannedCount = Math.min(source, totalBudget);
+  const retentionPct = Math.round((plannedCount / source) * 1000) / 10;
+  return {
+    plannedCount,
+    totalBudget,
+    retentionPct,
+    capped: source > totalBudget,
+  };
+}
+
+export function defaultBuildingBudgetForTier(tier: string): number {
+  switch (tier) {
+    case "ultra-light":
+      return 400;
+    case "high":
+      return 3000;
+    case "ultra":
+      return 6000;
+    default:
+      return 1200;
+  }
+}
+
+export function formatCertificationLabel(
+  status: ValidationReport["certification_status"]
+): { text: string; cls: "playable" | "partial" | "unverified" | "failed" } {
+  switch (status) {
+    case "playable_certified":
+      return { text: "Playable Certified", cls: "playable" };
+    case "editor_validated":
+      return { text: "Engine Validated · Drive Unverified", cls: "partial" };
+    case "failed":
+      return { text: "Validation Failed", cls: "failed" };
+    default:
+      return { text: "Static Only · Runtime Unverified", cls: "unverified" };
+  }
+}
+
+export interface ValidationMetricPill {
+  label: string;
+  value: string;
+  tone: "ok" | "warn" | "bad" | "neutral";
+}
+
+const VALID_CERT_STATUSES = new Set([
+  "failed",
+  "unverified_runtime",
+  "editor_validated",
+  "playable_certified",
+]);
+const VALID_LEVEL_STATUSES = new Set(["passed", "failed", "unverified"]);
+
+/** Runtime schema guard for ValidationReport payloads so malformed receipts never crash Studio. */
+export function parseValidationReport(raw: unknown): ValidationReport | null {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as Record<string, unknown>;
+  if (
+    typeof obj.certification_status !== "string" ||
+    !VALID_CERT_STATUSES.has(obj.certification_status) ||
+    !Array.isArray(obj.levels)
+  ) {
+    return null;
+  }
+  const levels = [];
+  for (const item of obj.levels) {
+    if (!item || typeof item !== "object") return null;
+    const lv = item as Record<string, unknown>;
+    if (
+      typeof lv.id !== "string" ||
+      typeof lv.label !== "string" ||
+      typeof lv.status !== "string" ||
+      !VALID_LEVEL_STATUSES.has(lv.status) ||
+      typeof lv.detail !== "string"
+    ) {
+      return null;
+    }
+    levels.push({
+      id: lv.id,
+      label: lv.label,
+      status: lv.status as "passed" | "failed" | "unverified",
+      detail: lv.detail,
+    });
+  }
+  const errors = Array.isArray(obj.errors)
+    ? obj.errors.filter((x): x is string => typeof x === "string")
+    : [];
+  const warnings = Array.isArray(obj.warnings)
+    ? obj.warnings.filter((x): x is string => typeof x === "string")
+    : [];
+  const metrics =
+    obj.metrics && typeof obj.metrics === "object" && !Array.isArray(obj.metrics)
+      ? (obj.metrics as Record<string, unknown>)
+      : undefined;
+  return {
+    certification_status: obj.certification_status as ValidationReport["certification_status"],
+    playable_certified: Boolean(obj.playable_certified),
+    levels,
+    errors,
+    warnings,
+    metrics,
+  };
+}
+
+/** Extracts concise engineering telemetry badges from a ValidationReport metrics map. */
+export function summarizeValidationMetrics(
+  metrics?: Record<string, unknown>
+): ValidationMetricPill[] {
+  if (!metrics) return [];
+  const pills: ValidationMetricPill[] = [];
+  const num = (k: string): number | null => {
+    const v = metrics[k];
+    return typeof v === "number" && Number.isFinite(v) ? v : null;
+  };
+
+  const roads = num("serialized_road_count");
+  const compPct = num("largest_component_road_pct");
+  const compCount = num("connected_component_count");
+  if (roads !== null) {
+    const unified = compCount === 1 && (compPct === null || compPct >= 99.9);
+    pills.push({
+      label: "Road Graph",
+      value:
+        compPct !== null
+          ? `${roads} · ${compPct}% unified`
+          : `${roads} roads`,
+      tone: unified ? "ok" : compPct !== null && compPct >= 90 ? "warn" : "bad",
+    });
+  }
+
+  const roadWalls = num("surface_road_boundary_count");
+  const prefabWalls = num("prefab_boundary_count");
+  if (roadWalls !== null || prefabWalls !== null) {
+    const totalWalls = (roadWalls ?? 0) + (prefabWalls ?? 0);
+    pills.push({
+      label: "Boundaries",
+      value: totalWalls === 0 ? "0 walls" : `${totalWalls} wall(s)`,
+      tone: totalWalls === 0 ? "ok" : "bad",
+    });
+  }
+
+  const detached = num("detached_prefab_count");
+  if (detached !== null) {
+    pills.push({
+      label: "Prefabs",
+      value: detached === 0 ? "0 detached" : `${detached} detached`,
+      tone: detached === 0 ? "ok" : "bad",
+    });
+  }
+
+  const reachDepots = num("companies_reachable_from_garage");
+  const totalDepots = num("total_company_depots");
+  if (reachDepots !== null && totalDepots !== null) {
+    pills.push({
+      label: "Depots",
+      value: `${reachDepots}/${totalDepots} reachable`,
+      tone:
+        totalDepots > 0 && reachDepots >= Math.min(2, totalDepots)
+          ? "ok"
+          : "warn",
+    });
+  }
+
+  const spawnH = num("spawn_height_above_surface_m");
+  if (spawnH !== null) {
+    const grounded = spawnH >= -1 && spawnH <= 6;
+    pills.push({
+      label: "Spawn",
+      value: `${spawnH >= 0 ? "+" : ""}${spawnH.toFixed(2)}m`,
+      tone: grounded ? "ok" : "bad",
+    });
+  }
+
+  return pills;
 }

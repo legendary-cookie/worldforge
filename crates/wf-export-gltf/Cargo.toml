@@ -10,6 +10,7 @@ wf-sources = { path = "../wf-sources" }
 anyhow.workspace = true
 earcutr.workspace = true
 gltf-json.workspace = true
+png.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]

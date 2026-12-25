@@ -410,12 +410,32 @@ mod tests {
             .unwrap();
         assert!(mats_str.contains("road_asphalt_2lane"));
         assert!(mats_str.contains("baseColorBaseTex"));
+        // Verify self-contained PNG textures + building walls/roof materials + oak & pine forest
+        assert!(
+            z1.by_name("levels/demo/art/shapes/road_2lane_d.png")
+                .is_ok()
+        );
+        assert!(
+            z1.by_name("levels/demo/art/shapes/building_facade_d.png")
+                .is_ok()
+        );
+        assert!(
+            z1.by_name("levels/demo/art/shapes/building_roof_d.png")
+                .is_ok()
+        );
+        assert!(
+            z1.by_name("levels/demo/art/terrains/wf_grass_d.png")
+                .is_ok()
+        );
+        assert!(mats_str.contains("wf_building_walls"));
+        assert!(mats_str.contains("wf_building_roof"));
         let mut managed_str = String::new();
         z1.by_name("levels/demo/art/forest/managedItemData.json")
             .unwrap()
             .read_to_string(&mut managed_str)
             .unwrap();
         assert!(managed_str.contains("east_coast_usa/art/shapes/trees/trees_spruce/spruce_01.dae"));
+        assert!(managed_str.contains("oak_tree"));
         assert!(
             z1.by_name("levels/demo/forest/pine_tree.forest4.json")
                 .is_ok()
@@ -452,8 +472,13 @@ mod tests {
             .read_to_string(&mut map_xml_str)
             .unwrap();
         assert!(map_xml_str.contains("<base>"));
-        assert!(map_xml_str.contains("<hotspots/>"));
+        assert!(map_xml_str.contains("<hotspots>"));
+        assert!(map_xml_str.contains("placeableHotspot"));
         assert!(map_xml_str.contains("farmlands.xml"));
+        assert!(i3d_str.contains("<IndexedTriangleSet name=\"wfBuildingsWalls\""));
+        assert!(i3d_str.contains("<IndexedTriangleSet name=\"wfBuildingsRoofs\""));
+        assert!(i3d_str.contains("<IndexedTriangleSet name=\"wfRoadNetwork\""));
+        assert!(i3d_str.contains("careerStartPoint"));
         assert!(z2.by_name("maps/farmlands.xml").is_ok());
         assert!(z2.by_name("maps/data/grass01_weight.png").is_ok());
         assert!(z2.by_name("maps/data/forest01_weight.png").is_ok());
@@ -707,7 +732,10 @@ mod tests {
             .unwrap()
             .read_to_string(&mut dae)
             .unwrap();
-        // Extract position array and triangle indices, verify no roof triangle lies in the concave notch
+        // Extract position, normal, UV arrays and roof <triangles material="wf_building_roof">
+        assert!(dae.contains("id=\"buildings_uv_arr\""));
+        assert!(dae.contains("material=\"wf_building_walls\""));
+        assert!(dae.contains("material=\"wf_building_roof\""));
         let pos_start = dae.find("id=\"buildings_pos_arr\"").unwrap();
         let pos_gt = dae[pos_start..].find('>').unwrap() + pos_start + 1;
         let pos_end = dae[pos_gt..].find("</float_array>").unwrap() + pos_gt;
@@ -715,8 +743,9 @@ mod tests {
             .split_whitespace()
             .map(|s| s.parse().unwrap())
             .collect();
-        let p_start = dae.find("<p>").unwrap() + 3;
-        let p_end = dae.find("</p>").unwrap();
+        let roof_sec = dae.find("material=\"wf_building_roof\"").unwrap();
+        let p_start = dae[roof_sec..].find("<p>").unwrap() + roof_sec + 3;
+        let p_end = dae[p_start..].find("</p>").unwrap() + p_start;
         let idx_vals: Vec<usize> = dae[p_start..p_end]
             .split_whitespace()
             .map(|s| s.parse().unwrap())
@@ -729,12 +758,13 @@ mod tests {
             .map(|s| s.parse().unwrap())
             .collect();
         let mut roof_tri_count = 0usize;
-        for tri in idx_vals.as_chunks::<6>().0 {
+        // 3 inputs per vertex (VERTEX, NORMAL, TEXCOORD) => 9 ints per triangle
+        for tri in idx_vals.as_chunks::<9>().0 {
             let ni = tri[1];
             let nz = n_vals[ni * 3 + 2];
             if nz > 0.9 {
                 roof_tri_count += 1;
-                let (v0, v1, v2) = (tri[0], tri[2], tri[4]);
+                let (v0, v1, v2) = (tri[0], tri[3], tri[6]);
                 let p0 = [pos_vals[v0 * 3], pos_vals[v0 * 3 + 1]];
                 let p1 = [pos_vals[v1 * 3], pos_vals[v1 * 3 + 1]];
                 let p2 = [pos_vals[v2 * 3], pos_vals[v2 * 3 + 1]];
@@ -836,5 +866,202 @@ mod tests {
             unpack(&of, 0),
             unpack(&ws, 0)
         );
+    }
+
+    #[test]
+    fn beamng_minecraft_and_fs25_emit_bridges_tunnels_forests_and_3d_meshes() {
+        let dir = tempdir().unwrap();
+        let ir_root = dir.path().join("ir/v1");
+        let manifest = WorldManifest {
+            schema_version: "1.0.0".to_string(),
+            origin_lat: 47.37,
+            origin_lon: 8.54,
+            origin_sw_lat: None,
+            origin_sw_lon: None,
+            scale: ScaleMode::OneToOne,
+            preset: DataPreset::Balanced,
+            tile_size_m: 4000.0,
+            tiles: vec!["t+0000+0000".to_string()],
+            attribution: vec![AttributionEntry {
+                dataset: "OpenStreetMap".to_string(),
+                license: "ODbL".to_string(),
+                non_commercial: false,
+            }],
+        };
+        write_manifest(&ir_root, &manifest).unwrap();
+        let td = ir_root.join("tiles/t+0000+0000");
+        let mut landcover = vec![2u8; 64]; // mostly forest for tree generation
+        for cell in landcover.iter_mut().take(8) {
+            *cell = 3; // farmland strip
+        }
+        write_tile_rasters(
+            &td,
+            &TileRasters {
+                width: 8,
+                height: 8,
+                elevation_m: vec![40.0; 64],
+                landcover,
+                canopy_m: vec![12; 64],
+                environment_rgba: vec![128; 64 * 4],
+            },
+        )
+        .unwrap();
+        write_tile_vectors(
+            &td,
+            &TileVectors {
+                roads: vec![
+                    RoadFeature {
+                        id: 10,
+                        class: "motorway".to_string(),
+                        lanes: 4,
+                        width_m: 14.0,
+                        surface: "asphalt".to_string(),
+                        speed_kph: 120,
+                        z_layer: 0,
+                        oneway: false,
+                        points_xyz: vec![[300.0, 40.0, 600.0], [1500.0, 40.0, 600.0]],
+                    },
+                    RoadFeature {
+                        id: 11,
+                        class: "primary".to_string(),
+                        lanes: 2,
+                        width_m: 8.0,
+                        surface: "asphalt".to_string(),
+                        speed_kph: 70,
+                        z_layer: 1, // Elevated bridge
+                        oneway: false,
+                        points_xyz: vec![[800.0, 45.0, 300.0], [800.0, 45.0, 900.0]],
+                    },
+                    RoadFeature {
+                        id: 12,
+                        class: "secondary".to_string(),
+                        lanes: 2,
+                        width_m: 7.5,
+                        surface: "asphalt".to_string(),
+                        speed_kph: 60,
+                        z_layer: -1, // Underground tunnel
+                        oneway: false,
+                        points_xyz: vec![[1200.0, 34.0, 1200.0], [1800.0, 34.0, 1200.0]],
+                    },
+                ],
+                buildings: vec![BuildingFeature {
+                    id: 99,
+                    height_m: 15.0,
+                    ground_y: 40.0,
+                    floors: 4,
+                    roof_shape: "flat".to_string(),
+                    roof_color: "#8b4513".to_string(),
+                    material: "brick".to_string(),
+                    use_kind: "residential".to_string(),
+                    landmark: true,
+                    footprint_xy: vec![
+                        [500.0, 800.0],
+                        [540.0, 800.0],
+                        [540.0, 840.0],
+                        [500.0, 840.0],
+                    ],
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // 1. BeamNG.drive: 3D bridges.dae, motorway PBR material, self-contained PNGs, road-aligned spawn
+        let b_zip = dir.path().join("rich_beamng.zip");
+        let b_sum = export_beamng_zip(&ir_root, &b_zip, "alps").unwrap();
+        assert_eq!(b_sum.bridge_count, 1);
+        assert!(b_sum.forest_count > 0);
+        let mut zb = zip::ZipArchive::new(std::fs::File::open(&b_zip).unwrap()).unwrap();
+        let mut bridges_dae = String::new();
+        zb.by_name("levels/alps/art/shapes/bridges.dae")
+            .unwrap()
+            .read_to_string(&mut bridges_dae)
+            .unwrap();
+        assert!(bridges_dae.contains("<COLLADA"));
+        assert!(bridges_dae.contains("<created>"));
+        assert!(bridges_dae.contains("<modified>"));
+        assert!(bridges_dae.contains("wf_bridge_concrete"));
+        let mut bldgs_dae = String::new();
+        zb.by_name("levels/alps/art/shapes/buildings.dae")
+            .unwrap()
+            .read_to_string(&mut bldgs_dae)
+            .unwrap();
+        assert!(bldgs_dae.contains("<created>"));
+        assert!(bldgs_dae.contains("<modified>"));
+        let mut mw_png = Vec::new();
+        zb.by_name("levels/alps/art/shapes/road_motorway_d.png")
+            .unwrap()
+            .read_to_end(&mut mw_png)
+            .unwrap();
+        assert_eq!(&mw_png[..4], &[0x89, b'P', b'N', b'G']);
+        let mut items_str = String::new();
+        zb.by_name("levels/alps/main/items.level.json")
+            .unwrap()
+            .read_to_string(&mut items_str)
+            .unwrap();
+        assert!(items_str.contains("\"material\":\"road_motorway\""));
+        assert!(items_str.contains("wf_bridges"));
+        // Bridges & tunnels must NOT emit duplicate terrain-draped DecalRoads (only surface z_layer == 0 roads!)
+        assert!(!items_str.contains("\"name\":\"road_2\""));
+        assert!(!items_str.contains("\"name\":\"road_3\""));
+        let spawn_line = items_str
+            .lines()
+            .find(|l| l.contains("\"class\":\"SpawnSphere\""))
+            .unwrap();
+        assert!(spawn_line.contains("\"rotationMatrix\""));
+
+        // 2. Minecraft Java 1.21: bridges, tunnels, trees, streetlamps, 16-block palette
+        let m_zip = dir.path().join("rich_mc.zip");
+        let m_sum = export_minecraft_zip_with_scale(&ir_root, &m_zip, "alps_mc", 8).unwrap();
+        assert!(m_sum.bridge_block_count > 0, "expected bridge blocks");
+        assert!(m_sum.tunnel_block_count > 0, "expected tunnel blocks");
+        assert!(m_sum.tree_count > 0, "expected forest oak trees");
+        assert!(m_sum.streetlamp_count > 0, "expected roadside streetlamps");
+        let mut zm = zip::ZipArchive::new(std::fs::File::open(&m_zip).unwrap()).unwrap();
+        let mut mca = Vec::new();
+        zm.by_name("alps_mc/region/r.0.0.mca")
+            .unwrap()
+            .read_to_end(&mut mca)
+            .unwrap();
+        let mut dec = flate2::read::ZlibDecoder::new(&mca[8192 + 5..]);
+        let mut chunk_nbt = Vec::new();
+        dec.read_to_end(&mut chunk_nbt).unwrap();
+        let lossy = String::from_utf8_lossy(&chunk_nbt);
+        assert!(lossy.contains("minecraft:black_concrete"));
+        assert!(lossy.contains("minecraft:stone_bricks"));
+        assert!(lossy.contains("minecraft:oak_log"));
+        assert!(lossy.contains("minecraft:oak_leaves"));
+        assert!(lossy.contains("minecraft:glowstone"));
+
+        // 3. Farming Simulator 25: 3D i3d meshes, populated placeables/vehicles/farmlands
+        let f_zip = dir.path().join("rich_fs25.zip");
+        let f_sum = export_fs25_zip(&ir_root, &f_zip, "alps_fs").unwrap();
+        assert!(f_sum.tree_mesh_count > 0);
+        assert_eq!(f_sum.building_count, 1);
+        let mut zf = zip::ZipArchive::new(std::fs::File::open(&f_zip).unwrap()).unwrap();
+        let mut i3d = String::new();
+        zf.by_name("maps/map.i3d")
+            .unwrap()
+            .read_to_string(&mut i3d)
+            .unwrap();
+        assert!(i3d.contains("wfBuildingsWallsShape"));
+        assert!(i3d.contains("wfBuildingsRoofsShape"));
+        assert!(i3d.contains("wfRoadNetworkShape"));
+        assert!(i3d.contains("wfForestCanopyShape"));
+        assert!(i3d.contains("static=\"true\""));
+        let mut placeables = String::new();
+        zf.by_name("maps/placeables.xml")
+            .unwrap()
+            .read_to_string(&mut placeables)
+            .unwrap();
+        assert!(placeables.contains("wfStarterFarmhouse"));
+        assert!(placeables.contains("wfVehicleShop"));
+        assert!(placeables.contains("wfGrainSellpoint"));
+        let mut vehicles = String::new();
+        zf.by_name("maps/vehicles.xml")
+            .unwrap()
+            .read_to_string(&mut vehicles)
+            .unwrap();
+        assert!(vehicles.contains("series6M.xml"));
     }
 }

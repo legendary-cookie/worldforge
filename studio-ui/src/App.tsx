@@ -35,6 +35,7 @@ import {
   ProgressFrame,
   ProjectSummary,
   ScaleMode,
+  ValidationReport,
   buildProject,
   cancelBuild,
   deleteProject,
@@ -42,6 +43,7 @@ import {
   exportHaulpackManifest,
   exportProject,
   getJobWsUrl,
+  getProjectValidation,
   getSessionToken,
   getSupportedGeofabrikCountries,
   installEts2Mod,
@@ -52,6 +54,7 @@ import {
   pickPbfFile,
   probePlugin,
   searchAtlas,
+  verifyEts2GameLog,
 } from "./api";
 import {
   ATLAS_PLACES,
@@ -63,12 +66,17 @@ import {
 } from "./data/atlas";
 import MapPicker from "./components/MapPicker";
 import {
+  defaultBuildingBudgetForTier,
+  estimateBuildingRetention,
   formatBytes,
+  formatCertificationLabel,
   formatCustomPlaceName,
   formatScale,
+  parseValidationReport,
   parseWsMessage,
   scaleAwareClickBbox,
   slugify,
+  summarizeValidationMetrics,
 } from "./utils";
 
 const Viewport3D = lazy(() => import("./components/Viewport3D"));
@@ -97,6 +105,12 @@ const PRESET_OPTIONS: { id: DataPreset; label: string; spec: string }[] = [
 
 const MINECRAFT_SCALES = [1, 2, 4, 8] as const;
 const SECTOR_BUDGETS = [1, 4, 9, 16, 36, 64] as const;
+const BUILDING_BUDGET_PRESETS = [
+  { value: 400, label: "400" },
+  { value: 1200, label: "1.2k" },
+  { value: 3000, label: "3k" },
+  { value: 6000, label: "6k" },
+] as const;
 
 type DataSourceKind = "live" | "pbf" | "demo";
 type InspectorTab = "build" | "export";
@@ -214,6 +228,7 @@ export default function App() {
   const [selectedPlugin, setSelectedPlugin] = useState("gltf");
   const [dlcMode, setDlcMode] = useState("base");
   const [perfTier, setPerfTier] = useState("balanced");
+  const [buildingBudget, setBuildingBudget] = useState<number>(1200);
   const [gameTarget, setGameTarget] = useState<"ets2" | "ats">("ets2");
   const [minecraftScale, setMinecraftScale] = useState<number>(4);
 
@@ -224,10 +239,14 @@ export default function App() {
   const [progress, setProgress] = useState<ProgressFrame | null>(null);
   const [builtProjectId, setBuiltProjectId] = useState<string | null>(null);
   const [builtTiles, setBuiltTiles] = useState<string[]>([]);
+  const [builtBuildingCount, setBuiltBuildingCount] = useState<number>(0);
+  const [scsValidation, setScsValidation] = useState<ValidationReport | null>(null);
+  const [driveDeliveryConfirmed, setDriveDeliveryConfirmed] = useState(false);
+  const [saveReloadConfirmed, setSaveReloadConfirmed] = useState(false);
   const [activeTile, setActiveTile] = useState("t+0000+0000");
   const [glbVersion, setGlbVersion] = useState(0);
   const [lastBuildKey, setLastBuildKey] = useState<string | null>(null);
-  const [exportedScsKeys, setExportedScsKeys] = useState<string[]>([]);
+  const [lastExportedScsKey, setLastExportedScsKey] = useState<string | null>(null);
   const [partialCoverageWarning, setPartialCoverageWarning] = useState<string | null>(null);
   const [attribution, setAttribution] = useState<AttributionEntry[]>([]);
   const [hasNc, setHasNc] = useState(false);
@@ -235,7 +254,7 @@ export default function App() {
   const [statusLine, setStatusLine] = useState("WorldForge Studio ready.");
   const [logOpen, setLogOpen] = useState(false);
   const [activityLog, setActivityLog] = useState<LogEntry[]>([
-    { ts: formatNow(), message: "WorldForge Studio v0.4.0 ready." },
+    { ts: formatNow(), message: "WorldForge Studio v0.5.0 ready." },
   ]);
 
   const reportStatus = useCallback((message: string) => {
@@ -315,10 +334,19 @@ export default function App() {
     [projectId, selectedPlace.bbox, scale, preset, maxTiles, offlineDemo, effectivePbfPath]
   );
   const hasFreshBuild = lastBuildKey !== null && lastBuildKey === desiredBuildKey;
-  const currentScsExportKey = `${desiredBuildKey}|${gameTarget}|${dlcMode}|${perfTier}`;
+  const currentScsExportKey = `${desiredBuildKey}|${gameTarget}|${dlcMode}|${perfTier}|${buildingBudget}`;
   const hasExportedCurrentGame =
-    hasFreshBuild && exportedScsKeys.includes(currentScsExportKey);
+    hasFreshBuild && lastExportedScsKey === currentScsExportKey;
   const plannedSectors = Math.min(gridStats.totalSectors, maxTiles);
+  const buildingRetention = useMemo(
+    () =>
+      estimateBuildingRetention(
+        builtBuildingCount,
+        builtTiles.length || plannedSectors || 1,
+        buildingBudget
+      ),
+    [builtBuildingCount, builtTiles.length, plannedSectors, buildingBudget]
+  );
   const coveragePct =
     gridStats.totalSectors > 0
       ? Math.min(100, (plannedSectors / gridStats.totalSectors) * 100)
@@ -475,7 +503,10 @@ export default function App() {
     }
     setPbfPath("");
     if (sourceKind === "pbf") setSourceKind("live");
-    setExportedScsKeys([]);
+    setLastExportedScsKey(null);
+    setScsValidation(null);
+    setDriveDeliveryConfirmed(false);
+    setSaveReloadConfirmed(false);
     setPartialCoverageWarning(null);
     const activeScale = preserveScale ? scale : place.recommendedScale;
     reportStatus(
@@ -487,7 +518,10 @@ export default function App() {
     setOpenedProjectId(null);
     setPbfPath("");
     if (sourceKind === "pbf") setSourceKind("live");
-    setExportedScsKeys([]);
+    setLastExportedScsKey(null);
+    setScsValidation(null);
+    setDriveDeliveryConfirmed(false);
+    setSaveReloadConfirmed(false);
     setPartialCoverageWarning(null);
     setSelectedPlaces((prev) => {
       const exists = prev.some((p) => p.id === place.id);
@@ -567,6 +601,11 @@ export default function App() {
     setPbfPath("");
     setBuiltProjectId(proj.id);
     setBuiltTiles(proj.tiles);
+    setBuiltBuildingCount(proj.building_count ?? 0);
+    setScsValidation(null);
+    setLastExportedScsKey(null);
+    setDriveDeliveryConfirmed(false);
+    setSaveReloadConfirmed(false);
     setActiveTile(proj.tiles.length > 1 ? ALL_SECTORS_TILE_ID : (proj.tiles[0] ?? "t+0000+0000"));
     setGlbVersion(Date.now());
     setLastBuildKey(
@@ -575,6 +614,10 @@ export default function App() {
     setViewMode("3d");
     setInspectorTab("export");
     reportStatus(`Opened saved project "${proj.selection_name}" (${proj.tiles.length} sector(s))`);
+    void getProjectValidation(proj.id, gameTarget).then((ev) => {
+      const val = parseValidationReport(ev?.data?.validation);
+      if (val) setScsValidation(val);
+    });
   };
 
   const handleDeleteProject = async (id: string) => {
@@ -638,12 +681,16 @@ export default function App() {
       });
       setBuiltProjectId(res.project_id);
       setBuiltTiles(res.tiles);
+      setBuiltBuildingCount(res.building_count);
+      setScsValidation(null);
       setActiveTile(
         res.tiles.length > 1 ? ALL_SECTORS_TILE_ID : (res.tiles[0] ?? "t+0000+0000")
       );
       setGlbVersion(Date.now());
       setLastBuildKey(buildKeySnapshot);
-      setExportedScsKeys([]);
+      setLastExportedScsKey(null);
+      setDriveDeliveryConfirmed(false);
+      setSaveReloadConfirmed(false);
       setPartialCoverageWarning(res.partial_coverage_warning ?? null);
       setAttribution(res.attribution);
       setHasNc(res.has_non_commercial);
@@ -715,16 +762,43 @@ export default function App() {
         perf_tier: perfTier,
         game_target: gameTarget,
         minecraft_scale: selectedPlugin === "minecraft" ? minecraftScale : undefined,
+        building_budget: selectedPlugin === "scs" ? buildingBudget : undefined,
       });
       if (selectedPlugin === "scs") {
-        setExportedScsKeys((prev) =>
-          prev.includes(currentScsExportKey) ? prev : [...prev, currentScsExportKey]
-        );
+        setLastExportedScsKey(currentScsExportKey);
+        setDriveDeliveryConfirmed(false);
+        setSaveReloadConfirmed(false);
+        const val = parseValidationReport(ev.data?.Validation);
+        setScsValidation(val);
       }
       reportStatus(`Export (${selectedPlugin}): ${ev.message}`);
       void refreshProjects();
     } catch (err) {
       reportStatus(`Export error: ${String(err)}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleVerifyEts2Log = async () => {
+    setBusy(true);
+    setBusyLabel(`Checking ${gameTarget.toUpperCase()} log...`);
+    try {
+      const ev = await verifyEts2GameLog(projectId, {
+        game_target: gameTarget,
+        drive_delivery_verified: driveDeliveryConfirmed,
+        save_reload_verified: saveReloadConfirmed,
+      });
+      const val = parseValidationReport(ev.data?.Validation);
+      if (val) {
+        setScsValidation(val);
+      } else if (ev.status !== "ok") {
+        setScsValidation(null);
+      }
+      reportStatus(`Log check (${gameTarget.toUpperCase()}): ${ev.message}`);
+    } catch (err) {
+      setScsValidation(null);
+      reportStatus(`Log check error: ${String(err)}`);
     } finally {
       setBusy(false);
     }
@@ -835,7 +909,7 @@ export default function App() {
           </div>
           <div className="brand-title">
             <span className="brand-name">WorldForge</span>
-            <span className="brand-tag">v0.4.0</span>
+            <span className="brand-tag">v0.5.0</span>
           </div>
         </div>
 
@@ -1602,7 +1676,12 @@ export default function App() {
                         type="button"
                         aria-pressed={gameTarget === "ets2"}
                         className={`segmented-btn ${gameTarget === "ets2" ? "active-accent" : ""}`}
-                        onClick={() => setGameTarget("ets2")}
+                        onClick={() => {
+                          setGameTarget("ets2");
+                          setScsValidation(null);
+                          setDriveDeliveryConfirmed(false);
+                          setSaveReloadConfirmed(false);
+                        }}
                       >
                         ETS2 (Europe)
                       </button>
@@ -1610,7 +1689,12 @@ export default function App() {
                         type="button"
                         aria-pressed={gameTarget === "ats"}
                         className={`segmented-btn ${gameTarget === "ats" ? "active-accent" : ""}`}
-                        onClick={() => setGameTarget("ats")}
+                        onClick={() => {
+                          setGameTarget("ats");
+                          setScsValidation(null);
+                          setDriveDeliveryConfirmed(false);
+                          setSaveReloadConfirmed(false);
+                        }}
                       >
                         ATS (America)
                       </button>
@@ -1650,7 +1734,10 @@ export default function App() {
                         type="button"
                         aria-pressed={perfTier === "ultra-light"}
                         className={`segmented-btn ${perfTier === "ultra-light" ? "active" : ""}`}
-                        onClick={() => setPerfTier("ultra-light")}
+                        onClick={() => {
+                          setPerfTier("ultra-light");
+                          setBuildingBudget(defaultBuildingBudgetForTier("ultra-light"));
+                        }}
                       >
                         Ultra-Light
                       </button>
@@ -1658,7 +1745,10 @@ export default function App() {
                         type="button"
                         aria-pressed={perfTier === "balanced"}
                         className={`segmented-btn ${perfTier === "balanced" ? "active" : ""}`}
-                        onClick={() => setPerfTier("balanced")}
+                        onClick={() => {
+                          setPerfTier("balanced");
+                          setBuildingBudget(defaultBuildingBudgetForTier("balanced"));
+                        }}
                       >
                         Balanced
                       </button>
@@ -1666,12 +1756,138 @@ export default function App() {
                         type="button"
                         aria-pressed={perfTier === "high"}
                         className={`segmented-btn ${perfTier === "high" ? "active" : ""}`}
-                        onClick={() => setPerfTier("high")}
+                        onClick={() => {
+                          setPerfTier("high");
+                          setBuildingBudget(defaultBuildingBudgetForTier("high"));
+                        }}
                       >
                         High
                       </button>
                     </div>
                   </div>
+
+                  <div className="field-group">
+                    <div className="field-head">
+                      <span>Building Density Budget</span>
+                      <span className="field-hint mono">
+                        {buildingBudget.toLocaleString()} / tile
+                      </span>
+                    </div>
+                    <div className="segmented-track cols-4">
+                      {BUILDING_BUDGET_PRESETS.map((opt) => (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          aria-pressed={buildingBudget === opt.value}
+                          className={`segmented-btn ${buildingBudget === opt.value ? "active-accent" : ""}`}
+                          onClick={() => setBuildingBudget(opt.value)}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                    <div className="density-preview-card">
+                      <div className="density-slider-row">
+                        <input
+                          type="range"
+                          min={200}
+                          max={6000}
+                          step={100}
+                          aria-label="Building density budget per tile"
+                          value={Math.min(6000, Math.max(200, buildingBudget))}
+                          onChange={(e) => setBuildingBudget(Number(e.target.value))}
+                        />
+                      </div>
+                      <div className="density-preview-meta">
+                        <span>Pre-Export Retention</span>
+                        <span className="mono">
+                          {builtBuildingCount > 0
+                            ? `${buildingRetention.plannedCount.toLocaleString()} / ${builtBuildingCount.toLocaleString()} (${buildingRetention.retentionPct.toFixed(1)}%)`
+                            : `Up to ${buildingRetention.totalBudget.toLocaleString()} buildings`}
+                        </span>
+                      </div>
+                      <div className="coverage-track">
+                        <div
+                          className={`coverage-fill ${buildingRetention.capped ? "partial" : ""}`}
+                          style={{
+                            width: `${Math.max(4, Math.min(100, buildingRetention.retentionPct))}%`,
+                          }}
+                        />
+                      </div>
+                      <span className="density-preview-note">
+                        Prioritizes landmarks, roadside facades along exported streets, and urban centers before applying the per-tile budget.
+                      </span>
+                    </div>
+                  </div>
+
+                  {scsValidation && (
+                    <section className="validation-ladder-card" aria-label="Validation and playability status">
+                      <div className="validation-head">
+                        <span className="validation-title">Validation Ladder</span>
+                        <span
+                          className={`cert-pill ${formatCertificationLabel(scsValidation.certification_status).cls}`}
+                        >
+                          {formatCertificationLabel(scsValidation.certification_status).text}
+                        </span>
+                      </div>
+                      {summarizeValidationMetrics(scsValidation.metrics).length > 0 && (
+                        <div className="validation-metrics-grid">
+                          {summarizeValidationMetrics(scsValidation.metrics).map((m) => (
+                            <div key={m.label} className={`metric-chip ${m.tone}`}>
+                              <span className="metric-chip-label">{m.label}</span>
+                              <span className="metric-chip-value mono">{m.value}</span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                      <div className="validation-levels">
+                        {scsValidation.levels.map((lvl) => (
+                          <div key={lvl.id} className="validation-row">
+                            <div className="validation-row-top">
+                              <span>{lvl.label}</span>
+                              <span className={`validation-status ${lvl.status}`}>
+                                {lvl.status}
+                              </span>
+                            </div>
+                            <span className="validation-detail">{lvl.detail}</span>
+                          </div>
+                        ))}
+                      </div>
+                      <div className="validation-attest-row">
+                        <label className="attest-checkbox">
+                          <input
+                            type="checkbox"
+                            checked={driveDeliveryConfirmed}
+                            onChange={(e) => setDriveDeliveryConfirmed(e.target.checked)}
+                          />
+                          <span>Verified live drive &amp; cargo delivery</span>
+                        </label>
+                        <label className="attest-checkbox">
+                          <input
+                            type="checkbox"
+                            checked={saveReloadConfirmed}
+                            onChange={(e) => setSaveReloadConfirmed(e.target.checked)}
+                          />
+                          <span>Verified save &amp; reload (0 resets)</span>
+                        </label>
+                      </div>
+                      <button
+                        type="button"
+                        className="btn secondary compact"
+                        onClick={() => void handleVerifyEts2Log()}
+                        disabled={busy}
+                      >
+                        Check {gameTarget.toUpperCase()} game.log.txt
+                      </button>
+                      <div className="play-guide-box">
+                        <span className="play-guide-title">How to play in {gameTarget.toUpperCase()}</span>
+                        <span className="play-guide-steps">
+                          1. Click <strong>Copy to {gameTarget.toUpperCase()}</strong> → launch game.<br />
+                          2. Create a local career (disable Steam Cloud) → enable mod in <strong>Mods</strong> → set <strong>Map module</strong> to <code className="mono">{projectId}.mbd</code>.
+                        </span>
+                      </div>
+                    </section>
+                  )}
                 </>
               )}
 
@@ -1784,7 +2000,7 @@ export default function App() {
                   type="button"
                   className="btn secondary"
                   onClick={() =>
-                    installEts2Mod(projectId, gameTarget, dlcMode, perfTier)
+                    installEts2Mod(projectId, gameTarget, dlcMode, perfTier, buildingBudget)
                       .then((ev) => reportStatus(ev.message))
                       .catch((err) => reportStatus(`Install error: ${String(err)}`))
                   }
@@ -1792,7 +2008,7 @@ export default function App() {
                   title={
                     hasExportedCurrentGame
                       ? `Install verified ${gameTarget.toUpperCase()} archive`
-                      : `Export for ${gameTarget.toUpperCase()} (${dlcMode}/${perfTier}) first`
+                      : `Export for ${gameTarget.toUpperCase()} (${dlcMode}/${perfTier}/${buildingBudget}) first`
                   }
                 >
                   Copy to {gameTarget.toUpperCase()}
@@ -1816,7 +2032,7 @@ export default function App() {
                   type="button"
                   className="btn secondary"
                   onClick={() =>
-                    launchEts2Editor(projectId, gameTarget, dlcMode, perfTier)
+                    launchEts2Editor(projectId, gameTarget, dlcMode, perfTier, buildingBudget)
                       .then((ev) => reportStatus(ev.message))
                       .catch((err) =>
                         reportStatus(`Launch ${gameTarget.toUpperCase()} error: ${String(err)}`)

@@ -2,12 +2,17 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   computeGridSlice,
+  defaultBuildingBudgetForTier,
+  estimateBuildingRetention,
   formatBytes,
+  formatCertificationLabel,
   formatCustomPlaceName,
   normalizeBbox,
+  parseValidationReport,
   parseWsMessage,
   scaleAwareClickBbox,
   slugify,
+  summarizeValidationMetrics,
 } from "../src/utils.ts";
 import { computeSectorGrid, mergePlaceBboxes } from "../src/data/atlas.ts";
 
@@ -144,4 +149,120 @@ test("parseWsMessage handles plain strings and structured JSON progress frames",
   const other = parseWsMessage(JSON.stringify({ foo: "bar" }));
   assert.equal(other.text, '{"foo":"bar"}');
   assert.equal(other.progress, undefined);
+});
+
+test("estimateBuildingRetention reports accurate pre-export retention percentages", () => {
+  const berlin = estimateBuildingRetention(12140, 1, 1200);
+  assert.equal(berlin.plannedCount, 1200);
+  assert.equal(berlin.retentionPct, 9.9);
+  assert.equal(berlin.capped, true);
+
+  const high = estimateBuildingRetention(12140, 1, 3000);
+  assert.equal(high.plannedCount, 3000);
+  assert.equal(high.retentionPct, 24.7);
+  assert.equal(high.capped, true);
+
+  const small = estimateBuildingRetention(180, 1, 1200);
+  assert.equal(small.plannedCount, 180);
+  assert.equal(small.retentionPct, 100);
+  assert.equal(small.capped, false);
+
+  const multiTile = estimateBuildingRetention(5000, 4, 1500);
+  assert.equal(multiTile.plannedCount, 5000);
+  assert.equal(multiTile.totalBudget, 6000);
+  assert.equal(multiTile.retentionPct, 100);
+  assert.equal(multiTile.capped, false);
+});
+
+test("defaultBuildingBudgetForTier maps every performance tier", () => {
+  assert.equal(defaultBuildingBudgetForTier("ultra-light"), 400);
+  assert.equal(defaultBuildingBudgetForTier("balanced"), 1200);
+  assert.equal(defaultBuildingBudgetForTier("high"), 3000);
+  assert.equal(defaultBuildingBudgetForTier("ultra"), 6000);
+  assert.equal(defaultBuildingBudgetForTier("unknown"), 1200);
+});
+
+test("formatCertificationLabel clearly separates static vs playable certification", () => {
+  assert.deepEqual(formatCertificationLabel("unverified_runtime"), {
+    text: "Static Only · Runtime Unverified",
+    cls: "unverified",
+  });
+  assert.deepEqual(formatCertificationLabel("editor_validated"), {
+    text: "Engine Validated · Drive Unverified",
+    cls: "partial",
+  });
+  assert.deepEqual(formatCertificationLabel("playable_certified"), {
+    text: "Playable Certified",
+    cls: "playable",
+  });
+  assert.deepEqual(formatCertificationLabel("failed"), {
+    text: "Validation Failed",
+    cls: "failed",
+  });
+});
+
+test("summarizeValidationMetrics extracts unified road graph, zero walls, and grounded spawn", () => {
+  const okPills = summarizeValidationMetrics({
+    serialized_road_count: 70,
+    connected_component_count: 1,
+    largest_component_road_pct: 100,
+    surface_road_boundary_count: 0,
+    prefab_boundary_count: 0,
+    detached_prefab_count: 0,
+    companies_reachable_from_garage: 2,
+    total_company_depots: 2,
+    spawn_height_above_surface_m: 0.15,
+  });
+  assert.equal(okPills.length, 5);
+  assert.ok(okPills.every((p) => p.tone === "ok"));
+  assert.equal(okPills[0].value, "70 · 100% unified");
+  assert.equal(okPills[1].value, "0 walls");
+  assert.equal(okPills[4].value, "+0.15m");
+
+  const badPills = summarizeValidationMetrics({
+    serialized_road_count: 40,
+    connected_component_count: 3,
+    largest_component_road_pct: 62,
+    surface_road_boundary_count: 4,
+    prefab_boundary_count: 1,
+    detached_prefab_count: 2,
+    companies_reachable_from_garage: 0,
+    total_company_depots: 2,
+    spawn_height_above_surface_m: 120,
+  });
+  assert.equal(badPills[0].tone, "bad");
+  assert.equal(badPills[1].value, "5 wall(s)");
+  assert.equal(badPills[1].tone, "bad");
+  assert.equal(badPills[2].tone, "bad");
+  assert.equal(badPills[3].tone, "warn");
+  assert.equal(badPills[4].tone, "bad");
+});
+
+test("parseValidationReport rejects malformed receipts safely", () => {
+  assert.equal(parseValidationReport(null), null);
+  assert.equal(parseValidationReport({}), null);
+  assert.equal(
+    parseValidationReport({ certification_status: "invalid", levels: [] }),
+    null
+  );
+  assert.equal(
+    parseValidationReport({
+      certification_status: "editor_validated",
+      levels: [{ id: "a", label: "A", status: "bogus", detail: "x" }],
+    }),
+    null
+  );
+  const valid = parseValidationReport({
+    certification_status: "playable_certified",
+    playable_certified: true,
+    levels: [
+      { id: "archive_integrity", label: "1. Archive", status: "passed", detail: "ok" },
+    ],
+    errors: [],
+    warnings: [],
+    metrics: { serialized_road_count: 70 },
+  });
+  assert.ok(valid !== null);
+  assert.equal(valid!.certification_status, "playable_certified");
+  assert.equal(valid!.levels.length, 1);
 });

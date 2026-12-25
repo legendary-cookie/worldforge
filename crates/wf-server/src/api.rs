@@ -1,4 +1,6 @@
-use crate::plugin::{PluginEvent, PluginManifest, PluginRegistry, run_plugin_command};
+use crate::plugin::{
+    PluginEvent, PluginManifest, PluginRegistry, run_plugin_command, run_plugin_command_structured,
+};
 use axum::extract::{Path, Query, Request, State, ws::WebSocketUpgrade};
 use axum::http::{HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
@@ -179,6 +181,8 @@ pub struct ProjectSummary {
     pub disk_bytes: u64,
     pub updated_at_unix: u64,
     pub exported_files: Vec<String>,
+    pub road_count: usize,
+    pub building_count: usize,
 }
 
 pub fn generate_session_token() -> String {
@@ -307,6 +311,20 @@ pub struct ExportRequest {
     pub game_target: String,
     #[serde(default)]
     pub minecraft_scale: Option<u32>,
+    #[serde(default)]
+    pub building_budget: Option<u32>,
+}
+
+#[derive(Deserialize)]
+pub struct VerifyLogRequest {
+    #[serde(default = "default_game_target")]
+    pub game_target: String,
+    #[serde(default)]
+    pub log_path: Option<String>,
+    #[serde(default)]
+    pub drive_delivery_verified: bool,
+    #[serde(default)]
+    pub save_reload_verified: bool,
 }
 
 fn default_game_target() -> String {
@@ -321,6 +339,8 @@ pub struct GameTargetQuery {
     pub dlc_mode: Option<String>,
     #[serde(default)]
     pub perf_tier: Option<String>,
+    #[serde(default)]
+    pub building_budget: Option<u32>,
 }
 
 fn default_dlc_mode() -> String {
@@ -582,6 +602,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/projects/{id}/build", post(build_project))
         .route("/api/projects/{id}/cancel", post(cancel_project_build))
         .route("/api/projects/{id}/export", post(export_project))
+        .route("/api/projects/{id}/validation", get(get_project_validation))
+        .route(
+            "/api/projects/{id}/verify-ets2-log",
+            post(verify_ets2_game_log),
+        )
         .route("/api/projects/{id}/export-haulpack", post(export_haulpack))
         .route("/api/projects/{id}/open-export", post(open_export_folder))
         .route("/api/projects/{id}/install-ets2", post(install_ets2_mod))
@@ -916,6 +941,14 @@ async fn list_projects(State(state): State<AppState>) -> Json<Vec<ProjectSummary
         }
         exported_files.sort();
         let disk_bytes = compute_dir_size_bytes(&proj_dir);
+        let road_count = meta
+            .as_ref()
+            .and_then(|m| m.get("road_count").and_then(|v| v.as_u64()))
+            .unwrap_or(0) as usize;
+        let building_count = meta
+            .as_ref()
+            .and_then(|m| m.get("building_count").and_then(|v| v.as_u64()))
+            .unwrap_or(0) as usize;
         out.push(ProjectSummary {
             id,
             selection_name,
@@ -928,6 +961,8 @@ async fn list_projects(State(state): State<AppState>) -> Json<Vec<ProjectSummary
             disk_bytes,
             updated_at_unix,
             exported_files,
+            road_count,
+            building_count,
         });
     }
     out.sort_by_key(|a| std::cmp::Reverse(a.updated_at_unix));
@@ -2289,34 +2324,36 @@ async fn export_project(
     let id_clone = id.clone();
     let dlc_clone = req.dlc_mode.clone();
     let perf_clone = req.perf_tier.clone();
+    let budget_str = req.building_budget.map(|b| b.clamp(50, 10_000).to_string());
     let plugin_export = plugin.clone();
     let ev = tokio::task::spawn_blocking(move || {
-        let ev = run_plugin_command(
-            &plugin_export,
-            "export",
-            &[
-                "--ir",
-                &ir_str,
-                "--out",
-                &out_str,
-                "--name",
-                &id_clone,
-                "--dlc-mode",
-                &dlc_clone,
-                "--perf",
-                &perf_clone,
-                "--game",
-                game_target,
-            ],
-        )?;
+        let mut args: Vec<&str> = vec![
+            "--ir",
+            &ir_str,
+            "--out",
+            &out_str,
+            "--name",
+            &id_clone,
+            "--dlc-mode",
+            &dlc_clone,
+            "--perf",
+            &perf_clone,
+            "--game",
+            game_target,
+        ];
+        if let Some(ref b) = budget_str {
+            args.push("--building-budget");
+            args.push(b);
+        }
+        let ev = run_plugin_command(&plugin_export, "export", &args)?;
         Ok::<(PluginEvent, String, String), anyhow::Error>((ev, out_str, id_clone))
     })
     .await
     .map_err(|_| json_err(StatusCode::INTERNAL_SERVER_ERROR, "Plugin export panicked"))?
     .map_err(|e| json_err(StatusCode::BAD_REQUEST, format!("{e}")))?;
 
-    let (export_ev, out_str, id_clone) = ev;
-    tokio::task::spawn_blocking(move || {
+    let (mut export_ev, out_str, id_clone) = ev;
+    let verify_ev = tokio::task::spawn_blocking(move || {
         run_plugin_command(
             &plugin,
             "verify",
@@ -2338,7 +2375,166 @@ async fn export_project(
             format!("Verify failed: {e}"),
         )
     })?;
+
+    if let Some(verify_validation) = verify_ev
+        .data
+        .as_ref()
+        .and_then(|d| d.get("Validation").cloned())
+    {
+        if let Some(obj) = export_ev.data.as_mut().and_then(|d| d.as_object_mut()) {
+            obj.insert("Validation".to_string(), verify_validation);
+        } else {
+            export_ev.data = Some(serde_json::json!({ "Validation": verify_validation }));
+        }
+    }
     Ok(Json(export_ev))
+}
+
+async fn get_project_validation(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<GameTargetQuery>,
+) -> Result<Json<PluginEvent>, (StatusCode, Json<PluginEvent>)> {
+    if !is_safe_segment(&id) {
+        return Err(json_err(StatusCode::BAD_REQUEST, "Invalid project id"));
+    }
+    let game = parse_game_target(&q.game)?;
+    let meta_path = state
+        .workspace_root
+        .join("projects")
+        .join(&id)
+        .join("export")
+        .join(format!("{id}_{game}.scs.meta.json"));
+    if !meta_path.is_file() {
+        return Err(json_err(
+            StatusCode::NOT_FOUND,
+            format!(
+                "No exported {} receipt found for '{id}'",
+                game.to_uppercase()
+            ),
+        ));
+    }
+    let text = std::fs::read_to_string(&meta_path)
+        .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?;
+    let val: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?;
+    let cert = val
+        .get("certification_status")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unverified_runtime");
+    Ok(Json(PluginEvent {
+        status: "ok".to_string(),
+        message: format!(
+            "Validation status for {id} ({}): {cert}",
+            game.to_uppercase()
+        ),
+        data: Some(val),
+    }))
+}
+
+async fn verify_ets2_game_log(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<VerifyLogRequest>,
+) -> Result<Json<PluginEvent>, (StatusCode, Json<PluginEvent>)> {
+    if !is_safe_segment(&id) {
+        return Err(json_err(StatusCode::BAD_REQUEST, "Invalid project id"));
+    }
+    let game = parse_game_target(&req.game_target)?;
+    let plugin = state
+        .registry
+        .get("scs")
+        .cloned()
+        .ok_or_else(|| json_err(StatusCode::NOT_FOUND, "SCS exporter plugin not installed"))?;
+    let export_dir = state
+        .workspace_root
+        .join("projects")
+        .join(&id)
+        .join("export");
+    const MAX_LOG_BYTES: u64 = 16 * 1024 * 1024;
+    let log_path = if let Some(custom) = req
+        .log_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if is_unc_or_device_path(custom) {
+            return Err(json_err(
+                StatusCode::BAD_REQUEST,
+                "UNC/device paths are not permitted for log inspection",
+            ));
+        }
+        let canon = std::fs::canonicalize(custom).map_err(|_| {
+            json_err(
+                StatusCode::NOT_FOUND,
+                format!("Game log not found at {custom}"),
+            )
+        })?;
+        let fname = canon
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !(fname.ends_with(".log.txt") || fname.ends_with(".log") || fname.ends_with(".txt")) {
+            return Err(json_err(
+                StatusCode::BAD_REQUEST,
+                "Only .log or .txt ETS2/ATS log files may be verified",
+            ));
+        }
+        canon
+    } else {
+        let docs = resolve_documents_dir()?;
+        let game_folder = if game == "ats" {
+            "American Truck Simulator"
+        } else {
+            "Euro Truck Simulator 2"
+        };
+        docs.join(game_folder).join("game.log.txt")
+    };
+    let meta = std::fs::metadata(&log_path).map_err(|_| {
+        json_err(
+            StatusCode::NOT_FOUND,
+            format!("Game log not found at {}", log_path.display()),
+        )
+    })?;
+    if !meta.is_file() {
+        return Err(json_err(
+            StatusCode::BAD_REQUEST,
+            "Log path must reference a regular file",
+        ));
+    }
+    if meta.len() > MAX_LOG_BYTES {
+        return Err(json_err(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("Game log exceeds 16 MiB limit ({} bytes)", meta.len()),
+        ));
+    }
+    let out_str = export_dir.to_string_lossy().to_string();
+    let log_str = log_path.to_string_lossy().to_string();
+    let id_clone = id.clone();
+    let drive_ok = req.drive_delivery_verified;
+    let save_ok = req.save_reload_verified;
+    let ev = tokio::task::spawn_blocking(move || {
+        let mut args: Vec<&str> = vec![
+            "--log", &log_str, "--out", &out_str, "--name", &id_clone, "--game", game,
+        ];
+        if drive_ok {
+            args.push("--drive-delivery-verified");
+        }
+        if save_ok {
+            args.push("--save-reload-verified");
+        }
+        run_plugin_command_structured(&plugin, "verify-log", &args)
+    })
+    .await
+    .map_err(|_| {
+        json_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Log verify worker panicked",
+        )
+    })?
+    .map_err(|e| json_err(StatusCode::BAD_REQUEST, format!("{e}")))?;
+    Ok(Json(ev))
 }
 
 async fn open_export_folder(
@@ -2412,6 +2608,7 @@ fn verify_scs_artifact_for_game(
     game: &str,
     expected_dlc_mode: Option<&str>,
     expected_perf_tier: Option<&str>,
+    expected_building_budget: Option<u32>,
 ) -> Result<(PathBuf, String), (StatusCode, Json<PluginEvent>)> {
     let scs_path = export_dir.join(format!("{id}_{game}.scs"));
     if !scs_path.is_file() {
@@ -2497,6 +2694,18 @@ fn verify_scs_artifact_for_game(
             ));
         }
     }
+    if let Some(req_budget) = expected_building_budget {
+        let meta_budget = val.get("building_budget_per_tile").and_then(|v| v.as_u64());
+        if meta_budget != Some(u64::from(req_budget)) {
+            return Err(json_err(
+                StatusCode::CONFLICT,
+                format!(
+                    "Exported archive used building budget {:?}/tile instead of {}/tile. Re-export with current settings first.",
+                    meta_budget, req_budget
+                ),
+            ));
+        }
+    }
 
     let expected_sha = val
         .get("sha256")
@@ -2569,10 +2778,41 @@ fn verify_scs_artifact_for_game(
 }
 
 fn resolve_documents_dir() -> Result<PathBuf, (StatusCode, Json<PluginEvent>)> {
+    if let Some(override_dir) = std::env::var_os("WORLDFORGE_DOCUMENTS_DIR")
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        return Ok(override_dir);
+    }
+
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
-        // Prefer Windows Shell Folders Registry (handles OneDrive redirection)
+        let user_profile = std::env::var_os("USERPROFILE").map(PathBuf::from);
+        // Only bypass the Windows Shell Folders Registry when USERPROFILE has been explicitly
+        // sandboxed inside a temporary directory (e.g., isolated automated QA harnesses) so real
+        // domain home drives and OneDrive-redirected Documents folders are always respected.
+        // Canonicalize both paths so Windows 8.3 short names (e.g. ZHENLI~1 vs Zhen Li) always match!
+        if let Some(ref up) = user_profile {
+            let up_canon = std::fs::canonicalize(up).unwrap_or_else(|_| up.clone());
+            let up_norm = up_canon.to_string_lossy().to_ascii_lowercase();
+            let mut temp_roots = vec![std::env::temp_dir()];
+            for k in ["TEMP", "TMP"] {
+                if let Some(v) = std::env::var_os(k) {
+                    temp_roots.push(PathBuf::from(v));
+                }
+            }
+            let in_temp = temp_roots.into_iter().any(|t| {
+                let tc = std::fs::canonicalize(&t).unwrap_or(t);
+                let t_norm = tc.to_string_lossy().to_ascii_lowercase();
+                !t_norm.is_empty() && up_norm.starts_with(&t_norm)
+            });
+            if in_temp {
+                return Ok(up.join("Documents"));
+            }
+        }
+
+        // Prefer Windows Shell Folders Registry (handles OneDrive and domain redirection for desktop users)
         if let Ok(out) = std::process::Command::new("reg")
             .creation_flags(CREATE_NO_WINDOW)
             .args([
@@ -2594,8 +2834,8 @@ fn resolve_documents_dir() -> Result<PathBuf, (StatusCode, Json<PluginEvent>)> {
                             .find(parts[0])
                             .map(|i| rest[i + parts[0].len()..].trim())
                             .unwrap_or("");
-                        let expanded = if let Ok(up) = std::env::var("USERPROFILE") {
-                            raw_val.replace("%USERPROFILE%", &up)
+                        let expanded = if let Some(ref up) = user_profile {
+                            raw_val.replace("%USERPROFILE%", &up.to_string_lossy())
                         } else {
                             raw_val.to_string()
                         };
@@ -2607,8 +2847,7 @@ fn resolve_documents_dir() -> Result<PathBuf, (StatusCode, Json<PluginEvent>)> {
                 }
             }
         }
-        let user_profile = std::env::var_os("USERPROFILE")
-            .map(PathBuf::from)
+        let user_profile = user_profile
             .ok_or_else(|| json_err(StatusCode::INTERNAL_SERVER_ERROR, "USERPROFILE not set"))?;
         let onedrive_docs = user_profile.join("OneDrive").join("Documents");
         if onedrive_docs.is_dir() {
@@ -2811,6 +3050,7 @@ async fn install_ets2_mod(
     let id_clone = id.clone();
     let dlc_clone = q.dlc_mode.clone();
     let perf_clone = q.perf_tier.clone();
+    let budget_opt = q.building_budget;
 
     let (dst_scs, expected_sha) = tokio::task::spawn_blocking(move || {
         let (src_scs, expected_sha) = verify_scs_artifact_for_game(
@@ -2819,6 +3059,7 @@ async fn install_ets2_mod(
             game,
             dlc_clone.as_deref(),
             perf_clone.as_deref(),
+            budget_opt,
         )?;
         let docs = resolve_documents_dir()?;
         let game_folder = if game == "ats" {
@@ -2863,6 +3104,7 @@ async fn launch_ets2_editor(
     let id_clone = id.clone();
     let dlc_clone = q.dlc_mode.clone();
     let perf_clone = q.perf_tier.clone();
+    let budget_opt = q.building_budget;
 
     let ets2_exe = tokio::task::spawn_blocking(move || {
         let (src_scs, expected_sha) = verify_scs_artifact_for_game(
@@ -2871,6 +3113,7 @@ async fn launch_ets2_editor(
             game,
             dlc_clone.as_deref(),
             perf_clone.as_deref(),
+            budget_opt,
         )?;
         let docs = resolve_documents_dir()?;
         let game_folder = if game == "ats" {

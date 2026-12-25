@@ -40,7 +40,8 @@ public sealed record BuildingDto(
     [property: JsonPropertyName("height_m")] float HeightM,
     [property: JsonPropertyName("footprint_xy")] List<double[]> FootprintXy,
     [property: JsonPropertyName("use_kind")] string? UseKind = null,
-    [property: JsonPropertyName("ground_y")] float GroundY = 0f);
+    [property: JsonPropertyName("ground_y")] float GroundY = 0f,
+    [property: JsonPropertyName("landmark")] bool Landmark = false);
 
 public sealed record PropDto(
     [property: JsonPropertyName("id")] ulong Id,

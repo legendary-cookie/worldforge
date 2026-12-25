@@ -11,7 +11,8 @@ public sealed record VerifiedModelAsset(
     string ModelDesc,
     string Variant,
     string Look,
-    string Category);
+    string Category,
+    float MaxRadiusM = 12f);
 
 public sealed record VerifiedPrefabAsset(
     string Token,
@@ -28,6 +29,14 @@ public sealed record LoadedPrefabData(
 public sealed record AssetInspectionResult(
     AssetCatalogInfo Info,
     Dictionary<string, LoadedPrefabData> PrefabCache);
+
+public sealed record VerifiedRoadTemplateStyle(
+    string Token,
+    string RightLook,
+    string RightVariant,
+    string? LeftLook = null,
+    string? LeftVariant = null,
+    string Material = "0");
 
 public sealed record AssetCatalogInfo(
     string? RoadMotorway,
@@ -57,13 +66,53 @@ public sealed record AssetCatalogInfo(
     Dictionary<string, byte>? CountryIds = null,
     bool IsAts = false,
     bool GameFound = false,
-    VerifiedPrefabAsset? PrefabGasStation = null);
+    VerifiedPrefabAsset? PrefabGasStation = null,
+    VerifiedPrefabAsset? PrefabCross3 = null,
+    List<string>? CompanyTokens = null,
+    HashSet<string>? LanedRoadLooks = null,
+    Dictionary<string, VerifiedRoadTemplateStyle>? RoadStyles = null,
+    HashSet<byte>? UniversalRoadSafeCountryIds = null,
+    string? RoadMotorway3 = null,
+    string? RoadBoulevard = null,
+    VerifiedPrefabAsset? PrefabCross2x2_4 = null,
+    VerifiedPrefabAsset? PrefabCross2x2_3 = null,
+    VerifiedPrefabAsset? PrefabRound2x2_4 = null,
+    VerifiedPrefabAsset? PrefabCross2x1_4 = null,
+    VerifiedPrefabAsset? PrefabCross2x1_3 = null,
+    VerifiedPrefabAsset? PrefabRound2x1_4 = null,
+    VerifiedPrefabAsset? PrefabFork2To1 = null,
+    string? EdgeSidewalk = null,
+    string? EdgeSidewalkLook = null,
+    string? EdgeCurb = null,
+    string? EdgeCurbLook = null,
+    string? EdgeShoulder = null,
+    string? EdgeShoulderAsphalt = null,
+    string? EdgeBridgeCurb = null,
+    string? RoadModelLamp = null,
+    string? RoadModelDelineator = null,
+    string? CornerSidewalk = null,
+    string? CornerCurb = null,
+    string? CornerShoulder = null,
+    string? CornerCurb2x2 = null,
+    VerifiedPrefabAsset? PrefabDealer = null,
+    string? DealerBrand = null,
+    string? RailingTunnel1Lane = null,
+    string? RailingTunnel2Lane = null,
+    VerifiedPrefabAsset? PrefabCross4Uk = null,
+    VerifiedPrefabAsset? PrefabCross3Uk = null,
+    VerifiedPrefabAsset? PrefabRound2x2Uk = null,
+    HashSet<string>? VerifiedSignTokens = null,
+    string? SpeedSignUrban30 = null,
+    string? SpeedSignUrban50 = null,
+    string? SpeedSignRural90 = null);
 
 public static class AssetCatalog
 {
     private static readonly string[] ArchiveSearchOrder = ["base.scs", "base_map.scs", "base_share.scs"];
 
-    private static readonly Regex RoadLookRegex = new(@"road_look\s*:\s*road\.([a-zA-Z0-9_]+)", RegexOptions.Compiled);
+    private static readonly Regex RoadLookBlockRegex = new(
+        @"road_look\s*:\s*road\.([a-zA-Z0-9_]+)\s*\{([^}]*)\}",
+        RegexOptions.Compiled | RegexOptions.Singleline);
     private static readonly Regex LegacyLookRegex = new(@"^look\d+$", RegexOptions.Compiled | RegexOptions.IgnoreCase);
     private static readonly Regex ModelDefBlockRegex = new(
         @"model_def\s*:\s*model\.([a-zA-Z0-9_]+)\s*\{([^}]*)\}",
@@ -73,6 +122,8 @@ public static class AssetCatalog
         RegexOptions.Compiled | RegexOptions.Singleline);
     private static readonly Regex ModelDescRegex = new(@"model_desc\s*:\s*""([^""]+)""", RegexOptions.Compiled);
     private static readonly Regex PrefabDescRegex = new(@"prefab_desc\s*:\s*""([^""]+)""", RegexOptions.Compiled);
+    private static readonly Regex TemplateRightRegex = new(@"template_right\s*:\s*""([^""]+)""", RegexOptions.Compiled);
+    private static readonly Regex TemplateLeftRegex = new(@"template_left\s*:\s*""([^""]+)""", RegexOptions.Compiled);
     private static readonly Regex TerrainMatBlockRegex = new(
         @"material_def\s*:\s*terrain_mat\.([a-zA-Z0-9_]+)\s*\{([^}]*)\}",
         RegexOptions.Compiled | RegexOptions.Singleline);
@@ -82,7 +133,24 @@ public static class AssetCatalog
     private static readonly Regex RailingBlockRegex = new(
         @"railing_model\s*:\s*railing\.([a-zA-Z0-9_]+)\s*\{([^}]*)\}",
         RegexOptions.Compiled | RegexOptions.Singleline);
+    private static readonly Regex SignModelBlockRegex = new(
+        @"sign_model\s*:\s*sign\.([a-zA-Z0-9_]+)\s*\{([^}]*)\}",
+        RegexOptions.Compiled | RegexOptions.Singleline);
     private static readonly Regex NameFieldRegex = new(@"name\s*:\s*""([^""]+)""", RegexOptions.Compiled);
+
+    private static readonly HashSet<string> OwnedMapDlcArchiveNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        // ETS2 map DLCs
+        "dlc_east.scs", "dlc_north.scs", "dlc_fr.scs", "dlc_it.scs",
+        "dlc_balt.scs", "dlc_balkan_e.scs", "dlc_iberia.scs",
+        "dlc_balkan_w.scs", "dlc_west_balkans.scs", "dlc_greece.scs",
+        "dlc_nordic_horizons.scs",
+        // ATS state/map DLCs
+        "dlc_az.scs", "dlc_nm.scs", "dlc_or.scs", "dlc_wa.scs", "dlc_ut.scs",
+        "dlc_id.scs", "dlc_co.scs", "dlc_wy.scs", "dlc_mt.scs", "dlc_tx.scs",
+        "dlc_ok.scs", "dlc_ks.scs", "dlc_ne.scs", "dlc_ar.scs", "dlc_mo.scs",
+        "dlc_ia.scs", "dlc_la.scs", "dlc_il.scs"
+    };
 
     private static readonly string[] ExcludedModelSegments =
     [
@@ -92,7 +160,10 @@ public static class AssetCatalog
         "dust_collector", "chemical_processing", "grain_elevator", "logistic_add",
         "asphalt_plant", "concrete_plant", "hopper", "conveyor", "drum_mixer",
         "batch_tower", "mobileheim", "mobile_home", "camp_cabin", "silo", "crane",
-        "castle", "church", "sprite", "toilet", "air_conditioner"
+        "castle", "church", "sprite", "toilet", "air_conditioner",
+        "_village", "village_", "_town", "town_", "strade", "stadium",
+        "skyline", "distant", "panoram", "harbour", "harbor", "airport", "terminal",
+        "london_block"
     ];
 
     // Cross-game / Academy / PoC prefixes that must NEVER leak into ETS2 catalogs
@@ -126,42 +197,93 @@ public static class AssetCatalog
         var isAts = GameProbe.NormalizeGameTarget(preferredGame) == "ats";
         var mockBuildings = new List<VerifiedModelAsset>
         {
-            new("bld_mock_h1", "/model/building/house_mock_01.pmd", "default", "default", "house"),
-            new("bld_mock_a1", "/model/building/apart_mock_01.pmd", "default", "default", "apartment"),
-            new("bld_mock_c1", "/model/building/office_mock_01.pmd", "default", "default", "commercial"),
-            new("bld_mock_i1", "/model/building/factory_mock_01.pmd", "default", "default", "industrial"),
+            new("bld_mock_h1", "/model/building/house_mock_01.pmd", "default", "default", "house", 8f),
+            new("bld_mock_a1", "/model/building/apart_mock_01.pmd", "default", "default", "apartment", 10f),
+            new("bld_mock_c1", "/model/building/office_mock_01.pmd", "default", "default", "commercial", 10f),
+            new("bld_mock_i1", "/model/building/factory_mock_01.pmd", "default", "default", "industrial", 10f),
         };
+        var mockLanedRoads = isAts
+            ? new HashSet<string>(["us_hw_3", "us_hw_2", "us_city_2", "us_pri_2", "us_urb_1"], StringComparer.OrdinalIgnoreCase)
+            : new HashSet<string>(["un33_2m", "un22_2m", "un22", "un11", "un11_2m", "un11_nar", "un11_bridge"], StringComparer.OrdinalIgnoreCase);
+        var mockCountries = new Dictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
+        if (isAts)
+        {
+            string[] usStates =
+            [
+                "california", "nevada", "arizona", "new_mexico", "oregon", "washington",
+                "utah", "idaho", "colorado", "wyoming", "montana", "texas", "oklahoma",
+                "kansas", "nebraska", "arkansas", "missouri", "iowa", "louisiana", "florida",
+                "georgia", "alabama", "mississippi", "tennessee", "kentucky", "south_carolina",
+                "north_carolina", "virginia", "west_virginia", "maryland", "delaware", "dc",
+                "pennsylvania", "new_jersey", "new_york", "connecticut", "rhode_island",
+                "massachusetts", "vermont", "new_hampshire", "maine", "ohio", "michigan",
+                "indiana", "illinois", "wisconsin", "minnesota", "north_dakota", "south_dakota",
+                "alaska", "hawaii", "bc", "alberta", "ontario", "quebec", "mexico"
+            ];
+            for (byte i = 0; i < usStates.Length; i++) mockCountries[usStates[i]] = (byte)(i + 1);
+        }
+        else
+        {
+            string[] euCountries =
+            [
+                "austria", "belgium", "czech", "france", "germany", "italy", "netherlands",
+                "poland", "switzerland", "uk", "slovakia", "luxembourg", "denmark", "sweden",
+                "norway", "finland", "spain", "portugal", "hungary", "romania", "bulgaria",
+                "greece", "turkey", "slovenia", "croatia", "serbia", "bosnia", "montenegro",
+                "albania", "north_macedonia", "estonia", "latvia", "lithuania", "russia", "ireland"
+            ];
+            for (byte i = 0; i < euCountries.Length; i++) mockCountries[euCountries[i]] = (byte)(i + 1);
+        }
+        var mockSigns = isAts
+            ? new HashSet<string>(["us_speed_35", "us_speed_55", "us_speed_65", "us_border_ca", "us_border_nv", "us_border_az", "us_border_tx"], StringComparer.OrdinalIgnoreCase)
+            : new HashSet<string>(["279", "283", "278", "282", "813", "812", "757", "758", "824", "823", "754", "753", "756", "755", "752", "827", "826", "759", "763", "761", "762", "825", "482", "34", "93"], StringComparer.OrdinalIgnoreCase);
         return new AssetCatalogInfo(
             isAts ? "us_hw_2" : "un22_2m",
-            isAts ? "us_pri_2" : "un11_2m",
-            isAts ? "us_urb_1" : "un11_sw",
+            isAts ? "us_pri_2" : "un11",
+            isAts ? "us_urb_1" : "un11_nar",
             isAts ? "grass_01" : "2",
             isAts ? "pine_01" : "v2_13",
             mockBuildings[0].Token,
             mockBuildings,
-            isAts ? ["us_hw_2", "us_pri_2", "us_urb_1"] : ["un22_2m", "un11_2m", "un11_sw", "un11_nar", "un11_bridge"],
+            mockLanedRoads.ToList(),
             mockBuildings.Select(b => b.Token).ToList(),
-            TerrainMeadow: isAts ? "grass_meadow_01" : "19",
+            TerrainMeadow: isAts ? "meadow_01" : "19",
             TerrainFarmland: isAts ? "farm_01" : "share_68",
             TerrainRock: isAts ? "rock_01" : "9",
             TerrainUrban: isAts ? "asph_01" : "6",
             TerrainWater: isAts ? "water_01" : "7",
-            RailingGuardrail: isAts ? null : "3",
-            RailingBridge: isAts ? null : "13",
-            RoadBridge: isAts ? "us_pri_2" : "un11_bridge",
-            CountryIds: new Dictionary<string, byte>(StringComparer.OrdinalIgnoreCase)
-            {
-                ["belgium"] = 2,
-                ["france"] = 4,
-                ["germany"] = 5,
-                ["switzerland"] = 9,
-                ["california"] = 1,
-                ["nevada"] = 2,
-                ["arizona"] = 3,
-                ["texas"] = 11,
-            },
+            RailingGuardrail: isAts ? "us_guard_1" : "140",
+            RailingBridge: isAts ? "us_bridge_1" : "13",
+            RoadBridge: isAts ? "us_pri_2" : "un11",
+            CountryIds: mockCountries,
             IsAts: isAts,
-            GameFound: false);
+            GameFound: false,
+            CompanyTokens: isAts
+                ? ["walbert", "sellgoods", "eddy", "charged"]
+                : ["tradeaux", "stokes", "transinet"],
+            LanedRoadLooks: mockLanedRoads,
+            RoadMotorway3: isAts ? "us_hw_3" : "un33_2m",
+            RoadBoulevard: isAts ? "us_city_2" : "un22",
+            EdgeSidewalk: isAts ? null : "un_sw_15",
+            EdgeSidewalkLook: isAts ? null : "t00a_00a",
+            EdgeCurb: isAts ? null : "un_crb_15",
+            EdgeCurbLook: isAts ? null : "00a",
+            EdgeShoulder: isAts ? null : "un_sh_15",
+            EdgeShoulderAsphalt: isAts ? null : "un_shasp_15",
+            EdgeBridgeCurb: isAts ? null : "un_crb_spec",
+            RoadModelLamp: isAts ? "us_lamp_1" : "mod_ger_7",
+            RoadModelDelineator: isAts ? "us_post_1" : "219",
+            CornerSidewalk: isAts ? null : "ger48",
+            CornerCurb: isAts ? null : "ger47",
+            CornerShoulder: isAts ? null : "ger46",
+            CornerCurb2x2: isAts ? null : "ger142",
+            DealerBrand: isAts ? "kenworth" : "volvo",
+            RailingTunnel1Lane: isAts ? "us_tun_1" : "37",
+            RailingTunnel2Lane: isAts ? "us_tun_2" : "28",
+            VerifiedSignTokens: mockSigns,
+            SpeedSignUrban30: isAts ? "us_speed_35" : "482",
+            SpeedSignUrban50: isAts ? "us_speed_55" : "34",
+            SpeedSignRural90: isAts ? "us_speed_65" : "93");
     }
 
     public static bool IsDlcToken(string tok, bool isAts = false, bool strictBaseMode = true)
@@ -276,9 +398,13 @@ public static class AssetCatalog
         }
 
         var roadLooks = new List<string>();
+        var lanedRoadLooks = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var roadTemplatePaths = new Dictionary<string, (string? RightPmd, string? LeftPmd)>(StringComparer.OrdinalIgnoreCase);
+        var verifiedCompanyTokens = new List<string>();
         var candidateModels = new List<(string Token, string ModelDesc, int Priority)>();
         var candidatePrefabs = new List<(string Token, string PpdPath, string PmdPath, int Priority)>();
         var countryIds = new Dictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
+        var countryIdToIso = new Dictionary<byte, string>();
 
         string? terrainGrass = null;
         string? terrainMeadow = null;
@@ -289,6 +415,8 @@ public static class AssetCatalog
         string? vegetationForest = null;
         string? railingGuardrail = null;
         string? railingBridge = null;
+        bool hasRailing140 = false;
+        bool hasRailing13 = false;
 
         try
         {
@@ -300,11 +428,26 @@ public static class AssetCatalog
                 {
                     var cText = Encoding.UTF8.GetString(defReader.Extract(cf)[0]);
                     var idMatch = Regex.Match(cText, @"country_id\s*:\s*(\d+)");
+                    var isoMatch = Regex.Match(cText, @"iso_country_code\s*:\s*([a-zA-Z0-9_]+)");
                     var cName = Path.GetFileNameWithoutExtension(cf);
                     if (idMatch.Success && byte.TryParse(idMatch.Groups[1].Value, out var cid) && !string.IsNullOrWhiteSpace(cName))
                     {
                         countryIds[cName] = cid;
+                        if (isoMatch.Success)
+                            countryIdToIso[cid] = isoMatch.Groups[1].Value.ToLowerInvariant();
                     }
+                }
+            }
+
+            // Discover verified base-game company tokens that support the warehouse depot prefab
+            string[] preferredCompanies = isAts
+                ? ["walbert", "sellgoods", "eddy", "charged", "bitumen"]
+                : ["eurogoodies", "stokes", "posped", "tradeaux", "transinet"];
+            foreach (var comp in preferredCompanies)
+            {
+                if (defReader.EntryExists($"def/company/{comp}.sui") == EntryType.File)
+                {
+                    verifiedCompanyTokens.Add(comp);
                 }
             }
 
@@ -313,7 +456,8 @@ public static class AssetCatalog
                 var dir = defReader.GetDirectoryListing("def/world");
                 var files = dir.Files.OrderBy(f => f, StringComparer.OrdinalIgnoreCase).ToList();
 
-                // 1. Road looks: prefer universal_roads template, never legacy look0..N
+                // 1. Road looks: prefer universal_roads template, never legacy look0..N, and REQUIRE traffic lanes!
+                //    (Sidewalks such as un11_sw have zero lanes_left/lanes_right and break ETS2 GPS routing.)
                 var templateFiles = files
                     .Where(f => Path.GetFileName(f).StartsWith("road_look.template", StringComparison.OrdinalIgnoreCase)
                              && f.EndsWith(".sii", StringComparison.OrdinalIgnoreCase)
@@ -325,14 +469,40 @@ public static class AssetCatalog
                 foreach (var file in templateFiles)
                 {
                     var text = Encoding.UTF8.GetString(defReader.Extract(file)[0]);
-                    foreach (Match m in RoadLookRegex.Matches(text))
+                    foreach (Match m in RoadLookBlockRegex.Matches(text))
                     {
                         var tok = m.Groups[1].Value;
+                        var body = m.Groups[2].Value;
                         if (IsDlcToken(tok, isAts, strictBase)) continue;
-                        if (tok.Contains("spec", StringComparison.OrdinalIgnoreCase) || tok.Contains("_in", StringComparison.OrdinalIgnoreCase)) continue;
-                        if (!LegacyLookRegex.IsMatch(tok) && !roadLooks.Contains(tok))
+                        if (tok.Contains("spec", StringComparison.OrdinalIgnoreCase)
+                            || tok.Contains("_in", StringComparison.OrdinalIgnoreCase)
+                            || tok.Contains("tdai", StringComparison.OrdinalIgnoreCase)
+                            || tok.EndsWith("_sw", StringComparison.OrdinalIgnoreCase))
+                            continue;
+                        var hasTrafficLanes = body.Contains("lanes_left", StringComparison.OrdinalIgnoreCase)
+                            || body.Contains("lanes_right", StringComparison.OrdinalIgnoreCase);
+                        var nm = NameFieldRegex.Match(body).Groups[1].Value;
+                        if (!hasTrafficLanes
+                            || nm.Contains("DO NOT USE", StringComparison.OrdinalIgnoreCase)
+                            || nm.Contains("sidewalk", StringComparison.OrdinalIgnoreCase)
+                            || nm.Contains("invis", StringComparison.OrdinalIgnoreCase)
+                            || nm.Contains("tram", StringComparison.OrdinalIgnoreCase))
+                            continue;
+                        if (!LegacyLookRegex.IsMatch(tok))
                         {
-                            roadLooks.Add(tok);
+                            lanedRoadLooks.Add(tok);
+                            if (!roadLooks.Contains(tok))
+                            {
+                                roadLooks.Add(tok);
+                            }
+                            if (!roadTemplatePaths.ContainsKey(tok))
+                            {
+                                var rM = TemplateRightRegex.Match(body);
+                                var lM = TemplateLeftRegex.Match(body);
+                                roadTemplatePaths[tok] = (
+                                    rM.Success ? rM.Groups[1].Value : null,
+                                    lM.Success ? lM.Groups[1].Value : null);
+                            }
                         }
                     }
                 }
@@ -485,13 +655,22 @@ public static class AssetCatalog
                     {
                         var tok = m.Groups[1].Value;
                         if (IsDlcToken(tok, isAts, strictBase)) continue;
-                        var nm = NameFieldRegex.Match(m.Groups[2].Value).Groups[1].Value;
+                        var body = m.Groups[2].Value;
+                        var nm = NameFieldRegex.Match(body).Groups[1].Value;
                         if (nm.Contains("DNU", StringComparison.OrdinalIgnoreCase)) continue;
-                        if (railingGuardrail is null && (nm.Contains("guard", StringComparison.OrdinalIgnoreCase) || nm.Contains("crash", StringComparison.OrdinalIgnoreCase) || nm.Contains("barrier", StringComparison.OrdinalIgnoreCase)))
+                        if (!isAts && tok.Equals("140", StringComparison.OrdinalIgnoreCase))
+                        {
+                            hasRailing140 = true;
+                        }
+                        if (!isAts && tok.Equals("13", StringComparison.OrdinalIgnoreCase))
+                        {
+                            hasRailing13 = true;
+                        }
+                        if (railingGuardrail is null && (nm.Contains("guard", StringComparison.OrdinalIgnoreCase) || nm.Contains("crash", StringComparison.OrdinalIgnoreCase) || nm.Contains("barrier", StringComparison.OrdinalIgnoreCase) || body.Contains("crash_barrier", StringComparison.OrdinalIgnoreCase)))
                         {
                             railingGuardrail = tok;
                         }
-                        if (railingBridge is null && nm.Contains("bridge", StringComparison.OrdinalIgnoreCase))
+                        if (railingBridge is null && (nm.Contains("bridge", StringComparison.OrdinalIgnoreCase) || body.Contains("/bridge/", StringComparison.OrdinalIgnoreCase)))
                         {
                             railingBridge = tok;
                         }
@@ -589,53 +768,242 @@ public static class AssetCatalog
             .OrderBy(c => c.Priority)
             .ToList();
 
-        // Open base.scs, base_map.scs, base_share.scs ONCE to verify models AND cache loaded prefabs
-        var readers = OpenGameArchives(probe.InstallPath);
+        // Collect candidate sign tokens -> model_desc from def/world/sign*.sii for .pmd verification
+        var candidateSigns = new Dictionary<string, (string ModelDesc, string SignName)>(StringComparer.OrdinalIgnoreCase);
+        string? atsTunnelRailing = null;
+        string? atsLampModel = null;
+        string? atsDelineatorModel = null;
+
+        try
+        {
+            using var defReader = HashFsReader.Open(defPath);
+            if (defReader.EntryExists("def/world") == EntryType.Directory)
+            {
+                var signFiles = defReader.GetDirectoryListing("def/world").Files
+                    .Where(f => Path.GetFileName(f).StartsWith("sign", StringComparison.OrdinalIgnoreCase)
+                             && f.EndsWith(".sii", StringComparison.OrdinalIgnoreCase)
+                             && IsAllowedSiiFileForMode(f, dlcMode, isAts))
+                    .ToList();
+                foreach (var sf in signFiles)
+                {
+                    var stxt = Encoding.UTF8.GetString(defReader.Extract(sf)[0]);
+                    foreach (Match sm in SignModelBlockRegex.Matches(stxt))
+                    {
+                        var stok = sm.Groups[1].Value;
+                        var sbody = sm.Groups[2].Value;
+                        var md = ModelDescRegex.Match(sbody);
+                        if (!md.Success) continue;
+                        var desc = md.Groups[1].Value;
+                        var nmM = Regex.Match(sbody, @"sign_name\s*:\s*""([^""]+)""");
+                        var nm = nmM.Success ? nmM.Groups[1].Value : "";
+                        candidateSigns.TryAdd(stok, (desc, nm));
+                        if (isAts && sbody.Contains("road_model: true", StringComparison.OrdinalIgnoreCase))
+                        {
+                            if (atsLampModel is null && (desc.Contains("lamp", StringComparison.OrdinalIgnoreCase) || nm.Contains("lamp", StringComparison.OrdinalIgnoreCase)))
+                                atsLampModel = stok;
+                            if (atsDelineatorModel is null && (desc.Contains("post", StringComparison.OrdinalIgnoreCase) || desc.Contains("delineator", StringComparison.OrdinalIgnoreCase)))
+                                atsDelineatorModel = stok;
+                        }
+                    }
+                }
+                if (isAts)
+                {
+                    var railFiles = defReader.GetDirectoryListing("def/world").Files
+                        .Where(f => Path.GetFileName(f).StartsWith("railing", StringComparison.OrdinalIgnoreCase)
+                                 && f.EndsWith(".sii", StringComparison.OrdinalIgnoreCase)
+                                 && IsAllowedSiiFileForMode(f, dlcMode, isAts))
+                        .ToList();
+                    foreach (var rf in railFiles)
+                    {
+                        var rtxt = Encoding.UTF8.GetString(defReader.Extract(rf)[0]);
+                        foreach (Match rm in RailingBlockRegex.Matches(rtxt))
+                        {
+                            if (atsTunnelRailing is null && rm.Groups[2].Value.Contains("tunnel: true", StringComparison.OrdinalIgnoreCase))
+                                atsTunnelRailing = rm.Groups[1].Value;
+                        }
+                    }
+                }
+            }
+        }
+        catch { }
+
+        // Open base.scs, base_map.scs, base_share.scs (+ installed map DLCs in "owned" mode) ONCE
+        var readers = OpenGameArchives(probe.InstallPath, dlcMode);
         List<VerifiedModelAsset> verifiedBuildings;
         VerifiedPrefabAsset? prefabGarage;
         VerifiedPrefabAsset? prefabService;
+        VerifiedPrefabAsset? prefabDealer = null;
+        string? dealerBrand = null;
         VerifiedPrefabAsset? prefabCross4;
+        VerifiedPrefabAsset? prefabCross3;
+        VerifiedPrefabAsset? prefabCross4Uk = null;
+        VerifiedPrefabAsset? prefabCross3Uk = null;
+        VerifiedPrefabAsset? prefabRound2x2Uk = null;
+        VerifiedPrefabAsset? prefabCross2x2_4;
+        VerifiedPrefabAsset? prefabCross2x2_3;
+        VerifiedPrefabAsset? prefabCross2x1_4;
+        VerifiedPrefabAsset? prefabCross2x1_3;
         VerifiedPrefabAsset? prefabRound4;
+        VerifiedPrefabAsset? prefabRound2x2_4;
+        VerifiedPrefabAsset? prefabRound2x1_4;
+        VerifiedPrefabAsset? prefabFork2To1;
         VerifiedPrefabAsset? prefabRound3;
         VerifiedPrefabAsset? prefabCompany;
         VerifiedPrefabAsset? prefabPort;
         VerifiedPrefabAsset? prefabGasStation;
+        var roadStyles = new Dictionary<string, VerifiedRoadTemplateStyle>(StringComparer.OrdinalIgnoreCase);
+        var universalSafeCountryIds = new HashSet<byte>();
+        var verifiedSignTokens = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        string? edgeSidewalk = null;
+        string? edgeSidewalkLook = null;
+        string? edgeCurb = null;
+        string? edgeCurbLook = null;
+        string? edgeShoulder = null;
+        string? edgeShoulderAsphalt = null;
+        string? edgeBridgeCurb = null;
+        string? roadModelLamp = null;
+        string? roadModelDelineator = null;
+        string? cornerSidewalk = null;
+        string? cornerCurb = null;
+        string? cornerShoulder = null;
+        string? cornerCurb2x2 = null;
+        string? railingTunnel1Lane = null;
+        string? railingTunnel2Lane = null;
+        string? speedSignUrban30 = null;
+        string? speedSignUrban50 = null;
+        string? speedSignRural90 = null;
 
         try
         {
             verifiedBuildings = VerifyBuildingModels(readers, orderedModels);
 
-            prefabGarage = FindAndVerifyPrefab(readers, orderedPrefabs, prefabCache,
-                isAts ? ["garage_player", "garage_small"] : ["garage_small_01", "garage_player"])
+            // Prefer non-deprecated Garage Medium 01 (43001) on ETS2, falling back to 43002
+            prefabGarage = VerifyKnownPrefab(readers, prefabCache, "43001", "/prefab/garage_player/garage_medium_01.ppd", "/prefab/garage_player/garage_medium_01.pmd", !isAts)
+                ?? FindAndVerifyPrefab(readers, orderedPrefabs, prefabCache,
+                    isAts ? ["garage_player", "garage_small"] : ["garage_medium_01", "garage_small_01", "garage_player"])
                 ?? VerifyKnownPrefab(readers, prefabCache, "43002", "/prefab/garage_player/garage_small_01.ppd", "/prefab/garage_player/garage_small_01.pmd", !isAts);
 
-            prefabService = VerifyKnownPrefab(readers, prefabCache, "39", "/prefab/service/service.ppd", "/prefab/service/service.pmd", !isAts)
-                ?? FindAndVerifyPrefab(readers, orderedPrefabs, prefabCache, ["prefab/service/service.ppd", "service/service"], excludeKeywords: ["_poc", "/poc", "_uk", "dlc_"]);
+            // Prefer modern base.scs service prefab dlc_it_170 (service_01_it.ppd, zero DLC required, used in base Germany):
+            // its Node[1] at (15.0, +31.4) sits dead-center in the open guardrail entrance gap, whereas legacy prefab.39's
+            // Node[0] at (27.1, +15.8) lies 15.6m behind the perimeter guardrail!
+            prefabService = VerifyKnownPrefab(readers, prefabCache, "dlc_it_170", "/prefab2/service/service_01_it.ppd", "/prefab2/service/service_01_it.pmd", !isAts)
+                ?? VerifyKnownPrefab(readers, prefabCache, "39", "/prefab/service/service.ppd", "/prefab/service/service.pmd", !isAts)
+                ?? FindAndVerifyPrefab(readers, orderedPrefabs, prefabCache, ["service_01_it", "prefab/service/service.ppd", "service/service"], excludeKeywords: ["_poc", "/poc", "_uk"]);
 
-            prefabGasStation = VerifyKnownPrefab(readers, prefabCache, "46", "/prefab/gas_small/gasstation_small.ppd", "/prefab/gas_small/gasstation_small.pmd", !isAts)
+            // Prefer 1-lane base-game road gas station (prefab.59, maxIn=1, maxOut=1) so un11/un11_nar connections
+            // NEVER trigger ETS2's '[traffic] Unable to determine output road lane 3' mismatch (prefab.46 is 3-lane highway!)
+            prefabGasStation = VerifyKnownPrefab(readers, prefabCache, "59", "/prefab/gas_small_road/gasstation_small_road.ppd", "/prefab/gas_small_road/gasstation_small_road.pmd", !isAts)
                 ?? VerifyKnownPrefab(readers, prefabCache, "25", "/prefab/gas/gas_station.ppd", "/prefab/gas/gas_station.pmd", !isAts)
                 ?? FindAndVerifyPrefab(readers, orderedPrefabs, prefabCache,
-                    ["gasstation_small", "gas_station", "gasstation", "fuel_station"],
-                    excludeKeywords: ["_poc", "/poc", "_uk", "company", "fork", "mirrored", "construction", "gate", "toll"]);
+                    ["gasstation_small_road", "gas_small_road", "gas_station", "gasstation", "fuel_station"],
+                    excludeKeywords: ["_poc", "/poc", "_uk", "company", "fork", "mirrored", "construction", "gate", "toll", "gasstation_small.ppd"]);
 
-            prefabCross4 = VerifyKnownPrefab(readers, prefabCache, "un_14004", "/prefab2/cross_temp/un/un_cross_1-1_x_1-1.ppd", "/prefab2/cross_temp/un/un_cross_1-1_x_1-1.pmd", !isAts)
+            // Prefer base-game German rework 1x1 crossroads (mod_ger_63 / mod_ger_67) on ETS2:
+            // both live in base.scs / prefab.sii (zero DLC required) and natively use tr_sem_prof.cr_1x1
+            // (tr_sem_mdl.single), which spawns working red/yellow/green traffic lights across ALL EU countries
+            // with zero 'sng_r' or 'No suitable semaphore locator' errors!
+            prefabCross4 = VerifyKnownPrefab(readers, prefabCache, "mod_ger_63", "/prefab2/cross_temp/ger/ger_r1_x_r1_narrow_tmpl.ppd", "/prefab2/cross_temp/ger/ger_r1_x_r1_narrow_tmpl.pmd", !isAts)
+                ?? VerifyKnownPrefab(readers, prefabCache, "un_14004", "/prefab2/cross_temp/un/un_cross_1-1_x_1-1.ppd", "/prefab2/cross_temp/un/un_cross_1-1_x_1-1.pmd", !isAts)
                 ?? FindAndVerifyPrefab(readers, orderedPrefabs, prefabCache,
-                    isAts ? ["cross_temp/us", "cross_1-1_x_1-1", "cross"] : ["un_cross_1-1_x_1-1", "cross_1-1_x_1-1", "cross"],
+                    isAts ? ["cross_temp/us", "cross_1-1_x_1-1", "cross"] : ["ger_r1_x_r1_narrow_tmpl", "un_cross_1-1_x_1-1", "cross_1-1_x_1-1", "cross"],
                     excludeKeywords: ["_poc", "port", "gate", "dock", "toll"]);
 
-            prefabRound4 = VerifyKnownPrefab(readers, prefabCache, "un_14001", "/prefab2/round_temp/un/un_round_1-1_x_1-1_40m.ppd", "/prefab2/round_temp/un/un_round_1-1_x_1-1_40m.pmd", !isAts)
+            prefabCross3 = VerifyKnownPrefab(readers, prefabCache, "mod_ger_67", "/prefab2/cross_temp/ger/ger_r1_x_r1_t_narrow_tmpl.ppd", "/prefab2/cross_temp/ger/ger_r1_x_r1_t_narrow_tmpl.pmd", !isAts)
+                ?? VerifyKnownPrefab(readers, prefabCache, "un_14009", "/prefab2/cross_temp/un/un_cross_1-1_t_1-1.ppd", "/prefab2/cross_temp/un/un_cross_1-1_t_1-1.pmd", !isAts)
                 ?? FindAndVerifyPrefab(readers, orderedPrefabs, prefabCache,
-                    isAts ? ["round_1-1_x_1-1", "roundabout"] : ["un_round_1-1_x_1-1", "round_1-1_x_1-1"],
+                    isAts ? ["cross_1-1_t_1-1", "fork_1-1_t_1-1"] : ["ger_r1_x_r1_t_narrow_tmpl", "un_cross_1-1_t_1-1", "cross_1-1_t_1-1"],
+                    excludeKeywords: ["_poc", "port", "gate", "dock", "toll", "invis", "dirt"]);
+
+            // Base-game Brand Truck Dealer (Node[1] front street entrance, Look=default, Variant=var1 on ETS2)
+            if (!isAts)
+            {
+                (string Tok, string Brand, string Ppd, string Pmd)[] etsDealers =
+                [
+                    ("dealer20", "volvo", "/prefab2/truck_dealer/volvo/volvo_truck_dealer_small.ppd", "/prefab2/truck_dealer/volvo/volvo_truck_dealer_small.pmd"),
+                    ("dealer16", "scania", "/prefab2/truck_dealer/scania/scania_truck_dealer_small.ppd", "/prefab2/truck_dealer/scania/scania_truck_dealer_small.pmd"),
+                    ("dealer12", "man", "/prefab2/truck_dealer/man/man_truck_dealer_small.ppd", "/prefab2/truck_dealer/man/man_truck_dealer_small.pmd"),
+                    ("dealer24", "mercedes", "/prefab2/truck_dealer/mb/mb_truck_dealer_small.ppd", "/prefab2/truck_dealer/mb/mb_truck_dealer_small.pmd"),
+                    ("dealer4", "daf", "/prefab2/truck_dealer/daf/daf_truck_dealer_small.ppd", "/prefab2/truck_dealer/daf/daf_truck_dealer_small.pmd"),
+                    ("dealer32", "renault", "/prefab2/truck_dealer/renault/renault_truck_dealer_small.ppd", "/prefab2/truck_dealer/renault/renault_truck_dealer_small.pmd"),
+                    ("dealer8", "iveco", "/prefab2/truck_dealer/iveco/iveco_truck_dealer_small.ppd", "/prefab2/truck_dealer/iveco/iveco_truck_dealer_small.pmd"),
+                ];
+                foreach (var d in etsDealers)
+                {
+                    prefabDealer = VerifyKnownPrefab(readers, prefabCache, d.Tok, d.Ppd, d.Pmd, true);
+                    if (prefabDealer is not null)
+                    {
+                        dealerBrand = d.Brand;
+                        break;
+                    }
+                }
+            }
+            else
+            {
+                prefabDealer = FindAndVerifyPrefab(readers, orderedPrefabs, prefabCache,
+                    ["kenworth_dealer", "peterbilt_dealer", "volvo_dealer", "freightliner_dealer", "truck_dealer_small", "truck_dealer"],
+                    excludeKeywords: ["_poc", "company"]);
+                if (prefabDealer is not null)
+                {
+                    var pLower = prefabDealer.PpdPath.ToLowerInvariant();
+                    dealerBrand = pLower.Contains("kenworth") ? "kenworth"
+                        : pLower.Contains("peterbilt") ? "peterbilt"
+                        : pLower.Contains("freightliner") ? "freightliner"
+                        : pLower.Contains("westernstar") ? "westernstar"
+                        : pLower.Contains("intnational") || pLower.Contains("international") ? "intnational"
+                        : pLower.Contains("mack") ? "mack"
+                        : pLower.Contains("volvo") ? "volvo"
+                        : null;
+                }
+            }
+
+            // UK Left-Hand Traffic (LHD) crossroads & roundabout in base.scs for UK/IE/JP/SG/AU regions
+            if (!isAts)
+            {
+                prefabCross4Uk = VerifyKnownPrefab(readers, prefabCache, "259", "/prefab/cross/road1_x_road1_sidewalk_all_4m_uk.ppd", "/prefab/cross/road1_x_road1_sidewalk_all_4m_uk.pmd", true)
+                    ?? VerifyKnownPrefab(readers, prefabCache, "24uk", "/prefab/cross/road1_x_road1_uk.ppd", "/prefab/cross/road1_x_road1_uk.pmd", true);
+                prefabCross3Uk = VerifyKnownPrefab(readers, prefabCache, "19uk", "/prefab/cross/road1_x_road1_t_sidewalk_all_uk.ppd", "/prefab/cross/road1_x_road1_t_sidewalk_all_uk.pmd", true)
+                    ?? VerifyKnownPrefab(readers, prefabCache, "22uk", "/prefab/cross/road1_x_road1_t_uk.ppd", "/prefab/cross/road1_x_road1_t_uk.pmd", true);
+                prefabRound2x2Uk = VerifyKnownPrefab(readers, prefabCache, "217", "/prefab/cross/r2xr2_sw_roundabout_uk.ppd", "/prefab/cross/r2xr2_sw_roundabout_uk.pmd", true);
+            }
+
+            // Base-game German rework 2x2 multi-lane crossroads (mod_ger_53 / mod_ger_88) on ETS2,
+            // or verified US 2x2 / 2x1 / fork multi-lane junctions on ATS
+            prefabCross2x2_4 = VerifyKnownPrefab(readers, prefabCache, "mod_ger_53", "/prefab2/cross_temp/ger/ger_r2_x_r2_narrow_tmpl.ppd", "/prefab2/cross_temp/ger/ger_r2_x_r2_narrow_tmpl.pmd", !isAts)
+                ?? (isAts ? FindAndVerifyPrefab(readers, orderedPrefabs, prefabCache, ["cross_2-2_x_2-2", "2-2_x_2-2", "r2_x_r2"], excludeKeywords: ["_poc", "dirt", "gate", "toll"]) : null);
+            prefabCross2x2_3 = VerifyKnownPrefab(readers, prefabCache, "mod_ger_88", "/prefab2/cross_temp/ger/ger_r2_x_r2_t_narrow_tmpl.ppd", "/prefab2/cross_temp/ger/ger_r2_x_r2_t_narrow_tmpl.pmd", !isAts)
+                ?? (isAts ? FindAndVerifyPrefab(readers, orderedPrefabs, prefabCache, ["cross_2-2_t_2-2", "2-2_t_2-2", "r2_x_r2_t"], excludeKeywords: ["_poc", "dirt", "gate", "toll"]) : null);
+
+            // Base-game German rework 2x1 mixed boulevard x side-street junctions & roundabout (mod_ger_49 / 75 / 50):
+            // seamlessly bridge 4-lane boulevards (un22) directly into 2-lane streets (un11/un11_nar) with 0 lane mismatches!
+            prefabCross2x1_4 = VerifyKnownPrefab(readers, prefabCache, "mod_ger_49", "/prefab2/cross_temp/ger/ger_r2_x_r1_narrow_tmpl.ppd", "/prefab2/cross_temp/ger/ger_r2_x_r1_narrow_tmpl.pmd", !isAts)
+                ?? (isAts ? FindAndVerifyPrefab(readers, orderedPrefabs, prefabCache, ["cross_2-2_x_1-1", "2-2_x_1-1", "r2_x_r1"], excludeKeywords: ["_poc", "dirt", "gate", "toll", "_t_"]) : null);
+            prefabCross2x1_3 = VerifyKnownPrefab(readers, prefabCache, "mod_ger_75", "/prefab2/cross_temp/ger/ger_r2_x_r1_t_narrow_tmpl.ppd", "/prefab2/cross_temp/ger/ger_r2_x_r1_t_narrow_tmpl.pmd", !isAts)
+                ?? (isAts ? FindAndVerifyPrefab(readers, orderedPrefabs, prefabCache, ["cross_2-2_t_1-1", "2-2_t_1-1", "r2_x_r1_t"], excludeKeywords: ["_poc", "dirt", "gate", "toll"]) : null);
+            prefabRound2x1_4 = VerifyKnownPrefab(readers, prefabCache, "mod_ger_50", "/prefab2/cross_temp/ger/ger_r2_x_r1_sw_round_narrow_tmpl.ppd", "/prefab2/cross_temp/ger/ger_r2_x_r1_sw_round_narrow_tmpl.pmd", !isAts);
+            prefabFork2To1 = VerifyKnownPrefab(readers, prefabCache, "mod_ger_8", "/prefab2/fork_temp/ger/ger_fork_r2_x_r1_short_tmpl.ppd", "/prefab2/fork_temp/ger/ger_fork_r2_x_r1_short_tmpl.pmd", !isAts)
+                ?? VerifyKnownPrefab(readers, prefabCache, "ch_4200y", "/prefab2/fork_temp/ger/ger_fork_r2_x_r1_short_tmpl_v02.ppd", "/prefab2/fork_temp/ger/ger_fork_r2_x_r1_short_tmpl_v02.pmd", !isAts)
+                ?? (isAts ? FindAndVerifyPrefab(readers, orderedPrefabs, prefabCache, ["fork_2-2_x_1-1", "fork_r2_x_r1", "us_fork_2"], excludeKeywords: ["_poc", "dirt"]) : null);
+
+            // Prefer base-game German rework roundabouts with built-in tiled sidewalks & crosswalks!
+            prefabRound4 = VerifyKnownPrefab(readers, prefabCache, "mod_ger_65", "/prefab2/cross_temp/ger/ger_r1_x_r1_sw_round_narrow_tmpl.ppd", "/prefab2/cross_temp/ger/ger_r1_x_r1_sw_round_narrow_tmpl.pmd", !isAts)
+                ?? VerifyKnownPrefab(readers, prefabCache, "un_14001", "/prefab2/round_temp/un/un_round_1-1_x_1-1_40m.ppd", "/prefab2/round_temp/un/un_round_1-1_x_1-1_40m.pmd", !isAts)
+                ?? FindAndVerifyPrefab(readers, orderedPrefabs, prefabCache,
+                    isAts ? ["round_1-1_x_1-1", "roundabout"] : ["ger_r1_x_r1_sw_round_narrow_tmpl", "un_round_1-1_x_1-1", "round_1-1_x_1-1"],
                     excludeKeywords: ["_poc", "port", "gate"]);
+
+            prefabRound2x2_4 = VerifyKnownPrefab(readers, prefabCache, "mod_ger_54", "/prefab2/cross_temp/ger/ger_r2_x_r2_sw_round_narrow_tmpl.ppd", "/prefab2/cross_temp/ger/ger_r2_x_r2_sw_round_narrow_tmpl.pmd", !isAts);
 
             prefabRound3 = VerifyKnownPrefab(readers, prefabCache, "un_14002", "/prefab2/round_temp/un/un_round_1-1_t_1-1_40m.ppd", "/prefab2/round_temp/un/un_round_1-1_t_1-1_40m.pmd", !isAts)
                 ?? FindAndVerifyPrefab(readers, orderedPrefabs, prefabCache,
                     isAts ? ["round_1-1_t_1-1", "fork_1-1_t_1-1"] : ["un_round_1-1_t_1-1", "round_1-1_t_1-1"],
                     excludeKeywords: ["_poc", "port", "gate"]);
 
-            prefabCompany = VerifyKnownPrefab(readers, prefabCache, "31", "/prefab/tradeaux_warehouse/tradeaux.ppd", "/prefab/tradeaux_warehouse/tradeaux.pmd", !isAts)
+            // Prefer non-deprecated modern base-game depot at_0j005 (grocery warehouse 01 at, open driveway at Node[1])
+            // over deprecated prefab.31 ('XXX_DO_NOT_USE_XXX tradeaux', whose perimeter fence blocks Node[0]!).
+            prefabCompany = VerifyKnownPrefab(readers, prefabCache, "at_0j005", "/prefab2/depot/grocery_warehouse/grocery_warehouse_01_at.ppd", "/prefab2/depot/grocery_warehouse/grocery_warehouse_01_at.pmd", !isAts)
+                ?? VerifyKnownPrefab(readers, prefabCache, "31", "/prefab/tradeaux_warehouse/tradeaux.ppd", "/prefab/tradeaux_warehouse/tradeaux.pmd", !isAts)
                 ?? FindAndVerifyPrefab(readers, orderedPrefabs, prefabCache,
-                    isAts ? ["walbert_warehouse", "sellplan", "warehouse"] : ["tradeaux_warehouse", "tradeaux", "warehouse"],
+                    isAts ? ["walbert_warehouse", "sellplan", "warehouse"] : ["grocery_warehouse_01_at", "tradeaux_warehouse", "tradeaux", "warehouse"],
                     excludeKeywords: ["_poc", "gate"])
                 ?? VerifyKnownPrefab(readers, prefabCache, "wh_01", "/prefab/walbert_warehouse/walbert_warehouse.ppd", "/prefab/walbert_warehouse/walbert_warehouse.pmd", isAts);
 
@@ -646,39 +1014,153 @@ public static class AssetCatalog
                     ?? FindAndVerifyPrefab(readers, orderedPrefabs, prefabCache,
                         ["amsterdam_port", "port_calais", "ferry_port", "port_tyne", "/port/", "/ports/", "harbour", "harbor"],
                         excludeKeywords: portExclusions));
+
+            // Verify real PMD looks & variants for all candidate + core universal road looks
+            var styleTargets = roadLooks.Take(40)
+                .Concat(["un33_2m", "un22_2m", "un22", "un11", "un11_nar", "un11_min", "un11_bridge"])
+                .Distinct(StringComparer.OrdinalIgnoreCase);
+            foreach (var tok in styleTargets)
+            {
+                if (!roadTemplatePaths.TryGetValue(tok, out var paths)) continue;
+                var rightStyle = TryReadPmdStyle(readers, paths.RightPmd);
+                var leftStyle = TryReadPmdStyle(readers, paths.LeftPmd);
+                if (rightStyle.HasValue)
+                {
+                    roadStyles[tok] = new VerifiedRoadTemplateStyle(
+                        tok,
+                        rightStyle.Value.Look,
+                        rightStyle.Value.Variant,
+                        leftStyle?.Look,
+                        leftStyle?.Variant,
+                        "0");
+                }
+            }
+
+            // Verify base-game universal road edges (sidewalks, stone curbs, shoulders), roadside lamps/posts, and prefab corners
+            if (!isAts)
+            {
+                if (readers.Any(r => r.EntryExists("road_template/un/road_edges/un_sidewalk_15.pmd") == EntryType.File))
+                {
+                    edgeSidewalk = "un_sw_15";
+                    edgeSidewalkLook = "t00a_00a";
+                }
+                if (readers.Any(r => r.EntryExists("road_template/un/road_edges/un_curb_15.pmd") == EntryType.File))
+                {
+                    edgeCurb = "un_crb_15";
+                    edgeCurbLook = "00a";
+                }
+                if (readers.Any(r => r.EntryExists("road_template/un/road_edges/un_shoulder_15.pmd") == EntryType.File))
+                    edgeShoulder = "un_sh_15";
+                if (readers.Any(r => r.EntryExists("road_template/un/road_edges/un_shoulder_asp_15.pmd") == EntryType.File))
+                    edgeShoulderAsphalt = "un_shasp_15";
+                if (readers.Any(r => r.EntryExists("road_template/un/road_edges/un_curb_special.pmd") == EntryType.File))
+                    edgeBridgeCurb = "un_crb_spec";
+
+                if (readers.Any(r => r.EntryExists("model2/lamp/lamp_05_ger.pmd") == EntryType.File))
+                    roadModelLamp = "mod_ger_7";
+                if (readers.Any(r => r.EntryExists("model/sign/reflective_post.pmd") == EntryType.File))
+                    roadModelDelineator = "219";
+
+                if (readers.Any(r => r.EntryExists("prefab2/corners/ger/ger_r1_x_r1_narrow_tmpl_sw_a.pmd") == EntryType.File))
+                    cornerSidewalk = "ger48";
+                if (readers.Any(r => r.EntryExists("prefab2/corners/ger/ger_r1_x_r1_narrow_tmpl_curb.pmd") == EntryType.File))
+                    cornerCurb = "ger47";
+                if (readers.Any(r => r.EntryExists("prefab2/corners/ger/ger_r1_x_r1_narrow_tmpl_sh_asp.pmd") == EntryType.File))
+                    cornerShoulder = "ger46";
+                if (readers.Any(r => r.EntryExists("prefab2/corners/ger/ger_r2_x_r2_t_narrow_tmpl_curb_narrow.pmd") == EntryType.File))
+                    cornerCurb2x2 = "ger142";
+
+                // Symmetric full 3D tunnel bores centered at X=0 (Right.Railings[0]@0)
+                if (readers.Any(r => r.EntryExists("model/railing/tunnel/small_road_tunnel.pmd") == EntryType.File))
+                    railingTunnel1Lane = "37";
+                if (readers.Any(r => r.EntryExists("model/railing/tunnel/city_tunel.pmd") == EntryType.File))
+                    railingTunnel2Lane = "28";
+
+                speedSignUrban30 = "482";
+                speedSignUrban50 = "34";
+                speedSignRural90 = "93";
+            }
+            else
+            {
+                railingTunnel1Lane = atsTunnelRailing;
+                railingTunnel2Lane = atsTunnelRailing;
+                roadModelLamp = atsLampModel;
+                roadModelDelineator = atsDelineatorModel;
+            }
+
+            // Verify every discovered border & speed sign token's .pmd actually exists in the opened archives
+            foreach (var (stok, (mdesc, sname)) in candidateSigns)
+            {
+                var rel = mdesc.TrimStart('/');
+                if (!readers.Any(r => r.EntryExists(rel) == EntryType.File)) continue;
+                verifiedSignTokens.Add(stok);
+                if (isAts)
+                {
+                    if (speedSignUrban30 is null && (sname.Contains("speed limit 25", StringComparison.OrdinalIgnoreCase) || sname.Contains("speed limit 30", StringComparison.OrdinalIgnoreCase) || sname.Contains("speed limit 35", StringComparison.OrdinalIgnoreCase)))
+                        speedSignUrban30 = stok;
+                    if (speedSignUrban50 is null && (sname.Contains("speed limit 45", StringComparison.OrdinalIgnoreCase) || sname.Contains("speed limit 50", StringComparison.OrdinalIgnoreCase)))
+                        speedSignUrban50 = stok;
+                    if (speedSignRural90 is null && (sname.Contains("speed limit 55", StringComparison.OrdinalIgnoreCase) || sname.Contains("speed limit 65", StringComparison.OrdinalIgnoreCase)))
+                        speedSignRural90 = stok;
+                }
+            }
+            // Discover which country IDs actually have universal road line textures (/road_template/un/<iso>/lines_local_difopa.tobj)
+            // so non-covered countries (e.g. switzerland/che) don't trigger pink road stripes or [mem server] errors on un* roads!
+            foreach (var (cid, iso) in countryIdToIso)
+            {
+                var relTex = $"road_template/un/{iso}/lines_local_difopa.tobj";
+                if (readers.Any(r => r.EntryExists(relTex) == EntryType.File))
+                {
+                    universalSafeCountryIds.Add(cid);
+                }
+            }
         }
         finally
         {
             foreach (var r in readers) r.Dispose();
         }
 
+        // Prefer 0m-median un11 for primary, un22 for 4-lane urban boulevards, un22_2m/un33_2m for divided motorways,
+        // and laned un11_nar for narrow urban streets — NEVER lane-less un11_sw!
+        var motorway3 = roadLooks.FirstOrDefault(r => r.Equals("un33_2m", StringComparison.OrdinalIgnoreCase))
+            ?? (isAts ? roadLooks.FirstOrDefault(r => r.Contains("3-3", StringComparison.OrdinalIgnoreCase) || r.Contains("33", StringComparison.OrdinalIgnoreCase) || r.Contains("hw_3", StringComparison.OrdinalIgnoreCase) || r.Contains("frwy_3", StringComparison.OrdinalIgnoreCase)) : null);
         var motorway = roadLooks.FirstOrDefault(r => r.Equals("un22_2m", StringComparison.OrdinalIgnoreCase))
-            ?? roadLooks.FirstOrDefault(r => r.Contains("22_2m", StringComparison.OrdinalIgnoreCase) || r.Contains("hw", StringComparison.OrdinalIgnoreCase) || r.Contains("frwy", StringComparison.OrdinalIgnoreCase))
+            ?? roadLooks.FirstOrDefault(r => r.Equals("un22", StringComparison.OrdinalIgnoreCase))
+            ?? roadLooks.FirstOrDefault(r => r.Contains("22_2m", StringComparison.OrdinalIgnoreCase) || r.Contains("2-2", StringComparison.OrdinalIgnoreCase) || r.Contains("hw", StringComparison.OrdinalIgnoreCase) || r.Contains("frwy", StringComparison.OrdinalIgnoreCase))
             ?? roadLooks.FirstOrDefault();
-        var primary = roadLooks.FirstOrDefault(r => r.Equals("un11_2m", StringComparison.OrdinalIgnoreCase))
-            ?? roadLooks.FirstOrDefault(r => r.Contains("11_2m", StringComparison.OrdinalIgnoreCase) || r.Equals("un11", StringComparison.OrdinalIgnoreCase) || r.Contains("us_2", StringComparison.OrdinalIgnoreCase))
+        var boulevard = roadLooks.FirstOrDefault(r => r.Equals("un22", StringComparison.OrdinalIgnoreCase))
+            ?? (isAts ? roadLooks.FirstOrDefault(r => r.Contains("city_2", StringComparison.OrdinalIgnoreCase) || r.Contains("2-2", StringComparison.OrdinalIgnoreCase) || r.Contains("pri_4", StringComparison.OrdinalIgnoreCase)) : null)
             ?? motorway;
-        var urban = roadLooks.FirstOrDefault(r => r.Equals("un11_sw", StringComparison.OrdinalIgnoreCase))
-            ?? roadLooks.FirstOrDefault(r => r.Equals("un11_1m", StringComparison.OrdinalIgnoreCase))
-            ?? roadLooks.FirstOrDefault(r => r.Equals("un11_nar", StringComparison.OrdinalIgnoreCase))
-            ?? roadLooks.FirstOrDefault(r => !string.Equals(r, primary, StringComparison.OrdinalIgnoreCase)
-                && (r.Contains("sw", StringComparison.OrdinalIgnoreCase)
-                    || r.Contains("city", StringComparison.OrdinalIgnoreCase)
-                    || r.Contains("urban", StringComparison.OrdinalIgnoreCase)
-                    || r.Contains("nar", StringComparison.OrdinalIgnoreCase)))
+        var primary = roadLooks.FirstOrDefault(r => r.Equals("un11", StringComparison.OrdinalIgnoreCase))
+            ?? roadLooks.FirstOrDefault(r => r.Equals("un11_2m", StringComparison.OrdinalIgnoreCase))
+            ?? roadLooks.FirstOrDefault(r => r.Contains("11_2m", StringComparison.OrdinalIgnoreCase) || r.Contains("us_2", StringComparison.OrdinalIgnoreCase))
+            ?? motorway;
+        var urban = roadLooks.FirstOrDefault(r => r.Equals("un11_nar", StringComparison.OrdinalIgnoreCase))
             ?? roadLooks.FirstOrDefault(r => !string.Equals(r, primary, StringComparison.OrdinalIgnoreCase)
                 && !string.Equals(r, motorway, StringComparison.OrdinalIgnoreCase)
-                && !r.Contains("bridge", StringComparison.OrdinalIgnoreCase)
-                && !r.Contains("dirt", StringComparison.OrdinalIgnoreCase))
+                && (r.Contains("nar", StringComparison.OrdinalIgnoreCase)
+                    || r.Contains("city", StringComparison.OrdinalIgnoreCase)
+                    || r.Contains("urban", StringComparison.OrdinalIgnoreCase))
+                && !r.Contains("dirt", StringComparison.OrdinalIgnoreCase)
+                && !r.Contains("bridge", StringComparison.OrdinalIgnoreCase))
             ?? primary;
-        var bridgeLook = roadLooks.FirstOrDefault(r => r.Equals("un11_bridge", StringComparison.OrdinalIgnoreCase))
-            ?? roadLooks.FirstOrDefault(r => r.Contains("bridge", StringComparison.OrdinalIgnoreCase))
-            ?? primary;
+        // Use asphalt primary template (un11) + EdgeBridgeCurb (un_crb_spec) + RailingBridge (13) for bridges:
+        // un11_bridge uses metal_mesh-only un_1-1_local_special.pmd which fails road transitions when joined to asph_new_01!
+        var bridgeLook = primary;
 
         if (string.Equals(terrainMeadow, terrainGrass, StringComparison.OrdinalIgnoreCase))
         {
             terrainMeadow = isAts ? terrainMeadow : "19";
         }
+
+        if (verifiedCompanyTokens.Count == 0)
+        {
+            verifiedCompanyTokens.Add(isAts ? "walbert" : "tradeaux");
+        }
+
+        // Prefer centered W-beam crash_barrier_nosidecoll (railing.140) and symmetric bridge parapet (railing.13) on ETS2
+        var finalGuardrail = (!isAts && hasRailing140) ? "140" : (railingGuardrail ?? (isAts ? null : "140"));
+        var finalBridgeRail = (!isAts && hasRailing13) ? "13" : (railingBridge ?? (isAts ? null : "13"));
 
         var info = new AssetCatalogInfo(
             motorway,
@@ -695,8 +1177,8 @@ public static class AssetCatalog
             TerrainRock: terrainRock ?? terrainGrass,
             TerrainUrban: terrainUrban ?? terrainGrass,
             TerrainWater: terrainWater ?? (isAts ? null : "7"),
-            RailingGuardrail: railingGuardrail ?? (isAts ? null : "3"),
-            RailingBridge: railingBridge ?? (isAts ? null : "13"),
+            RailingGuardrail: finalGuardrail,
+            RailingBridge: finalBridgeRail,
             RoadBridge: bridgeLook,
             PrefabGarage: prefabGarage,
             PrefabService: prefabService,
@@ -708,12 +1190,82 @@ public static class AssetCatalog
             CountryIds: countryIds,
             IsAts: isAts,
             GameFound: true,
-            PrefabGasStation: prefabGasStation);
+            PrefabGasStation: prefabGasStation,
+            PrefabCross3: prefabCross3,
+            CompanyTokens: verifiedCompanyTokens,
+            LanedRoadLooks: lanedRoadLooks,
+            RoadStyles: roadStyles,
+            UniversalRoadSafeCountryIds: universalSafeCountryIds.Count > 0 ? universalSafeCountryIds : null,
+            RoadMotorway3: motorway3 ?? motorway,
+            RoadBoulevard: boulevard,
+            PrefabCross2x2_4: prefabCross2x2_4,
+            PrefabCross2x2_3: prefabCross2x2_3,
+            PrefabRound2x2_4: prefabRound2x2_4,
+            PrefabCross2x1_4: prefabCross2x1_4,
+            PrefabCross2x1_3: prefabCross2x1_3,
+            PrefabRound2x1_4: prefabRound2x1_4,
+            PrefabFork2To1: prefabFork2To1,
+            EdgeSidewalk: edgeSidewalk,
+            EdgeSidewalkLook: edgeSidewalkLook,
+            EdgeCurb: edgeCurb,
+            EdgeCurbLook: edgeCurbLook,
+            EdgeShoulder: edgeShoulder,
+            EdgeShoulderAsphalt: edgeShoulderAsphalt,
+            EdgeBridgeCurb: edgeBridgeCurb,
+            RoadModelLamp: roadModelLamp,
+            RoadModelDelineator: roadModelDelineator,
+            CornerSidewalk: cornerSidewalk,
+            CornerCurb: cornerCurb,
+            CornerShoulder: cornerShoulder,
+            CornerCurb2x2: cornerCurb2x2,
+            PrefabDealer: prefabDealer,
+            DealerBrand: dealerBrand,
+            RailingTunnel1Lane: railingTunnel1Lane,
+            RailingTunnel2Lane: railingTunnel2Lane,
+            PrefabCross4Uk: prefabCross4Uk,
+            PrefabCross3Uk: prefabCross3Uk,
+            PrefabRound2x2Uk: prefabRound2x2Uk,
+            VerifiedSignTokens: verifiedSignTokens.Count > 0 ? verifiedSignTokens : null,
+            SpeedSignUrban30: speedSignUrban30,
+            SpeedSignUrban50: speedSignUrban50,
+            SpeedSignRural90: speedSignRural90);
 
         return new AssetInspectionResult(info, prefabCache);
     }
 
-    private static List<IHashFsReader> OpenGameArchives(string installPath)
+    private static (string Look, string Variant)? TryReadPmdStyle(List<IHashFsReader> readers, string? pmdPath)
+    {
+        if (string.IsNullOrWhiteSpace(pmdPath)) return null;
+        var rel = pmdPath.TrimStart('/');
+        foreach (var reader in readers)
+        {
+            if (reader.EntryExists(rel) != EntryType.File) continue;
+            try
+            {
+                var pmd = Model.Load(reader.Extract(rel)[0], Array.Empty<byte>());
+                if (pmd.Looks.Count == 0 || pmd.Variants.Count == 0) continue;
+                var looks = pmd.Looks.Select(l => l.Name.ToString()).Where(s => !string.IsNullOrWhiteSpace(s)).ToList();
+                var vars = pmd.Variants.Select(v => v.Name.ToString()).Where(s => !string.IsNullOrWhiteSpace(s)).ToList();
+                if (looks.Count == 0 || vars.Count == 0) continue;
+                var look = looks.FirstOrDefault(l => l.Equals("asph_new_01", StringComparison.OrdinalIgnoreCase))
+                    ?? looks.FirstOrDefault(l => l.Equals("default", StringComparison.OrdinalIgnoreCase))
+                    ?? looks[0];
+                var variant = vars.FirstOrDefault(v => v.Equals("broken", StringComparison.OrdinalIgnoreCase))
+                    ?? vars.FirstOrDefault(v => v.Equals("city", StringComparison.OrdinalIgnoreCase))
+                    ?? vars.FirstOrDefault(v => v.Equals("single", StringComparison.OrdinalIgnoreCase))
+                    ?? vars.FirstOrDefault(v => v.Equals("default", StringComparison.OrdinalIgnoreCase))
+                    ?? vars[0];
+                return (look, variant);
+            }
+            catch
+            {
+                // Continue probing remaining archives
+            }
+        }
+        return null;
+    }
+
+    private static List<IHashFsReader> OpenGameArchives(string installPath, string dlcMode = "base")
     {
         var readers = new List<IHashFsReader>();
         foreach (var archiveName in ArchiveSearchOrder)
@@ -727,6 +1279,21 @@ public static class AssetCatalog
             catch
             {
                 // Skip unreadable archive
+            }
+        }
+        if (string.Equals(dlcMode, "owned", StringComparison.OrdinalIgnoreCase) && Directory.Exists(installPath))
+        {
+            foreach (var dlcPath in Directory.GetFiles(installPath, "dlc_*.scs").OrderBy(f => f, StringComparer.OrdinalIgnoreCase))
+            {
+                if (!OwnedMapDlcArchiveNames.Contains(Path.GetFileName(dlcPath))) continue;
+                try
+                {
+                    readers.Add(HashFsReader.Open(dlcPath));
+                }
+                catch
+                {
+                    // Skip unreadable DLC archive
+                }
             }
         }
         return readers;
@@ -876,20 +1443,54 @@ public static class AssetCatalog
                 }
 
                 var relPmd = desc.TrimStart('/');
+                var relPmg = Path.ChangeExtension(relPmd, ".pmg");
                 foreach (var reader in readers)
                 {
                     if (reader.EntryExists(relPmd) != EntryType.File) continue;
                     try
                     {
                         var pmdBytes = reader.Extract(relPmd)[0];
-                        var pmd = Model.Load(pmdBytes, Array.Empty<byte>());
+                        var pmgBytes = reader.EntryExists(relPmg) == EntryType.File
+                            ? reader.Extract(relPmg)[0]
+                            : Array.Empty<byte>();
+                        var pmd = Model.Load(pmdBytes, pmgBytes);
                         if (pmd.Variants.Count > 0 && pmd.Looks.Count > 0)
                         {
+                            // Measure real 3D horizontal bounding radius from PMG vertices so giant 35-68m complexes
+                            // never stick invisible .pmc collision boxes into adjacent city streets!
+                            var maxRadiusM = 12f;
+                            if (pmgBytes.Length > 0 && pmd.Parts.Count > 0)
+                            {
+                                var maxAbsX = 0f;
+                                var maxAbsZ = 0f;
+                                var anyVert = false;
+                                foreach (var part in pmd.Parts)
+                                {
+                                    foreach (var piece in part.Pieces)
+                                    {
+                                        foreach (var v in piece.Vertices)
+                                        {
+                                            anyVert = true;
+                                            var ax = MathF.Abs(v.Position.X);
+                                            var az = MathF.Abs(v.Position.Z);
+                                            if (ax > maxAbsX) maxAbsX = ax;
+                                            if (az > maxAbsZ) maxAbsZ = az;
+                                        }
+                                    }
+                                }
+                                if (anyVert)
+                                {
+                                    maxRadiusM = MathF.Sqrt(maxAbsX * maxAbsX + maxAbsZ * maxAbsZ);
+                                    if (maxRadiusM > 26f)
+                                        break; // Skip oversized macro complexes (e.g. 67m hypermarkets / 45m slabs)
+                                }
+                            }
+
                             var variant = pmd.Variants[0].Name.ToString();
                             var look = pmd.Looks[0].Name.ToString();
                             if (!string.IsNullOrWhiteSpace(variant) && !string.IsNullOrWhiteSpace(look))
                             {
-                                verified.Add(new VerifiedModelAsset(token, desc, variant, look, cat));
+                                verified.Add(new VerifiedModelAsset(token, desc, variant, look, cat, maxRadiusM));
                                 categoryCounts[cat] = count + 1;
                                 break;
                             }

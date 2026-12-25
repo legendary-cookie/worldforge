@@ -132,3 +132,47 @@ pub fn run_plugin_command(
     let event: PluginEvent = serde_json::from_str(stdout.trim())?;
     Ok(event)
 }
+
+/// Like `run_plugin_command`, but preserves a structured JSON `PluginEvent` (such as a failed
+/// `ValidationReport`) even when the plugin exits non-zero.
+pub fn run_plugin_command_structured(
+    plugin: &PluginManifest,
+    subcmd: &str,
+    args: &[&str],
+) -> Result<PluginEvent> {
+    if plugin.executable == "builtin" {
+        return Ok(PluginEvent {
+            status: "ok".to_string(),
+            message: format!("{} ({subcmd}) ready", plugin.name),
+            data: None,
+        });
+    }
+    #[cfg_attr(target_os = "windows", allow(unused_mut))]
+    let mut exe = plugin.dir.join(&plugin.executable);
+    #[cfg(not(target_os = "windows"))]
+    if !exe.exists()
+        && let Some(stripped) = plugin.executable.strip_suffix(".exe")
+    {
+        let unix_exe = plugin.dir.join(stripped);
+        if unix_exe.exists() {
+            exe = unix_exe;
+        }
+    }
+    let output = Command::new(&exe)
+        .arg(subcmd)
+        .args(args)
+        .output()
+        .with_context(|| format!("running {:?}", exe))?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    if let Ok(event) = serde_json::from_str::<PluginEvent>(stdout.trim()) {
+        return Ok(event);
+    }
+    if !output.status.success() {
+        anyhow::bail!(
+            "plugin {} failed: {}",
+            plugin.id,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    anyhow::bail!("plugin {} returned invalid JSON output", plugin.id)
+}

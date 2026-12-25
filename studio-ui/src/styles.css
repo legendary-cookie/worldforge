@@ -1801,3 +1801,237 @@ select:focus-visible {
   text-align: center;
   padding: 16px 0;
 }
+
+/* =========================================================================
+   v0.5.0: BUILDING DENSITY PREVIEW & 6-LEVEL VALIDATION LADDER
+   ========================================================================= */
+
+.density-preview-card,
+.validation-ladder-card {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 10px 11px;
+  border-radius: var(--radius-card);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-inset);
+}
+
+.density-preview-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--ink-secondary);
+}
+
+.density-preview-note {
+  font-size: 10.5px;
+  line-height: 1.4;
+  color: var(--ink-muted);
+}
+
+.density-slider-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.density-slider-row input[type="range"] {
+  flex: 1;
+  accent-color: var(--accent);
+}
+
+.validation-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.validation-title {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--ink-primary);
+}
+
+.cert-pill {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+.cert-pill.playable {
+  border-color: var(--status-ok-border);
+  background: var(--status-ok-dim);
+  color: var(--status-ok);
+}
+
+.cert-pill.partial {
+  border-color: var(--accent-border);
+  background: var(--accent-dim);
+  color: var(--accent);
+}
+
+.cert-pill.unverified {
+  border-color: rgba(245, 158, 11, 0.4);
+  background: rgba(245, 158, 11, 0.12);
+  color: var(--status-warn);
+}
+
+.cert-pill.failed {
+  border-color: rgba(239, 68, 68, 0.45);
+  background: rgba(239, 68, 68, 0.14);
+  color: #f87171;
+}
+
+.validation-levels {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.validation-row {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 5px 7px;
+  border-radius: 7px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+}
+
+.validation-row-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ink-primary);
+}
+
+.validation-status {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  text-transform: uppercase;
+}
+
+.validation-status.passed {
+  color: var(--status-ok);
+}
+
+.validation-status.failed {
+  color: #f87171;
+}
+
+.validation-status.unverified {
+  color: var(--status-warn);
+}
+
+.validation-detail {
+  font-size: 10px;
+  line-height: 1.35;
+  color: var(--ink-muted);
+}
+
+.validation-metrics-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 5px;
+}
+
+.metric-chip {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding: 5px 7px;
+  border-radius: 7px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+}
+
+.metric-chip.ok {
+  border-color: var(--status-ok-border);
+}
+
+.metric-chip.warn {
+  border-color: rgba(245, 158, 11, 0.35);
+}
+
+.metric-chip.bad {
+  border-color: rgba(239, 68, 68, 0.45);
+}
+
+.metric-chip-label {
+  font-size: 9.5px;
+  color: var(--ink-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+.metric-chip-value {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--ink-primary);
+}
+
+.metric-chip.ok .metric-chip-value {
+  color: var(--status-ok);
+}
+
+.metric-chip.warn .metric-chip-value {
+  color: var(--status-warn);
+}
+
+.metric-chip.bad .metric-chip-value {
+  color: #f87171;
+}
+
+.validation-attest-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 2px 0;
+}
+
+.attest-checkbox {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 10.5px;
+  color: var(--ink-secondary);
+  cursor: pointer;
+}
+
+.attest-checkbox input[type="checkbox"] {
+  accent-color: var(--accent);
+}
+
+.play-guide-box {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 7px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+}
+
+.play-guide-title {
+  font-size: 10.5px;
+  font-weight: 700;
+  color: var(--ink-primary);
+}
+
+.play-guide-steps {
+  font-size: 10px;
+  line-height: 1.45;
+  color: var(--ink-muted);
+}

@@ -46,6 +46,17 @@ pub fn build_terrain_mesh_with_colors(
     tile_size_m: f64,
     lod: LodLevel,
 ) -> (Vec<[f32; 3]>, Vec<[f32; 4]>, Vec<u32>) {
+    let (positions, colors, _uvs, indices) =
+        build_terrain_mesh_with_colors_and_uvs(rasters, tile_size_m, lod);
+    (positions, colors, indices)
+}
+
+#[allow(clippy::type_complexity)]
+pub fn build_terrain_mesh_with_colors_and_uvs(
+    rasters: &TileRasters,
+    tile_size_m: f64,
+    lod: LodLevel,
+) -> (Vec<[f32; 3]>, Vec<[f32; 4]>, Vec<[f32; 2]>, Vec<u32>) {
     let step = match lod {
         LodLevel::Lod0 => 1usize,
         LodLevel::Lod1 => 2usize,
@@ -54,6 +65,7 @@ pub fn build_terrain_mesh_with_colors(
     let h = (rasters.height as usize).max(2);
     let mut positions = Vec::new();
     let mut colors = Vec::new();
+    let mut uvs = Vec::new();
     let mut indices = Vec::new();
 
     let min_e = rasters
@@ -83,6 +95,7 @@ pub fn build_terrain_mesh_with_colors(
             let lc = rasters.landcover.get(idx).copied().unwrap_or(1);
             positions.push([x as f32, elev, z as f32]);
             colors.push(biome_vertex_color(lc, elev, min_e, max_e));
+            uvs.push([(x / 32.0) as f32, (z / 32.0) as f32]);
         }
     }
 
@@ -96,5 +109,5 @@ pub fn build_terrain_mesh_with_colors(
         }
     }
 
-    (positions, colors, indices)
+    (positions, colors, uvs, indices)
 }

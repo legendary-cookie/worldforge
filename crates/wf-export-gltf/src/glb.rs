@@ -1,6 +1,12 @@
-use crate::buildings::build_building_meshes;
-use crate::roads::{build_rail_meshes, build_road_and_water_meshes, build_water_meshes};
-use crate::terrain::build_terrain_mesh_with_colors;
+use crate::buildings::build_building_submeshes_with_uvs;
+use crate::roads::{
+    build_rail_meshes_with_uvs, build_road_meshes_with_uvs, build_water_meshes_with_uvs,
+};
+use crate::terrain::build_terrain_mesh_with_colors_and_uvs;
+use crate::textures::{
+    building_facade_png, building_roof_png, rail_albedo_png, road_albedo_png, terrain_albedo_png,
+    water_albedo_png,
+};
 use anyhow::Result;
 use gltf_json as json;
 use json::validation::Checked::Valid;
@@ -20,13 +26,65 @@ pub struct GlbExportOptions {
     pub lod: LodLevel,
 }
 
-struct LayerMesh {
-    name: &'static str,
+struct PrimMesh {
+    mat_name: &'static str,
     positions: Vec<[f32; 3]>,
     colors: Vec<[f32; 4]>,
+    uvs: Vec<[f32; 2]>,
     indices: Vec<u32>,
     base_color: [f32; 4],
     roughness: f32,
+    metallic: f32,
+    texture_png: Option<Vec<u8>>,
+}
+
+struct NodeLayer {
+    name: &'static str,
+    primitives: Vec<PrimMesh>,
+}
+
+impl PrimMesh {
+    fn new(
+        mat_name: &'static str,
+        base_color: [f32; 4],
+        roughness: f32,
+        metallic: f32,
+        texture_png: Option<Vec<u8>>,
+    ) -> Self {
+        Self {
+            mat_name,
+            positions: Vec::new(),
+            colors: Vec::new(),
+            uvs: Vec::new(),
+            indices: Vec::new(),
+            base_color,
+            roughness,
+            metallic,
+            texture_png,
+        }
+    }
+
+    fn append(
+        &mut self,
+        src_pos: Vec<[f32; 3]>,
+        src_col: Vec<[f32; 4]>,
+        src_uvs: Vec<[f32; 2]>,
+        src_idx: Vec<u32>,
+        off_x: f32,
+        off_z: f32,
+    ) {
+        let base = self.positions.len() as u32;
+        for mut p in src_pos {
+            p[0] += off_x;
+            p[2] += off_z;
+            self.positions.push(p);
+        }
+        self.colors.extend(src_col);
+        self.uvs.extend(src_uvs);
+        for i in src_idx {
+            self.indices.push(base + i);
+        }
+    }
 }
 
 fn compute_smooth_normals(positions: &[[f32; 3]], indices: &[u32]) -> Vec<[f32; 3]> {
@@ -78,189 +136,289 @@ fn parse_tile_xy(tile_id: &str) -> (i32, i32) {
     (0, 0)
 }
 
-fn encode_layers_to_glb(layers: &[LayerMesh]) -> Result<Vec<u8>> {
+fn align4(bin: &mut Vec<u8>) {
+    while !bin.len().is_multiple_of(4) {
+        bin.push(0);
+    }
+}
+
+fn encode_nodes_to_glb(nodes: &[NodeLayer]) -> Result<Vec<u8>> {
     let mut bin = Vec::new();
     let mut root = json::Root::default();
     let mut scene_nodes = Vec::new();
     let buffer_idx = json::Index::<json::Buffer>::new(0);
+    let mut shared_sampler: Option<json::Index<json::texture::Sampler>> = None;
 
-    for layer in layers {
-        if layer.positions.is_empty() || layer.indices.is_empty() {
-            continue;
-        }
-        let normals = compute_smooth_normals(&layer.positions, &layer.indices);
-
-        let pos_offset = bin.len();
-        let mut min = [f32::INFINITY; 3];
-        let mut max = [f32::NEG_INFINITY; 3];
-        for p in &layer.positions {
-            for k in 0..3 {
-                min[k] = min[k].min(p[k]);
-                max[k] = max[k].max(p[k]);
-                bin.extend_from_slice(&p[k].to_le_bytes());
+    for layer in nodes {
+        let mut gltf_prims = Vec::new();
+        for prim in &layer.primitives {
+            if prim.positions.is_empty() || prim.indices.is_empty() {
+                continue;
             }
-        }
-        let pos_len = bin.len() - pos_offset;
+            let normals = compute_smooth_normals(&prim.positions, &prim.indices);
 
-        let norm_offset = bin.len();
-        for n in &normals {
-            for &comp in n {
-                bin.extend_from_slice(&comp.to_le_bytes());
+            align4(&mut bin);
+            let pos_offset = bin.len();
+            let mut min = [f32::INFINITY; 3];
+            let mut max = [f32::NEG_INFINITY; 3];
+            for p in &prim.positions {
+                for k in 0..3 {
+                    min[k] = min[k].min(p[k]);
+                    max[k] = max[k].max(p[k]);
+                    bin.extend_from_slice(&p[k].to_le_bytes());
+                }
             }
-        }
-        let norm_len = bin.len() - norm_offset;
+            let pos_len = bin.len() - pos_offset;
 
-        let has_colors = layer.colors.len() == layer.positions.len();
-        let color_offset = bin.len();
-        if has_colors {
-            for c in &layer.colors {
-                for &comp in c {
+            let norm_offset = bin.len();
+            for n in &normals {
+                for &comp in n {
                     bin.extend_from_slice(&comp.to_le_bytes());
                 }
             }
-        }
-        let color_len = bin.len() - color_offset;
+            let norm_len = bin.len() - norm_offset;
 
-        let idx_offset = bin.len();
-        for &i in &layer.indices {
-            bin.extend_from_slice(&i.to_le_bytes());
-        }
-        let idx_len = bin.len() - idx_offset;
+            let has_colors = prim.colors.len() == prim.positions.len();
+            let color_offset = bin.len();
+            if has_colors {
+                for c in &prim.colors {
+                    for &comp in c {
+                        bin.extend_from_slice(&comp.to_le_bytes());
+                    }
+                }
+            }
+            let color_len = bin.len() - color_offset;
 
-        let bv_pos = root.push(json::buffer::View {
-            buffer: buffer_idx,
-            byte_length: json::validation::USize64::from(pos_len),
-            byte_offset: Some(json::validation::USize64::from(pos_offset)),
-            byte_stride: None,
-            extensions: Default::default(),
-            extras: Default::default(),
-            name: None,
-            target: Some(Valid(json::buffer::Target::ArrayBuffer)),
-        });
-        let bv_norm = root.push(json::buffer::View {
-            buffer: buffer_idx,
-            byte_length: json::validation::USize64::from(norm_len),
-            byte_offset: Some(json::validation::USize64::from(norm_offset)),
-            byte_stride: None,
-            extensions: Default::default(),
-            extras: Default::default(),
-            name: None,
-            target: Some(Valid(json::buffer::Target::ArrayBuffer)),
-        });
-        let bv_idx = root.push(json::buffer::View {
-            buffer: buffer_idx,
-            byte_length: json::validation::USize64::from(idx_len),
-            byte_offset: Some(json::validation::USize64::from(idx_offset)),
-            byte_stride: None,
-            extensions: Default::default(),
-            extras: Default::default(),
-            name: None,
-            target: Some(Valid(json::buffer::Target::ElementArrayBuffer)),
-        });
-        let acc_pos = root.push(json::Accessor {
-            buffer_view: Some(bv_pos),
-            byte_offset: Some(json::validation::USize64(0)),
-            count: json::validation::USize64::from(layer.positions.len()),
-            component_type: Valid(json::accessor::GenericComponentType(
-                json::accessor::ComponentType::F32,
-            )),
-            extensions: Default::default(),
-            extras: Default::default(),
-            type_: Valid(json::accessor::Type::Vec3),
-            min: Some(json::Value::from(min.to_vec())),
-            max: Some(json::Value::from(max.to_vec())),
-            name: None,
-            normalized: false,
-            sparse: None,
-        });
-        let acc_norm = root.push(json::Accessor {
-            buffer_view: Some(bv_norm),
-            byte_offset: Some(json::validation::USize64(0)),
-            count: json::validation::USize64::from(normals.len()),
-            component_type: Valid(json::accessor::GenericComponentType(
-                json::accessor::ComponentType::F32,
-            )),
-            extensions: Default::default(),
-            extras: Default::default(),
-            type_: Valid(json::accessor::Type::Vec3),
-            min: None,
-            max: None,
-            name: None,
-            normalized: false,
-            sparse: None,
-        });
-        let acc_idx = root.push(json::Accessor {
-            buffer_view: Some(bv_idx),
-            byte_offset: Some(json::validation::USize64(0)),
-            count: json::validation::USize64::from(layer.indices.len()),
-            component_type: Valid(json::accessor::GenericComponentType(
-                json::accessor::ComponentType::U32,
-            )),
-            extensions: Default::default(),
-            extras: Default::default(),
-            type_: Valid(json::accessor::Type::Scalar),
-            min: None,
-            max: None,
-            name: None,
-            normalized: false,
-            sparse: None,
-        });
+            let has_uvs = prim.uvs.len() == prim.positions.len() && !prim.uvs.is_empty();
+            let uv_offset = bin.len();
+            if has_uvs {
+                for uv in &prim.uvs {
+                    bin.extend_from_slice(&uv[0].to_le_bytes());
+                    bin.extend_from_slice(&uv[1].to_le_bytes());
+                }
+            }
+            let uv_len = bin.len() - uv_offset;
 
-        let mut attributes = std::collections::BTreeMap::new();
-        attributes.insert(Valid(json::mesh::Semantic::Positions), acc_pos);
-        attributes.insert(Valid(json::mesh::Semantic::Normals), acc_norm);
+            let idx_offset = bin.len();
+            for &i in &prim.indices {
+                bin.extend_from_slice(&i.to_le_bytes());
+            }
+            let idx_len = bin.len() - idx_offset;
 
-        if has_colors {
-            let bv_col = root.push(json::buffer::View {
+            let bv_pos = root.push(json::buffer::View {
                 buffer: buffer_idx,
-                byte_length: json::validation::USize64::from(color_len),
-                byte_offset: Some(json::validation::USize64::from(color_offset)),
+                byte_length: json::validation::USize64::from(pos_len),
+                byte_offset: Some(json::validation::USize64::from(pos_offset)),
                 byte_stride: None,
                 extensions: Default::default(),
                 extras: Default::default(),
                 name: None,
                 target: Some(Valid(json::buffer::Target::ArrayBuffer)),
             });
-            let acc_col = root.push(json::Accessor {
-                buffer_view: Some(bv_col),
+            let bv_norm = root.push(json::buffer::View {
+                buffer: buffer_idx,
+                byte_length: json::validation::USize64::from(norm_len),
+                byte_offset: Some(json::validation::USize64::from(norm_offset)),
+                byte_stride: None,
+                extensions: Default::default(),
+                extras: Default::default(),
+                name: None,
+                target: Some(Valid(json::buffer::Target::ArrayBuffer)),
+            });
+            let bv_idx = root.push(json::buffer::View {
+                buffer: buffer_idx,
+                byte_length: json::validation::USize64::from(idx_len),
+                byte_offset: Some(json::validation::USize64::from(idx_offset)),
+                byte_stride: None,
+                extensions: Default::default(),
+                extras: Default::default(),
+                name: None,
+                target: Some(Valid(json::buffer::Target::ElementArrayBuffer)),
+            });
+            let acc_pos = root.push(json::Accessor {
+                buffer_view: Some(bv_pos),
                 byte_offset: Some(json::validation::USize64(0)),
-                count: json::validation::USize64::from(layer.colors.len()),
+                count: json::validation::USize64::from(prim.positions.len()),
                 component_type: Valid(json::accessor::GenericComponentType(
                     json::accessor::ComponentType::F32,
                 )),
                 extensions: Default::default(),
                 extras: Default::default(),
-                type_: Valid(json::accessor::Type::Vec4),
+                type_: Valid(json::accessor::Type::Vec3),
+                min: Some(json::Value::from(min.to_vec())),
+                max: Some(json::Value::from(max.to_vec())),
+                name: None,
+                normalized: false,
+                sparse: None,
+            });
+            let acc_norm = root.push(json::Accessor {
+                buffer_view: Some(bv_norm),
+                byte_offset: Some(json::validation::USize64(0)),
+                count: json::validation::USize64::from(normals.len()),
+                component_type: Valid(json::accessor::GenericComponentType(
+                    json::accessor::ComponentType::F32,
+                )),
+                extensions: Default::default(),
+                extras: Default::default(),
+                type_: Valid(json::accessor::Type::Vec3),
                 min: None,
                 max: None,
                 name: None,
                 normalized: false,
                 sparse: None,
             });
-            attributes.insert(Valid(json::mesh::Semantic::Colors(0)), acc_col);
-        }
+            let acc_idx = root.push(json::Accessor {
+                buffer_view: Some(bv_idx),
+                byte_offset: Some(json::validation::USize64(0)),
+                count: json::validation::USize64::from(prim.indices.len()),
+                component_type: Valid(json::accessor::GenericComponentType(
+                    json::accessor::ComponentType::U32,
+                )),
+                extensions: Default::default(),
+                extras: Default::default(),
+                type_: Valid(json::accessor::Type::Scalar),
+                min: None,
+                max: None,
+                name: None,
+                normalized: false,
+                sparse: None,
+            });
 
-        let mat = root.push(json::Material {
-            name: Some(format!("{}_mat", layer.name)),
-            alpha_mode: if layer.base_color[3] < 0.99 {
-                Valid(json::material::AlphaMode::Blend)
+            let mut attributes = std::collections::BTreeMap::new();
+            attributes.insert(Valid(json::mesh::Semantic::Positions), acc_pos);
+            attributes.insert(Valid(json::mesh::Semantic::Normals), acc_norm);
+
+            if has_colors {
+                let bv_col = root.push(json::buffer::View {
+                    buffer: buffer_idx,
+                    byte_length: json::validation::USize64::from(color_len),
+                    byte_offset: Some(json::validation::USize64::from(color_offset)),
+                    byte_stride: None,
+                    extensions: Default::default(),
+                    extras: Default::default(),
+                    name: None,
+                    target: Some(Valid(json::buffer::Target::ArrayBuffer)),
+                });
+                let acc_col = root.push(json::Accessor {
+                    buffer_view: Some(bv_col),
+                    byte_offset: Some(json::validation::USize64(0)),
+                    count: json::validation::USize64::from(prim.colors.len()),
+                    component_type: Valid(json::accessor::GenericComponentType(
+                        json::accessor::ComponentType::F32,
+                    )),
+                    extensions: Default::default(),
+                    extras: Default::default(),
+                    type_: Valid(json::accessor::Type::Vec4),
+                    min: None,
+                    max: None,
+                    name: None,
+                    normalized: false,
+                    sparse: None,
+                });
+                attributes.insert(Valid(json::mesh::Semantic::Colors(0)), acc_col);
+            }
+
+            if has_uvs {
+                let bv_uv = root.push(json::buffer::View {
+                    buffer: buffer_idx,
+                    byte_length: json::validation::USize64::from(uv_len),
+                    byte_offset: Some(json::validation::USize64::from(uv_offset)),
+                    byte_stride: None,
+                    extensions: Default::default(),
+                    extras: Default::default(),
+                    name: None,
+                    target: Some(Valid(json::buffer::Target::ArrayBuffer)),
+                });
+                let acc_uv = root.push(json::Accessor {
+                    buffer_view: Some(bv_uv),
+                    byte_offset: Some(json::validation::USize64(0)),
+                    count: json::validation::USize64::from(prim.uvs.len()),
+                    component_type: Valid(json::accessor::GenericComponentType(
+                        json::accessor::ComponentType::F32,
+                    )),
+                    extensions: Default::default(),
+                    extras: Default::default(),
+                    type_: Valid(json::accessor::Type::Vec2),
+                    min: None,
+                    max: None,
+                    name: None,
+                    normalized: false,
+                    sparse: None,
+                });
+                attributes.insert(Valid(json::mesh::Semantic::TexCoords(0)), acc_uv);
+            }
+
+            let base_color_texture = if let (true, Some(png_bytes)) = (has_uvs, &prim.texture_png) {
+                let sampler_idx = *shared_sampler.get_or_insert_with(|| {
+                    root.push(json::texture::Sampler {
+                        mag_filter: Some(Valid(json::texture::MagFilter::Linear)),
+                        min_filter: Some(Valid(json::texture::MinFilter::LinearMipmapLinear)),
+                        name: Some("worldforge_repeat_sampler".to_string()),
+                        wrap_s: Valid(json::texture::WrappingMode::Repeat),
+                        wrap_t: Valid(json::texture::WrappingMode::Repeat),
+                        extensions: Default::default(),
+                        extras: Default::default(),
+                    })
+                });
+                align4(&mut bin);
+                let img_offset = bin.len();
+                bin.extend_from_slice(png_bytes);
+                let img_len = bin.len() - img_offset;
+                align4(&mut bin);
+
+                let bv_img = root.push(json::buffer::View {
+                    buffer: buffer_idx,
+                    byte_length: json::validation::USize64::from(img_len),
+                    byte_offset: Some(json::validation::USize64::from(img_offset)),
+                    byte_stride: None,
+                    extensions: Default::default(),
+                    extras: Default::default(),
+                    name: None,
+                    target: None,
+                });
+                let img_idx = root.push(json::Image {
+                    buffer_view: Some(bv_img),
+                    mime_type: Some(json::image::MimeType("image/png".to_string())),
+                    name: Some(format!("{}_albedo", prim.mat_name)),
+                    uri: None,
+                    extensions: Default::default(),
+                    extras: Default::default(),
+                });
+                let tex_idx = root.push(json::Texture {
+                    name: Some(format!("{}_tex", prim.mat_name)),
+                    sampler: Some(sampler_idx),
+                    source: img_idx,
+                    extensions: Default::default(),
+                    extras: Default::default(),
+                });
+                Some(json::texture::Info {
+                    index: tex_idx,
+                    tex_coord: 0,
+                    extensions: Default::default(),
+                    extras: Default::default(),
+                })
             } else {
-                Valid(json::material::AlphaMode::Opaque)
-            },
-            pbr_metallic_roughness: json::material::PbrMetallicRoughness {
-                base_color_factor: json::material::PbrBaseColorFactor(layer.base_color),
-                metallic_factor: json::material::StrengthFactor(0.05),
-                roughness_factor: json::material::StrengthFactor(layer.roughness),
-                ..Default::default()
-            },
-            ..Default::default()
-        });
+                None
+            };
 
-        let mesh = root.push(json::Mesh {
-            extensions: Default::default(),
-            extras: Default::default(),
-            name: Some(layer.name.to_string()),
-            primitives: vec![json::mesh::Primitive {
+            let mat = root.push(json::Material {
+                name: Some(format!("{}_mat", prim.mat_name)),
+                alpha_mode: if prim.base_color[3] < 0.99 {
+                    Valid(json::material::AlphaMode::Blend)
+                } else {
+                    Valid(json::material::AlphaMode::Opaque)
+                },
+                pbr_metallic_roughness: json::material::PbrMetallicRoughness {
+                    base_color_factor: json::material::PbrBaseColorFactor(prim.base_color),
+                    base_color_texture,
+                    metallic_factor: json::material::StrengthFactor(prim.metallic),
+                    roughness_factor: json::material::StrengthFactor(prim.roughness),
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+
+            gltf_prims.push(json::mesh::Primitive {
                 attributes,
                 extensions: Default::default(),
                 extras: Default::default(),
@@ -268,7 +426,17 @@ fn encode_layers_to_glb(layers: &[LayerMesh]) -> Result<Vec<u8>> {
                 material: Some(mat),
                 mode: Valid(json::mesh::Mode::Triangles),
                 targets: None,
-            }],
+            });
+        }
+
+        if gltf_prims.is_empty() {
+            continue;
+        }
+        let mesh = root.push(json::Mesh {
+            extensions: Default::default(),
+            extras: Default::default(),
+            name: Some(layer.name.to_string()),
+            primitives: gltf_prims,
             weights: None,
         });
         let node = root.push(json::Node {
@@ -279,9 +447,7 @@ fn encode_layers_to_glb(layers: &[LayerMesh]) -> Result<Vec<u8>> {
         scene_nodes.push(node);
     }
 
-    while bin.len() % 4 != 0 {
-        bin.push(0);
-    }
+    align4(&mut bin);
 
     root.push(json::Buffer {
         byte_length: json::validation::USize64::from(bin.len()),
@@ -300,7 +466,7 @@ fn encode_layers_to_glb(layers: &[LayerMesh]) -> Result<Vec<u8>> {
     root.scene = Some(scene);
 
     let mut json_bytes = serde_json::to_vec(&root)?;
-    while json_bytes.len() % 4 != 0 {
+    while !json_bytes.len().is_multiple_of(4) {
         json_bytes.push(b' ');
     }
     let total_len = 12 + 8 + json_bytes.len() + 8 + bin.len();
@@ -317,39 +483,6 @@ fn encode_layers_to_glb(layers: &[LayerMesh]) -> Result<Vec<u8>> {
     Ok(glb)
 }
 
-impl LayerMesh {
-    fn new(name: &'static str, base_color: [f32; 4], roughness: f32) -> Self {
-        Self {
-            name,
-            positions: Vec::new(),
-            colors: Vec::new(),
-            indices: Vec::new(),
-            base_color,
-            roughness,
-        }
-    }
-
-    fn append(
-        &mut self,
-        src_pos: Vec<[f32; 3]>,
-        src_col: Vec<[f32; 4]>,
-        src_idx: Vec<u32>,
-        off_x: f32,
-        off_z: f32,
-    ) {
-        let base = self.positions.len() as u32;
-        for mut p in src_pos {
-            p[0] += off_x;
-            p[2] += off_z;
-            self.positions.push(p);
-        }
-        self.colors.extend(src_col);
-        for i in src_idx {
-            self.indices.push(base + i);
-        }
-    }
-}
-
 pub fn export_tile_glb_bytes(
     ir_root: &Path,
     tile_id: &str,
@@ -360,57 +493,102 @@ pub fn export_tile_glb_bytes(
     let rasters = read_tile_rasters(&tile_dir)?;
     let vectors = read_tile_vectors(&tile_dir)?;
 
-    let (t_pos, t_col, t_idx) =
-        build_terrain_mesh_with_colors(&rasters, manifest.tile_size_m, options.lod);
-    let (r_pos, r_idx) = build_road_and_water_meshes(&vectors.roads);
-    let (w_pos, w_idx) = build_water_meshes(&vectors.water, &rasters, manifest.tile_size_m);
-    let (rail_pos, rail_idx) = build_rail_meshes(&vectors.rails);
-    let (b_pos, b_idx) = build_building_meshes(&vectors.buildings, &rasters, manifest.tile_size_m);
+    let (t_pos, t_col, t_uv, t_idx) =
+        build_terrain_mesh_with_colors_and_uvs(&rasters, manifest.tile_size_m, options.lod);
+    let (w_pos, w_uv, w_idx) =
+        build_water_meshes_with_uvs(&vectors.water, &rasters, manifest.tile_size_m);
+    let (r_pos, r_uv, r_idx) = build_road_meshes_with_uvs(&vectors.roads);
+    let (rail_pos, rail_uv, rail_idx) = build_rail_meshes_with_uvs(&vectors.rails);
+    let b_sub =
+        build_building_submeshes_with_uvs(&vectors.buildings, &rasters, manifest.tile_size_m);
 
-    let layers = [
-        LayerMesh {
+    let nodes = [
+        NodeLayer {
             name: "terrain",
-            positions: t_pos,
-            colors: t_col,
-            indices: t_idx,
-            base_color: [1.0, 1.0, 1.0, 1.0], // Multiplied by biome COLOR_0
-            roughness: 0.92,
+            primitives: vec![PrimMesh {
+                mat_name: "terrain",
+                positions: t_pos,
+                colors: t_col,
+                uvs: t_uv,
+                indices: t_idx,
+                base_color: [1.0, 1.0, 1.0, 1.0], // Multiplied by biome COLOR_0 + micro-detail albedo
+                roughness: 0.90,
+                metallic: 0.02,
+                texture_png: Some(terrain_albedo_png()?),
+            }],
         },
-        LayerMesh {
+        NodeLayer {
             name: "water",
-            positions: w_pos,
-            colors: Vec::new(),
-            indices: w_idx,
-            base_color: [0.16, 0.42, 0.68, 0.85], // Water surface
-            roughness: 0.18,
+            primitives: vec![PrimMesh {
+                mat_name: "water",
+                positions: w_pos,
+                colors: Vec::new(),
+                uvs: w_uv,
+                indices: w_idx,
+                base_color: [1.0, 1.0, 1.0, 0.86],
+                roughness: 0.14,
+                metallic: 0.08,
+                texture_png: Some(water_albedo_png()?),
+            }],
         },
-        LayerMesh {
+        NodeLayer {
             name: "roads",
-            positions: r_pos,
-            colors: Vec::new(),
-            indices: r_idx,
-            base_color: [0.15, 0.17, 0.19, 1.0], // Asphalt roads
-            roughness: 0.78,
+            primitives: vec![PrimMesh {
+                mat_name: "roads",
+                positions: r_pos,
+                colors: Vec::new(),
+                uvs: r_uv,
+                indices: r_idx,
+                base_color: [1.0, 1.0, 1.0, 1.0],
+                roughness: 0.80,
+                metallic: 0.04,
+                texture_png: Some(road_albedo_png()?),
+            }],
         },
-        LayerMesh {
+        NodeLayer {
             name: "rails",
-            positions: rail_pos,
-            colors: Vec::new(),
-            indices: rail_idx,
-            base_color: [0.42, 0.36, 0.30, 1.0], // Rail ballast/track
-            roughness: 0.82,
+            primitives: vec![PrimMesh {
+                mat_name: "rails",
+                positions: rail_pos,
+                colors: Vec::new(),
+                uvs: rail_uv,
+                indices: rail_idx,
+                base_color: [1.0, 1.0, 1.0, 1.0],
+                roughness: 0.72,
+                metallic: 0.20,
+                texture_png: Some(rail_albedo_png()?),
+            }],
         },
-        LayerMesh {
+        NodeLayer {
             name: "buildings",
-            positions: b_pos,
-            colors: Vec::new(),
-            indices: b_idx,
-            base_color: [0.80, 0.73, 0.66, 1.0], // Warm architectural stone
-            roughness: 0.70,
+            primitives: vec![
+                PrimMesh {
+                    mat_name: "building_walls",
+                    positions: b_sub.wall_positions,
+                    colors: Vec::new(),
+                    uvs: b_sub.wall_uvs,
+                    indices: b_sub.wall_indices,
+                    base_color: [1.0, 1.0, 1.0, 1.0],
+                    roughness: 0.68,
+                    metallic: 0.06,
+                    texture_png: Some(building_facade_png()?),
+                },
+                PrimMesh {
+                    mat_name: "building_roofs",
+                    positions: b_sub.roof_positions,
+                    colors: Vec::new(),
+                    uvs: b_sub.roof_uvs,
+                    indices: b_sub.roof_indices,
+                    base_color: [1.0, 1.0, 1.0, 1.0],
+                    roughness: 0.76,
+                    metallic: 0.04,
+                    texture_png: Some(building_roof_png()?),
+                },
+            ],
         },
     ];
 
-    let glb = encode_layers_to_glb(&layers)?;
+    let glb = encode_nodes_to_glb(&nodes)?;
     let attribution = render_attribution_txt(&manifest.attribution);
     Ok((glb, attribution))
 }
@@ -442,13 +620,48 @@ pub fn export_stitched_world_glb_bytes(
     let min_tx = coords.iter().map(|c| c.1).min().unwrap_or(0);
     let max_ty = coords.iter().map(|c| c.2).max().unwrap_or(0);
 
-    let mut layers = [
-        LayerMesh::new("terrain", [1.0, 1.0, 1.0, 1.0], 0.92),
-        LayerMesh::new("water", [0.16, 0.42, 0.68, 0.85], 0.18),
-        LayerMesh::new("roads", [0.15, 0.17, 0.19, 1.0], 0.78),
-        LayerMesh::new("rails", [0.42, 0.36, 0.30, 1.0], 0.82),
-        LayerMesh::new("buildings", [0.80, 0.73, 0.66, 1.0], 0.70),
-    ];
+    let mut terrain_prim = PrimMesh::new(
+        "terrain",
+        [1.0, 1.0, 1.0, 1.0],
+        0.90,
+        0.02,
+        Some(terrain_albedo_png()?),
+    );
+    let mut water_prim = PrimMesh::new(
+        "water",
+        [1.0, 1.0, 1.0, 0.86],
+        0.14,
+        0.08,
+        Some(water_albedo_png()?),
+    );
+    let mut road_prim = PrimMesh::new(
+        "roads",
+        [1.0, 1.0, 1.0, 1.0],
+        0.80,
+        0.04,
+        Some(road_albedo_png()?),
+    );
+    let mut rail_prim = PrimMesh::new(
+        "rails",
+        [1.0, 1.0, 1.0, 1.0],
+        0.72,
+        0.20,
+        Some(rail_albedo_png()?),
+    );
+    let mut b_wall_prim = PrimMesh::new(
+        "building_walls",
+        [1.0, 1.0, 1.0, 1.0],
+        0.68,
+        0.06,
+        Some(building_facade_png()?),
+    );
+    let mut b_roof_prim = PrimMesh::new(
+        "building_roofs",
+        [1.0, 1.0, 1.0, 1.0],
+        0.76,
+        0.04,
+        Some(building_roof_png()?),
+    );
 
     let mut seen_buildings = std::collections::HashSet::new();
 
@@ -459,29 +672,69 @@ pub fn export_stitched_world_glb_bytes(
         let off_x = ((tx - min_tx) as f64 * manifest.tile_size_m) as f32;
         let off_z = ((max_ty - ty) as f64 * manifest.tile_size_m) as f32;
 
-        let (tp, tc, ti) =
-            build_terrain_mesh_with_colors(&rasters, manifest.tile_size_m, effective_lod);
-        layers[0].append(tp, tc, ti, off_x, off_z);
+        let (tp, tc, tuv, ti) =
+            build_terrain_mesh_with_colors_and_uvs(&rasters, manifest.tile_size_m, effective_lod);
+        terrain_prim.append(tp, tc, tuv, ti, off_x, off_z);
 
-        let (wp, wi) = build_water_meshes(&vectors.water, &rasters, manifest.tile_size_m);
-        layers[1].append(wp, Vec::new(), wi, off_x, off_z);
+        let (wp, wuv, wi) =
+            build_water_meshes_with_uvs(&vectors.water, &rasters, manifest.tile_size_m);
+        water_prim.append(wp, Vec::new(), wuv, wi, off_x, off_z);
 
-        let (rp, ri) = build_road_and_water_meshes(&vectors.roads);
-        layers[2].append(rp, Vec::new(), ri, off_x, off_z);
+        let (rp, ruv, ri) = build_road_meshes_with_uvs(&vectors.roads);
+        road_prim.append(rp, Vec::new(), ruv, ri, off_x, off_z);
 
-        let (lp, li) = build_rail_meshes(&vectors.rails);
-        layers[3].append(lp, Vec::new(), li, off_x, off_z);
+        let (lp, luv, li) = build_rail_meshes_with_uvs(&vectors.rails);
+        rail_prim.append(lp, Vec::new(), luv, li, off_x, off_z);
 
         let unique_buildings: Vec<_> = vectors
             .buildings
             .into_iter()
             .filter(|b| seen_buildings.insert(b.id))
             .collect();
-        let (bp, bi) = build_building_meshes(&unique_buildings, &rasters, manifest.tile_size_m);
-        layers[4].append(bp, Vec::new(), bi, off_x, off_z);
+        let b_sub =
+            build_building_submeshes_with_uvs(&unique_buildings, &rasters, manifest.tile_size_m);
+        b_wall_prim.append(
+            b_sub.wall_positions,
+            Vec::new(),
+            b_sub.wall_uvs,
+            b_sub.wall_indices,
+            off_x,
+            off_z,
+        );
+        b_roof_prim.append(
+            b_sub.roof_positions,
+            Vec::new(),
+            b_sub.roof_uvs,
+            b_sub.roof_indices,
+            off_x,
+            off_z,
+        );
     }
 
-    let glb = encode_layers_to_glb(&layers)?;
+    let nodes = [
+        NodeLayer {
+            name: "terrain",
+            primitives: vec![terrain_prim],
+        },
+        NodeLayer {
+            name: "water",
+            primitives: vec![water_prim],
+        },
+        NodeLayer {
+            name: "roads",
+            primitives: vec![road_prim],
+        },
+        NodeLayer {
+            name: "rails",
+            primitives: vec![rail_prim],
+        },
+        NodeLayer {
+            name: "buildings",
+            primitives: vec![b_wall_prim, b_roof_prim],
+        },
+    ];
+
+    let glb = encode_nodes_to_glb(&nodes)?;
     let attribution = render_attribution_txt(&manifest.attribution);
     Ok((glb, attribution))
 }

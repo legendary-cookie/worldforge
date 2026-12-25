@@ -301,4 +301,31 @@ mod tests {
         assert!(keep_untagged, "untagged way kept for relation lookup");
         assert!(!admit_untagged, "untagged way not emitted standalone");
     }
+
+    #[test]
+    fn osm_infers_tunnel_and_bridge_z_layer_when_layer_tag_omitted() {
+        let sample = r#"{
+            "elements": [
+                {"type":"node","id":1,"lat":47.3700,"lon":8.5400},
+                {"type":"node","id":2,"lat":47.3710,"lon":8.5410},
+                {"type":"way","id":10,"nodes":[1,2],"tags":{"highway":"primary","tunnel":"yes"}},
+                {"type":"way","id":11,"nodes":[1,2],"tags":{"highway":"primary","bridge":"yes"}},
+                {"type":"way","id":12,"nodes":[1,2],"tags":{"highway":"primary","tunnel":"yes","layer":"-2"}},
+                {"type":"way","id":13,"nodes":[1,2],"tags":{"highway":"primary","tunnel":"no","bridge":"no"}}
+            ]
+        }"#;
+        let proj = LocalProjector::new(47.3700, 8.5400);
+        let vectors = parse_overpass_json(sample, &proj).unwrap();
+        assert_eq!(vectors.roads.len(), 4);
+        assert_eq!(
+            vectors.roads[0].z_layer, -1,
+            "tunnel=yes without layer => -1"
+        );
+        assert_eq!(vectors.roads[1].z_layer, 1, "bridge=yes without layer => 1");
+        assert_eq!(
+            vectors.roads[2].z_layer, -2,
+            "explicit non-zero layer must take precedence"
+        );
+        assert_eq!(vectors.roads[3].z_layer, 0, "tunnel=no/bridge=no => 0");
+    }
 }
