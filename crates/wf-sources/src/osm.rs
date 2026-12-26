@@ -3544,6 +3544,18 @@ fn sync_and_save_resume_state(
     save_resume_state_atomic(state_path, state)
 }
 
+fn atomic_saturating_sub(atom: &std::sync::atomic::AtomicU64, delta: u64) {
+    use std::sync::atomic::Ordering;
+    let mut cur = atom.load(Ordering::Relaxed);
+    while cur > 0 {
+        let next = cur.saturating_sub(delta);
+        match atom.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => break,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
 /// Rolling 5-second throughput meter producing smooth MB/s and ETA values without biasing
 /// against bytes already present from a resumed partial download.
 struct ThroughputMeter {
@@ -4546,16 +4558,8 @@ async fn download_pbf_target_with_progress(
                             // Roll back exact counted bytes for this attempt (including any buffer
                             // already moved into a failed write_all_at call) so progress/ETA stay exact (P2-1)
                             if chunk_accounted > 0 {
-                                let _ = dl_tot.fetch_update(
-                                    Ordering::Relaxed,
-                                    Ordering::Relaxed,
-                                    |cur| Some(cur.saturating_sub(chunk_accounted)),
-                                );
-                                let _ = sess_b.fetch_update(
-                                    Ordering::Relaxed,
-                                    Ordering::Relaxed,
-                                    |cur| Some(cur.saturating_sub(chunk_accounted)),
-                                );
+                                atomic_saturating_sub(&dl_tot, chunk_accounted);
+                                atomic_saturating_sub(&sess_b, chunk_accounted);
                             }
                             if abort.load(Ordering::Relaxed)
                                 || cancel_c.as_ref().is_some_and(|c| c.load(Ordering::Relaxed))
