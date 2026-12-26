@@ -34,6 +34,8 @@ import {
 } from "@phosphor-icons/react";
 import {
   AppUpdateInfo,
+  Atlas19CatalogItem,
+  Atlas19StatusResponse,
   AtlasPlanSectorsResponse,
   AttributionEntry,
   DataPreset,
@@ -52,9 +54,11 @@ import {
   deleteProject,
   discardGeofabrikPartial,
   downloadGeofabrikPbf,
+  exportAtlas19Part,
   exportHaulpackManifest,
   exportProject,
   fetchAtlasBoundary,
+  getAtlas19Status,
   getGeofabrikCatalog,
   getJobWsUrl,
   getProjectBoundary,
@@ -62,6 +66,7 @@ import {
   getSessionToken,
   getSupportedGeofabrikCountries,
   installAppUpdate,
+  installAtlas19Ets2,
   installEts2Mod,
   launchEts2Editor,
   listPlugins,
@@ -71,10 +76,15 @@ import {
   planAtlasRoute,
   planAtlasSectors,
   probePlugin,
+  removeAtlas19Part,
   searchAtlas,
+  toggleAtlas19Part,
+  validateAtlas19Editor,
   validateEts2EditorOneShot,
+  verifyAtlas19Combo,
   verifyEts2GameLog,
 } from "./api";
+import GlobalAtlas19Panel from "./components/GlobalAtlas19Panel";
 import {
   ATLAS_PLACES,
   AtlasPlace,
@@ -97,9 +107,13 @@ import {
 } from "./data/worldBoundaries";
 import MapPicker from "./components/MapPicker";
 import {
+  checkCuratedPbfCoverageWarning,
+  computeCatalogRegionFocusTransition,
+  computeDataSourceChangeTransition,
   defaultBuildingBudgetForTier,
   estimateBuildingRetention,
   estimateWorldOutputSizes,
+  extractPluginValidation,
   formatByteRange,
   formatBytes,
   formatCertificationLabel,
@@ -112,6 +126,9 @@ import {
   parseValidationReport,
   parseWsMessage,
   progressFrameMatchesActive,
+  projectAtlas19PanelView,
+  reconcileCuratedProjectIdentity,
+  resolvePreferredPbfExtract,
   scaleAwareClickBbox,
   shortHash,
   slugify,
@@ -156,7 +173,7 @@ const BUILDING_BUDGET_PRESETS = [
 
 type DataSourceKind = "live" | "pbf" | "demo";
 type InspectorTab = "build" | "export";
-type LeftHudTab = "atlas" | "projects";
+type LeftHudTab = "atlas" | "global19" | "projects";
 
 interface LogEntry {
   ts: string;
@@ -264,6 +281,9 @@ export default function App() {
   const [loadingProjects, setLoadingProjects] = useState(false);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [openedProjectId, setOpenedProjectId] = useState<string | null>(null);
+  // P5-P2-01: Retained across source-only transitions (`live`/`pbf`/`demo`) so delayed Atlas
+  // status still reconciles curated coverage warnings; cleared on actual geographic selection change.
+  const [curatedLookupProjectId, setCuratedLookupProjectId] = useState<string | null>(null);
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -386,8 +406,18 @@ export default function App() {
   const [statusLine, setStatusLine] = useState("WorldForge Studio ready.");
   const [logOpen, setLogOpen] = useState(false);
   const [activityLog, setActivityLog] = useState<LogEntry[]>([
-    { ts: formatNow(), message: "WorldForge Studio v0.14.0 ready." },
+    { ts: formatNow(), message: "WorldForge Studio v0.15.0 ready." },
   ]);
+  const [atlas19Status, setAtlas19Status] = useState<Atlas19StatusResponse | null>(null);
+  const [loadingAtlas19, setLoadingAtlas19] = useState(false);
+  const [atlas19Validation, setAtlas19Validation] = useState<ValidationReport | null>(null);
+  const [atlas19Message, setAtlas19Message] = useState<string | null>(null);
+  const [atlas19Outcome, setAtlas19Outcome] = useState<"ok" | "error" | null>(null);
+  const [activeCatalogSlug, setActiveCatalogSlug] = useState<string | null>(null);
+  const [activeCatalogPbfKey, setActiveCatalogPbfKey] = useState<string | null>(null);
+  const [activeCatalogName, setActiveCatalogName] = useState<string | null>(null);
+  const atlas19AbortRef = useRef<AbortController | null>(null);
+  const atlas19SeqRef = useRef(0);
 
   const reportStatus = useCallback((message: string) => {
     setStatusLine(message);
@@ -396,6 +426,74 @@ export default function App() {
       return next.length > LOG_RING_LIMIT ? next.slice(next.length - LOG_RING_LIMIT) : next;
     });
   }, []);
+
+  const refreshAtlas19 = useCallback(
+    async (targetGame: "ets2" | "ats" = gameTarget) => {
+      atlas19AbortRef.current?.abort();
+      const ctrl = new AbortController();
+      atlas19AbortRef.current = ctrl;
+      const seq = ++atlas19SeqRef.current;
+      setLoadingAtlas19(true);
+      try {
+        const res = await getAtlas19Status(targetGame, ctrl.signal);
+        if (seq !== atlas19SeqRef.current || ctrl.signal.aborted) return;
+        setAtlas19Status(res);
+      } catch {
+        // NEW-P2-01: Never leave stale previous-game status visible after a non-aborted fetch error!
+        if (seq === atlas19SeqRef.current && !ctrl.signal.aborted) {
+          setAtlas19Status(null);
+        }
+      } finally {
+        if (seq === atlas19SeqRef.current) {
+          atlas19AbortRef.current = null;
+          setLoadingAtlas19(false);
+        }
+      }
+    },
+    [gameTarget]
+  );
+
+  useEffect(() => {
+    // P2-05 & NEW-P2-01: Immediately clear stale cross-game status/messages/validation on target switch
+    setAtlas19Status(null);
+    setAtlas19Validation(null);
+    setAtlas19Message(null);
+    setAtlas19Outcome(null);
+    void refreshAtlas19(gameTarget);
+    return () => {
+      atlas19AbortRef.current?.abort();
+    };
+  }, [gameTarget, refreshAtlas19]);
+
+  // P4-P2-01 & P5-P2-01: Reconcile curated catalog identity whenever game-scoped Atlas status arrives
+  // for an opened or source-switched curated project, preserving retained identity across refresh failures!
+  useEffect(() => {
+    if (!atlas19Status || atlas19Status.game_target !== gameTarget) return;
+    if (!openedProjectId && !curatedLookupProjectId && !activeCatalogSlug) return;
+    const reconciled = reconcileCuratedProjectIdentity({
+      openedProjectId,
+      curatedLookupProjectId,
+      fallbackProjectId: curatedLookupProjectId ? slugify(selectedPlace.name, selectedPlace.bbox) : null,
+      gameTarget,
+      atlas19Status,
+      currentSlug: activeCatalogSlug,
+      currentPbfKey: activeCatalogPbfKey,
+      currentName: activeCatalogName,
+    });
+    if (reconciled.slug !== activeCatalogSlug) setActiveCatalogSlug(reconciled.slug);
+    if (reconciled.pbfKey !== activeCatalogPbfKey) setActiveCatalogPbfKey(reconciled.pbfKey);
+    if (reconciled.name !== activeCatalogName) setActiveCatalogName(reconciled.name);
+  }, [
+    openedProjectId,
+    curatedLookupProjectId,
+    selectedPlace.name,
+    selectedPlace.bbox,
+    gameTarget,
+    atlas19Status,
+    activeCatalogSlug,
+    activeCatalogPbfKey,
+    activeCatalogName,
+  ]);
 
   const refreshProjects = useCallback(async () => {
     setLoadingProjects(true);
@@ -828,50 +926,49 @@ export default function App() {
       }
     };
 
-    if (selectedPlaces.length === 1) {
-      const p = selectedPlaces[0];
-      if (p.id === "earth") return byKey.get("EARTH") ?? null;
-      if (p.scope === "continent") {
-        const ck = continentKeyForName(p.id) ?? continentKeyForName(p.name);
-        if (ck && byKey.has(ck)) return byKey.get(ck)!;
-      }
-      if (p.countryCode) {
-        const cc = p.countryCode.toUpperCase();
-        const direct = byKey.get(cc === "UK" ? "GB" : cc);
-        if (direct) return direct;
-        const cb = getCountryBoundary(cc);
-        const ck = continentKeyForName(cb?.cont);
-        if (ck && byKey.has(ck)) return byKey.get(ck)!;
-      }
-    }
+    // P3-P2-05: Retain curated region's required pbf_key independently of transient Atlas status!
+    const effectiveCatalogPbfKey =
+      activeCatalogPbfKey ??
+      (activeCatalogSlug
+        ? (atlas19Status?.catalog.find((c) => c.slug === activeCatalogSlug)?.pbf_key ?? null)
+        : null);
 
-    // Multi-selection or unmapped country: pick common continent extract, else Planet Earth
-    const contKeys = new Set<string>();
-    for (const p of selectedPlaces) {
-      if (p.id === "earth") return byKey.get("EARTH") ?? null;
-      if (p.scope === "continent") {
-        const ck = continentKeyForName(p.id) ?? continentKeyForName(p.name);
-        if (ck) contKeys.add(ck);
-      } else if (p.countryCode) {
-        const cb = getCountryBoundary(p.countryCode);
-        const ck = continentKeyForName(cb?.cont);
-        if (ck) contKeys.add(ck);
-      }
-    }
-    if (contKeys.size === 1) {
-      const only = Array.from(contKeys)[0];
-      return byKey.get(only) ?? null;
-    }
-    if (contKeys.size > 1) {
-      return byKey.get("EARTH") ?? null;
-    }
-    // Single-country fallback via selectedPlace.countryCode (e.g. search results)
-    if (selectedPlace.countryCode) {
-      const cc = selectedPlace.countryCode.toUpperCase();
-      return byKey.get(cc === "UK" ? "GB" : cc) ?? null;
-    }
-    return null;
-  }, [pbfCatalog, selectedPlaces, selectedPlace.countryCode]);
+    return resolvePreferredPbfExtract({
+      pbfCatalog,
+      activeCatalogPbfKey: effectiveCatalogPbfKey,
+      selectedPlaces,
+      fallbackCountryCode: selectedPlace.countryCode,
+      continentKeyForName,
+      countryContinentForCode: (cc) => getCountryBoundary(cc)?.cont,
+    });
+  }, [
+    pbfCatalog,
+    activeCatalogPbfKey,
+    activeCatalogSlug,
+    atlas19Status,
+    selectedPlaces,
+    selectedPlace.countryCode,
+  ]);
+
+  const preBuildPbfCoverageWarning = useMemo(() => {
+    if (sourceKind !== "pbf") return null;
+    const effectiveKey =
+      activeCatalogPbfKey ??
+      (activeCatalogSlug
+        ? (atlas19Status?.catalog.find((c) => c.slug === activeCatalogSlug)?.pbf_key ?? null)
+        : null);
+    const effectiveName =
+      activeCatalogName ??
+      (activeCatalogSlug
+        ? (atlas19Status?.catalog.find((c) => c.slug === activeCatalogSlug)?.name ?? null)
+        : null);
+    return checkCuratedPbfCoverageWarning({
+      activeCatalogName: effectiveName,
+      activeCatalogPbfKey: effectiveKey,
+      pbfPath,
+      pbfCatalog,
+    });
+  }, [sourceKind, activeCatalogPbfKey, activeCatalogName, activeCatalogSlug, atlas19Status, pbfPath, pbfCatalog]);
 
   const canDownloadGeofabrik =
     Boolean(recommendedPbfExtract) ||
@@ -1103,6 +1200,10 @@ export default function App() {
       setActiveRoute(null);
     }
     setOpenedProjectId(null);
+    setCuratedLookupProjectId(null);
+    setActiveCatalogSlug(null);
+    setActiveCatalogPbfKey(null);
+    setActiveCatalogName(null);
     setSelectedPlaces([place]);
     if (!preserveScale) {
       setScale(place.recommendedScale);
@@ -1127,6 +1228,10 @@ export default function App() {
     setHomePin(null);
     setActiveRoute(null);
     setOpenedProjectId(null);
+    setCuratedLookupProjectId(null);
+    setActiveCatalogSlug(null);
+    setActiveCatalogPbfKey(null);
+    setActiveCatalogName(null);
     setPbfPath("");
     if (sourceKind === "pbf") setSourceKind("live");
     setLastExportedScsKey(null);
@@ -1144,9 +1249,11 @@ export default function App() {
   };
 
   const handleSourceChange = (next: DataSourceKind) => {
-    setOpenedProjectId(null);
-    setSourceKind(next);
-    setOfflineDemo(next === "demo");
+    const tr = computeDataSourceChangeTransition(next, curatedLookupProjectId);
+    setOpenedProjectId(tr.openedProjectId);
+    setCuratedLookupProjectId(tr.curatedLookupProjectId);
+    setSourceKind(tr.sourceKind);
+    setOfflineDemo(tr.offlineDemo);
   };
 
   const applyHomePin = (lat: number, lon: number, label: string) => {
@@ -1501,6 +1608,18 @@ export default function App() {
       typeof proj.offline_demo === "boolean";
 
     setOpenedProjectId(proj.id);
+    setCuratedLookupProjectId(proj.id);
+    // NEW-P2-03: Preserve curated catalog identity when reopening an already-registered Atlas project!
+    const matchedAtlasPart =
+      atlas19Status?.game_target === gameTarget
+        ? atlas19Status.parts.find((p) => p.project_id === proj.id && Boolean(p.catalog_slug))
+        : undefined;
+    const matchedCatalog = matchedAtlasPart?.catalog_slug
+      ? atlas19Status?.catalog.find((c) => c.slug === matchedAtlasPart.catalog_slug)
+      : undefined;
+    setActiveCatalogSlug(matchedAtlasPart?.catalog_slug ?? null);
+    setActiveCatalogPbfKey(matchedCatalog?.pbf_key ?? null);
+    setActiveCatalogName(matchedCatalog?.name ?? null);
     setSelectedPlaces([restoredPlace]);
     setHomePin(restoredPin);
     setActiveRoute(restoredRoute);
@@ -1602,6 +1721,9 @@ export default function App() {
       }
       if (openedProjectId === id) {
         setOpenedProjectId(null);
+      }
+      if (curatedLookupProjectId === id) {
+        setCuratedLookupProjectId(null);
       }
       reportStatus(ev.message || `Deleted project ${id}`);
       await refreshProjects();
@@ -2010,6 +2132,7 @@ export default function App() {
           `${r.label} .osm.pbf ready (${formatBytes(r.bytes)}, ${freshness}${dateNote})`
         );
         void refreshPbfCatalog();
+        void refreshAtlas19(gameTarget);
       })
       .catch((err) => {
         if (pbfDownloadAbortRef.current === controller) {
@@ -2021,6 +2144,7 @@ export default function App() {
           }
         }
         void refreshPbfCatalog();
+        void refreshAtlas19(gameTarget);
       })
       .finally(() => {
         if (pbfDownloadAbortRef.current === controller) {
@@ -2084,6 +2208,185 @@ export default function App() {
     }
   };
 
+  const handleFocusCatalogRegion = (reg: Atlas19CatalogItem) => {
+    const place: AtlasPlace = {
+      id: `atlas19_${reg.slug}`,
+      name: reg.name,
+      parent: reg.continent,
+      scope: "region",
+      countryCode: reg.country_codes[0],
+      areaKm2: Math.round(reg.est_sectors_19 * 76 * 76),
+      recommendedScale: "OneToNineteen",
+      bbox: reg.bbox,
+      center: reg.center,
+    };
+    // P0-02 & P2-06: Route through selectPlace to clear openedProjectId, pending boundary/route/homePin,
+    // and stale export state, then apply the exact catalog transition (clearing PBF if uncached!).
+    selectPlace(place, false, false, false);
+    const next = computeCatalogRegionFocusTransition(reg, MAX_SECTOR_BUDGET);
+    setScale(next.scale);
+    setMaxTiles(next.maxTiles);
+    setFullCoverageMode(next.fullCoverageMode);
+    setActiveCatalogSlug(next.activeCatalogSlug);
+    setActiveCatalogPbfKey(reg.pbf_key);
+    setActiveCatalogName(reg.name);
+    setPbfPath(next.pbfPath);
+    setSourceKind(next.sourceKind);
+    setOfflineDemo(next.offlineDemo);
+    setInspectorTab("build");
+    setRightHudOpen(true);
+    setViewMode("2d");
+    reportStatus(
+      `Loaded 1:19 Global Atlas region p${reg.part_tag} (${reg.name}) at full 1:19 scale${reg.pbf_cached ? " with cached PBF" : ` (recommended PBF: ${reg.pbf_key})`}. Build World, then click Add to 1:19 Global Atlas.`
+    );
+  };
+
+  const handleAddBuiltToAtlas19 = async (
+    catalogSlug?: string | null,
+    displayTitle?: string | null
+  ) => {
+    if (busy || !builtProjectId || !hasFreshBuild) return;
+    setBusy(true);
+    setBusyLabel(`Exporting 1:19 Global Atlas part (${displayTitle || selectedPlace.name})...`);
+    setAtlas19Message(null);
+    setAtlas19Validation(null);
+    setAtlas19Outcome(null);
+    try {
+      const ev = await exportAtlas19Part({
+        project_id: builtProjectId,
+        game_target: gameTarget,
+        catalog_slug: catalogSlug ?? activeCatalogSlug ?? null,
+        display_title: displayTitle ?? selectedPlace.name,
+        dlc_mode: dlcMode,
+        perf_tier: perfTier,
+        building_budget: buildingBudget,
+        rebuild_core: true,
+      });
+      setAtlas19Outcome(ev.status === "ok" ? "ok" : "error");
+      setAtlas19Message(ev.message);
+      reportStatus(ev.message);
+      await refreshAtlas19(gameTarget);
+      setLeftTab("global19");
+      setLeftHudOpen(true);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setAtlas19Outcome("error");
+      setAtlas19Message(msg);
+      reportStatus(`1:19 Atlas export error: ${msg}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleToggleAtlas19Part = async (partTag: string, enabled: boolean) => {
+    if (busy) return;
+    setBusy(true);
+    setBusyLabel(`${enabled ? "Enabling" : "Disabling"} 1:19 part p${partTag}...`);
+    setAtlas19Validation(null);
+    try {
+      const ev = await toggleAtlas19Part(partTag, enabled, gameTarget);
+      setAtlas19Outcome(ev.status === "ok" ? "ok" : "error");
+      setAtlas19Message(ev.message);
+      reportStatus(ev.message);
+      await refreshAtlas19(gameTarget);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setAtlas19Outcome("error");
+      setAtlas19Message(msg);
+      reportStatus(`1:19 Atlas toggle error: ${msg}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRemoveAtlas19Part = async (partTag: string) => {
+    if (busy) return;
+    setBusy(true);
+    setBusyLabel(`Removing 1:19 part p${partTag}...`);
+    setAtlas19Validation(null);
+    try {
+      const ev = await removeAtlas19Part(partTag, gameTarget);
+      setAtlas19Outcome(ev.status === "ok" ? "ok" : "error");
+      setAtlas19Message(ev.message);
+      reportStatus(ev.message);
+      await refreshAtlas19(gameTarget);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setAtlas19Outcome("error");
+      setAtlas19Message(msg);
+      reportStatus(`1:19 Atlas remove error: ${msg}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleVerifyAtlas19Combo = async () => {
+    if (busy) return;
+    setBusy(true);
+    setBusyLabel("Verifying 1:19 Global Atlas combo (0 collisions check)...");
+    try {
+      const ev = await verifyAtlas19Combo(gameTarget);
+      const parsed = extractPluginValidation(ev.data);
+      setAtlas19Validation(parsed);
+      setAtlas19Outcome(
+        ev.status === "ok" && parsed?.certification_status !== "failed" ? "ok" : "error"
+      );
+      setAtlas19Message(ev.message);
+      reportStatus(ev.message);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setAtlas19Validation(null);
+      setAtlas19Outcome("error");
+      setAtlas19Message(msg);
+      reportStatus(`Combo verify error: ${msg}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleInstallAtlas19Combo = async () => {
+    if (busy) return;
+    setBusy(true);
+    setBusyLabel(`Installing 1:19 Global Atlas + Career Profile (${gameTarget.toUpperCase()})...`);
+    try {
+      const ev = await installAtlas19Ets2(gameTarget, true);
+      setAtlas19Outcome(ev.status === "ok" ? "ok" : "error");
+      setAtlas19Message(ev.message);
+      reportStatus(ev.message);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setAtlas19Outcome("error");
+      setAtlas19Message(msg);
+      reportStatus(`Atlas install error: ${msg}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleValidateAtlas19Editor = async () => {
+    if (busy) return;
+    setBusy(true);
+    setBusyLabel(`Validating 1:19 Global Atlas in ${gameTarget.toUpperCase()} Map Editor...`);
+    try {
+      const ev = await validateAtlas19Editor(gameTarget);
+      const parsed = extractPluginValidation(ev.data);
+      setAtlas19Validation(parsed);
+      setAtlas19Outcome(
+        ev.status === "ok" && parsed?.certification_status !== "failed" ? "ok" : "error"
+      );
+      setAtlas19Message(ev.message);
+      reportStatus(ev.message);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setAtlas19Validation(null);
+      setAtlas19Outcome("error");
+      setAtlas19Message(msg);
+      reportStatus(`Atlas editor validation error: ${msg}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const sessionToken = getSessionToken();
   const tokenQs = sessionToken ? `&token=${encodeURIComponent(sessionToken)}` : "";
   const glbUrl =
@@ -2137,7 +2440,7 @@ export default function App() {
               disabled={checkingUpdate}
               title="Click to check for WorldForge Studio updates (in-place upgrade — no uninstall needed)"
             >
-              {checkingUpdate ? "Checking..." : "v0.14.0"}
+              {checkingUpdate ? "Checking..." : "v0.15.0"}
             </button>
             {appUpdate?.update_available && appUpdate.latest_version && (
               <button
@@ -2351,10 +2654,18 @@ export default function App() {
           <div className="hud-title-group">
             <Compass size={15} style={{ color: "var(--accent)" }} />
             <span className="hud-title">
-              {leftTab === "atlas" ? "World Atlas" : "Saved Projects"}
+              {leftTab === "atlas"
+                ? "World Atlas"
+                : leftTab === "global19"
+                  ? "1:19 Global Atlas"
+                  : "Saved Projects"}
             </span>
             <span className="hud-count">
-              {leftTab === "atlas" ? visiblePlaces.length : savedProjects.length}
+              {leftTab === "atlas"
+                ? visiblePlaces.length
+                : leftTab === "global19"
+                  ? projectAtlas19PanelView(atlas19Status, gameTarget).navBuiltCount
+                  : savedProjects.length}
             </span>
           </div>
           <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
@@ -2382,7 +2693,7 @@ export default function App() {
         </div>
 
         <div className="hud-scroll">
-          <div className="segmented-track cols-2" role="tablist" aria-label="Explorer section">
+          <div className="segmented-track cols-3" role="tablist" aria-label="Explorer section">
             <button
               type="button"
               role="tab"
@@ -2391,6 +2702,22 @@ export default function App() {
               onClick={() => setLeftTab("atlas")}
             >
               Atlas
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={leftTab === "global19"}
+              className={`segmented-btn ${leftTab === "global19" ? "active-accent" : ""}`}
+              onClick={() => {
+                setLeftTab("global19");
+                void refreshAtlas19(gameTarget);
+              }}
+              title="Multi-Part 1:19 Full-Quality Global Atlas (zero shrinking across all 6 continents)"
+            >
+              1:19 Earth{(() => {
+                const { navBuiltCount } = projectAtlas19PanelView(atlas19Status, gameTarget);
+                return navBuiltCount > 0 ? ` (${navBuiltCount})` : "";
+              })()}
             </button>
             <button
               type="button"
@@ -2406,7 +2733,34 @@ export default function App() {
             </button>
           </div>
 
-          {leftTab === "atlas" ? (
+          {leftTab === "global19" ? (
+            <GlobalAtlas19Panel
+              status={atlas19Status}
+              loading={loadingAtlas19}
+              busy={busy}
+              gameTarget={gameTarget}
+              builtProjectId={builtProjectId}
+              builtProjectName={selectedPlace.name}
+              builtProjectScale={hasFreshBuild ? scale : null}
+              hasFreshBuild={hasFreshBuild}
+              downloadingPbfKey={downloadingPbfKey}
+              comboValidation={atlas19Validation}
+              comboMessage={atlas19Message}
+              comboOutcome={atlas19Outcome}
+              onRefresh={() => void refreshAtlas19(gameTarget)}
+              onAddCurrentProject={(slug, title) => void handleAddBuiltToAtlas19(slug, title)}
+              onFocusCatalogRegion={handleFocusCatalogRegion}
+              onDownloadRegionPbf={(key) => {
+                const entry = pbfCatalog.find((e) => e.key === key);
+                if (entry) handleDownloadGeofabrik(entry, false);
+              }}
+              onTogglePart={(tag, en) => void handleToggleAtlas19Part(tag, en)}
+              onRemovePart={(tag) => void handleRemoveAtlas19Part(tag)}
+              onVerifyCombo={() => void handleVerifyAtlas19Combo()}
+              onInstallCombo={() => void handleInstallAtlas19Combo()}
+              onValidateEditor={() => void handleValidateAtlas19Editor()}
+            />
+          ) : leftTab === "atlas" ? (
             <>
               <div className="search-wrap">
                 <span className="search-icon" aria-hidden="true">
@@ -2910,6 +3264,13 @@ export default function App() {
                       </button>
                     </div>
 
+                    {preBuildPbfCoverageWarning && (
+                      <div className="banner warn" style={{ marginTop: 6 }}>
+                        <WarningCircle size={14} weight="fill" />
+                        <span>{preBuildPbfCoverageWarning}</span>
+                      </div>
+                    )}
+
                     <div className="pbf-guide-card">
                       <div className="pbf-guide-head">
                         <span>What is a Local .osm.pbf?</span>
@@ -3274,6 +3635,18 @@ export default function App() {
                     onClick={handleAutoFitScale}
                   >
                     Auto Fit
+                  </button>
+                  <button
+                    type="button"
+                    className="banner-action primary"
+                    onClick={() => {
+                      setLeftHudOpen(true);
+                      setLeftTab("global19");
+                      void refreshAtlas19(gameTarget);
+                    }}
+                    title="Keep full 1:19 scale with zero quality reduction using modular multi-part Earth mods"
+                  >
+                    Keep 1:19 (Multi-Part)
                   </button>
                 </div>
               ) : gridStats.totalSectors > effectiveMaxTiles ? (
@@ -3908,6 +4281,19 @@ export default function App() {
                   Copy to {gameTarget.toUpperCase()}
                 </button>
               </div>
+
+              {selectedPlugin === "scs" && hasFreshBuild && scale === "OneToNineteen" && (
+                <button
+                  type="button"
+                  className="btn secondary"
+                  onClick={() => void handleAddBuiltToAtlas19(activeCatalogSlug, selectedPlace.name)}
+                  disabled={busy}
+                  title="Exports this 1:19 region into the shared wf_earth19 Global Atlas as an independent part mod and rebuilds the shared Core"
+                >
+                  <RocketLaunch size={14} weight="bold" />
+                  Add to 1:19 Global Atlas (wf_earth19)
+                </button>
+              )}
 
               {selectedPlugin === "scs" && hasExportedCurrentGame && (
                 <button

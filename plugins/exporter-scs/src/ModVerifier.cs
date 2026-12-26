@@ -414,11 +414,17 @@ public static class ModVerifier
                 new Vector2(r.ForwardNode.Position.X, r.ForwardNode.Position.Z));
             return len2d < 2.8f || (r.Resolution == RoadResolution.Normal && len2d < 4.5f);
         });
+        var tooLongRoads = roads.Count(r =>
+        {
+            var dist = Vector3.Distance(r.Node.Position, r.ForwardNode.Position);
+            return !float.IsFinite(r.Length) || r.Length > 999f || dist > 999f;
+        });
         var unsafeRoadTerrainSizeCount = roads.Count(r =>
             (r.Left.Terrain.Size > 0f && r.Left.Terrain.Size < 10f)
             || (r.Right.Terrain.Size > 0f && r.Right.Terrain.Size < 10f));
         metrics["serialized_road_count"] = roads.Count;
         metrics["too_small_road_count"] = tooSmallRoads;
+        metrics["too_long_road_count"] = tooLongRoads;
         metrics["unsafe_road_terrain_size_count"] = unsafeRoadTerrainSizeCount;
         if (unsafeRoadTerrainSizeCount > 0)
         {
@@ -435,6 +441,10 @@ public static class ModVerifier
         if (tooSmallRoads > 0)
         {
             errors.Add($"{tooSmallRoads} serialized road segment(s) are below ETS2 minimum horizontal length (triggers 'Road item is too small!')");
+        }
+        if (tooLongRoads > 0)
+        {
+            errors.Add($"{tooLongRoads} serialized road segment(s) exceed ETS2 1000m length limit (triggers 'Road item length exceeded 1000.0m!')");
         }
 
         // 2a. Road hierarchy, lane-count compatibility, sidewalk/railing/lamp/sign/border richness telemetry
@@ -500,6 +510,8 @@ public static class ModVerifier
             "mod_ger_63" or "mod_ger_67" or "mod_ger_65" or "259" or "24uk" or "19uk" or "22uk"
                 or "43001" or "43002" or "dlc_it_170" or "at_0j005" or "59"
                 or "blkw_2x004" or "dlc_balt_153" or "dlc_balt_269" => 1,
+            // Verified ETS2 ferry port prefabs have 1-lane entrance at node 0 (P3-P2-04).
+            "191" or "dlc_no_39" or "ferry_4f001" => nodeIdx == 0 ? 1 : null,
             "mod_ger_53" or "mod_ger_88" or "mod_ger_54" or "217"
                 or "de_2x00a" or "blkw_2x002" or "94" => 2,
             "mod_ger_49" or "mod_ger_50" => (nodeIdx == 1 || nodeIdx == 3) ? 2 : 1,
@@ -623,33 +635,43 @@ public static class ModVerifier
         metrics["dynamic_street_sign_count"] = serializedEditableSigns;
         metrics["living_mover_count"] = serializedMovers.Count;
 
-        // Verify ALL custom procedural .pmd/.pmg/.mat/.tobj/.dds building (wfb*) & ground decal (wfg*) assets!
-        var customDefSii = Path.Combine(extractedDir, "def", "world", "model.wf_custom.sii");
-        if (customWfModels > 0 || File.Exists(customDefSii))
+        // Verify ALL custom procedural .pmd/.pmg/.mat/.tobj/.dds building (wfb*), ground decal (wfg*),
+        // and base vegetation (wft*) assets across model.wf_custom.sii AND multi-part model.wf_p*.sii files!
+        var defWorldDir = Path.Combine(extractedDir, "def", "world");
+        var customDefFiles = Directory.Exists(defWorldDir)
+            ? Directory.GetFiles(defWorldDir, "model.wf_*.sii")
+                .OrderBy(f => f, StringComparer.OrdinalIgnoreCase)
+                .ToArray()
+            : [];
+        if (customWfModels > 0 || customDefFiles.Length > 0)
         {
-            if (!File.Exists(customDefSii))
+            if (customDefFiles.Length == 0)
             {
-                errors.Add($"Map references {customWfModels} custom procedural asset(s) but def/world/model.wf_custom.sii is missing");
+                errors.Add($"Map references {customWfModels} custom procedural asset(s) but def/world/model.wf_*.sii is missing");
             }
             else
             {
-                var defTxt = File.ReadAllText(customDefSii);
                 var definedCustom = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-                var allCustomDefs = new List<(string Key, string Desc)>();
-                foreach (Match dm in Regex.Matches(defTxt, @"model_def\s*:\s*model\.([a-zA-Z0-9_]+)\s*\{[^}]*model_desc\s*:\s*""([^""]+)""", RegexOptions.Singleline))
+                var allCustomDefs = new List<(string Key, string Desc, string FileName)>();
+                foreach (var defFile in customDefFiles)
                 {
-                    var key = dm.Groups[1].Value;
-                    var val = dm.Groups[2].Value;
-                    allCustomDefs.Add((key, val));
-                    if (!definedCustom.TryAdd(key, val))
+                    var defName = Path.GetFileName(defFile);
+                    var defTxt = File.ReadAllText(defFile);
+                    foreach (Match dm in Regex.Matches(defTxt, @"model_def\s*:\s*model\.([a-zA-Z0-9_]+)\s*\{[^}]*model_desc\s*:\s*""([^""]+)""", RegexOptions.Singleline))
                     {
-                        errors.Add($"Duplicate model_def entry 'model.{key}' in def/world/model.wf_custom.sii");
+                        var key = dm.Groups[1].Value;
+                        var val = dm.Groups[2].Value;
+                        allCustomDefs.Add((key, val, defName));
+                        if (!definedCustom.TryAdd(key, val))
+                        {
+                            errors.Add($"Duplicate model_def entry 'model.{key}' across def/world/{defName}");
+                        }
                     }
                 }
                 var missingCustomFiles = 0;
                 var verifiedSharedMats = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                // Validate EVERY model_def declared in model.wf_custom.sii (including duplicates before any overwrite!)
-                foreach (var (k, v) in allCustomDefs)
+                // Validate EVERY model_def declared in def/world/model.wf_*.sii (including duplicates before any overwrite!)
+                foreach (var (k, v, _) in allCustomDefs)
                 {
                     var normDesc = v.Replace('\\', '/');
                     if (k.StartsWith("wft", StringComparison.OrdinalIgnoreCase))
@@ -1203,6 +1225,12 @@ public static class ModVerifier
             }
         }
         metrics["ferry_item_count"] = ferries.Count;
+        metrics["ferry_item_ports"] = ferries
+            .Select(f => f.Port.ToString())
+            .Where(s => !string.IsNullOrWhiteSpace(s))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .OrderBy(s => s, StringComparer.OrdinalIgnoreCase)
+            .ToList();
 
         // 7. Validate real BFS road-graph reachability from Starter Garage -> OSM roads & >= 2 Company Depots
         var reach = ScsMapBuilder.VerifyStarterHubGraphReachability(reopened);
@@ -1400,6 +1428,830 @@ public static class ModVerifier
             {
                 try { Directory.Delete(tmp, recursive: true); } catch { }
             }
+        }
+    }
+
+    /// <summary>
+    /// Verifies a complete Multi-Part 1:19 Global Atlas combo (1 Core `.scs` + N Regional Part `.scs`
+    /// archives mounted simultaneously into ONE `/map/{atlasWorldName}.mbd` VFS):
+    /// checks 100% disjoint non-metadata archive paths, zero overlapping sectors, zero duplicate
+    /// MapItem/Node UIDs, zero duplicate model_def/city/company/ferry definitions, 100% resolved
+    /// cross-part ocean ferry connections, and full deep road/prefab/custom-asset integrity!
+    /// </summary>
+    private static string? NormalizeSafeZipRelPath(string rawFullName)
+    {
+        if (string.IsNullOrWhiteSpace(rawFullName)) return null;
+        if (rawFullName.Contains('\0') || rawFullName.Contains(':')) return null;
+        var replaced = rawFullName.Replace('\\', '/');
+        if (replaced.StartsWith('/')) return null;
+        var segs = replaced.Split('/');
+        if (segs.Length == 0 || segs.Any(s => string.IsNullOrEmpty(s) || s is "." or "..")) return null;
+        return string.Join('/', segs);
+    }
+
+    public static VerifyResult VerifyAtlasCombo(
+        string coreScsPath,
+        IReadOnlyList<string> partScsPaths,
+        string atlasWorldName,
+        string gameTarget = "ets2")
+    {
+        var target = GameProbe.NormalizeGameTarget(gameTarget);
+        var l1Errors = new List<string>();
+        var l2Errors = new List<string>();
+        var warnings = new List<string>();
+        var allEntries = new List<string>();
+        var metrics = new Dictionary<string, object>
+        {
+            ["atlas_world"] = atlasWorldName,
+            ["part_count"] = partScsPaths.Count,
+            ["game_target"] = target,
+        };
+
+        if (!File.Exists(coreScsPath))
+        {
+            l1Errors.Add($"Atlas Core archive missing: {coreScsPath}");
+        }
+        if (partScsPaths.Count == 0)
+        {
+            l1Errors.Add("At least one Atlas Part .scs archive is required");
+        }
+        foreach (var pp in partScsPaths)
+        {
+            if (!File.Exists(pp))
+            {
+                l1Errors.Add($"Atlas Part archive missing: {pp}");
+            }
+        }
+        // P4-P1-02: Reject duplicate case-insensitive archive package basenames across Core and all Parts
+        // before extraction so distinct archives in different folders can never collide in mod/ or port tables!
+        var seenPackageBasenames = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var corePkgBase = Path.GetFileName(coreScsPath);
+        if (!string.IsNullOrEmpty(corePkgBase))
+            seenPackageBasenames[corePkgBase] = coreScsPath;
+        foreach (var pp in partScsPaths)
+        {
+            var partPkgBase = Path.GetFileName(pp);
+            if (!string.IsNullOrEmpty(partPkgBase) && !seenPackageBasenames.TryAdd(partPkgBase, pp))
+            {
+                l1Errors.Add($"Duplicate archive package basename '{partPkgBase}' across combo inputs ('{seenPackageBasenames[partPkgBase]}' and '{pp}')");
+            }
+        }
+
+        if (l1Errors.Count > 0)
+        {
+            var failReport = BuildStaticReport(
+                false,
+                false,
+                string.Join("; ", l1Errors),
+                "Blocked by archive integrity failure",
+                l1Errors,
+                warnings,
+                metrics);
+            return new VerifyResult(false, $"Atlas combo verification failed: {string.Join("; ", l1Errors)}", allEntries, failReport);
+        }
+
+        var tmpMerged = Path.Combine(Path.GetTempPath(), $"wf_combo_verify_{Guid.NewGuid():N}");
+        var metadataFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "manifest.sii",
+            "description.txt",
+            "ATTRIBUTION.txt",
+        };
+
+        try
+        {
+            Directory.CreateDirectory(tmpMerged);
+            var extractRootFull = Path.GetFullPath(tmpMerged);
+            if (!extractRootFull.EndsWith(Path.DirectorySeparatorChar)) extractRootFull += Path.DirectorySeparatorChar;
+
+            var ownedPaths = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var pathCmp = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            var ownedSectors = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var partDefinedPorts = new List<(int PartIndex, string Label, HashSet<string> Ports)>();
+            var bomFiles = new List<string>();
+            var totalExpanded = 0L;
+            var totalEntries = 0;
+            const int maxTotalEntries = 100_000;
+            const long maxTotalExpandedBytes = 4_000_000_000L;
+
+            bool ExtractEntryBounded(
+                ZipArchiveEntry entry,
+                string normalizedRel,
+                string rootDir,
+                string rootFullWithSep,
+                string label,
+                bool checkBom,
+                ref long expandedCounter)
+            {
+                var destPath = Path.GetFullPath(Path.Combine(rootDir, Path.Combine(normalizedRel.Split('/'))));
+                if (!destPath.StartsWith(rootFullWithSep, pathCmp))
+                {
+                    l1Errors.Add($"Unsafe archive entry path '{normalizedRel}' in '{label}'");
+                    return false;
+                }
+                Directory.CreateDirectory(Path.GetDirectoryName(destPath)!);
+                using var es = entry.Open();
+                using var fs = new FileStream(destPath, FileMode.Create, FileAccess.Write, FileShare.None);
+                var buf = new byte[81920];
+                var firstRead = true;
+                int n;
+                while ((n = es.Read(buf, 0, buf.Length)) > 0)
+                {
+                    if (firstRead && checkBom)
+                    {
+                        firstRead = false;
+                        if ((normalizedRel.EndsWith(".sii", StringComparison.OrdinalIgnoreCase)
+                                || normalizedRel.EndsWith(".sui", StringComparison.OrdinalIgnoreCase))
+                            && n >= 3 && buf[0] == 0xEF && buf[1] == 0xBB && buf[2] == 0xBF)
+                        {
+                            bomFiles.Add($"{label}:{normalizedRel}");
+                        }
+                    }
+                    expandedCounter += n;
+                    if (expandedCounter > maxTotalExpandedBytes)
+                    {
+                        l1Errors.Add("Expanded combo archive bytes exceeded 4 GB verification ceiling");
+                        return false;
+                    }
+                    fs.Write(buf, 0, n);
+                }
+                return true;
+            }
+
+            void ExtractArchiveIntoMerged(string archivePath, string label, bool isCore, int partIndex = -1)
+            {
+                using var archive = ZipFile.OpenRead(archivePath);
+                var hasManifest = false;
+                var hasMbd = false;
+                var sectorCount = 0;
+                var portsForArchive = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var perArchivePaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var entry in archive.Entries)
+                {
+                    if (string.IsNullOrEmpty(entry.Name)) continue;
+                    var rel = NormalizeSafeZipRelPath(entry.FullName);
+                    if (rel is null)
+                    {
+                        l1Errors.Add($"Unsafe or malformed archive entry path '{entry.FullName}' in '{label}'");
+                        return;
+                    }
+                    // P3-P2-03: Reject duplicate entries (including duplicate manifest.sii) within the SAME archive!
+                    if (!perArchivePaths.Add(rel))
+                    {
+                        l1Errors.Add($"Duplicate archive entry '{rel}' inside '{label}'");
+                        return;
+                    }
+                    totalEntries++;
+                    if (totalEntries > maxTotalEntries)
+                    {
+                        l1Errors.Add($"Combo entry count exceeded safety limit ({maxTotalEntries})");
+                        return;
+                    }
+                    allEntries.Add($"{label}:{rel}");
+                    if (rel.Equals("manifest.sii", StringComparison.OrdinalIgnoreCase)) hasManifest = true;
+                    if (rel.Equals($"map/{atlasWorldName}.mbd", StringComparison.OrdinalIgnoreCase)) hasMbd = true;
+                    if (rel.StartsWith("def/ferry/", StringComparison.OrdinalIgnoreCase)
+                        && rel.EndsWith(".sui", StringComparison.OrdinalIgnoreCase)
+                        && rel.Count(c => c == '/') == 2)
+                    {
+                        portsForArchive.Add(Path.GetFileNameWithoutExtension(rel));
+                    }
+                    if (rel.StartsWith($"map/{atlasWorldName}/sec", StringComparison.OrdinalIgnoreCase)
+                        && rel.EndsWith(".base", StringComparison.OrdinalIgnoreCase))
+                    {
+                        sectorCount++;
+                        var secName = Path.GetFileNameWithoutExtension(rel);
+                        if (!ownedSectors.TryAdd(secName, label))
+                        {
+                            l1Errors.Add($"Overlapping sector '{secName}' owned by both '{ownedSectors[secName]}' and '{label}'");
+                        }
+                    }
+
+                    if (!metadataFiles.Contains(rel))
+                    {
+                        if (!ownedPaths.TryAdd(rel, label))
+                        {
+                            l1Errors.Add($"Colliding archive path '{rel}' present in both '{ownedPaths[rel]}' and '{label}'");
+                        }
+                    }
+
+                    if (!ExtractEntryBounded(entry, rel, tmpMerged, extractRootFull, label, checkBom: true, ref totalExpanded))
+                    {
+                        return;
+                    }
+                }
+
+                if (!hasManifest) l1Errors.Add($"Archive '{label}' missing manifest.sii");
+                if (isCore)
+                {
+                    if (!hasMbd) l1Errors.Add($"Core archive '{label}' missing map/{atlasWorldName}.mbd");
+                    if (sectorCount > 0) l1Errors.Add($"Core archive '{label}' must not contain map sector files (found {sectorCount})");
+                }
+                else
+                {
+                    if (hasMbd) l1Errors.Add($"Part archive '{label}' must not contain map/{atlasWorldName}.mbd (owned by Core)");
+                    if (sectorCount == 0) l1Errors.Add($"Part archive '{label}' contains 0 map sectors for '{atlasWorldName}'");
+                    partDefinedPorts.Add((partIndex, label, portsForArchive));
+                }
+            }
+
+            ExtractArchiveIntoMerged(coreScsPath, Path.GetFileName(coreScsPath), isCore: true);
+            for (var pi = 0; pi < partScsPaths.Count; pi++)
+            {
+                var partPath = partScsPaths[pi];
+                ExtractArchiveIntoMerged(partPath, Path.GetFileName(partPath), isCore: false, partIndex: pi);
+            }
+
+            if (bomFiles.Count > 0)
+            {
+                l1Errors.Add($"UTF-8 BOM detected in SII/SUI files: {string.Join(", ", bomFiles.Take(5))}");
+            }
+
+            metrics["total_sectors"] = ownedSectors.Count;
+            metrics["total_archive_entries"] = totalEntries;
+
+            // Verify zero duplicate 64-bit MapItem/Node UIDs across separate Part archives (using same bounded extractor!)
+            if (l1Errors.Count == 0 && partScsPaths.Count >= 2)
+            {
+                var coreMbdBytes = File.ReadAllBytes(Path.Combine(tmpMerged, "map", $"{atlasWorldName}.mbd"));
+                var seenItemUids = new Dictionary<ulong, string>();
+                var seenNodeUids = new Dictionary<ulong, string>();
+                var uidPassExpanded = 0L;
+                foreach (var partPath in partScsPaths)
+                {
+                    var pLabel = Path.GetFileName(partPath);
+                    var pTmp = Path.Combine(Path.GetTempPath(), $"wf_uidcheck_{Guid.NewGuid():N}");
+                    try
+                    {
+                        var pMapDir = Path.Combine(pTmp, "map");
+                        Directory.CreateDirectory(pMapDir);
+                        File.WriteAllBytes(Path.Combine(pMapDir, $"{atlasWorldName}.mbd"), coreMbdBytes);
+                        var pTmpRoot = Path.GetFullPath(pTmp);
+                        if (!pTmpRoot.EndsWith(Path.DirectorySeparatorChar)) pTmpRoot += Path.DirectorySeparatorChar;
+                        using (var pArch = ZipFile.OpenRead(partPath))
+                        {
+                            foreach (var e in pArch.Entries)
+                            {
+                                if (string.IsNullOrEmpty(e.Name)) continue;
+                                var rel = NormalizeSafeZipRelPath(e.FullName);
+                                if (rel is null)
+                                {
+                                    l1Errors.Add($"Unsafe sector entry path '{e.FullName}' in '{pLabel}'");
+                                    break;
+                                }
+                                if (!rel.StartsWith($"map/{atlasWorldName}/", StringComparison.OrdinalIgnoreCase))
+                                    continue;
+                                if (!ExtractEntryBounded(e, rel, pTmp, pTmpRoot, pLabel, checkBom: false, ref uidPassExpanded))
+                                    break;
+                            }
+                        }
+                        if (l1Errors.Count > 0) break;
+                        var pMap = Map.Open(Path.Combine(pMapDir, $"{atlasWorldName}.mbd"));
+                        var dupItems = 0;
+                        var dupNodes = 0;
+                        foreach (var uid in pMap.MapItems.Keys)
+                        {
+                            if (!seenItemUids.TryAdd(uid, pLabel)) dupItems++;
+                        }
+                        foreach (var uid in pMap.Nodes.Keys)
+                        {
+                            if (!seenNodeUids.TryAdd(uid, pLabel)) dupNodes++;
+                        }
+                        if (dupItems > 0 || dupNodes > 0)
+                        {
+                            l2Errors.Add($"UID collision in '{pLabel}': {dupItems} duplicate MapItem UID(s), {dupNodes} duplicate Node UID(s)");
+                        }
+                    }
+                    finally
+                    {
+                        if (Directory.Exists(pTmp))
+                        {
+                            try { Directory.Delete(pTmp, recursive: true); } catch { }
+                        }
+                    }
+                }
+                metrics["unique_item_uids"] = seenItemUids.Count;
+                metrics["unique_node_uids"] = seenNodeUids.Count;
+            }
+
+            if (l1Errors.Count == 0)
+            {
+                ValidateSerializedMapAndDefs(tmpMerged, atlasWorldName, l2Errors, warnings, metrics, target);
+
+                // P1-08: Verify EVERY part contributes a gateway ferry port, real-game exports place
+                // an actual in-world Ferry item for every part, and multi-part ferry graphs are connected!
+                var garageCount = metrics.TryGetValue("garage_item_count", out var gcObj) && gcObj is int gci ? gci : 0;
+                var ferryCount = metrics.TryGetValue("ferry_item_count", out var fcObj) && fcObj is int fci ? fci : 0;
+                var inWorldFerryPorts = metrics.TryGetValue("ferry_item_ports", out var fpObj) && fpObj is IEnumerable<string> fps
+                    ? new HashSet<string>(fps, StringComparer.OrdinalIgnoreCase)
+                    : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                metrics["ferry_mode"] = garageCount > 0 ? "real" : "synthetic_headless";
+
+                foreach (var (_, pLabel, ports) in partDefinedPorts)
+                {
+                    if (ports.Count == 0)
+                    {
+                        l2Errors.Add($"Atlas part '{pLabel}' defines no gateway ferry port (def/ferry/*.sui); part is unreachable from other regions");
+                    }
+                    else if (garageCount > 0 && !ports.Any(inWorldFerryPorts.Contains))
+                    {
+                        l2Errors.Add($"Real-game Atlas part '{pLabel}' has no placed in-world Ferry item matching its port(s) ({string.Join(", ", ports)})");
+                    }
+                }
+
+                if (partScsPaths.Count >= 2)
+                {
+                    // Build ferry connection adjacency graph across def/ferry/connection/*.sii
+                    var adj = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
+                    var connDir = Path.Combine(tmpMerged, "def", "ferry", "connection");
+                    if (Directory.Exists(connDir))
+                    {
+                        foreach (var cf in Directory.GetFiles(connDir, "*.sii"))
+                        {
+                            var txt = File.ReadAllText(cf);
+                            var m = FerryConnUnitRegex.Match(txt);
+                            if (!m.Success) continue;
+                            var segs = m.Groups[1].Value.Split('.');
+                            if (segs.Length == 3 && string.Equals(segs[0], "conn", StringComparison.OrdinalIgnoreCase))
+                            {
+                                // P3-P1-03: In real-game mode, ONLY placed in-world Ferry items may participate
+                                // in ferry connections — unplaced intermediate .sui stubs cannot bridge parts!
+                                if (garageCount > 0
+                                    && (!inWorldFerryPorts.Contains(segs[1]) || !inWorldFerryPorts.Contains(segs[2])))
+                                {
+                                    l2Errors.Add($"Real-game ferry connection '{segs[1]} -> {segs[2]}' references unplaced ferry port(s)");
+                                    continue;
+                                }
+                                if (!adj.TryGetValue(segs[1], out var set)) adj[segs[1]] = set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                                set.Add(segs[2]);
+                            }
+                        }
+                    }
+
+                    var allPartReps = partDefinedPorts
+                        .Select(entry =>
+                        {
+                            // NEW-P1-07 & P4-P1-02: Key each supplied part unambiguously by its part index,
+                            // and in real-game mode bind endpoints strictly to PLACED in-world Ferry items!
+                            var effective = garageCount > 0
+                                ? entry.Ports.Where(inWorldFerryPorts.Contains).ToHashSet(StringComparer.OrdinalIgnoreCase)
+                                : entry.Ports;
+                            return (entry.PartIndex, Part: entry.Label, Ports: effective);
+                        })
+                        .Where(pr => pr.Ports.Count > 0)
+                        .ToList();
+                    if (partDefinedPorts.Count == partScsPaths.Count
+                        && allPartReps.Count == partScsPaths.Count
+                        && allPartReps.Count >= 2)
+                    {
+                        // NEW-P1-07: Enforce STRONG (bidirectional) connectivity across ALL parts:
+                        // every part must be able to reach EVERY other part AND return!
+                        var asymmetricParts = new List<string>();
+                        for (var startIdx = 0; startIdx < allPartReps.Count; startIdx++)
+                        {
+                            var visitedPorts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                            var q = new Queue<string>();
+                            foreach (var p0 in allPartReps[startIdx].Ports)
+                            {
+                                if (visitedPorts.Add(p0)) q.Enqueue(p0);
+                            }
+                            while (q.Count > 0)
+                            {
+                                var curPort = q.Dequeue();
+                                if (adj.TryGetValue(curPort, out var nbs))
+                                {
+                                    foreach (var nb in nbs)
+                                    {
+                                        if (visitedPorts.Add(nb)) q.Enqueue(nb);
+                                    }
+                                }
+                            }
+                            var unreachableFromStart = allPartReps
+                                .Where(pr => !pr.Ports.Any(visitedPorts.Contains))
+                                .Select(pr => pr.Part)
+                                .ToList();
+                            if (unreachableFromStart.Count > 0)
+                            {
+                                asymmetricParts.Add(
+                                    $"{allPartReps[startIdx].Part} cannot reach [{string.Join(", ", unreachableFromStart)}]");
+                            }
+                        }
+                        if (asymmetricParts.Count > 0)
+                        {
+                            l2Errors.Add($"Cross-part ferry graph is not strongly connected (missing outbound/return route): {string.Join("; ", asymmetricParts)}");
+                        }
+                        metrics["cross_part_ferry_connected"] = asymmetricParts.Count == 0;
+                    }
+                    else
+                    {
+                        metrics["cross_part_ferry_connected"] = false;
+                        l2Errors.Add(
+                            $"Cross-part ferry connectivity could not be verified across all {partScsPaths.Count} part(s) (only {allPartReps.Count} part(s) have valid ferry ports)");
+                    }
+
+                    if (garageCount > 0 && ferryCount < partScsPaths.Count)
+                    {
+                        l2Errors.Add($"Real-game combo has {ferryCount} in-world Ferry item(s) across {partScsPaths.Count} parts (expected >= {partScsPaths.Count})");
+                    }
+                }
+            }
+        }
+        finally
+        {
+            if (Directory.Exists(tmpMerged))
+            {
+                try { Directory.Delete(tmpMerged, recursive: true); } catch { }
+            }
+        }
+
+        var l1Pass = l1Errors.Count == 0;
+        var l2Pass = l1Pass && l2Errors.Count == 0;
+        var allErrors = l1Errors.Concat(l2Errors).ToList();
+        var l1Detail = l1Pass
+            ? $"Core + {partScsPaths.Count} part(s) have 100% disjoint paths & {metrics.GetValueOrDefault("total_sectors", 0)} non-overlapping sectors"
+            : string.Join("; ", l1Errors);
+        var l2Detail = l1Pass
+            ? (l2Pass ? BuildLevel2PassSummary(metrics) : string.Join("; ", l2Errors))
+            : "Blocked by archive integrity failure";
+        var report = BuildStaticReport(l1Pass, l2Pass, l1Detail, l2Detail, allErrors, warnings, metrics);
+        var msg = l2Pass
+            ? $"Verified 1:19 Global Atlas combo ({partScsPaths.Count} parts, {metrics.GetValueOrDefault("total_sectors", 0)} sectors, 0 collisions, 0 errors)"
+            : $"Atlas combo verification failed ({allErrors.Count} error(s)): {string.Join("; ", allErrors.Take(4))}";
+        return new VerifyResult(l2Pass, msg, allEntries, report);
+    }
+
+    /// <summary>
+    /// Validates an ETS2/ATS native `-edit` or `-preview` game.log.txt against a complete
+    /// Multi-Part 1:19 Global Atlas combo (Core + all active Part `.scs` archives).
+    /// Enforces exact per-archive package_name & package_version binding before `/map/{atlasWorldName}.mbd`
+    /// load within the same ETS2 launch session, requires BOTH base-sector & full-map completion markers,
+    /// and applies strict error classification.
+    /// </summary>
+    public static VerifyResult VerifyComboGameLog(
+        string logPath,
+        string coreScsPath,
+        IReadOnlyList<string> partScsPaths,
+        string atlasWorldName,
+        string gameTarget = "ets2")
+    {
+        var baseVerify = VerifyAtlasCombo(coreScsPath, partScsPaths, atlasWorldName, gameTarget);
+        if (!baseVerify.Valid)
+        {
+            return baseVerify;
+        }
+        const long MaxLogBytes = 16L * 1024L * 1024L;
+        if (!File.Exists(logPath))
+        {
+            return new VerifyResult(false, $"ETS2/ATS log file not found: {logPath}", baseVerify.Entries, baseVerify.Validation);
+        }
+        var logInfo = new FileInfo(logPath);
+        if (logInfo.Length > MaxLogBytes)
+        {
+            return new VerifyResult(false, $"ETS2/ATS log file exceeds 16 MiB limit ({logInfo.Length} bytes)", baseVerify.Entries, baseVerify.Validation);
+        }
+
+        var expectedPkgs = new List<(string ModName, string PkgVer)>();
+        var baseErrors = baseVerify.Validation?.Errors ?? [];
+        var baseWarnings = baseVerify.Validation?.Warnings ?? [];
+        var baseMetrics = baseVerify.Validation?.Metrics ?? [];
+        var errors = new List<string>();
+        foreach (var scs in new[] { coreScsPath }.Concat(partScsPaths))
+        {
+            var modPkg = Path.GetFileNameWithoutExtension(scs);
+            var pkgVer = ReadPackageVersionFromArchive(scs) ?? "";
+            if (string.IsNullOrWhiteSpace(pkgVer) || !Regex.IsMatch(pkgVer, @"-wf\.[0-9a-f]{8,}$", RegexOptions.IgnoreCase))
+            {
+                errors.Add($"Archive '{modPkg}' is missing a valid per-export WorldForge build tag (-wf.<hex>)");
+            }
+            expectedPkgs.Add((modPkg, pkgVer));
+        }
+
+        var lines = ReadAllLinesShared(logPath, MaxLogBytes);
+        var warnings = new List<string>(baseWarnings);
+        var metrics = new Dictionary<string, object>(baseMetrics);
+
+        // Partition multi-run logs into distinct launch sessions (matching single-mod VerifyGameLog rigor)
+        var sessions = new List<List<string>>();
+        var cur = new List<string>();
+        var curSawCmd = false;
+        var curSawMap = false;
+        foreach (var raw in lines)
+        {
+            var isHeader = raw.Contains("************ : log created on :", StringComparison.OrdinalIgnoreCase);
+            var isCmd = raw.Contains("Command line:", StringComparison.OrdinalIgnoreCase);
+            if (cur.Count > 0 && (isHeader || (isCmd && (curSawCmd || curSawMap))))
+            {
+                sessions.Add(cur);
+                cur = [];
+                curSawCmd = false;
+                curSawMap = false;
+            }
+            cur.Add(raw);
+            if (isCmd) curSawCmd = true;
+            if (raw.Contains("Map '/map/", StringComparison.OrdinalIgnoreCase)) curSawMap = true;
+        }
+        if (cur.Count > 0) sessions.Add(cur);
+        if (sessions.Count == 0) sessions.Add([]);
+
+        // P4-P1-01: Keep explicit Atlas-target command recognition separate from generic -edit/-preview mode!
+        // Accepts quoted or unquoted bare identifiers AND /map/<world>[.mbd] paths, requiring an explicit match
+        // for command-only relevance so `-preview "wf_earth19"` is recognized while `-edit other_map` is ignored.
+        var escWorld = Regex.Escape(atlasWorldName);
+        var targetArgPattern = $@"(?:""(?:/map/)?{escWorld}(?:\.mbd)?""|(?:/map/)?{escWorld}(?:\.mbd)?)(?=\s|$)";
+        var editorTargetFlagRx = new Regex($@"(?:^|\s)-edit\s+{targetArgPattern}", RegexOptions.IgnoreCase);
+        var previewTargetFlagRx = new Regex($@"(?:^|\s)-preview\s+{targetArgPattern}", RegexOptions.IgnoreCase);
+        var genericEditorFlagRx = new Regex(@"(?:^|\s)-edit(?=\s|$)", RegexOptions.IgnoreCase);
+        var genericPreviewFlagRx = new Regex(@"(?:^|\s)-preview(?=\s|$)", RegexOptions.IgnoreCase);
+        // P1-07 & NEW-P1-06: Exact delimiter-terminated package_name + version extraction
+        // (no \b backtracking off trailing punctuation like 'pkg!'!)
+        var activeLocalModRx = new Regex(
+            @"\[mods\]\s+Active\s+local\s+mod\s+([^\s\(\),]+)(?=[\s\(]).*?\bversion:\s*([^\s,\)\]]+)(?=[\s,\)\]]|$)",
+            RegexOptions.IgnoreCase);
+        var mountedModRx = new Regex(
+            @"\[mod_package_manager\].*?\bpackage_name:\s*([^\s,\)\]]+)(?=[\s,\)\]]|$).*?\bversion:\s*([^\s,\)\]]+)(?=[\s,\)\]]|$)",
+            RegexOptions.IgnoreCase);
+
+        var expectedPkgNameSet = expectedPkgs
+            .Select(ep => ep.ModName)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var sawRelevantSession = false;
+        var finalLatestVer = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var finalConflictingPkgs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var finalMapStarted = false;
+        var finalSectorsLoaded = false;
+        var finalMapLoaded = false;
+        var finalIsEditor = false;
+        var finalRawErrors = 0;
+        var finalModErrors = new List<string>();
+        var finalBaseWarnings = new List<string>();
+
+        foreach (var sLines in sessions)
+        {
+            var cmdTargetEditor = false;
+            var cmdAnyEditor = false;
+            var hasEditorTag = false;
+            var cmdTargetPreview = false;
+            var cmdAnyPreview = false;
+            var hasPreviewTag = false;
+            foreach (var raw in sLines)
+            {
+                if (raw.Contains("Command line:", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (editorTargetFlagRx.IsMatch(raw)) cmdTargetEditor = true;
+                    if (genericEditorFlagRx.IsMatch(raw)) cmdAnyEditor = true;
+                    if (previewTargetFlagRx.IsMatch(raw)) cmdTargetPreview = true;
+                    if (genericPreviewFlagRx.IsMatch(raw)) cmdAnyPreview = true;
+                }
+                if (raw.Contains("[editor]", StringComparison.OrdinalIgnoreCase)
+                    || raw.Contains("Opening content browser", StringComparison.OrdinalIgnoreCase))
+                    hasEditorTag = true;
+                if (raw.Contains("/def/initial_save/preview/", StringComparison.OrdinalIgnoreCase)
+                    || raw.Contains("preview_profiles", StringComparison.OrdinalIgnoreCase)
+                    || raw.Contains("Profile type: Preview", StringComparison.OrdinalIgnoreCase))
+                    hasPreviewTag = true;
+            }
+            var isEditorCand = (cmdAnyEditor || hasEditorTag) && !cmdAnyPreview && !hasPreviewTag;
+
+            var latestVerSoFar = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var distinctVersSoFar = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
+            var latestVerBeforeLoad = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var conflictingBeforeLoad = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var targetActive = false;
+            var started = false;
+            var sectorsLoaded = false;
+            var mapLoaded = false;
+            var anyMapStarted = false;
+            var preMapRaw = 0;
+            var preMapModErrs = new List<string>();
+            var preMapWarns = new List<string>();
+            var sRaw = 0;
+            var sModErrs = new List<string>();
+            var sWarns = new List<string>();
+
+            void RecordActivation(string pkg, string ver)
+            {
+                if (string.IsNullOrWhiteSpace(pkg) || string.IsNullOrWhiteSpace(ver)) return;
+                latestVerSoFar[pkg] = ver;
+                if (!distinctVersSoFar.TryGetValue(pkg, out var set))
+                    distinctVersSoFar[pkg] = set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                set.Add(ver);
+            }
+
+            foreach (var raw in sLines)
+            {
+                var mMounted = mountedModRx.Match(raw);
+                if (mMounted.Success)
+                {
+                    RecordActivation(mMounted.Groups[1].Value.Trim(), mMounted.Groups[2].Value.Trim());
+                    continue;
+                }
+                var mActive = activeLocalModRx.Match(raw);
+                if (mActive.Success)
+                {
+                    RecordActivation(mActive.Groups[1].Value.Trim(), mActive.Groups[2].Value.Trim());
+                    continue;
+                }
+
+                if (raw.Contains($"Map '/map/{atlasWorldName}.mbd' loading started", StringComparison.OrdinalIgnoreCase))
+                {
+                    targetActive = true;
+                    started = true;
+                    anyMapStarted = true;
+                    latestVerBeforeLoad = new Dictionary<string, string>(latestVerSoFar, StringComparer.OrdinalIgnoreCase);
+                    conflictingBeforeLoad = new HashSet<string>(
+                        distinctVersSoFar.Where(kv => kv.Value.Count > 1).Select(kv => kv.Key),
+                        StringComparer.OrdinalIgnoreCase);
+                    sectorsLoaded = false;
+                    mapLoaded = false;
+                    sRaw = preMapRaw;
+                    sModErrs = [.. preMapModErrs];
+                    sWarns = [.. preMapWarns];
+                    continue;
+                }
+                if (raw.Contains("Map '/map/", StringComparison.OrdinalIgnoreCase)
+                    && raw.Contains("loading started", StringComparison.OrdinalIgnoreCase))
+                {
+                    targetActive = false;
+                    anyMapStarted = true;
+                    continue;
+                }
+
+                if (targetActive)
+                {
+                    if (raw.Contains("Map base sectors successfully loaded", StringComparison.OrdinalIgnoreCase))
+                        sectorsLoaded = true;
+                    if (raw.Contains("Map loaded", StringComparison.OrdinalIgnoreCase)
+                        || raw.Contains("Map successfully loaded", StringComparison.OrdinalIgnoreCase))
+                        mapLoaded = true;
+                    if (raw.Contains("Economy reset - company mismatch", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (cmdAnyPreview || hasPreviewTag)
+                            sWarns.Add(TrimLogLine(raw) + " (initial standalone economy boot)");
+                        else
+                            sModErrs.Add(TrimLogLine(raw));
+                        continue;
+                    }
+                    if (raw.Contains("<ERROR>", StringComparison.OrdinalIgnoreCase))
+                    {
+                        sRaw++;
+                        if (IsKnownBaseGameOrPreviewNoise(raw)
+                            || (isEditorCand && IsKnownEditorStartupNotice(raw, atlasWorldName)))
+                            sWarns.Add(TrimLogLine(raw));
+                        else
+                            sModErrs.Add(TrimLogLine(raw));
+                    }
+                }
+                else if (!anyMapStarted && raw.Contains("<ERROR>", StringComparison.OrdinalIgnoreCase))
+                {
+                    preMapRaw++;
+                    if (IsKnownBaseGameOrPreviewNoise(raw)
+                        || (isEditorCand && IsKnownEditorStartupNotice(raw, atlasWorldName)))
+                        preMapWarns.Add(TrimLogLine(raw));
+                    else
+                        preMapModErrs.Add(TrimLogLine(raw));
+                }
+            }
+
+            var effLatest = started ? latestVerBeforeLoad : latestVerSoFar;
+            var effConflicts = started
+                ? conflictingBeforeLoad
+                : new HashSet<string>(distinctVersSoFar.Where(kv => kv.Value.Count > 1).Select(kv => kv.Key), StringComparer.OrdinalIgnoreCase);
+            var matchedCount = expectedPkgs.Count(ep =>
+                !string.IsNullOrWhiteSpace(ep.PkgVer)
+                && !effConflicts.Contains(ep.ModName)
+                && effLatest.TryGetValue(ep.ModName, out var obs)
+                && string.Equals(obs, ep.PkgVer, StringComparison.OrdinalIgnoreCase));
+            // P3-P1-02 & P4-P1-01: Bind validation strictly to the LATEST relevant launch session targeting
+            // this Atlas (explicit -edit/-preview targeting this exact world, map-start, or Atlas package mount).
+            var isRelevantSession =
+                started
+                || cmdTargetEditor
+                || cmdTargetPreview
+                || matchedCount > 0
+                || latestVerSoFar.Keys.Any(expectedPkgNameSet.Contains);
+            if (isRelevantSession || !sawRelevantSession)
+            {
+                if (isRelevantSession) sawRelevantSession = true;
+                finalLatestVer = effLatest;
+                finalConflictingPkgs = effConflicts;
+                finalMapStarted = started;
+                finalSectorsLoaded = sectorsLoaded;
+                finalMapLoaded = mapLoaded;
+                finalIsEditor = isEditorCand;
+                finalRawErrors = started ? sRaw : preMapRaw;
+                finalModErrors = started ? sModErrs : preMapModErrs;
+                finalBaseWarnings = started ? sWarns : preMapWarns;
+            }
+        }
+
+        var verifiedMountedCount = 0;
+        foreach (var (modPkg, pkgVer) in expectedPkgs)
+        {
+            if (finalConflictingPkgs.Contains(modPkg))
+            {
+                errors.Add($"Ambiguous launch session mounted multiple versions of '{modPkg}' before loading '/map/{atlasWorldName}.mbd'");
+            }
+            else if (!finalLatestVer.TryGetValue(modPkg, out var obsVer)
+                || !string.Equals(obsVer, pkgVer, StringComparison.OrdinalIgnoreCase))
+            {
+                errors.Add($"Archive '{modPkg}' (expected exact version '{pkgVer}', observed '{obsVer ?? "none"}') was not mounted before loading '/map/{atlasWorldName}.mbd'");
+            }
+            else
+            {
+                verifiedMountedCount++;
+            }
+        }
+        // P1-06: Require BOTH sector load AND full map load completion (matching single-map VerifyGameLog!)
+        if (!finalMapStarted || !finalSectorsLoaded || !finalMapLoaded)
+        {
+            errors.Add($"ETS2 log did not confirm complete load of '/map/{atlasWorldName}.mbd' (started={finalMapStarted}, sectors={finalSectorsLoaded}, mapLoaded={finalMapLoaded})");
+        }
+        if (finalModErrors.Count > 0)
+        {
+            errors.Add($"ETS2 reported {finalModErrors.Count} mod error(s): {string.Join(" | ", finalModErrors.Take(3))}");
+        }
+
+        warnings.AddRange(finalBaseWarnings.Take(20));
+        var passed = baseVerify.Valid && errors.Count == 0;
+        metrics["ets2_raw_error_count"] = finalRawErrors;
+        metrics["ets2_mod_error_count"] = finalModErrors.Count;
+        metrics["mounted_combo_archives"] = verifiedMountedCount;
+        metrics["expected_combo_archives"] = expectedPkgs.Count;
+        metrics["is_editor_session"] = finalIsEditor;
+
+        var levels = new List<ValidationLevelResult>(baseVerify.Validation?.Levels ?? []);
+        var engineIdx = levels.FindIndex(l => l.Id == "ets2_engine_load");
+        var engineLevel = new ValidationLevelResult(
+            "ets2_engine_load",
+            "3. ETS2 Engine Load",
+            passed ? "passed" : "failed",
+            passed
+                ? $"ETS2 loaded '/map/{atlasWorldName}.mbd' across {verifiedMountedCount}/{expectedPkgs.Count} archives with 0 mod errors"
+                : string.Join("; ", errors));
+        if (engineIdx >= 0) levels[engineIdx] = engineLevel; else levels.Add(engineLevel);
+
+        if (finalIsEditor)
+        {
+            var edIdx = levels.FindIndex(l => l.Id == "ets2_editor_validation");
+            var edLevel = new ValidationLevelResult(
+                "ets2_editor_validation",
+                "4. Native ETS2 Editor Validation",
+                passed ? "passed" : "failed",
+                passed
+                    ? $"Native ETS2 Map Editor (-edit {atlasWorldName}) verified {verifiedMountedCount}/{expectedPkgs.Count} archives with 0 mod errors ({finalRawErrors} raw)"
+                    : string.Join("; ", errors));
+            if (edIdx >= 0) levels[edIdx] = edLevel; else levels.Add(edLevel);
+        }
+
+        var report = new ValidationReport(
+            passed ? (finalIsEditor ? "editor_validated" : "preview_loaded") : "failed",
+            false,
+            levels,
+            baseErrors.Concat(errors).ToList(),
+            warnings,
+            metrics);
+        var msg = passed
+            ? $"ETS2 {(finalIsEditor ? "editor" : "engine")} validated 1:19 Global Atlas '/map/{atlasWorldName}.mbd' ({verifiedMountedCount}/{expectedPkgs.Count} archives, 0 mod errors, {finalRawErrors} raw)"
+            : $"ETS2 combo log validation failed: {string.Join("; ", errors)}";
+        return new VerifyResult(passed, msg, baseVerify.Entries, report);
+    }
+
+    private static string? ReadPackageVersionFromArchive(string scsPath)
+    {
+        const int MaxManifestBytes = 64 * 1024;
+        try
+        {
+            using var arch = ZipFile.OpenRead(scsPath);
+            // P3-P2-03: Require strictly ONE normalized manifest.sii entry (reject ambiguous duplicate manifests!)
+            ZipArchiveEntry? entry = null;
+            foreach (var e in arch.Entries)
+            {
+                if (string.IsNullOrEmpty(e.Name)) continue;
+                var rel = NormalizeSafeZipRelPath(e.FullName);
+                if (rel is not null && rel.Equals("manifest.sii", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (entry is not null) return null;
+                    entry = e;
+                }
+            }
+            if (entry is null) return null;
+            using var stream = entry.Open();
+            var buf = new byte[MaxManifestBytes + 1];
+            var total = 0;
+            while (total < buf.Length)
+            {
+                var n = stream.Read(buf, total, buf.Length - total);
+                if (n <= 0) break;
+                total += n;
+            }
+            if (total > MaxManifestBytes) return null;
+            var txt = Encoding.UTF8.GetString(buf, 0, total);
+            var m = ManifestPackageVersionRegex.Match(txt);
+            return m.Success ? m.Groups[1].Value : null;
+        }
+        catch
+        {
+            return null;
         }
     }
 

@@ -11,6 +11,43 @@ using TruckLib.ScsMap;
 
 namespace WorldForge.ExporterScs;
 
+public sealed record AtlasPartOptions(
+    string AtlasWorldName,
+    string PartTag,
+    int SectorOffsetX,
+    int SectorOffsetZ,
+    string? DisplayTitle = null);
+
+public sealed record AtlasCorePartSpec(
+    [property: System.Text.Json.Serialization.JsonPropertyName("part_tag")] string PartTag,
+    [property: System.Text.Json.Serialization.JsonPropertyName("label")] string Label,
+    [property: System.Text.Json.Serialization.JsonPropertyName("gateway_ferry_token")] string GatewayFerryToken,
+    [property: System.Text.Json.Serialization.JsonPropertyName("gateway_ferry_name")] string GatewayFerryName,
+    [property: System.Text.Json.Serialization.JsonPropertyName("origin_lat")] double OriginLat,
+    [property: System.Text.Json.Serialization.JsonPropertyName("origin_lon")] double OriginLon,
+    [property: System.Text.Json.Serialization.JsonPropertyName("bounds_min_x")] float BoundsMinX,
+    [property: System.Text.Json.Serialization.JsonPropertyName("bounds_max_x")] float BoundsMaxX,
+    [property: System.Text.Json.Serialization.JsonPropertyName("bounds_min_z")] float BoundsMinZ,
+    [property: System.Text.Json.Serialization.JsonPropertyName("bounds_max_z")] float BoundsMaxZ,
+    [property: System.Text.Json.Serialization.JsonPropertyName("spawn_position")] float[] SpawnPosition,
+    [property: System.Text.Json.Serialization.JsonPropertyName("spawn_rotation")] float[]? SpawnRotation = null);
+
+public sealed record AtlasCoreManifest(
+    [property: System.Text.Json.Serialization.JsonPropertyName("atlas_world")] string AtlasWorldName,
+    [property: System.Text.Json.Serialization.JsonPropertyName("parts")] List<AtlasCorePartSpec> Parts);
+
+public sealed record AtlasCoreExportResult(
+    string ScsArchivePath,
+    string StagingDir,
+    string AtlasWorldName,
+    string GameTarget,
+    string Sha256,
+    string MetadataPath,
+    string ExportId,
+    string PackageVersion,
+    int PartCount,
+    int FerryConnectionCount);
+
 public sealed record ExportResult(
     string ScsArchivePath,
     string StagingDir,
@@ -87,7 +124,19 @@ public sealed record ExportResult(
     int IconicBridgeCount = 0,
     int HighwayGantryCount = 0,
     int UrbanBlockTileCount = 0,
-    int BusBayCount = 0);
+    int BusBayCount = 0,
+    string AtlasWorldName = "",
+    string PartTag = "",
+    int SectorOffsetX = 0,
+    int SectorOffsetZ = 0,
+    int[][]? EmittedSectors = null,
+    string GatewayFerryToken = "",
+    string GatewayFerryName = "",
+    float BoundsMinX = 0f,
+    float BoundsMaxX = 0f,
+    float BoundsMinZ = 0f,
+    float BoundsMaxZ = 0f,
+    float[]? SpawnRotation = null);
 
 public sealed record GraphReachabilityReport(
     bool StarterHubConnectedToRoadGraph,
@@ -105,7 +154,7 @@ public sealed record GraphReachabilityReport(
 
 public static class ScsMapBuilder
 {
-    public const string ExporterVersion = "0.12.0";
+    public const string ExporterVersion = "0.15.0";
 
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
 
@@ -245,8 +294,20 @@ public static class ScsMapBuilder
         string gameTarget = "ets2",
         string? gameDir = null,
         bool requireInstalledGame = true,
-        int? buildingBudgetPerTile = null)
+        int? buildingBudgetPerTile = null,
+        AtlasPartOptions? atlasPart = null)
     {
+        if (atlasPart is not null)
+        {
+            var tag = atlasPart.PartTag.Trim().ToLowerInvariant();
+            if (tag.Length != 2 || !tag.All(c => (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z')))
+                throw new ArgumentException($"Invalid atlas PartTag '{atlasPart.PartTag}' (expected 2-char [0-9a-z])");
+            if (string.IsNullOrWhiteSpace(atlasPart.AtlasWorldName)
+                || !atlasPart.AtlasWorldName.All(c => (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'))
+                throw new ArgumentException($"Invalid AtlasWorldName '{atlasPart.AtlasWorldName}'");
+            atlasPart = atlasPart with { PartTag = tag };
+        }
+        var partTag = atlasPart?.PartTag;
         var target = GameProbe.NormalizeGameTarget(gameTarget);
         // Normalize high-altitude plateaus & extreme alpine elevations (e.g. Gotthard Alps 1425m, Andes, Denver)
         // into ETS2's safe vertical coordinate envelope [12m, 612m] so the engine NEVER logs
@@ -854,7 +915,7 @@ public static class ScsMapBuilder
                         "village" => 2,
                         _ => 3,
                     };
-                    var tok = MakeCityToken(ea.Name, ea.Id, usedCityTokens);
+                    var tok = MakeCityToken(ea.Name, ea.Id, usedCityTokens, partTag);
                     var cy = tile.Elevation?.Sample((float)ea.X, (float)ea.Y, 4000f) ?? 0f;
                     var wx = (float)ea.X + offX;
                     var wz = (float)ea.Y + offZ;
@@ -928,7 +989,7 @@ public static class ScsMapBuilder
                     }
                 }
             }
-            var fallbackTok = MakeCityToken(modName, 1, usedCityTokens);
+            var fallbackTok = MakeCityToken(modName, 1, usedCityTokens, partTag);
             citiesToPlace.Add(new CityRecord(fallbackTok, modName, cityX, cityY, cityZ, 0, fallbackTile, fallbackOffX, fallbackOffZ));
         }
 
@@ -1014,7 +1075,8 @@ public static class ScsMapBuilder
             defaultCountryId,
             starterComponent,
             hubRes.HubJunction,
-            hubRes.StarterGaragePos);
+            hubRes.StarterGaragePos,
+            partTag);
         attachedJunctionConnections += companyRes.Attachments;
         roadCount += companyRes.AddedRoads;
 
@@ -1122,8 +1184,24 @@ public static class ScsMapBuilder
 
         var reachability = VerifyStarterHubGraphReachability(map, osmRoadUids);
 
-        // ONLY place Ferry Ports when geographically appropriate (actual coastal/maritime sea or OSM ferry_terminal!)
-        var ferryPorts = PlaceFerryPortsIfMaritime(graph, citiesToPlace, urbanLook, defaultCountryId, starterComponent);
+        // Place maritime Ferry Ports (or in Multi-Part Global Atlas mode, always guarantee a connected
+        // International Gateway Ferry Port `p<tag>_gw` so EVERY region links cleanly across sea lanes!)
+        var ferryPorts = PlaceFerryPortsIfMaritime(graph, citiesToPlace, urbanLook, defaultCountryId, starterComponent, partTag);
+        if (atlasPart is not null && ferryPorts.Count == 0)
+        {
+            var gw = PlaceAtlasGatewayFerryPort(
+                graph, citiesToPlace, urbanLook, defaultCountryId, starterComponent,
+                atlasPart.PartTag, atlasPart.DisplayTitle ?? modName);
+            if (gw.HasValue)
+            {
+                ferryPorts.Add(gw.Value);
+            }
+            else if (assets.GameFound)
+            {
+                throw new InvalidOperationException(
+                    $"Failed to place a connected International Gateway Ferry Port (p{atlasPart.PartTag}_gw) for 1:19 Global Atlas part '{atlasPart.DisplayTitle ?? modName}'; refusing to export a disconnected Atlas part.");
+            }
+        }
 
         // Refresh starterComponent, bridge nearby major road components into it, and prune ALL unreachable
         // disconnected road islands so 100% of roads on the map are genuinely linked and drivable!
@@ -1476,7 +1554,10 @@ public static class ScsMapBuilder
         // corner buildings, Living City details (parks, playgrounds, pitches, plazas, walkways, footbridges,
         // walkway tunnels, parking lots, driveways, dynamic street/highway signs, living pedestrian/train movers),
         // water sub-patches, and rails.
-        var customAssetRegistry = new ProceduralBuildingGenerator.CustomAssetRegistry(stagingDir);
+        var customAssetRegistry = new ProceduralBuildingGenerator.CustomAssetRegistry(
+            stagingDir,
+            partTag: partTag,
+            emitSharedMaterials: atlasPart is null);
         var proceduralBuildingCount = 0;
         var proceduralBlockCount = 0;
         var groundBlockCount = 0;
@@ -1766,21 +1847,51 @@ public static class ScsMapBuilder
             map, assets, tunnelRoadUids, isLhdRegion, spawnPos2D);
         placedSignCount = map.MapItems.Values.OfType<TruckLib.ScsMap.Sign>().Count();
 
+        // In Multi-Part 1:19 Global Atlas mode, rigidly translate ALL nodes, start pose, and world bounds
+        // into the part's non-overlapping ocean-compressed sector slot right BEFORE KDOP & Map.Save()!
+        if (atlasPart is not null && (atlasPart.SectorOffsetX != 0 || atlasPart.SectorOffsetZ != 0))
+        {
+            var shift = new Vector3(atlasPart.SectorOffsetX * 4000f, 0f, atlasPart.SectorOffsetZ * 4000f);
+            TranslateMapRigidly(map, shift);
+            map.StartPosition += shift;
+            spawnPose = spawnPose with { Position = spawnPose.Position + shift };
+            if (bounds.HasPoints)
+            {
+                bounds.MinX += shift.X;
+                bounds.MaxX += shift.X;
+                bounds.MinZ += shift.Z;
+                bounds.MaxZ += shift.Z;
+            }
+        }
+
         // Populate verified road/prefab PMD Looks & Variants AND real 5-axis KDOP bounding volumes
         // on EVERY MapItem (TruckLib defaults Kdop to [1..2] at the origin, which causes ETS2 to frustum-cull
         // and physics-cull the entire world outside (0,0) unless computed before Save!).
         FinalizeMapAppearancesAndKdop(map, assets, prefabCache, defaultCountryId, customAssetRegistry.ModelBounds);
 
+        var targetMapName = atlasPart?.AtlasWorldName ?? modName;
         var mapDir = Path.Combine(stagingDir, "map");
         Directory.CreateDirectory(mapDir);
-        map.Save(mapDir, modName);
+        map.Save(mapDir, targetMapName);
 
-        // Complete standalone calibrated def/map_data.sii for world map & GPS (ETS2 1.62 schema, UTF-8 no BOM)
+        var emittedSectors = CollectEmittedSectorCoords(Path.Combine(mapDir, targetMapName));
+        if (atlasPart is not null)
+        {
+            // Core pack (`wf_earth19_core_ets2.scs`) owns the single shared `.mbd` header and calibrated `def/map_data.sii`
+            // so multiple regional `.scs` part packs have 100% disjoint file paths and never overwrite one another!
+            var partMbd = Path.Combine(mapDir, $"{targetMapName}.mbd");
+            if (File.Exists(partMbd)) File.Delete(partMbd);
+        }
+
         Directory.CreateDirectory(Path.Combine(stagingDir, "def"));
-        File.WriteAllText(
-            Path.Combine(stagingDir, "def", "map_data.sii"),
-            BuildCalibratedMapDataSii(bounds),
-            Utf8NoBom);
+        if (atlasPart is null)
+        {
+            // Complete standalone calibrated def/map_data.sii for world map & GPS (ETS2 1.62 schema, UTF-8 no BOM)
+            File.WriteAllText(
+                Path.Combine(stagingDir, "def", "map_data.sii"),
+                BuildCalibratedMapDataSii(bounds),
+                Utf8NoBom);
+        }
 
         var emittedCompanyPairs = new HashSet<(string Company, string City)>();
         foreach (var cp in companyRes.Placements)
@@ -1794,11 +1905,10 @@ public static class ScsMapBuilder
                 Utf8NoBom);
         }
 
-        if (ferryPorts.Count == 2)
+        if (ferryPorts.Count >= 1)
         {
             var defFerryDir = Path.Combine(stagingDir, "def", "ferry");
-            var defConnDir = Path.Combine(defFerryDir, "connection");
-            Directory.CreateDirectory(defConnDir);
+            Directory.CreateDirectory(defFerryDir);
             foreach (var fp in ferryPorts)
             {
                 var safeFerryName = SanitizeSiiString(fp.DisplayName);
@@ -1811,16 +1921,21 @@ public static class ScsMapBuilder
                     $"ferry_data: ferry.{fp.Token}\n{{\n\tferry_name: \"{safeFerryName}\"\n\tferry_name_localized: \"{safeFerryName}\"\n}}\n",
                     Utf8NoBom);
             }
-            var (pa, pb) = (ferryPorts[0], ferryPorts[1]);
-            // ETS2 requires unit name `conn.<source>.<dest>` (NOT `ferry.conn.<source>.<dest>`)!
-            File.WriteAllText(
-                Path.Combine(defConnDir, $"{pa.Token}_{pb.Token}.sii"),
-                $"SiiNunit\n{{\nferry_connection : conn.{pa.Token}.{pb.Token}\n{{\n\tprice: 250\n\ttime: 120\n\tdistance: 40\n}}\n}}\n",
-                Utf8NoBom);
-            File.WriteAllText(
-                Path.Combine(defConnDir, $"{pb.Token}_{pa.Token}.sii"),
-                $"SiiNunit\n{{\nferry_connection : conn.{pb.Token}.{pa.Token}\n{{\n\tprice: 250\n\ttime: 120\n\tdistance: 40\n}}\n}}\n",
-                Utf8NoBom);
+            if (ferryPorts.Count == 2)
+            {
+                var defConnDir = Path.Combine(defFerryDir, "connection");
+                Directory.CreateDirectory(defConnDir);
+                var (pa, pb) = (ferryPorts[0], ferryPorts[1]);
+                // ETS2 requires unit name `conn.<source>.<dest>` (NOT `ferry.conn.<source>.<dest>`)!
+                File.WriteAllText(
+                    Path.Combine(defConnDir, $"{pa.Token}_{pb.Token}.sii"),
+                    $"SiiNunit\n{{\nferry_connection : conn.{pa.Token}.{pb.Token}\n{{\n\tprice: 250\n\ttime: 120\n\tdistance: 40\n}}\n}}\n",
+                    Utf8NoBom);
+                File.WriteAllText(
+                    Path.Combine(defConnDir, $"{pb.Token}_{pa.Token}.sii"),
+                    $"SiiNunit\n{{\nferry_connection : conn.{pb.Token}.{pa.Token}\n{{\n\tprice: 250\n\ttime: 120\n\tdistance: 40\n}}\n}}\n",
+                    Utf8NoBom);
+            }
         }
 
         var defCityDir = Path.Combine(stagingDir, "def", "city");
@@ -1849,9 +1964,13 @@ public static class ScsMapBuilder
         var exportId = Convert.ToHexString(RandomNumberGenerator.GetBytes(6)).ToLowerInvariant();
         var packageVersion = $"{ExporterVersion}-wf.{exportId}";
 
+        var manifestDisplayName = atlasPart is not null
+            ? $"WorldForge 1:19 Atlas [{atlasPart.PartTag.ToUpperInvariant()}]: {SanitizeSiiString(atlasPart.DisplayTitle ?? modName)}"
+            : $"WorldForge ({target.ToUpperInvariant()}): {SanitizeSiiString(modName)}";
+
         File.WriteAllText(
             Path.Combine(stagingDir, "manifest.sii"),
-            $"SiiNunit\n{{\nmod_package : .package_name\n{{\n\tpackage_version: \"{packageVersion}\"\n\tdisplay_name: \"WorldForge ({target.ToUpperInvariant()}): {SanitizeSiiString(modName)}\"\n\tauthor: \"WorldForge\"\n\tcategory[]: \"map\"\n\tdescription_file: \"description.txt\"\n}}\n}}\n",
+            $"SiiNunit\n{{\nmod_package : .package_name\n{{\n\tpackage_version: \"{packageVersion}\"\n\tdisplay_name: \"{manifestDisplayName}\"\n\tauthor: \"WorldForge\"\n\tcategory[]: \"map\"\n\tdescription_file: \"description.txt\"\n}}\n}}\n",
             Utf8NoBom);
 
         File.WriteAllText(
@@ -1890,6 +2009,13 @@ public static class ScsMapBuilder
             ? Math.Round(100.0 * buildingCount / sourceBuildingCount, 1)
             : 100.0;
         var spawnArr = new[] { spawnPose.Position.X, spawnPose.Position.Y, spawnPose.Position.Z };
+        var spawnRotArr = new[] { spawnPose.Rotation.X, spawnPose.Rotation.Y, spawnPose.Rotation.Z, spawnPose.Rotation.W };
+        var gatewayFerryToken = ferryPorts.Count > 0 ? ferryPorts[0].Token : "";
+        var gatewayFerryName = ferryPorts.Count > 0 ? ferryPorts[0].DisplayName : "";
+        var boundsMinX = bounds.HasPoints ? bounds.MinX : (atlasPart?.SectorOffsetX ?? 0) * 4000f;
+        var boundsMaxX = bounds.HasPoints ? bounds.MaxX : boundsMinX + 4000f;
+        var boundsMinZ = bounds.HasPoints ? bounds.MinZ : (atlasPart?.SectorOffsetZ ?? 0) * 4000f;
+        var boundsMaxZ = bounds.HasPoints ? bounds.MaxZ : boundsMinZ + 4000f;
         var survivingRoads = map.MapItems.Values.OfType<Road>().ToList();
         var multilaneRoadCount = survivingRoads.Count(r => GetRoadLaneCount(r.RoadType.ToString()) >= 2);
         var sidewalkRoadCount = survivingRoads.Count(r =>
@@ -1993,7 +2119,19 @@ public static class ScsMapBuilder
             unassigned_garage_count = reachability.UnassignedGarageCount,
             spawn_anchor_type = spawnPose.AnchorType,
             spawn_position = spawnArr,
+            spawn_rotation = spawnRotArr,
             spawn_ground_clearance_m = spawnPose.GroundClearanceM,
+            atlas_world_name = atlasPart?.AtlasWorldName ?? "",
+            part_tag = atlasPart?.PartTag ?? "",
+            sector_offset_x = atlasPart?.SectorOffsetX ?? 0,
+            sector_offset_z = atlasPart?.SectorOffsetZ ?? 0,
+            emitted_sectors = emittedSectors,
+            gateway_ferry_token = gatewayFerryToken,
+            gateway_ferry_name = gatewayFerryName,
+            bounds_min_x = boundsMinX,
+            bounds_max_x = boundsMaxX,
+            bounds_min_z = boundsMinZ,
+            bounds_max_z = boundsMaxZ,
             certification_status = "unverified_runtime",
             playable_certified = false,
             sha256 = sha256Hex,
@@ -2077,7 +2215,444 @@ public static class ScsMapBuilder
             iconicBridgeCount,
             highwayGantryCount,
             urbanBlockTileCount,
-            busBayCount);
+            busBayCount,
+            atlasPart?.AtlasWorldName ?? "",
+            atlasPart?.PartTag ?? "",
+            atlasPart?.SectorOffsetX ?? 0,
+            atlasPart?.SectorOffsetZ ?? 0,
+            emittedSectors,
+            gatewayFerryToken,
+            gatewayFerryName,
+            boundsMinX,
+            boundsMaxX,
+            boundsMinZ,
+            boundsMaxZ,
+            spawnRotArr);
+    }
+
+    /// <summary>
+    /// Builds the lightweight shared Core archive (`{atlasWorld}_core_{target}.scs`) for a
+    /// Multi-Part 1:19 Global Atlas: owns the single shared `.mbd` map header, union-calibrated
+    /// `def/map_data.sii`, shared 1024px DXT5 PBR wall/roof/night/ground/seawall textures, and
+    /// real cross-part ocean ferry connections linking ONLY currently installed parts.
+    /// </summary>
+    private static bool IsValidAtlasPartTag(string? tag) =>
+        !string.IsNullOrEmpty(tag)
+        && tag.Length == 2
+        && tag.All(c => (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z'));
+
+    private static bool IsValidAtlasGatewayToken(string? token, string partTag) =>
+        IsValidAtlasPartTag(partTag)
+        && !string.IsNullOrEmpty(token)
+        && token.Length >= 5
+        && token.Length <= 16
+        && token.StartsWith($"p{partTag}_", StringComparison.Ordinal)
+        && token.All(c => (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_');
+
+    private static string ResolveContainedCorePath(string rootDirFull, params string[] relSegments)
+    {
+        var baseFull = Path.GetFullPath(rootDirFull);
+        if (!baseFull.EndsWith(Path.DirectorySeparatorChar))
+            baseFull += Path.DirectorySeparatorChar;
+        var cur = baseFull;
+        foreach (var rawSeg in relSegments)
+        {
+            var seg = Path.GetFileName(rawSeg);
+            if (string.IsNullOrWhiteSpace(seg)
+                || seg != rawSeg
+                || seg is "." or ".."
+                || seg.IndexOfAny(['/', '\\', ':', '\0']) >= 0)
+            {
+                throw new ArgumentException($"Unsafe Core path segment '{rawSeg}'");
+            }
+            cur = Path.Combine(cur, seg);
+        }
+        var full = Path.GetFullPath(cur);
+        var cmp = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        if (!full.StartsWith(baseFull, cmp))
+        {
+            throw new InvalidOperationException($"Resolved Core output path '{full}' escapes '{baseFull}'");
+        }
+        return full;
+    }
+
+    public static AtlasCoreExportResult ExportAtlasCore(
+        AtlasCoreManifest coreManifest,
+        string outDir,
+        string gameTarget = "ets2")
+    {
+        var target = GameProbe.NormalizeGameTarget(gameTarget);
+        var atlasWorld = coreManifest.AtlasWorldName?.Trim().ToLowerInvariant() ?? "";
+        if (string.IsNullOrWhiteSpace(atlasWorld)
+            || atlasWorld.Length > 24
+            || !atlasWorld.All(c => (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'))
+        {
+            throw new ArgumentException($"Invalid atlas_world name '{coreManifest.AtlasWorldName}'");
+        }
+        if (coreManifest.Parts is null || coreManifest.Parts.Count == 0)
+        {
+            throw new ArgumentException("AtlasCoreManifest must contain at least one installed part");
+        }
+
+        // NEW-P0-01: Validate the ENTIRE Core manifest (tags, gateway token grammar & ownership,
+        // uniqueness) BEFORE creating staging directories or writing any file on disk!
+        var seenTags = new HashSet<string>(StringComparer.Ordinal);
+        var seenGateways = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var p in coreManifest.Parts)
+        {
+            if (!IsValidAtlasPartTag(p.PartTag))
+                throw new ArgumentException($"Invalid Atlas part_tag '{p.PartTag}' (expected 2 lowercase alphanumeric chars)");
+            if (!seenTags.Add(p.PartTag))
+                throw new ArgumentException($"Duplicate Atlas part_tag 'p{p.PartTag}' in Core manifest");
+            if (!IsValidAtlasGatewayToken(p.GatewayFerryToken, p.PartTag))
+                throw new ArgumentException(
+                    $"Invalid or unowned gateway_ferry_token '{p.GatewayFerryToken}' for part 'p{p.PartTag}' (expected 'p{p.PartTag}_<alnum>')");
+            if (!seenGateways.Add(p.GatewayFerryToken))
+                throw new ArgumentException($"Duplicate gateway_ferry_token '{p.GatewayFerryToken}' in Core manifest");
+        }
+
+        var outDirFull = Path.GetFullPath(outDir);
+        var stagingName = Path.GetFileName($"{atlasWorld}_core_{target}_staging");
+        var stagingDir = ResolveContainedCorePath(outDirFull, stagingName);
+        if (Directory.Exists(stagingDir))
+        {
+            Directory.Delete(stagingDir, recursive: true);
+        }
+        Directory.CreateDirectory(stagingDir);
+
+        // 1. Emit shared 1024px DXT5 PBR building, roof, night, neon, LED, gantry & ground/seawall materials ONCE
+        var sharedReg = new ProceduralBuildingGenerator.CustomAssetRegistry(
+            stagingDir, partTag: null, emitSharedMaterials: true);
+        sharedReg.EnsureSharedMaterialsWritten();
+        CityGroundDecalBuilder.EnsureGroundMaterialsWritten(sharedReg);
+
+        // 2. Emit shared `.mbd` header (`NormalScale = 19`) pointing StartPosition at the first active part's grounded spawn
+        var first = coreManifest.Parts[0];
+        var startPos = first.SpawnPosition is { Length: >= 3 }
+            ? new Vector3(first.SpawnPosition[0], first.SpawnPosition[1], first.SpawnPosition[2])
+            : new Vector3(2000f, 15f, 2000f);
+        var startRot = first.SpawnRotation is { Length: >= 4 }
+            ? new Quaternion(first.SpawnRotation[0], first.SpawnRotation[1], first.SpawnRotation[2], first.SpawnRotation[3])
+            : Quaternion.Identity;
+        var map = new Map
+        {
+            NormalScale = 19,
+            CityScale = 1,
+            StartPosition = startPos,
+            StartRotation = startRot,
+        };
+        var mapDir = ResolveContainedCorePath(stagingDir, "map");
+        Directory.CreateDirectory(mapDir);
+        map.Save(mapDir, atlasWorld);
+        // Core owns ONLY `{atlasWorld}.mbd` — never any sector files (parts own all sectors!)
+        var emptySectorDir = ResolveContainedCorePath(mapDir, atlasWorld);
+        if (Directory.Exists(emptySectorDir))
+        {
+            Directory.Delete(emptySectorDir, recursive: true);
+        }
+
+        // 3. Emit union-calibrated def/map_data.sii covering every active part on the ocean-compressed 1:19 grid
+        var unionBounds = new BoundsTracker();
+        foreach (var p in coreManifest.Parts)
+        {
+            unionBounds.Include(p.BoundsMinX, p.BoundsMinZ);
+            unionBounds.Include(p.BoundsMaxX, p.BoundsMaxZ);
+        }
+        var defDir = ResolveContainedCorePath(stagingDir, "def");
+        Directory.CreateDirectory(defDir);
+        File.WriteAllText(
+            ResolveContainedCorePath(defDir, "map_data.sii"),
+            BuildCalibratedMapDataSii(unionBounds),
+            Utf8NoBom);
+
+        // 4. Emit bidirectional cross-part sea ferry connections between validated active gateway ports
+        var activePorts = coreManifest.Parts.ToList();
+        var ferryConnCount = 0;
+        if (activePorts.Count >= 2)
+        {
+            var connDir = ResolveContainedCorePath(stagingDir, "def", "ferry", "connection");
+            Directory.CreateDirectory(connDir);
+            var addedPairs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            void EmitLink(AtlasCorePartSpec a, AtlasCorePartSpec b)
+            {
+                if (string.Equals(a.GatewayFerryToken, b.GatewayFerryToken, StringComparison.OrdinalIgnoreCase)) return;
+                var lo = string.CompareOrdinal(a.GatewayFerryToken, b.GatewayFerryToken) < 0 ? a.GatewayFerryToken : b.GatewayFerryToken;
+                var hi = lo == a.GatewayFerryToken ? b.GatewayFerryToken : a.GatewayFerryToken;
+                if (!addedPairs.Add($"{lo}|{hi}")) return;
+
+                var km = Math.Max(40, (int)Math.Round(HaversineKm(a.OriginLat, a.OriginLon, b.OriginLat, b.OriginLon)));
+                var distGame = Math.Clamp(km / 19, 25, 1200);
+                var timeMin = Math.Clamp(km / 22, 60, 1440);
+                var price = Math.Clamp(km / 8, 180, 2400);
+
+                var abFile = ResolveContainedCorePath(connDir, $"{a.GatewayFerryToken}_{b.GatewayFerryToken}.sii");
+                var baFile = ResolveContainedCorePath(connDir, $"{b.GatewayFerryToken}_{a.GatewayFerryToken}.sii");
+                File.WriteAllText(
+                    abFile,
+                    $"SiiNunit\n{{\nferry_connection : conn.{a.GatewayFerryToken}.{b.GatewayFerryToken}\n{{\n\tprice: {price}\n\ttime: {timeMin}\n\tdistance: {distGame}\n}}\n}}\n",
+                    Utf8NoBom);
+                File.WriteAllText(
+                    baFile,
+                    $"SiiNunit\n{{\nferry_connection : conn.{b.GatewayFerryToken}.{a.GatewayFerryToken}\n{{\n\tprice: {price}\n\ttime: {timeMin}\n\tdistance: {distGame}\n}}\n}}\n",
+                    Utf8NoBom);
+                ferryConnCount += 2;
+            }
+
+            if (activePorts.Count <= 10)
+            {
+                for (var i = 0; i < activePorts.Count; i++)
+                {
+                    for (var j = i + 1; j < activePorts.Count; j++)
+                    {
+                        EmitLink(activePorts[i], activePorts[j]);
+                    }
+                }
+            }
+            else
+            {
+                // Cyclic global ring guarantees 100% single-component connectivity + nearest 4 neighbors per port
+                for (var i = 0; i < activePorts.Count; i++)
+                {
+                    EmitLink(activePorts[i], activePorts[(i + 1) % activePorts.Count]);
+                    var nearest = activePorts
+                        .Where((_, idx) => idx != i)
+                        .OrderBy(o => HaversineKm(activePorts[i].OriginLat, activePorts[i].OriginLon, o.OriginLat, o.OriginLon))
+                        .Take(4);
+                    foreach (var nb in nearest)
+                    {
+                        EmitLink(activePorts[i], nb);
+                    }
+                }
+            }
+        }
+
+        // 5. Manifest, description, attribution & atomic zip
+        var exportId = Convert.ToHexString(RandomNumberGenerator.GetBytes(6)).ToLowerInvariant();
+        var packageVersion = $"{ExporterVersion}-wf.{exportId}";
+        var partNames = string.Join(", ", coreManifest.Parts.Select(p => p.Label));
+        File.WriteAllText(
+            ResolveContainedCorePath(stagingDir, "manifest.sii"),
+            $"SiiNunit\n{{\nmod_package : .package_name\n{{\n\tpackage_version: \"{packageVersion}\"\n\tdisplay_name: \"WorldForge 1:19 Global Atlas [CORE — {coreManifest.Parts.Count} Parts]\"\n\tauthor: \"WorldForge\"\n\tcategory[]: \"map\"\n\tdescription_file: \"description.txt\"\n}}\n}}\n",
+            Utf8NoBom);
+        File.WriteAllText(
+            ResolveContainedCorePath(stagingDir, "description.txt"),
+            $"WorldForge 1:19 Global Multi-Part Atlas Core Pack ({target.ToUpperInvariant()}, v{ExporterVersion}, build {exportId}).\nShared map header (/map/{atlasWorld}.mbd), union GPS calibration, shared 1024px DXT5 PBR materials, and {ferryConnCount / 2} bidirectional sea ferry routes connecting:\n{partNames}\n",
+            Utf8NoBom);
+        File.WriteAllText(
+            ResolveContainedCorePath(stagingDir, "ATTRIBUTION.txt"),
+            "WorldForge 1:19 Global Multi-Part Atlas — Dataset Attribution\n============================================================\n- OpenStreetMap contributors (ODbL 1.0)\n- Copernicus DEM / Mapzen Terrarium Elevation\n- Natural Earth 50m Cultural Vectors (Public Domain)\n",
+            Utf8NoBom);
+
+        Directory.CreateDirectory(outDirFull);
+        var scsFileName = Path.GetFileName($"{atlasWorld}_core_{target}.scs");
+        var scsPath = ResolveContainedCorePath(outDirFull, scsFileName);
+        var tmpScsPath = ResolveContainedCorePath(outDirFull, Path.GetFileName($"{scsFileName}.{Guid.NewGuid():N}.tmp"));
+        using (var zipStream = new FileStream(tmpScsPath, FileMode.Create))
+        using (var archive = new ZipArchive(zipStream, ZipArchiveMode.Create))
+        {
+            foreach (var filePath in Directory.GetFiles(stagingDir, "*", SearchOption.AllDirectories))
+            {
+                var relPath = Path.GetRelativePath(stagingDir, filePath).Replace('\\', '/');
+                archive.CreateEntryFromFile(filePath, relPath, CompressionLevel.NoCompression);
+            }
+        }
+        File.Move(tmpScsPath, scsPath, overwrite: true);
+
+        string sha256Hex;
+        using (var fs = File.OpenRead(scsPath))
+        {
+            sha256Hex = Convert.ToHexString(SHA256.HashData(fs)).ToLowerInvariant();
+        }
+        var metaPath = ResolveContainedCorePath(outDirFull, Path.GetFileName($"{scsFileName}.meta.json"));
+        var metaJson = JsonSerializer.Serialize(new
+        {
+            atlas_world = atlasWorld,
+            game_target = target,
+            exporter_version = ExporterVersion,
+            export_id = exportId,
+            package_version = packageVersion,
+            part_count = coreManifest.Parts.Count,
+            ferry_connection_count = ferryConnCount,
+            sha256 = sha256Hex,
+            generated_at_utc = DateTime.UtcNow.ToString("O"),
+        }, new JsonSerializerOptions { WriteIndented = true });
+        File.WriteAllText(metaPath, metaJson, Utf8NoBom);
+
+        return new AtlasCoreExportResult(
+            scsPath,
+            stagingDir,
+            atlasWorld,
+            target,
+            sha256Hex,
+            metaPath,
+            exportId,
+            packageVersion,
+            coreManifest.Parts.Count,
+            ferryConnCount);
+    }
+
+    private static double HaversineKm(double lat1, double lon1, double lat2, double lon2)
+    {
+        const double r = 6371.0;
+        var dLat = (lat2 - lat1) * Math.PI / 180.0;
+        var dLon = (lon2 - lon1) * Math.PI / 180.0;
+        var a = Math.Sin(dLat * 0.5) * Math.Sin(dLat * 0.5)
+            + Math.Cos(lat1 * Math.PI / 180.0) * Math.Cos(lat2 * Math.PI / 180.0)
+            * Math.Sin(dLon * 0.5) * Math.Sin(dLon * 0.5);
+        return 2.0 * r * Math.Atan2(Math.Sqrt(a), Math.Sqrt(Math.Max(0.0, 1.0 - a)));
+    }
+
+    public static void TranslateMapRigidly(Map map, Vector3 shift)
+    {
+        var seen = new HashSet<INode>(ReferenceEqualityComparer.Instance);
+        var orderedNodes = new List<INode>();
+        void Collect(INode? n)
+        {
+            if (n is not null && seen.Add(n))
+            {
+                orderedNodes.Add(n);
+            }
+        }
+        foreach (var n in map.Nodes.Values) Collect(n);
+        foreach (var item in map.MapItems.Values)
+        {
+            switch (item)
+            {
+                case SingleNodeItem sni:
+                    Collect(sni.Node);
+                    break;
+                case PolylineItem pli:
+                    Collect(pli.Node);
+                    Collect(pli.ForwardNode);
+                    break;
+                case Prefab pf:
+                    foreach (var pn in pf.Nodes) Collect(pn);
+                    foreach (var sl in pf.SlaveItems)
+                    {
+                        if (sl is SingleNodeItem ss) Collect(ss.Node);
+                        if (sl is Company comp)
+                        {
+                            foreach (var sp in comp.SpawnPoints) Collect(sp.Node);
+                        }
+                    }
+                    break;
+                case PathItem pi:
+                    foreach (var pn in pi.Nodes) Collect(pn);
+                    break;
+                case PolygonItem pg:
+                    foreach (var pn in pg.Nodes) Collect(pn);
+                    break;
+            }
+        }
+
+        // Snapshot every node's exact pre-shift Rotation because rigid translation must be rotation-invariant,
+        // and moving nodes one-by-one can trigger TruckLib's Node.set_Position mid-shift recalculation while
+        // only one endpoint is shifted (which twists rotations and spikes Road.Length -> int32 214748.4m!).
+        var origRotations = new Quaternion[orderedNodes.Count];
+        for (var i = 0; i < orderedNodes.Count; i++)
+        {
+            origRotations[i] = orderedNodes[i].Rotation;
+        }
+
+        // Translate every node atomically (prefer TruckLib's private `position` backing field when available
+        // so zero mid-shift Recalculate side-effects fire; fall back to Position += shift + full restore).
+        var posField = typeof(Node).GetField("position", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+        for (var i = 0; i < orderedNodes.Count; i++)
+        {
+            var n = orderedNodes[i];
+            if (posField is not null && n is Node concreteNode)
+            {
+                posField.SetValue(concreteNode, concreteNode.Position + shift);
+            }
+            else
+            {
+                n.Position += shift;
+            }
+        }
+
+        // Restore exact pre-shift rotations and verify Polyline/Path lengths cleanly once ALL
+        // nodes have arrived at their shifted coordinates! Never silently swallow recalculation errors.
+        for (var i = 0; i < orderedNodes.Count; i++)
+        {
+            orderedNodes[i].Rotation = origRotations[i];
+        }
+        var recalcLenMethod = typeof(PolylineItem).GetMethod(
+            "RecalculateLength",
+            System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+        foreach (var item in map.MapItems.Values)
+        {
+            if (item is PolylineItem pli)
+            {
+                try
+                {
+                    if (recalcLenMethod is not null) recalcLenMethod.Invoke(pli, null);
+                    else pli.Recalculate();
+                }
+                catch (Exception ex)
+                {
+                    throw new InvalidOperationException(
+                        $"Rigid translation failed to recalculate {item.GetType().Name} UID 0x{item.Uid:X}: {ex.Message}", ex);
+                }
+                if (!float.IsFinite(pli.Length) || (pli is Road && pli.Length > 999f))
+                {
+                    throw new InvalidOperationException(
+                        $"Rigid translation produced invalid {item.GetType().Name} length {pli.Length} on UID 0x{item.Uid:X}");
+                }
+            }
+            else if (item is Mover mv)
+            {
+                try
+                {
+                    mv.Recalculate();
+                }
+                catch (Exception ex)
+                {
+                    throw new InvalidOperationException(
+                        $"Rigid translation failed to recalculate Mover UID 0x{item.Uid:X}: {ex.Message}", ex);
+                }
+                if (mv.Lengths.Any(l => !float.IsFinite(l) || l < 0f))
+                {
+                    throw new InvalidOperationException(
+                        $"Rigid translation produced non-finite Mover path length on UID 0x{item.Uid:X}");
+                }
+            }
+        }
+
+        // Rebuild Map.Sectors strictly from the translated node positions so Map.Save() writes ONLY
+        // the shifted sectors and drops the original unshifted (0,0) sector keys!
+        map.Sectors.Clear();
+        foreach (var n in orderedNodes)
+        {
+            var sc = Map.GetSectorOfCoordinate(n.Position);
+            if (!map.Sectors.ContainsKey(sc))
+            {
+                map.AddSector(sc);
+            }
+        }
+    }
+
+    private static int[][] CollectEmittedSectorCoords(string mapSectorsDir)
+    {
+        if (!Directory.Exists(mapSectorsDir)) return [];
+        var list = new List<int[]>();
+        foreach (var f in Directory.GetFiles(mapSectorsDir, "sec*.base"))
+        {
+            var stem = Path.GetFileNameWithoutExtension(f); // sec+0000+0000
+            if (stem.Length >= 13 && stem.StartsWith("sec", StringComparison.OrdinalIgnoreCase))
+            {
+                var rest = stem[3..];
+                var splitIdx = rest.IndexOfAny(['+', '-'], 1);
+                if (splitIdx > 0
+                    && int.TryParse(rest[..splitIdx], NumberStyles.Integer, CultureInfo.InvariantCulture, out var sx)
+                    && int.TryParse(rest[splitIdx..], NumberStyles.Integer, CultureInfo.InvariantCulture, out var sz))
+                {
+                    list.Add([sx, sz]);
+                }
+            }
+        }
+        list.Sort((a, b) => a[0] != b[0] ? a[0].CompareTo(b[0]) : a[1].CompareTo(b[1]));
+        return [.. list];
     }
 
     public static bool IsFuelOrRestProp(string? kind) =>
@@ -2183,14 +2758,14 @@ public static class ScsMapBuilder
         static string F(float v) => v.ToString("F1", CultureInfo.InvariantCulture);
 
         var maxSpan = MathF.Max(spanX, spanZ);
-        var z4 = MathF.Max(220f, MathF.Min(900f, maxSpan * 0.08f));
-        var z5 = MathF.Max(520f, MathF.Min(2400f, maxSpan * 0.18f));
-        var z6 = MathF.Max(1200f, MathF.Min(7000f, maxSpan * 0.42f));
-        var z7 = MathF.Max(2600f, MathF.Min(20000f, maxSpan * 0.95f));
-        var p4 = MathF.Max(18f, MathF.Min(70f, z4 * 0.08f));
-        var p5 = MathF.Max(36f, MathF.Min(180f, z5 * 0.08f));
-        var p6 = MathF.Max(75f, MathF.Min(420f, z6 * 0.08f));
-        var p7 = MathF.Max(150f, MathF.Min(950f, z7 * 0.08f));
+        var z4 = MathF.Max(220f, MathF.Min(maxSpan > 40000f ? 2800f : 900f, maxSpan * 0.08f));
+        var z5 = MathF.Max(520f, MathF.Min(maxSpan > 40000f ? 8500f : 2400f, maxSpan * 0.18f));
+        var z6 = MathF.Max(1200f, MathF.Min(maxSpan > 40000f ? 24000f : 7000f, maxSpan * 0.42f));
+        var z7 = MathF.Max(2600f, MathF.Min(maxSpan > 40000f ? 75000f : 20000f, maxSpan * 0.95f));
+        var p4 = MathF.Max(18f, MathF.Min(maxSpan > 40000f ? 180f : 70f, z4 * 0.08f));
+        var p5 = MathF.Max(36f, MathF.Min(maxSpan > 40000f ? 450f : 180f, z5 * 0.08f));
+        var p6 = MathF.Max(75f, MathF.Min(maxSpan > 40000f ? 1200f : 420f, z6 * 0.08f));
+        var p7 = MathF.Max(150f, MathF.Min(maxSpan > 40000f ? 2800f : 950f, z7 * 0.08f));
 
         return
             "SiiNunit\n{\nmap_data : .map.data {\n"
@@ -3558,9 +4133,25 @@ public static class ScsMapBuilder
             }
         }
 
-        var (garConnected, garRoads, garPrefabs, garTraversed, garVisitedPrefabs) = garages.Count > 0
-            ? CheckPrefabReachesRoadGraph(garages[0], osmRoadUids, slavePrefabUids, lanedRoadLooks)
-            : (false, 0, 0, false, new HashSet<ulong>());
+        var garConnected = garages.Count > 0;
+        var garRoads = 0;
+        var garPrefabs = 0;
+        var garTraversed = false;
+        var garVisitedPrefabs = new HashSet<ulong>();
+        var minCompaniesPerGarage = garages.Count > 0 ? int.MaxValue : 0;
+
+        foreach (var gp in garages)
+        {
+            var (conn, rds, pfs, trav, visited) = CheckPrefabReachesRoadGraph(
+                gp, osmRoadUids, slavePrefabUids, lanedRoadLooks);
+            garConnected &= conn;
+            garRoads += rds;
+            garPrefabs += pfs;
+            garTraversed |= trav;
+            foreach (var uid in visited) garVisitedPrefabs.Add(uid);
+            var reachedByThisGarage = companies.Count(cp => visited.Contains(cp.Uid));
+            if (reachedByThisGarage < minCompaniesPerGarage) minCompaniesPerGarage = reachedByThisGarage;
+        }
 
         var connectedCompanies = 0;
         var companiesReachableFromGarage = 0;
@@ -3580,6 +4171,7 @@ public static class ScsMapBuilder
         }
 
         var hasPlayableDeliveryRoute = garConnected
+            && minCompaniesPerGarage >= 2
             && companiesReachableFromGarage >= 2
             && unassignedCompanies == 0
             && unassignedGarages == 0;
@@ -3774,7 +4366,7 @@ public static class ScsMapBuilder
         HashSet<ulong>? requiredComponent = null,
         List<Vector2>? avoidPositions = null,
         float minAvoidDist = 0f,
-        int requiredLaneCount = 1)
+        int? requiredLaneCount = 1)
     {
         var matches = new List<(PlacedJunction Junction, List<ushort> FreeArms, float DistSq)>();
         var maxD2 = maxDist * maxDist;
@@ -4038,7 +4630,8 @@ public static class ScsMapBuilder
             float maxDist = 550f,
             HashSet<ulong>? requiredComponent = null,
             List<Vector2>? avoidPositions = null,
-            float minAvoidDist = 0f)
+            float minAvoidDist = 0f,
+            bool allowAnyLane = false)
     {
         INode? bestNode = null;
         var bestIsFwd = false;
@@ -4050,7 +4643,7 @@ public static class ScsMapBuilder
         {
             if (requiredComponent is { Count: > 0 } && !requiredComponent.Contains(rd.Uid))
                 continue;
-            if (GetRoadLaneCount(rd.RoadType.ToString()) != 1)
+            if (!allowAnyLane && GetRoadLaneCount(rd.RoadType.ToString()) != 1)
                 continue;
             graph.OsmRoadMeta.TryGetValue(rd.Uid, out var meta);
 
@@ -4337,9 +4930,11 @@ public static class ScsMapBuilder
         }
 
         // Type B: openNode has ForwardItem=Road, BackwardItem=null.
-        // Place a Cross4 adapter whose non-origin node[2] connects to openNode (via Road adapter -> openNode),
-        // and attach childPrefab.Nodes[childNodeIdx] to non-origin side arm node[1]!
-        var cross4Asset = graph.Cross4Asset;
+        // Pick a matching-lane Cross4 adapter (2-lane Cross2x2_4 when joining a 2-lane road, else 1-lane Cross4)
+        // so zero lane-count mismatches ever occur!
+        var cross4Asset = GetRoadLaneCount(accessLook) >= 2 && graph.Assets.PrefabCross2x2_4 is not null
+            ? graph.Assets.PrefabCross2x2_4
+            : graph.Cross4Asset;
         if (!AssetCatalog.TryGetCachedPrefab(graph.PrefabCache, cross4Asset, out var crossPpd, out var crossPmd)
             || crossPpd is null || crossPpd.Nodes.Count < 4)
             return null;
@@ -6684,6 +7279,82 @@ public static class ScsMapBuilder
         return null;
     }
 
+    private static (PlacedJunction Junction, List<ushort> SideNodes, int Attachments, int AddedRoads)?
+        TryExtendTwoToOneTransitionSpur(
+            RoadGraphState graph,
+            HashSet<ulong> starterComponent,
+            CityRecord city,
+            string twoLaneLook,
+            float spurLengthM = 160f)
+    {
+        if (GetRoadLaneCount(twoLaneLook) != 2) return null;
+        var transAsset = graph.Assets.PrefabCross2x1_3;
+        if (!AssetCatalog.TryGetCachedPrefab(graph.PrefabCache, transAsset, out var transPpd, out var transPmd)
+            || transPpd is null)
+            return null;
+
+        var pair = FindOppositeNodePair(transPpd);
+        if (!pair.HasValue || pair.Value.InIdx != 0) return null;
+        var transLanes = ComputePrefabNodeLaneCounts(transPpd);
+        if (transLanes.Length <= pair.Value.OutIdx || transLanes[0] != 2) return null;
+        var oneLaneSides = pair.Value.SideNodes
+            .Where(s => s < transLanes.Length && transLanes[s] == 1)
+            .ToList();
+        if (oneLaneSides.Count == 0) return null;
+
+        foreach (var j in graph.AllPlacedJunctions)
+        {
+            if (starterComponent.Count > 0 && !starterComponent.Contains(j.Prefab.Uid)) continue;
+            var freeArms = GetFreeNonOriginNodes(j, requiredLaneCount: 2);
+            if (freeArms.Count == 0) continue;
+
+            foreach (var armIdx in freeArms)
+            {
+                var lot = TryComputeDryLotPosAlongArm(
+                    graph, j, armIdx, city.Tile, city.OffX, city.OffZ, [spurLengthM, spurLengthM * 0.75f, spurLengthM * 1.25f], checkClearZones: true)
+                    ?? TryComputeDryLotPosAlongArm(
+                        graph, j, armIdx, city.Tile, city.OffX, city.OffZ, [spurLengthM, spurLengthM * 0.75f, spurLengthM * 1.25f], checkClearZones: false);
+                if (!lot.HasValue) continue;
+
+                var outDir = lot.Value.OutDir2D;
+                var center2D = lot.Value.LotPos2D;
+                var cy = SampleElevAtWorld(city.Tile, center2D.X, center2D.Y, city.OffX, city.OffZ, city.Y);
+                var spanHalf = 0.5f * Vector3.Distance(transPpd.Nodes[pair.Value.InIdx].Position, transPpd.Nodes[pair.Value.OutIdx].Position);
+                var crossYaw = ComputePrefabYawForNode0(transPpd.Nodes[pair.Value.InIdx].Direction, outDir);
+                var node0Pos = new Vector3(center2D.X - outDir.X * spanHalf, cy, center2D.Y - outDir.Y * spanHalf);
+                var cross = Prefab.Add(graph.Map, node0Pos, transAsset!.Token, transPpd, transPmd, Quaternion.CreateFromAxisAngle(Vector3.UnitY, crossYaw));
+                var placed = new PlacedJunction(center2D, cross, transPpd, crossYaw, transLanes);
+
+                try
+                {
+                    var spur = j.Prefab.AppendRoad(armIdx, cross.Nodes[pair.Value.InIdx].Position, twoLaneLook, 14f, 14f);
+                    ConfigureRoadSegment(spur, "primary", false, graph.GrassMat, null, null, null, 0, graph.Assets.IsAts, graph.Assets, isUrban: true);
+                    cross.Attach((ushort)pair.Value.InIdx, spur.ForwardNode);
+                    j.UsedNodes.Add(armIdx);
+                    placed.UsedNodes.Add((ushort)pair.Value.InIdx);
+
+                    graph.AllPlacedJunctions.Add(placed);
+                    graph.CreatedOsmRoads.Add(spur);
+                    graph.OsmRoadUids.Add(spur.Uid);
+                    starterComponent.Add(spur.Uid);
+                    starterComponent.Add(cross.Uid);
+                    ReservePrefabClearance(graph.ReservedZones, node0Pos, transPpd, crossYaw, 45f);
+                    graph.AllRoadSegments2D.Add(new RoadSeg2D(
+                        new Vector2(spur.Node.Position.X, spur.Node.Position.Z),
+                        new Vector2(spur.ForwardNode.Position.X, spur.ForwardNode.Position.Z),
+                        true));
+                    graph.Bounds.Include(center2D.X, center2D.Y);
+                    return (placed, oneLaneSides, 2, 1);
+                }
+                catch
+                {
+                    graph.Map.Delete(cross);
+                }
+            }
+        }
+        return null;
+    }
+
     private static (List<CompanyPlacementRecord> Placements, int Attachments, int AddedRoads) PlaceCompanyDepots(
         RoadGraphState graph,
         List<CityRecord> cities,
@@ -6694,7 +7365,8 @@ public static class ScsMapBuilder
         byte defaultCountryId,
         HashSet<ulong> starterComponent,
         PlacedJunction? hubJunction,
-        Vector3? starterGaragePos)
+        Vector3? starterGaragePos,
+        string? partTag = null)
     {
         var placements = new List<CompanyPlacementRecord>();
         var attachments = 0;
@@ -6960,7 +7632,7 @@ public static class ScsMapBuilder
                 {
                     // Create a real secondary industrial district city at Depot #2's location so
                     // single-city selections still get full inter-city Freight Market & Quick Jobs!
-                    var synthTok = MakeCityToken($"{baseCity.DisplayName}_ind", (ulong)(9000 + idx), usedCityTokens);
+                    var synthTok = MakeCityToken($"{baseCity.DisplayName}_ind", (ulong)(9000 + idx), usedCityTokens, partTag);
                     var synthCity = new CityRecord(
                         synthTok,
                         $"{baseCity.DisplayName} Industrial",
@@ -8219,7 +8891,8 @@ public static class ScsMapBuilder
         List<CityRecord> cities,
         string accessRoadLook,
         byte defaultCountryId,
-        HashSet<ulong>? requiredComponent = null)
+        HashSet<ulong>? requiredComponent = null,
+        string? partTag = null)
     {
         var ports = new List<(string Token, string DisplayName)>();
         var portAsset = graph.Assets.PrefabPort ?? graph.Assets.PrefabPortCompact;
@@ -8243,10 +8916,14 @@ public static class ScsMapBuilder
         if (graph.Assets.PrefabPortCompact is not null && graph.Assets.PrefabPortCompact != graph.Assets.PrefabPort)
             portCandidates.Add(graph.Assets.PrefabPortCompact);
 
-        var tok0 = MakeFerryToken(first.Token, "p_north");
-        var tok1 = singleCityHarbor
-            ? MakeFerryToken(first.Token + "_e", "p_east")
-            : MakeFerryToken(secondCity.Token, "p_south");
+        var tok0 = partTag is not null
+            ? $"p{partTag}_gw"
+            : MakeFerryToken(first.Token, "p_north");
+        var tok1 = partTag is not null
+            ? $"p{partTag}_p2"
+            : (singleCityHarbor
+                ? MakeFerryToken(first.Token + "_e", "p_east")
+                : MakeFerryToken(secondCity.Token, "p_south"));
         if (tok0 == tok1) tok1 = tok0.Length >= 10 ? tok0[..10] + "_2" : tok0 + "_2";
 
         Prefab? pf0 = null;
@@ -8309,12 +8986,285 @@ public static class ScsMapBuilder
         return ports;
     }
 
+    /// <summary>
+    /// Places a connected International Gateway Ferry Port (`p<partTag>_gw`) for an inland or
+    /// coastal Multi-Part 1:19 Global Atlas region so EVERY region in `/map/wf_earth19.mbd` can
+    /// travel seamlessly to every other installed region over Core-managed ocean ferry links.
+    /// </summary>
+    private static (string Token, string DisplayName)? PlaceAtlasGatewayFerryPort(
+        RoadGraphState graph,
+        List<CityRecord> cities,
+        string accessRoadLook,
+        byte defaultCountryId,
+        HashSet<ulong>? requiredComponent,
+        string partTag,
+        string fallbackLabel)
+    {
+        var portCandidates = new List<VerifiedPrefabAsset>();
+        if (graph.Assets.PrefabPort is not null) portCandidates.Add(graph.Assets.PrefabPort);
+        if (graph.Assets.PrefabPortCompact is not null && graph.Assets.PrefabPortCompact != graph.Assets.PrefabPort)
+            portCandidates.Add(graph.Assets.PrefabPortCompact);
+        if (cities.Count == 0) return null;
+
+        var tok = $"p{partTag}_gw";
+        var disp0 = string.IsNullOrWhiteSpace(cities[0].DisplayName) ? fallbackLabel : cities[0].DisplayName;
+        if (portCandidates.Count == 0)
+        {
+            if (graph.Assets.GameFound) return null;
+            // Headless CI mode (no installed ETS2 base.scs .ppd prefabs): return the deterministic
+            // gateway token so def/ferry/p<tag>_gw.sui and Core cross-part connections still verify
+            // cleanly without adding a Prefab-less Ferry item (TruckLib requires Ferry.Prefab != null).
+            return (tok, $"{disp0} Global Port");
+        }
+
+        Vector2[] offsets = [new(-220f, -220f), new(240f, -220f), new(-220f, 240f), new(240f, 240f), new(0f, 380f)];
+        foreach (var city in cities)
+        {
+            foreach (var candidate in portCandidates)
+            {
+                if (!AssetCatalog.TryGetCachedPrefab(graph.PrefabCache, candidate, out var ppd, out var pmd) || ppd is null)
+                    continue;
+                foreach (var off in offsets)
+                {
+                    if (TryPlaceConnectedFerryPort(
+                        graph, city, tok, candidate, ppd, pmd, accessRoadLook, off, null, requiredComponent,
+                        out _, out _, out _, maxSearchDist: 50_000f))
+                    {
+                        var disp = string.IsNullOrWhiteSpace(city.DisplayName) ? fallbackLabel : city.DisplayName;
+                        _ = defaultCountryId;
+                        return (tok, $"{disp} Global Port");
+                    }
+                }
+
+                // Fallback C: Connect gateway ferry port directly to an open road endpoint inside starterComponent,
+                // verifying strict lane compatibility across the open road, access look, and port entrance (P3-P2-04)!
+                var portEntranceLanes = ppd.Nodes.Count > 0 ? ComputePrefabNodeLaneCounts(ppd)[0] : 1;
+                var desired = new Vector2(city.X + 260f, city.Z + 260f);
+                var open = FindNearestOpenOsmRoadNode(graph, desired, maxDist: 50_000f, requiredComponent: requiredComponent)
+                    ?? FindNearestOpenOsmRoadNode(graph, desired, maxDist: 50_000f, requiredComponent: requiredComponent, allowAnyLane: true);
+                if (open.HasValue)
+                {
+                    var openRoad = open.Value.IsForwardEnd
+                        ? open.Value.Node.BackwardItem as Road
+                        : open.Value.Node.ForwardItem as Road;
+                    var openRoadLanes = openRoad is not null ? GetRoadLaneCount(openRoad.RoadType.ToString()) : 1;
+                    var matchedAccessLook = openRoadLanes >= 2 && openRoad is not null
+                        ? openRoad.RoadType.ToString()
+                        : accessRoadLook;
+                    if (IsFerryAccessArmCompatible(openRoadLanes, portEntranceLanes, matchedAccessLook))
+                    {
+                        var res = PlaceAndConnectPrefabToOpenRoadNode(
+                            graph, candidate, ppd, pmd,
+                            open.Value.Node, open.Value.IsForwardEnd,
+                            city.Tile, city.OffX, city.OffZ, city.Y,
+                            matchedAccessLook, "residential", 70f);
+                        if (res.HasValue)
+                        {
+                            var pf = res.Value.Prefab;
+                            var pos = res.Value.Pos;
+                            var ferry = Ferry.Add(graph.Map, pos, new Token(tok));
+                            ferry.Prefab = pf;
+                            pf.Ferry = ferry;
+                            pf.IsFerryEntrance = true;
+                            graph.Bounds.Include(pos.X, pos.Z);
+                            requiredComponent?.Add(pf.Uid);
+                            var disp = string.IsNullOrWhiteSpace(city.DisplayName) ? fallbackLabel : city.DisplayName;
+                            return (tok, $"{disp} Global Port");
+                        }
+                    }
+                    else if (openRoadLanes == 2
+                        && portEntranceLanes == 1
+                        && GetRoadLaneCount(accessRoadLook) == 1
+                        && openRoad is not null
+                        && graph.Assets.PrefabCross2x1_3 is not null
+                        && AssetCatalog.TryGetCachedPrefab(graph.PrefabCache, graph.Assets.PrefabCross2x1_3, out var transPpd, out var transPmd)
+                        && transPpd is not null)
+                    {
+                        // Fallback C2 (P3-P2-04): When only a 2-lane open road is available for a 1-lane ferry port,
+                        // insert a verified 2x1 transition T-junction (mod_ger_75: 2L main <-> 1L side arm) so EVERY
+                        // road-to-prefab connection is 100% lane-matched!
+                        var transPair = FindOppositeNodePair(transPpd);
+                        var transLanes = ComputePrefabNodeLaneCounts(transPpd);
+                        if (transPair.HasValue
+                            && transPair.Value.InIdx == 0
+                            && transLanes.Length > transPair.Value.OutIdx
+                            && transLanes[0] == 2
+                            && transLanes[transPair.Value.OutIdx] == 2)
+                        {
+                            var oneLaneSides = transPair.Value.SideNodes
+                                .Where(s => s < transLanes.Length && transLanes[s] == 1)
+                                .ToList();
+                            if (oneLaneSides.Count > 0)
+                            {
+                                var openNode = open.Value.Node;
+                                var openPos = openNode.Position;
+                                var twoLaneLook = openRoad.RoadType.ToString();
+                                var outDir = new Vector2(0f, -1f);
+                                if (open.Value.IsForwardEnd)
+                                {
+                                    var d = new Vector2(openRoad.ForwardNode.Position.X - openRoad.Node.Position.X, openRoad.ForwardNode.Position.Z - openRoad.Node.Position.Z);
+                                    if (d.LengthSquared() > 1e-4f) outDir = Vector2.Normalize(d);
+                                }
+                                else
+                                {
+                                    var d = new Vector2(openRoad.Node.Position.X - openRoad.ForwardNode.Position.X, openRoad.Node.Position.Z - openRoad.ForwardNode.Position.Z);
+                                    if (d.LengthSquared() > 1e-4f) outDir = Vector2.Normalize(d);
+                                }
+
+                                var spanHalf = 0.5f * Vector3.Distance(
+                                    transPpd.Nodes[transPair.Value.InIdx].Position,
+                                    transPpd.Nodes[transPair.Value.OutIdx].Position);
+                                var transCenter2D = new Vector2(openPos.X, openPos.Z) + outDir * (65f + spanHalf);
+                                var rawTransY = SampleElevAtWorld(city.Tile, transCenter2D.X, transCenter2D.Y, city.OffX, city.OffZ, openPos.Y);
+                                var transY = Math.Clamp(rawTransY, openPos.Y - 2.0f, openPos.Y + 2.0f);
+                                var transYaw = open.Value.IsForwardEnd
+                                    ? ComputePrefabYawForNode0(transPpd.Nodes[0].Direction, outDir)
+                                    : ComputePrefabYawForNode0(transPpd.Nodes[0].Direction, -outDir);
+                                var transNode0Pos = open.Value.IsForwardEnd
+                                    ? new Vector3(transCenter2D.X - outDir.X * spanHalf, transY, transCenter2D.Y - outDir.Y * spanHalf)
+                                    : new Vector3(transCenter2D.X + outDir.X * spanHalf, transY, transCenter2D.Y + outDir.Y * spanHalf);
+                                var transPrefab = Prefab.Add(
+                                    graph.Map, transNode0Pos, graph.Assets.PrefabCross2x1_3.Token,
+                                    transPpd, transPmd, Quaternion.CreateFromAxisAngle(Vector3.UnitY, transYaw));
+                                var placedTrans = new PlacedJunction(transCenter2D, transPrefab, transPpd, transYaw, transLanes);
+                                var usedTransArm = open.Value.IsForwardEnd ? (ushort)0 : (ushort)transPair.Value.OutIdx;
+                                placedTrans.UsedNodes.Add(usedTransArm);
+
+                                Road? transRoad = null;
+                                var attachedPort = false;
+                                try
+                                {
+                                    foreach (var armIdx in oneLaneSides)
+                                    {
+                                        if (!IsFerryAccessArmCompatible(placedTrans.GetArmLaneCount(armIdx), portEntranceLanes, accessRoadLook))
+                                            continue;
+                                        var lot = TryComputeDryLotPosAlongArm(graph, placedTrans, armIdx, city.Tile, city.OffX, city.OffZ, [80f, 100f, 65f], strictGroundedOnly: false);
+                                        if (!lot.HasValue) continue;
+
+                                        // Connect 2L open road -> 2L transition arm first, then 1L transition arm -> 1L ferry port.
+                                        if (transRoad is null)
+                                        {
+                                            if (open.Value.IsForwardEnd)
+                                            {
+                                                transRoad = Road.Add(graph.Map, openPos, transPrefab.Nodes[0].Position, twoLaneLook, 12f, 12f);
+                                                ConfigureRoadSegment(transRoad, "primary", false, graph.GrassMat, null, null, null, 0, graph.Assets.IsAts, graph.Assets, isUrban: true);
+                                                transRoad.Node.Merge(openNode);
+                                                transPrefab.Attach(0, transRoad.ForwardNode);
+                                            }
+                                            else
+                                            {
+                                                transRoad = Road.Add(graph.Map, transPrefab.Nodes[usedTransArm].Position, openPos, twoLaneLook, 12f, 12f);
+                                                ConfigureRoadSegment(transRoad, "primary", false, graph.GrassMat, null, null, null, 0, graph.Assets.IsAts, graph.Assets, isUrban: true);
+                                                transPrefab.Attach(usedTransArm, transRoad.Node);
+                                                transRoad.ForwardNode.Merge(openNode);
+                                            }
+                                        }
+
+                                        var py = SampleElevAtWorld(city.Tile, lot.Value.LotPos2D.X, lot.Value.LotPos2D.Y, city.OffX, city.OffZ, transY);
+                                        var pos = new Vector3(lot.Value.LotPos2D.X, py, lot.Value.LotPos2D.Y);
+                                        var yaw = ppd.Nodes.Count > 0 ? ComputePrefabYawForNode0(ppd.Nodes[0].Direction, lot.Value.OutDir2D) : 0f;
+                                        var pf = Prefab.Add(graph.Map, pos, candidate.Token, ppd, pmd, Quaternion.CreateFromAxisAngle(Vector3.UnitY, yaw));
+                                        if (ConnectChildPrefabToJunctionArm(graph, placedTrans, armIdx, pf, accessRoadLook, "residential", out _, out _))
+                                        {
+                                            graph.AllPlacedJunctions.Add(placedTrans);
+                                            graph.CreatedOsmRoads.Add(transRoad);
+                                            graph.OsmRoadUids.Add(transRoad.Uid);
+                                            graph.AllRoadSegments2D.Add(new RoadSeg2D(
+                                                new Vector2(transRoad.Node.Position.X, transRoad.Node.Position.Z),
+                                                new Vector2(transRoad.ForwardNode.Position.X, transRoad.ForwardNode.Position.Z),
+                                                true));
+                                            ReservePrefabClearance(graph.ReservedZones, transNode0Pos, transPpd, transYaw, 45f);
+                                            ReservePrefabClearance(graph.ReservedZones, pos, ppd, yaw, 55f);
+                                            var ferry = Ferry.Add(graph.Map, pos, new Token(tok));
+                                            ferry.Prefab = pf;
+                                            pf.Ferry = ferry;
+                                            pf.IsFerryEntrance = true;
+                                            graph.Bounds.Include(transCenter2D.X, transCenter2D.Y);
+                                            graph.Bounds.Include(pos.X, pos.Z);
+                                            requiredComponent?.Add(transRoad.Uid);
+                                            requiredComponent?.Add(transPrefab.Uid);
+                                            requiredComponent?.Add(pf.Uid);
+                                            attachedPort = true;
+                                            var disp = string.IsNullOrWhiteSpace(city.DisplayName) ? fallbackLabel : city.DisplayName;
+                                            return (tok, $"{disp} Global Port");
+                                        }
+                                        graph.Map.Delete(pf);
+                                    }
+                                }
+                                finally
+                                {
+                                    if (!attachedPort)
+                                    {
+                                        if (transRoad is not null) graph.Map.Delete(transRoad);
+                                        graph.Map.Delete(transPrefab);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Fallback D: Extend a connected spur off starterComponent so even tiny or 2-lane-only regions get a lane-matched gateway port
+                if (requiredComponent is not null)
+                {
+                    var spur = TryExtendConnectedSpur(graph, requiredComponent, city, accessRoadLook, spurLengthM: 180f);
+                    if (!spur.HasValue && portEntranceLanes == 1 && GetRoadLaneCount(accessRoadLook) == 1)
+                    {
+                        var twoLaneSpurLook = graph.Assets.RoadBoulevard ?? graph.Assets.RoadMotorway;
+                        if (!string.IsNullOrWhiteSpace(twoLaneSpurLook) && GetRoadLaneCount(twoLaneSpurLook) == 2)
+                        {
+                            spur = TryExtendTwoToOneTransitionSpur(graph, requiredComponent, city, twoLaneSpurLook, spurLengthM: 180f);
+                        }
+                    }
+                    if (spur.HasValue)
+                    {
+                        foreach (var armIdx in spur.Value.SideNodes)
+                        {
+                            if (!IsFerryAccessArmCompatible(spur.Value.Junction.GetArmLaneCount(armIdx), portEntranceLanes, accessRoadLook))
+                                continue;
+                            var lot = TryComputeDryLotPosAlongArm(graph, spur.Value.Junction, armIdx, city.Tile, city.OffX, city.OffZ, [80f, 100f, 65f], strictGroundedOnly: false);
+                            if (!lot.HasValue) continue;
+                            var py = SampleElevAtWorld(city.Tile, lot.Value.LotPos2D.X, lot.Value.LotPos2D.Y, city.OffX, city.OffZ, city.Y);
+                            var pos = new Vector3(lot.Value.LotPos2D.X, py, lot.Value.LotPos2D.Y);
+                            var yaw = ppd.Nodes.Count > 0 ? ComputePrefabYawForNode0(ppd.Nodes[0].Direction, lot.Value.OutDir2D) : 0f;
+                            var pf = Prefab.Add(graph.Map, pos, candidate.Token, ppd, pmd, Quaternion.CreateFromAxisAngle(Vector3.UnitY, yaw));
+                            if (ConnectChildPrefabToJunctionArm(graph, spur.Value.Junction, armIdx, pf, accessRoadLook, "residential", out _, out _))
+                            {
+                                var ferry = Ferry.Add(graph.Map, pos, new Token(tok));
+                                ferry.Prefab = pf;
+                                pf.Ferry = ferry;
+                                pf.IsFerryEntrance = true;
+                                ReservePrefabClearance(graph.ReservedZones, pos, ppd, yaw, 55f);
+                                graph.Bounds.Include(pos.X, pos.Z);
+                                requiredComponent.Add(pf.Uid);
+                                var disp = string.IsNullOrWhiteSpace(city.DisplayName) ? fallbackLabel : city.DisplayName;
+                                return (tok, $"{disp} Global Port");
+                            }
+                            graph.Map.Delete(pf);
+                        }
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
     private static string MakeFerryToken(string cityToken, string fallback)
     {
         var raw = $"p_{cityToken}";
         if (raw.Length > 12) raw = raw[..12].TrimEnd('_');
         return raw.Length >= 3 ? raw : fallback;
     }
+
+    /// <summary>
+    /// Verifies that a junction arm / open road, access road look, and ferry prefab entrance node
+    /// all share an identical compatible lane count before attaching a port prefab (P3-P2-04).
+    /// </summary>
+    public static bool IsFerryAccessArmCompatible(int armLaneCount, int portEntranceLaneCount, string accessRoadLook) =>
+        armLaneCount >= 1
+        && portEntranceLaneCount >= 1
+        && armLaneCount == portEntranceLaneCount
+        && GetRoadLaneCount(accessRoadLook) == portEntranceLaneCount;
 
     private static bool TryPlaceConnectedFerryPort(
         RoadGraphState graph,
@@ -8329,7 +9279,8 @@ public static class ScsMapBuilder
         HashSet<ulong>? requiredComponent,
         out Prefab? outPrefab,
         out Ferry? outFerry,
-        out Road? outAccessRoad)
+        out Road? outAccessRoad,
+        float maxSearchDist = 1600f)
     {
         outPrefab = null;
         outFerry = null;
@@ -8338,14 +9289,30 @@ public static class ScsMapBuilder
         Prefab? portPrefab = null;
         Road? accessRoad = null;
         Vector3 portPos = Vector3.Zero;
+        var portEntranceLanes = ppd.Nodes.Count > 0 ? ComputePrefabNodeLaneCounts(ppd)[0] : 1;
 
-        var candidates = FindConnectedJunctionsWithFreeArms(graph, desired, maxDist: 1600f, minFreeArms: 1, requiredComponent: requiredComponent, requiredLaneCount: 1);
+        var candidates = FindConnectedJunctionsWithFreeArms(
+            graph, desired, maxDist: maxSearchDist, minFreeArms: 1,
+            requiredComponent: requiredComponent, requiredLaneCount: portEntranceLanes);
+        if (candidates.Count == 0 && maxSearchDist > 2000f)
+        {
+            // Unrestricted search collects any free arm, then enforces strict entrance-lane compatibility below!
+            candidates = FindConnectedJunctionsWithFreeArms(
+                graph, desired, maxDist: maxSearchDist, minFreeArms: 1,
+                requiredComponent: requiredComponent, requiredLaneCount: null);
+        }
         foreach (var cand in candidates)
         {
             if (avoidPort2D.HasValue && Vector2.Distance(cand.Junction.Center, avoidPort2D.Value) < 550f)
                 continue;
             foreach (var armIdx in cand.FreeArms)
             {
+                var armLanes = cand.Junction.GetArmLaneCount(armIdx);
+                var armAccessLook = armLanes >= 2
+                    ? (graph.Assets.RoadBoulevard ?? graph.Assets.RoadMotorway ?? accessRoadLook)
+                    : accessRoadLook;
+                if (!IsFerryAccessArmCompatible(armLanes, portEntranceLanes, armAccessLook))
+                    continue;
                 var lot = TryComputeDryLotPosAlongArm(graph, cand.Junction, armIdx, city.Tile, city.OffX, city.OffZ, [80f, 100f, 65f], strictGroundedOnly: true)
                     ?? TryComputeDryLotPosAlongArm(graph, cand.Junction, armIdx, city.Tile, city.OffX, city.OffZ, [80f, 100f, 65f], strictGroundedOnly: false);
                 if (!lot.HasValue) continue;
@@ -8353,7 +9320,7 @@ public static class ScsMapBuilder
                 var pos = new Vector3(lot.Value.LotPos2D.X, py, lot.Value.LotPos2D.Y);
                 var yaw = ppd.Nodes.Count > 0 ? ComputePrefabYawForNode0(ppd.Nodes[0].Direction, lot.Value.OutDir2D) : 0f;
                 var pf = Prefab.Add(graph.Map, pos, portAsset.Token, ppd, pmd, Quaternion.CreateFromAxisAngle(Vector3.UnitY, yaw));
-                if (ConnectChildPrefabToJunctionArm(graph, cand.Junction, armIdx, pf, accessRoadLook, "residential", out _, out _))
+                if (ConnectChildPrefabToJunctionArm(graph, cand.Junction, armIdx, pf, armAccessLook, "residential", out _, out _))
                 {
                     portPrefab = pf;
                     accessRoad = pf.Nodes.Count > 0
@@ -8370,11 +9337,13 @@ public static class ScsMapBuilder
 
         if (portPrefab is null)
         {
-            var split = TrySplitRoadWithCrossroad(graph, desired, maxDist: 1600f, requiredComponent: requiredComponent);
+            var split = TrySplitRoadWithCrossroad(graph, desired, maxDist: maxSearchDist, requiredComponent: requiredComponent);
             if (split.HasValue && (!avoidPort2D.HasValue || Vector2.Distance(split.Value.Junction.Center, avoidPort2D.Value) >= 500f))
             {
                 foreach (var armIdx in split.Value.SideNodes)
                 {
+                    if (!IsFerryAccessArmCompatible(split.Value.Junction.GetArmLaneCount(armIdx), portEntranceLanes, accessRoadLook))
+                        continue;
                     var lot = TryComputeDryLotPosAlongArm(graph, split.Value.Junction, armIdx, city.Tile, city.OffX, city.OffZ, [80f, 100f, 65f], strictGroundedOnly: true)
                         ?? TryComputeDryLotPosAlongArm(graph, split.Value.Junction, armIdx, city.Tile, city.OffX, city.OffZ, [80f, 100f, 65f], strictGroundedOnly: false);
                     if (!lot.HasValue) continue;
@@ -8953,19 +9922,20 @@ public static class ScsMapBuilder
         return sb.Length > 0 ? sb.ToString() : "WorldForgeCity";
     }
 
-    private static string MakeCityToken(string name, ulong id, HashSet<string> used)
+    private static string MakeCityToken(string name, ulong id, HashSet<string> used, string? partTag = null)
     {
-        var sb = new StringBuilder("wf_");
+        var prefix = partTag is null ? "wf_" : $"p{partTag}_";
+        var sb = new StringBuilder(prefix);
         foreach (var ch in name.ToLowerInvariant())
         {
             if ((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9'))
                 sb.Append(ch);
-            else if (sb.Length > 3 && sb[^1] != '_')
+            else if (sb.Length > prefix.Length && sb[^1] != '_')
                 sb.Append('_');
             if (sb.Length >= 10) break;
         }
         var baseTok = sb.ToString().TrimEnd('_');
-        if (baseTok.Length <= 3) baseTok = $"wf_c{id % 999999:x6}";
+        if (baseTok.Length <= prefix.Length) baseTok = $"{prefix}c{id % 99999:x5}";
         var candidate = baseTok;
         if (used.Contains(candidate))
         {

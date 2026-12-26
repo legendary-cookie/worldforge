@@ -83,6 +83,10 @@ internal static class ProceduralBuildingGenerator
     public sealed class CustomAssetRegistry
     {
         private readonly string _customModelDir;
+        private readonly string _partModelDir;
+        private readonly string _partModelUrlPrefix;
+        private readonly string? _partTag;
+        private readonly bool _emitSharedMaterials;
         private readonly string _defWorldDir;
         private readonly List<(string Token, string ModelDesc)> _registeredModels = [];
         private readonly Dictionary<string, string> _externalDescToToken = new(StringComparer.OrdinalIgnoreCase);
@@ -90,20 +94,38 @@ internal static class ProceduralBuildingGenerator
         private readonly Dictionary<string, AxisAlignedBox> _modelBounds = new(StringComparer.OrdinalIgnoreCase);
         private bool _materialsWritten;
 
-        public CustomAssetRegistry(string stagingDir)
+        public CustomAssetRegistry(string stagingDir, string? partTag = null, bool emitSharedMaterials = true)
         {
+            if (partTag is not null)
+            {
+                partTag = partTag.Trim().ToLowerInvariant();
+                if (partTag.Length != 2 || !partTag.All(c => (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z')))
+                {
+                    throw new ArgumentException($"Invalid atlas partTag '{partTag}': expected exact 2-char lowercase base-36 token [0-9a-z]{{2}}", nameof(partTag));
+                }
+            }
+            _partTag = partTag;
+            _emitSharedMaterials = emitSharedMaterials;
             _customModelDir = Path.Combine(stagingDir, "model", "wf_custom");
+            _partModelDir = partTag is null
+                ? _customModelDir
+                : Path.Combine(_customModelDir, $"p{partTag}");
+            _partModelUrlPrefix = partTag is null
+                ? "/model/wf_custom"
+                : $"/model/wf_custom/p{partTag}";
             _defWorldDir = Path.Combine(stagingDir, "def", "world");
         }
 
         public string CustomModelDir => _customModelDir;
+        public string? PartTag => _partTag;
+        public bool EmitSharedMaterials => _emitSharedMaterials;
         public int GeneratedModelCount => _registeredModels.Count;
         public HashSet<string> RegisteredTokens => _registeredModels.Select(r => r.Token).ToHashSet(StringComparer.OrdinalIgnoreCase);
         public IReadOnlyDictionary<string, AxisAlignedBox> ModelBounds => _modelBounds;
 
         public void EnsureSharedMaterialsWritten()
         {
-            if (_materialsWritten) return;
+            if (!_emitSharedMaterials || _materialsWritten) return;
             Directory.CreateDirectory(_customModelDir);
 
             // Parallelize 1024x1024 PBR DXT5 (BC3 Albedo + Alpha Specular Mask) encoding across CPU cores!
@@ -192,10 +214,11 @@ internal static class ProceduralBuildingGenerator
         {
             var next = _nextIdByPrefix.GetValueOrDefault(prefix, 1);
             if (next >= 60_000_000) return null;
-            Directory.CreateDirectory(_customModelDir);
-            var token = FormatModelToken(prefix, next);
-            pmd.Save(_customModelDir, token);
-            var desc = $"/model/wf_custom/{token}.pmd";
+            Directory.CreateDirectory(_partModelDir);
+            var effectivePrefix = _partTag is null ? prefix : $"{prefix}{_partTag}";
+            var token = FormatModelToken(effectivePrefix, next);
+            pmd.Save(_partModelDir, token);
+            var desc = $"{_partModelUrlPrefix}/{token}.pmd";
             _registeredModels.Add((token, desc));
             _modelBounds[token] = pmd.BoundingBox;
             _nextIdByPrefix[prefix] = next + 1;
@@ -204,7 +227,7 @@ internal static class ProceduralBuildingGenerator
 
         /// <summary>
         /// Registers a verified base-game .pmd path (e.g. base_share.scs /asset/vegetation/... tree/palm models)
-        /// under a deduplicated custom model token in def/world/model.wf_custom.sii with zero extra archive payload!
+        /// under a deduplicated custom model token in def/world/model.wf_custom.sii (or model.wf_pXX.sii) with zero extra archive payload!
         /// </summary>
         public string? RegisterExternalBaseModel(string prefix, string basePmdPath, AxisAlignedBox? knownBounds = null)
         {
@@ -217,7 +240,8 @@ internal static class ProceduralBuildingGenerator
 
             var next = _nextIdByPrefix.GetValueOrDefault(prefix, 1);
             if (next >= 9999) return null;
-            var token = FormatModelToken(prefix, next);
+            var effectivePrefix = _partTag is null ? prefix : $"{prefix}{_partTag}";
+            var token = FormatModelToken(effectivePrefix, next);
             _registeredModels.Add((token, norm));
             _externalDescToToken[norm] = token;
             if (knownBounds is not null) _modelBounds[token] = knownBounds;
@@ -281,7 +305,8 @@ internal static class ProceduralBuildingGenerator
                 sb.AppendLine();
             }
             sb.AppendLine("}");
-            File.WriteAllText(Path.Combine(_defWorldDir, "model.wf_custom.sii"), sb.ToString(), new UTF8Encoding(false));
+            var defFileName = _partTag is null ? "model.wf_custom.sii" : $"model.wf_p{_partTag}.sii";
+            File.WriteAllText(Path.Combine(_defWorldDir, defFileName), sb.ToString(), new UTF8Encoding(false));
         }
     }
 

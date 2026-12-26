@@ -3162,6 +3162,757 @@ public class ExporterScsTests(ITestOutputHelper output)
         Assert.Equal("germany", ScsMapBuilder.ResolveEts2Country(lat, lon));
     }
 
+    [Fact]
+    public void MultiPartAtlas19_ExportsTwoDisjointPartsAndCore_PassesComboAndLogVerification()
+    {
+        var tmp = Path.Combine(Path.GetTempPath(), "wf_atlas19_test_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tmp);
+        try
+        {
+            var missingGameDir = Path.Combine(tmp, "no_game_here");
+            IrDataset MakePartIr(double lat, double lon, string cityName) =>
+                new(
+                    new ManifestDto(
+                        "1.0.0",
+                        lat,
+                        lon,
+                        "OneToNineteen",
+                        "Balanced",
+                        4000.0,
+                        ["t+0000+0000"],
+                        [new AttributionDto("OpenStreetMap", "ODbL", false)],
+                        OriginSwLat: lat - 0.35,
+                        OriginSwLon: lon - 0.35),
+                    [
+                        new TileVectorsDto(
+                            "t+0000+0000",
+                            [
+                                new RoadDto(1, "primary", 2, 8.5f, [[1200.0, 0.0, 2000.0], [2000.0, 0.0, 2000.0], [2800.0, 0.0, 2000.0]]),
+                                new RoadDto(2, "secondary", 2, 7.5f, [[2000.0, 0.0, 1200.0], [2000.0, 0.0, 2000.0], [2000.0, 0.0, 2800.0]]),
+                            ],
+                            [
+                                new BuildingDto(101, 14f, [[1850, 1920], [1880, 1920], [1880, 1950], [1850, 1950]]),
+                                new BuildingDto(102, 22f, [[2120, 1920], [2160, 1920], [2160, 1960], [2120, 1960]]),
+                                new BuildingDto(103, 18f, [[2120, 2060], [2160, 2060], [2160, 2100], [2120, 2100]]),
+                            ],
+                            [
+                                new PropDto(1, "city", 2000.0, 0.0, 2000.0, 0f, cityName),
+                            ],
+                            Elevation: new ElevationGridDto(8, 8, Enumerable.Repeat(12f, 64).ToArray()))
+                    ]);
+
+            var outP01 = Path.Combine(tmp, "p01");
+            var outP02 = Path.Combine(tmp, "p02");
+            var outCore = Path.Combine(tmp, "core");
+            Directory.CreateDirectory(outP01);
+            Directory.CreateDirectory(outP02);
+            Directory.CreateDirectory(outCore);
+
+            var part1 = ScsMapBuilder.Export(
+                MakePartIr(47.14, 9.52, "Vaduz"),
+                outP01,
+                "wf_earth19_p01_alps",
+                "base",
+                "balanced",
+                gameTarget: "ets2",
+                gameDir: missingGameDir,
+                requireInstalledGame: false,
+                atlasPart: new AtlasPartOptions("wf_earth19", "01", 0, 0, "Alps 1:19"));
+
+            var part2 = ScsMapBuilder.Export(
+                MakePartIr(1.35, 103.82, "Singapore"),
+                outP02,
+                "wf_earth19_p02_singapore",
+                "base",
+                "balanced",
+                gameTarget: "ets2",
+                gameDir: missingGameDir,
+                requireInstalledGame: false,
+                atlasPart: new AtlasPartOptions("wf_earth19", "02", 108, 63, "Singapore 1:19"));
+
+            Assert.Equal("wf_earth19", part1.AtlasWorldName);
+            Assert.Equal("01", part1.PartTag);
+            Assert.Equal("p01_gw", part1.GatewayFerryToken);
+            Assert.Equal("p02_gw", part2.GatewayFerryToken);
+            Assert.NotNull(part1.EmittedSectors);
+            Assert.NotEmpty(part1.EmittedSectors!);
+            Assert.NotNull(part2.EmittedSectors);
+            Assert.NotEmpty(part2.EmittedSectors!);
+            // Verify parts never emit .mbd or def/map_data.sii (Core owns them!)
+            Assert.False(File.Exists(Path.Combine(part1.StagingDir, "map", "wf_earth19.mbd")));
+            Assert.False(File.Exists(Path.Combine(part1.StagingDir, "def", "map_data.sii")));
+            Assert.False(File.Exists(Path.Combine(part2.StagingDir, "map", "wf_earth19.mbd")));
+            Assert.False(File.Exists(Path.Combine(part2.StagingDir, "def", "map_data.sii")));
+
+            var coreManifest = new AtlasCoreManifest(
+                "wf_earth19",
+                [
+                    new AtlasCorePartSpec(
+                        "01", "Alps 1:19", part1.GatewayFerryToken, part1.GatewayFerryName,
+                        47.14, 9.52, part1.BoundsMinX, part1.BoundsMaxX, part1.BoundsMinZ, part1.BoundsMaxZ,
+                        part1.SpawnPosition ?? [2000f, 12f, 2000f], part1.SpawnRotation),
+                    new AtlasCorePartSpec(
+                        "02", "Singapore 1:19", part2.GatewayFerryToken, part2.GatewayFerryName,
+                        1.35, 103.82, part2.BoundsMinX, part2.BoundsMaxX, part2.BoundsMinZ, part2.BoundsMaxZ,
+                        part2.SpawnPosition ?? [34000f, 12f, 2000f], part2.SpawnRotation),
+                ]);
+            var core = ScsMapBuilder.ExportAtlasCore(coreManifest, outCore, "ets2");
+            Assert.True(File.Exists(core.ScsArchivePath));
+            Assert.Equal(2, core.PartCount);
+            Assert.Equal(2, core.FerryConnectionCount); // p01_gw <-> p02_gw
+
+            // 1. Positive combo verification: Core + p01 + p02 MUST pass with 0 collisions and 0 errors!
+            var comboVerify = ModVerifier.VerifyAtlasCombo(
+                core.ScsArchivePath,
+                [part1.ScsArchivePath, part2.ScsArchivePath],
+                "wf_earth19",
+                "ets2");
+            Assert.True(comboVerify.Valid, comboVerify.Message);
+            Assert.NotNull(comboVerify.Validation);
+            Assert.Empty(comboVerify.Validation!.Errors);
+
+            // 2. Positive combo ETS2 native editor log verification
+            var logOkPath = Path.Combine(tmp, "editor_ok.log.txt");
+            File.WriteAllText(logOkPath, string.Join('\n', [
+                "************ : log created on : Sunday Dec 27 2026 @ 10:00:00",
+                "00:00:00.001 : [sys] Command line: eurotrucks2.exe -edit wf_earth19",
+                $"00:00:01.000 : [mods] Active local mod wf_earth19_core_ets2 (name: Core, version: {core.PackageVersion}, author: WorldForge)",
+                $"00:00:01.010 : [mods] Active local mod wf_earth19_p01_alps_ets2 (name: Alps, version: {part1.PackageVersion}, author: WorldForge)",
+                $"00:00:01.020 : [mods] Active local mod wf_earth19_p02_singapore_ets2 (name: SG, version: {part2.PackageVersion}, author: WorldForge)",
+                "00:00:03.000 : Map '/map/wf_earth19.mbd' loading started ....",
+                "00:00:04.000 : Map base sectors successfully loaded.",
+                "00:00:04.200 : Map loaded",
+            ]));
+            var logOk = ModVerifier.VerifyComboGameLog(
+                logOkPath, core.ScsArchivePath, [part1.ScsArchivePath, part2.ScsArchivePath], "wf_earth19", "ets2");
+            Assert.True(logOk.Valid, logOk.Message);
+            Assert.Equal("editor_validated", logOk.Validation?.CertificationStatus);
+
+            // 3. Negative log test: stale/missing package_version for part2 MUST fail!
+            var logBadVerPath = Path.Combine(tmp, "editor_badver.log.txt");
+            File.WriteAllText(logBadVerPath, string.Join('\n', [
+                "************ : log created on : Sunday Dec 27 2026 @ 10:00:00",
+                "00:00:00.001 : [sys] Command line: eurotrucks2.exe -edit wf_earth19",
+                $"00:00:01.000 : [mods] Active local mod wf_earth19_core_ets2 (name: Core, version: {core.PackageVersion}, author: WorldForge)",
+                $"00:00:01.010 : [mods] Active local mod wf_earth19_p01_alps_ets2 (name: Alps, version: {part1.PackageVersion}, author: WorldForge)",
+                "00:00:01.020 : [mods] Active local mod wf_earth19_p02_singapore_ets2 (name: SG, version: 0.15.0-wf.00000000, author: WorldForge)",
+                "00:00:03.000 : Map '/map/wf_earth19.mbd' loading started ....",
+                "00:00:04.000 : Map base sectors successfully loaded.",
+                "00:00:04.200 : Map loaded",
+            ]));
+            var logBad = ModVerifier.VerifyComboGameLog(
+                logBadVerPath, core.ScsArchivePath, [part1.ScsArchivePath, part2.ScsArchivePath], "wf_earth19", "ets2");
+            Assert.False(logBad.Valid);
+
+            // 4. Negative overlap test: exporting part3 overlapping part1 at (0, 0) MUST fail VerifyAtlasCombo!
+            var outP03 = Path.Combine(tmp, "p03_overlap");
+            Directory.CreateDirectory(outP03);
+            var part3Overlap = ScsMapBuilder.Export(
+                MakePartIr(35.68, 139.69, "Tokyo"),
+                outP03,
+                "wf_earth19_p03_overlap",
+                "base",
+                "balanced",
+                gameTarget: "ets2",
+                gameDir: missingGameDir,
+                requireInstalledGame: false,
+                atlasPart: new AtlasPartOptions("wf_earth19", "03", 0, 0, "Overlap Test"));
+            var overlapVerify = ModVerifier.VerifyAtlasCombo(
+                core.ScsArchivePath,
+                [part1.ScsArchivePath, part3Overlap.ScsArchivePath],
+                "wf_earth19",
+                "ets2");
+            Assert.False(overlapVerify.Valid);
+            Assert.Contains(overlapVerify.Validation!.Errors, e => e.Contains("Overlapping sector", StringComparison.OrdinalIgnoreCase));
+
+            // 5. P1-07 negative tests: prefix-spoofed package_name, prefix-spoofed version, and conflicting later activation MUST fail!
+            var logPrefixNamePath = Path.Combine(tmp, "editor_prefix_name.log.txt");
+            File.WriteAllText(logPrefixNamePath, string.Join('\n', [
+                "************ : log created on : Sunday Dec 27 2026 @ 10:00:00",
+                "00:00:00.001 : [sys] Command line: eurotrucks2.exe -edit wf_earth19",
+                $"00:00:01.000 : [mods] Active local mod wf_earth19_core_ets2 (name: Core, version: {core.PackageVersion}, author: WorldForge)",
+                $"00:00:01.010 : [mods] Active local mod wf_earth19_p01_alps_ets2 (name: Alps, version: {part1.PackageVersion}, author: WorldForge)",
+                $"00:00:01.020 : [mods] Active local mod wf_earth19_p02_singapore_ets2_extra (name: SG, version: {part2.PackageVersion}, author: WorldForge)",
+                "00:00:03.000 : Map '/map/wf_earth19.mbd' loading started ....",
+                "00:00:04.000 : Map base sectors successfully loaded.",
+                "00:00:04.200 : Map loaded",
+            ]));
+            Assert.False(ModVerifier.VerifyComboGameLog(
+                logPrefixNamePath, core.ScsArchivePath, [part1.ScsArchivePath, part2.ScsArchivePath], "wf_earth19", "ets2").Valid);
+
+            var logPrefixVerPath = Path.Combine(tmp, "editor_prefix_ver.log.txt");
+            File.WriteAllText(logPrefixVerPath, string.Join('\n', [
+                "************ : log created on : Sunday Dec 27 2026 @ 10:00:00",
+                "00:00:00.001 : [sys] Command line: eurotrucks2.exe -edit wf_earth19",
+                $"00:00:01.000 : [mods] Active local mod wf_earth19_core_ets2 (name: Core, version: {core.PackageVersion}, author: WorldForge)",
+                $"00:00:01.010 : [mods] Active local mod wf_earth19_p01_alps_ets2 (name: Alps, version: {part1.PackageVersion}, author: WorldForge)",
+                $"00:00:01.020 : [mods] Active local mod wf_earth19_p02_singapore_ets2 (name: SG, version: {part2.PackageVersion}9, author: WorldForge)",
+                "00:00:03.000 : Map '/map/wf_earth19.mbd' loading started ....",
+                "00:00:04.000 : Map base sectors successfully loaded.",
+                "00:00:04.200 : Map loaded",
+            ]));
+            Assert.False(ModVerifier.VerifyComboGameLog(
+                logPrefixVerPath, core.ScsArchivePath, [part1.ScsArchivePath, part2.ScsArchivePath], "wf_earth19", "ets2").Valid);
+
+            var logConflictVerPath = Path.Combine(tmp, "editor_conflict_ver.log.txt");
+            File.WriteAllText(logConflictVerPath, string.Join('\n', [
+                "************ : log created on : Sunday Dec 27 2026 @ 10:00:00",
+                "00:00:00.001 : [sys] Command line: eurotrucks2.exe -edit wf_earth19",
+                $"00:00:01.000 : [mods] Active local mod wf_earth19_core_ets2 (name: Core, version: {core.PackageVersion}, author: WorldForge)",
+                $"00:00:01.010 : [mods] Active local mod wf_earth19_p01_alps_ets2 (name: Alps, version: {part1.PackageVersion}, author: WorldForge)",
+                $"00:00:01.020 : [mods] Active local mod wf_earth19_p02_singapore_ets2 (name: SG, version: {part2.PackageVersion}, author: WorldForge)",
+                "00:00:01.025 : [mods] Active local mod wf_earth19_p02_singapore_ets2 (name: SG, version: 0.15.0-wf.ffffffff, author: WorldForge)",
+                "00:00:03.000 : Map '/map/wf_earth19.mbd' loading started ....",
+                "00:00:04.000 : Map base sectors successfully loaded.",
+                "00:00:04.200 : Map loaded",
+            ]));
+            Assert.False(ModVerifier.VerifyComboGameLog(
+                logConflictVerPath, core.ScsArchivePath, [part1.ScsArchivePath, part2.ScsArchivePath], "wf_earth19", "ets2").Valid);
+
+            // 6. P1-06 negative test: sectors-only partial load WITHOUT 'Map loaded' MUST fail!
+            var logIncompletePath = Path.Combine(tmp, "editor_incomplete.log.txt");
+            File.WriteAllText(logIncompletePath, string.Join('\n', [
+                "************ : log created on : Sunday Dec 27 2026 @ 10:00:00",
+                "00:00:00.001 : [sys] Command line: eurotrucks2.exe -edit wf_earth19",
+                $"00:00:01.000 : [mods] Active local mod wf_earth19_core_ets2 (name: Core, version: {core.PackageVersion}, author: WorldForge)",
+                $"00:00:01.010 : [mods] Active local mod wf_earth19_p01_alps_ets2 (name: Alps, version: {part1.PackageVersion}, author: WorldForge)",
+                $"00:00:01.020 : [mods] Active local mod wf_earth19_p02_singapore_ets2 (name: SG, version: {part2.PackageVersion}, author: WorldForge)",
+                "00:00:03.000 : Map '/map/wf_earth19.mbd' loading started ....",
+                "00:00:04.000 : Map base sectors successfully loaded.",
+            ]));
+            Assert.False(ModVerifier.VerifyComboGameLog(
+                logIncompletePath, core.ScsArchivePath, [part1.ScsArchivePath, part2.ScsArchivePath], "wf_earth19", "ets2").Valid);
+
+            // 7. P1-08 & NEW-P0-01 & NEW-P1-06 & NEW-P1-07 negative tests:
+            // 7a. ExportAtlasCore rejects empty, traversal, cross-part, and duplicate gateway tokens BEFORE touching disk!
+            Assert.Throws<ArgumentException>(() => ScsMapBuilder.ExportAtlasCore(
+                new AtlasCoreManifest("wf_earth19", [
+                    new AtlasCorePartSpec("01", "NoPort", "", "None", 47.0, 9.0, 0, 4000, 0, 4000, [2000f, 12f, 2000f], null),
+                ]),
+                Path.Combine(tmp, "core_bad_empty"),
+                "ets2"));
+            var escapedCoreDir = Path.Combine(tmp, "core_bad_escape");
+            Assert.Throws<ArgumentException>(() => ScsMapBuilder.ExportAtlasCore(
+                new AtlasCoreManifest("wf_earth19", [
+                    new AtlasCorePartSpec("01", "Escape", "../evil", "Evil", 47.0, 9.0, 0, 4000, 0, 4000, [2000f, 12f, 2000f], null),
+                    new AtlasCorePartSpec("02", "Ok", "p02_gw", "Ok", 1.0, 103.0, 4000, 8000, 4000, 8000, [6000f, 12f, 6000f], null),
+                ]),
+                escapedCoreDir,
+                "ets2"));
+            Assert.False(Directory.Exists(escapedCoreDir), "Rejected Core manifest must not create staging dir");
+            Assert.Throws<ArgumentException>(() => ScsMapBuilder.ExportAtlasCore(
+                new AtlasCoreManifest("wf_earth19", [
+                    new AtlasCorePartSpec("01", "WrongOwner", "p02_gw", "Cross", 47.0, 9.0, 0, 4000, 0, 4000, [2000f, 12f, 2000f], null),
+                ]),
+                Path.Combine(tmp, "core_bad_owner"),
+                "ets2"));
+            Assert.Throws<ArgumentException>(() => ScsMapBuilder.ExportAtlasCore(
+                new AtlasCoreManifest("wf_earth19", [
+                    new AtlasCorePartSpec("01", "EmptySuffix", "p01_", "Empty", 47.0, 9.0, 0, 4000, 0, 4000, [2000f, 12f, 2000f], null),
+                ]),
+                Path.Combine(tmp, "core_bad_suffix"),
+                "ets2"));
+            Assert.Throws<ArgumentException>(() => ScsMapBuilder.ExportAtlasCore(
+                new AtlasCoreManifest("wf_earth19", [
+                    new AtlasCorePartSpec("01", "DupA", "p01_gw", "A", 47.0, 9.0, 0, 4000, 0, 4000, [2000f, 12f, 2000f], null),
+                    new AtlasCorePartSpec("01", "DupB", "p01_gw", "B", 1.0, 103.0, 4000, 8000, 4000, 8000, [6000f, 12f, 6000f], null),
+                ]),
+                Path.Combine(tmp, "core_bad_dup"),
+                "ets2"));
+
+            // P3-P2-03: Duplicate manifest.sii inside a single archive MUST fail VerifyAtlasCombo!
+            var dupManifestCore = Path.Combine(tmp, "wf_earth19_core_dupman_ets2.scs");
+            using (var srcZip = System.IO.Compression.ZipFile.OpenRead(core.ScsArchivePath))
+            using (var dstZip = System.IO.Compression.ZipFile.Open(dupManifestCore, System.IO.Compression.ZipArchiveMode.Create))
+            {
+                foreach (var entry in srcZip.Entries)
+                {
+                    var ne = dstZip.CreateEntry(entry.FullName);
+                    using (var s = entry.Open())
+                    using (var d = ne.Open())
+                    {
+                        s.CopyTo(d);
+                    }
+                    if (entry.FullName.Equals("manifest.sii", StringComparison.OrdinalIgnoreCase))
+                    {
+                        var dup = dstZip.CreateEntry("manifest.sii");
+                        using var sw = new StreamWriter(dup.Open(), new System.Text.UTF8Encoding(false));
+                        sw.Write("SiiNunit\n{\nmod_package : .package_name\n{\n\tpackage_version: \"0.15.0-wf.deadbeef\"\n}\n}\n");
+                    }
+                }
+            }
+            var dupManRes = ModVerifier.VerifyAtlasCombo(dupManifestCore, [part1.ScsArchivePath, part2.ScsArchivePath], "wf_earth19", "ets2");
+            Assert.False(dupManRes.Valid);
+            Assert.Contains(dupManRes.Validation!.Errors, e => e.Contains("Duplicate archive entry", StringComparison.OrdinalIgnoreCase));
+
+            // P3-P2-04: Ferry entrance lane compatibility rejects incompatible multi-lane arms & accepts matching lanes!
+            Assert.True(ScsMapBuilder.IsFerryAccessArmCompatible(1, 1, "ger1"));
+            Assert.True(ScsMapBuilder.IsFerryAccessArmCompatible(2, 2, "ger11"));
+            Assert.False(ScsMapBuilder.IsFerryAccessArmCompatible(2, 1, "ger11"));
+            Assert.False(ScsMapBuilder.IsFerryAccessArmCompatible(2, 1, "ger1"));
+            Assert.False(ScsMapBuilder.IsFerryAccessArmCompatible(1, 1, "ger11"));
+
+            // P3-P2-04 end-to-end: A 2-lane-only motorway corridor (zero 1-lane input roads!) must step down
+            // via a 2x1 transition junction to attach a 1-lane gateway ferry port with ZERO lane mismatches!
+            var twoLaneIr = new IrDataset(
+                new ManifestDto(
+                    "1.0.0",
+                    47.14,
+                    9.52,
+                    "OneToNineteen",
+                    "Fast",
+                    4000.0,
+                    ["t+0000+0000"],
+                    [new AttributionDto("OpenStreetMap", "ODbL", false)],
+                    OriginSwLat: 46.80,
+                    OriginSwLon: 9.20),
+                [
+                    new TileVectorsDto(
+                        "t+0000+0000",
+                        [
+                            new RoadDto(9001, "motorway", 2, 9.0f, [[100.0, 5.0, 200.0], [1800.0, 12.0, 200.0], [3600.0, 15.0, 200.0]], 0, "asphalt", true),
+                        ],
+                        [
+                            new BuildingDto(9010, 12f, [[400, 450], [440, 450], [440, 480], [400, 480]]),
+                        ],
+                        [
+                            new PropDto(1, "city", 1800.0, 12.0, 200.0, 0f, "Alps Corridor"),
+                        ],
+                        Elevation: new ElevationGridDto(8, 8, Enumerable.Repeat(12f, 64).ToArray()))
+                ]);
+            var outTwoLane = Path.Combine(tmp, "p09_hwonly");
+            var outTwoLaneCore = Path.Combine(tmp, "p09_core");
+            Directory.CreateDirectory(outTwoLane);
+            Directory.CreateDirectory(outTwoLaneCore);
+            var twoLaneRes = ScsMapBuilder.Export(
+                twoLaneIr,
+                outTwoLane,
+                "wf_earth19_p09_hwonly",
+                "base",
+                "balanced",
+                gameTarget: "ets2",
+                gameDir: null,
+                requireInstalledGame: false,
+                atlasPart: new AtlasPartOptions("wf_earth19", "09", 40, 10, "Highway Only 1:19"));
+            Assert.True(File.Exists(twoLaneRes.ScsArchivePath));
+            Assert.Equal("p09_gw", twoLaneRes.GatewayFerryToken);
+            var twoLaneCore = ScsMapBuilder.ExportAtlasCore(
+                new AtlasCoreManifest(
+                    "wf_earth19",
+                    [
+                        new AtlasCorePartSpec(
+                            "09", "Highway Only 1:19", twoLaneRes.GatewayFerryToken, twoLaneRes.GatewayFerryName,
+                            47.14, 9.52, twoLaneRes.BoundsMinX, twoLaneRes.BoundsMaxX, twoLaneRes.BoundsMinZ, twoLaneRes.BoundsMaxZ,
+                            twoLaneRes.SpawnPosition ?? [1800f, 12f, 200f], twoLaneRes.SpawnRotation),
+                    ]),
+                outTwoLaneCore,
+                "ets2");
+            var twoLaneVer = ModVerifier.VerifyAtlasCombo(twoLaneCore.ScsArchivePath, [twoLaneRes.ScsArchivePath], "wf_earth19", "ets2");
+            Assert.True(twoLaneVer.Valid, $"{twoLaneVer.Message}: {string.Join("; ", twoLaneVer.Validation?.Errors ?? [])}");
+            var realGameProbe = GameProbe.Probe(null, "ets2");
+            if (realGameProbe.Found)
+            {
+                // Pass-4 Regression C: With ETS2 assets available, strictly assert real-game ferry mode,
+                // placed gateway Ferry item, present zero-mismatch metrics, AND serialized mod_ger_75 2x1
+                // transition prefab wired with a 2-lane incoming arm and 1-lane ferry access arm!
+                Assert.Equal("real", twoLaneVer.Validation!.Metrics["ferry_mode"].ToString());
+                Assert.True(Convert.ToInt32(twoLaneVer.Validation.Metrics["ferry_item_count"]) >= 1);
+                Assert.True(twoLaneVer.Validation.Metrics.ContainsKey("lane_mismatch_count"));
+                Assert.Equal(0, Convert.ToInt32(twoLaneVer.Validation.Metrics["lane_mismatch_count"]));
+                Assert.True(twoLaneVer.Validation.Metrics.ContainsKey("road_prefab_look_mismatch_count"));
+                Assert.Equal(0, Convert.ToInt32(twoLaneVer.Validation.Metrics["road_prefab_look_mismatch_count"]));
+
+                var mergedTwoLaneDir = Path.Combine(tmp, "p09_merged_inspect");
+                Directory.CreateDirectory(mergedTwoLaneDir);
+                System.IO.Compression.ZipFile.ExtractToDirectory(twoLaneCore.ScsArchivePath, mergedTwoLaneDir, overwriteFiles: true);
+                System.IO.Compression.ZipFile.ExtractToDirectory(twoLaneRes.ScsArchivePath, mergedTwoLaneDir, overwriteFiles: true);
+                var reopenedTwoLane = TruckLib.ScsMap.Map.Open(Path.Combine(mergedTwoLaneDir, "map", "wf_earth19.mbd"));
+                var gwFerry = reopenedTwoLane.MapItems.Values
+                    .OfType<TruckLib.ScsMap.Ferry>()
+                    .FirstOrDefault(f => f.Port.ToString().Equals("p09_gw", StringComparison.OrdinalIgnoreCase));
+                Assert.NotNull(gwFerry);
+                var modGer75List = reopenedTwoLane.MapItems.Values
+                    .OfType<TruckLib.ScsMap.Prefab>()
+                    .Where(pf => pf.Model.ToString().Equals("mod_ger_75", StringComparison.OrdinalIgnoreCase))
+                    .ToList();
+                Assert.NotEmpty(modGer75List);
+                var verifiedTransition = modGer75List.Any(pf =>
+                {
+                    if (pf.Nodes.Count < 3) return false;
+                    var has2LaneArm = new[] { 0, 2 }.Any(ni =>
+                        (pf.Nodes[ni].BackwardItem is TruckLib.ScsMap.Road rb && ScsMapBuilder.GetRoadLaneCount(rb.RoadType.ToString()) == 2)
+                        || (pf.Nodes[ni].ForwardItem is TruckLib.ScsMap.Road rf && ScsMapBuilder.GetRoadLaneCount(rf.RoadType.ToString()) == 2));
+                    var has1LaneExit =
+                        (pf.Nodes[1].BackwardItem is TruckLib.ScsMap.Road rb1 && ScsMapBuilder.GetRoadLaneCount(rb1.RoadType.ToString()) == 1)
+                        || (pf.Nodes[1].ForwardItem is TruckLib.ScsMap.Road rf1 && ScsMapBuilder.GetRoadLaneCount(rf1.RoadType.ToString()) == 1);
+                    return has2LaneArm && has1LaneExit;
+                });
+                Assert.True(verifiedTransition, "Expected serialized mod_ger_75 transition with 2-lane incoming arm and 1-lane exit arm");
+            }
+
+            // P4-P1-02: Two otherwise disjoint Part archives in different directories sharing the same basename
+            // MUST be rejected before extraction (never silently overwrite partDefinedPorts or bypass connectivity)!
+            var dupNameDirA = Path.Combine(tmp, "dup_base_a");
+            var dupNameDirB = Path.Combine(tmp, "dup_base_b");
+            Directory.CreateDirectory(dupNameDirA);
+            Directory.CreateDirectory(dupNameDirB);
+            var dupPartA = Path.Combine(dupNameDirA, "part.scs");
+            var dupPartB = Path.Combine(dupNameDirB, "part.scs");
+            File.Copy(part1.ScsArchivePath, dupPartA, overwrite: true);
+            File.Copy(part2.ScsArchivePath, dupPartB, overwrite: true);
+            var dupBaseRes = ModVerifier.VerifyAtlasCombo(core.ScsArchivePath, [dupPartA, dupPartB], "wf_earth19", "ets2");
+            Assert.False(dupBaseRes.Valid);
+            Assert.Contains(dupBaseRes.Validation!.Errors, e => e.Contains("Duplicate archive package basename", StringComparison.OrdinalIgnoreCase));
+
+            // 7b. NEW-P1-06: Mounted package punctuation suffix ('!') MUST be rejected (no \b backtracking!)
+            var logPunctMountedPath = Path.Combine(tmp, "editor_punct_mounted.log.txt");
+            File.WriteAllText(logPunctMountedPath, string.Join('\n', [
+                "************ : log created on : Sunday Dec 27 2026 @ 10:00:00",
+                "00:00:00.001 : [sys] Command line: eurotrucks2.exe -edit wf_earth19",
+                $"00:00:01.000 : [mod_package_manager] Mounted package_name: wf_earth19_core_ets2, version: {core.PackageVersion}",
+                $"00:00:01.010 : [mod_package_manager] Mounted package_name: wf_earth19_p01_alps_ets2, version: {part1.PackageVersion}",
+                $"00:00:01.020 : [mod_package_manager] Mounted package_name: wf_earth19_p02_singapore_ets2!, version: {part2.PackageVersion}",
+                "00:00:03.000 : Map '/map/wf_earth19.mbd' loading started ....",
+                "00:00:04.000 : Map base sectors successfully loaded.",
+                "00:00:04.200 : Map loaded",
+            ]));
+            Assert.False(ModVerifier.VerifyComboGameLog(
+                logPunctMountedPath, core.ScsArchivePath, [part1.ScsArchivePath, part2.ScsArchivePath], "wf_earth19", "ets2").Valid);
+
+            // 7c. NEW-P1-06: Combined log with earlier passed run followed by newer incomplete run MUST FAIL!
+            var logStalePassThenIncomplete = Path.Combine(tmp, "editor_two_sessions.log.txt");
+            File.WriteAllText(logStalePassThenIncomplete, string.Join('\n', [
+                "************ : log created on : Sunday Dec 27 2026 @ 10:00:00",
+                "00:00:00.001 : [sys] Command line: eurotrucks2.exe -edit wf_earth19",
+                $"00:00:01.000 : [mods] Active local mod wf_earth19_core_ets2 (name: Core, version: {core.PackageVersion}, author: WorldForge)",
+                $"00:00:01.010 : [mods] Active local mod wf_earth19_p01_alps_ets2 (name: Alps, version: {part1.PackageVersion}, author: WorldForge)",
+                $"00:00:01.020 : [mods] Active local mod wf_earth19_p02_singapore_ets2 (name: SG, version: {part2.PackageVersion}, author: WorldForge)",
+                "00:00:03.000 : Map '/map/wf_earth19.mbd' loading started ....",
+                "00:00:04.000 : Map base sectors successfully loaded.",
+                "00:00:04.200 : Map loaded",
+                "************ : log created on : Sunday Dec 27 2026 @ 10:05:00",
+                "00:00:00.001 : [sys] Command line: eurotrucks2.exe -edit wf_earth19",
+                $"00:00:01.000 : [mods] Active local mod wf_earth19_core_ets2 (name: Core, version: {core.PackageVersion}, author: WorldForge)",
+                $"00:00:01.010 : [mods] Active local mod wf_earth19_p01_alps_ets2 (name: Alps, version: {part1.PackageVersion}, author: WorldForge)",
+                $"00:00:01.020 : [mods] Active local mod wf_earth19_p02_singapore_ets2 (name: SG, version: {part2.PackageVersion}, author: WorldForge)",
+                "00:00:03.000 : Map '/map/wf_earth19.mbd' loading started ....",
+                "00:00:04.000 : Map base sectors successfully loaded.",
+            ]));
+            Assert.False(ModVerifier.VerifyComboGameLog(
+                logStalePassThenIncomplete, core.ScsArchivePath, [part1.ScsArchivePath, part2.ScsArchivePath], "wf_earth19", "ets2").Valid);
+
+            // 7c-2. P3-P1-02: Earlier passed run followed by newer launch that mounted Atlas mods & failed BEFORE map-start MUST FAIL!
+            var logPassThenPreMapCrash = Path.Combine(tmp, "editor_premap_crash.log.txt");
+            File.WriteAllText(logPassThenPreMapCrash, string.Join('\n', [
+                "************ : log created on : Sunday Dec 27 2026 @ 10:00:00",
+                "00:00:00.001 : [sys] Command line: eurotrucks2.exe -edit wf_earth19",
+                $"00:00:01.000 : [mods] Active local mod wf_earth19_core_ets2 (name: Core, version: {core.PackageVersion}, author: WorldForge)",
+                $"00:00:01.010 : [mods] Active local mod wf_earth19_p01_alps_ets2 (name: Alps, version: {part1.PackageVersion}, author: WorldForge)",
+                $"00:00:01.020 : [mods] Active local mod wf_earth19_p02_singapore_ets2 (name: SG, version: {part2.PackageVersion}, author: WorldForge)",
+                "00:00:03.000 : Map '/map/wf_earth19.mbd' loading started ....",
+                "00:00:04.000 : Map base sectors successfully loaded.",
+                "00:00:04.200 : Map loaded",
+                "************ : log created on : Sunday Dec 27 2026 @ 10:10:00",
+                "00:00:00.001 : [sys] Command line: eurotrucks2.exe -edit wf_earth19",
+                $"00:00:01.000 : [mods] Active local mod wf_earth19_core_ets2 (name: Core, version: {core.PackageVersion}, author: WorldForge)",
+                $"00:00:01.010 : [mods] Active local mod wf_earth19_p01_alps_ets2 (name: Alps, version: {part1.PackageVersion}, author: WorldForge)",
+                $"00:00:01.020 : [mods] Active local mod wf_earth19_p02_singapore_ets2 (name: SG, version: {part2.PackageVersion}, author: WorldForge)",
+            ]));
+            Assert.False(ModVerifier.VerifyComboGameLog(
+                logPassThenPreMapCrash, core.ScsArchivePath, [part1.ScsArchivePath, part2.ScsArchivePath], "wf_earth19", "ets2").Valid);
+
+            // 7c-3. P4-P1-01: Earlier passed editor session followed by quoted `-preview "wf_earth19"` crash
+            // (with NO package mounts and NO map-start markers) MUST FAIL!
+            var logQuotedPreviewCrash = Path.Combine(tmp, "preview_quoted_crash.log.txt");
+            File.WriteAllText(logQuotedPreviewCrash, string.Join('\n', [
+                "************ : log created on : Sunday Dec 27 2026 @ 10:00:00",
+                "00:00:00.001 : [sys] Command line: eurotrucks2.exe -edit wf_earth19",
+                $"00:00:01.000 : [mods] Active local mod wf_earth19_core_ets2 (name: Core, version: {core.PackageVersion}, author: WorldForge)",
+                $"00:00:01.010 : [mods] Active local mod wf_earth19_p01_alps_ets2 (name: Alps, version: {part1.PackageVersion}, author: WorldForge)",
+                $"00:00:01.020 : [mods] Active local mod wf_earth19_p02_singapore_ets2 (name: SG, version: {part2.PackageVersion}, author: WorldForge)",
+                "00:00:03.000 : Map '/map/wf_earth19.mbd' loading started ....",
+                "00:00:04.000 : Map base sectors successfully loaded.",
+                "00:00:04.200 : Map loaded",
+                "************ : log created on : Sunday Dec 27 2026 @ 10:15:00",
+                "00:00:00.001 : [sys] Command line: eurotrucks2.exe -preview \"wf_earth19\"",
+            ]));
+            Assert.False(ModVerifier.VerifyComboGameLog(
+                logQuotedPreviewCrash, core.ScsArchivePath, [part1.ScsArchivePath, part2.ScsArchivePath], "wf_earth19", "ets2").Valid);
+
+            // 7c-4. P4-P1-01: Earlier passed Atlas editor session followed by unrelated `-edit other_map`
+            // (with NO Atlas package activations) MUST PRESERVE the earlier Atlas validation result!
+            var logUnrelatedOtherMap = Path.Combine(tmp, "unrelated_other_map.log.txt");
+            File.WriteAllText(logUnrelatedOtherMap, string.Join('\n', [
+                "************ : log created on : Sunday Dec 27 2026 @ 10:00:00",
+                "00:00:00.001 : [sys] Command line: eurotrucks2.exe -edit wf_earth19",
+                $"00:00:01.000 : [mods] Active local mod wf_earth19_core_ets2 (name: Core, version: {core.PackageVersion}, author: WorldForge)",
+                $"00:00:01.010 : [mods] Active local mod wf_earth19_p01_alps_ets2 (name: Alps, version: {part1.PackageVersion}, author: WorldForge)",
+                $"00:00:01.020 : [mods] Active local mod wf_earth19_p02_singapore_ets2 (name: SG, version: {part2.PackageVersion}, author: WorldForge)",
+                "00:00:03.000 : Map '/map/wf_earth19.mbd' loading started ....",
+                "00:00:04.000 : Map base sectors successfully loaded.",
+                "00:00:04.200 : Map loaded",
+                "************ : log created on : Sunday Dec 27 2026 @ 10:20:00",
+                "00:00:00.001 : [sys] Command line: eurotrucks2.exe -edit other_map",
+                "00:00:03.000 : Map '/map/other_map.mbd' loading started ....",
+            ]));
+            var preserveRes = ModVerifier.VerifyComboGameLog(
+                logUnrelatedOtherMap, core.ScsArchivePath, [part1.ScsArchivePath, part2.ScsArchivePath], "wf_earth19", "ets2");
+            Assert.True(preserveRes.Valid, preserveRes.Message);
+            Assert.Equal("editor_validated", preserveRes.Validation?.CertificationStatus);
+
+            // 7c-5. P4-P1-01: Quoted and unquoted `/map/wf_earth19.mbd` paths are BOTH recognized as targeting Atlas!
+            foreach (var targetFlag in new[] { "-preview \"/map/wf_earth19.mbd\"", "-preview /map/wf_earth19.mbd", "-edit \"/map/wf_earth19.mbd\"", "-edit /map/wf_earth19.mbd" })
+            {
+                var lp = Path.Combine(tmp, $"target_flag_{Math.Abs(targetFlag.GetHashCode())}.log.txt");
+                File.WriteAllText(lp, string.Join('\n', [
+                    "************ : log created on : Sunday Dec 27 2026 @ 10:00:00",
+                    "00:00:00.001 : [sys] Command line: eurotrucks2.exe -edit wf_earth19",
+                    $"00:00:01.000 : [mods] Active local mod wf_earth19_core_ets2 (name: Core, version: {core.PackageVersion}, author: WorldForge)",
+                    $"00:00:01.010 : [mods] Active local mod wf_earth19_p01_alps_ets2 (name: Alps, version: {part1.PackageVersion}, author: WorldForge)",
+                    $"00:00:01.020 : [mods] Active local mod wf_earth19_p02_singapore_ets2 (name: SG, version: {part2.PackageVersion}, author: WorldForge)",
+                    "00:00:03.000 : Map '/map/wf_earth19.mbd' loading started ....",
+                    "00:00:04.000 : Map base sectors successfully loaded.",
+                    "00:00:04.200 : Map loaded",
+                    "************ : log created on : Sunday Dec 27 2026 @ 10:25:00",
+                    $"00:00:00.001 : [sys] Command line: eurotrucks2.exe {targetFlag}",
+                ]));
+                Assert.False(
+                    ModVerifier.VerifyComboGameLog(lp, core.ScsArchivePath, [part1.ScsArchivePath, part2.ScsArchivePath], "wf_earth19", "ets2").Valid,
+                    $"Expected failed latest launch with '{targetFlag}' to override earlier passed session");
+            }
+
+            // 7d. NEW-P1-07: Removing JUST ONE direction (p02_gw -> p01_gw) leaves one-way graph -> MUST FAIL!
+            var oneWayCoreScs = Path.Combine(tmp, "wf_earth19_core_oneway_ets2.scs");
+            using (var srcZip = System.IO.Compression.ZipFile.OpenRead(core.ScsArchivePath))
+            using (var dstZip = System.IO.Compression.ZipFile.Open(oneWayCoreScs, System.IO.Compression.ZipArchiveMode.Create))
+            {
+                foreach (var entry in srcZip.Entries)
+                {
+                    if (entry.FullName.Equals("def/ferry/connection/p02_gw_p01_gw.sii", StringComparison.OrdinalIgnoreCase)) continue;
+                    var ne = dstZip.CreateEntry(entry.FullName);
+                    using var s = entry.Open();
+                    using var d = ne.Open();
+                    s.CopyTo(d);
+                }
+            }
+            var oneWayVerify = ModVerifier.VerifyAtlasCombo(
+                oneWayCoreScs, [part1.ScsArchivePath, part2.ScsArchivePath], "wf_earth19", "ets2");
+            Assert.False(oneWayVerify.Valid);
+            Assert.Contains(oneWayVerify.Validation!.Errors, e => e.Contains("strongly connected", StringComparison.OrdinalIgnoreCase));
+
+            var disconnectedCoreScs = Path.Combine(tmp, "wf_earth19_core_disconnected_ets2.scs");
+            using (var srcZip = System.IO.Compression.ZipFile.OpenRead(core.ScsArchivePath))
+            using (var dstZip = System.IO.Compression.ZipFile.Open(disconnectedCoreScs, System.IO.Compression.ZipArchiveMode.Create))
+            {
+                foreach (var entry in srcZip.Entries)
+                {
+                    if (entry.FullName.StartsWith("def/ferry/connection/", StringComparison.OrdinalIgnoreCase)) continue;
+                    var ne = dstZip.CreateEntry(entry.FullName);
+                    using var s = entry.Open();
+                    using var d = ne.Open();
+                    s.CopyTo(d);
+                }
+            }
+            var disconnVerify = ModVerifier.VerifyAtlasCombo(
+                disconnectedCoreScs, [part1.ScsArchivePath, part2.ScsArchivePath], "wf_earth19", "ets2");
+            Assert.False(disconnVerify.Valid);
+            Assert.Contains(disconnVerify.Validation!.Errors, e => e.Contains("strongly connected", StringComparison.OrdinalIgnoreCase));
+        }
+        finally
+        {
+            if (Directory.Exists(tmp)) Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task TranslateMapRigidly_PreservesCurvedRoadsAndMovers_And_PartsFileHandlesSemicolons()
+    {
+        // P2-03: Rigid translation across +432km/+252km MUST preserve curved Road & Mover lengths and rotations!
+        var map = new TruckLib.ScsMap.Map();
+        var r1 = TruckLib.ScsMap.Road.Add(map, new System.Numerics.Vector3(100, 12, 100), new System.Numerics.Vector3(240, 14, 180), "ger1");
+        var r2 = r1.Append(new System.Numerics.Vector3(410, 16, 120));
+        var mover = TruckLib.ScsMap.Mover.Add(map, [
+            new System.Numerics.Vector3(150, 12, 150),
+            new System.Numerics.Vector3(210, 12, 220),
+            new System.Numerics.Vector3(280, 12, 190),
+        ], "pedestrian", "default", "default");
+        var origR1Len = r1.Length;
+        var origR2Len = r2.Length;
+        var origR1Rot = r1.Node.Rotation;
+        var origMoverLens = mover.Lengths.ToArray();
+
+        var shift = new System.Numerics.Vector3(108f * 4000f, 0f, 63f * 4000f);
+        ScsMapBuilder.TranslateMapRigidly(map, shift);
+
+        Assert.InRange(Math.Abs(r1.Length - origR1Len), 0f, 0.05f);
+        Assert.InRange(Math.Abs(r2.Length - origR2Len), 0f, 0.05f);
+        Assert.True(r1.Length < 999f && r2.Length < 999f);
+        Assert.Equal(origR1Rot, r1.Node.Rotation);
+        Assert.Equal(origMoverLens.Length, mover.Lengths.Count);
+        for (var i = 0; i < origMoverLens.Length; i++)
+        {
+            Assert.True(float.IsFinite(mover.Lengths[i]));
+            Assert.InRange(Math.Abs(mover.Lengths[i] - origMoverLens[i]), 0f, 0.05f);
+        }
+
+        // P2-04: --parts-file JSON array preserves workspace paths containing semicolons!
+        var tmp = Path.Combine(Path.GetTempPath(), "wf_semi;dir_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tmp);
+        try
+        {
+            var pf = Path.Combine(tmp, "parts.json");
+            var expected = new[] { Path.Combine(tmp, "p01;a.scs"), Path.Combine(tmp, "p02;b.scs") };
+            await File.WriteAllTextAsync(pf, System.Text.Json.JsonSerializer.Serialize(expected));
+            var parsed = await Program.ReadPartsArgAsync(["verify-combo", "--parts-file", pf]);
+            Assert.Equal(expected, parsed);
+        }
+        finally
+        {
+            if (Directory.Exists(tmp)) Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void RealEts2_MultiPartAtlas19_ExportsTwoRealRegionsWithInWorldFerryPortsAndConnectedGraph()
+    {
+        var probe = GameProbe.Probe(null, "ets2");
+        if (!probe.Found) return;
+
+        var tmp = Path.Combine(Path.GetTempPath(), "wf_atlas19_real_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tmp);
+        try
+        {
+            IrDataset MakeRealPartIr(double lat, double lon, string cityName, int lanes) =>
+                new(
+                    new ManifestDto(
+                        "1.0.0",
+                        lat,
+                        lon,
+                        "OneToNineteen",
+                        "Balanced",
+                        4000.0,
+                        ["t+0000+0000"],
+                        [new AttributionDto("OpenStreetMap", "ODbL", false)],
+                        OriginSwLat: lat - 0.35,
+                        OriginSwLon: lon - 0.35),
+                    [
+                        new TileVectorsDto(
+                            "t+0000+0000",
+                            [
+                                new RoadDto(1, "primary", (byte)lanes, lanes > 2 ? 14f : 8.5f, [[1100.0, 0.0, 2000.0], [2000.0, 0.0, 2000.0], [2900.0, 0.0, 2000.0]]),
+                                new RoadDto(2, "secondary", 2, 7.5f, [[2000.0, 0.0, 1100.0], [2000.0, 0.0, 2000.0], [2000.0, 0.0, 2900.0]]),
+                            ],
+                            [
+                                new BuildingDto(101, 14f, [[1820, 1900], [1860, 1900], [1860, 1940], [1820, 1940]]),
+                                new BuildingDto(102, 20f, [[2140, 1900], [2180, 1900], [2180, 1940], [2140, 1940]]),
+                            ],
+                            [new PropDto(1, "fuel", 2450.0, 0.0, 2000.0)],
+                            EconomyAdmin: [new EconomyAdminDto(1, "city", cityName, 2000.0, 2000.0)],
+                            Elevation: new ElevationGridDto(8, 8, Enumerable.Repeat(12f, 64).ToArray()),
+                            Junctions: [new JunctionDto(1, "FourWay", 2000.0, 0.0, 2000.0, [0, Math.PI / 2, Math.PI, -Math.PI / 2])])
+                    ]);
+
+            var outP01 = Path.Combine(tmp, "p01");
+            var outP02 = Path.Combine(tmp, "p02");
+            var outCore = Path.Combine(tmp, "core");
+            Directory.CreateDirectory(outP01);
+            Directory.CreateDirectory(outP02);
+            Directory.CreateDirectory(outCore);
+
+            var part1 = ScsMapBuilder.Export(
+                MakeRealPartIr(47.14, 9.52, "VaduzReal", 2),
+                outP01, "wf_earth19_p01_alps", "base", "balanced", "ets2",
+                gameDir: null, requireInstalledGame: true,
+                atlasPart: new AtlasPartOptions("wf_earth19", "01", 0, 0, "Alps Real 1:19"));
+            var part2 = ScsMapBuilder.Export(
+                MakeRealPartIr(1.35, 103.82, "SingaporeReal", 4),
+                outP02, "wf_earth19_p02_sg", "base", "balanced", "ets2",
+                gameDir: null, requireInstalledGame: true,
+                atlasPart: new AtlasPartOptions("wf_earth19", "02", 108, 63, "Singapore Real 1:19"));
+
+            var core = ScsMapBuilder.ExportAtlasCore(
+                new AtlasCoreManifest("wf_earth19", [
+                    new AtlasCorePartSpec("01", "Alps Real 1:19", part1.GatewayFerryToken, part1.GatewayFerryName,
+                        47.14, 9.52, part1.BoundsMinX, part1.BoundsMaxX, part1.BoundsMinZ, part1.BoundsMaxZ,
+                        part1.SpawnPosition ?? [2000f, 12f, 2000f], part1.SpawnRotation),
+                    new AtlasCorePartSpec("02", "Singapore Real 1:19", part2.GatewayFerryToken, part2.GatewayFerryName,
+                        1.35, 103.82, part2.BoundsMinX, part2.BoundsMaxX, part2.BoundsMinZ, part2.BoundsMaxZ,
+                        part2.SpawnPosition ?? [434000f, 12f, 254000f], part2.SpawnRotation),
+                ]),
+                outCore, "ets2");
+
+            var verify = ModVerifier.VerifyAtlasCombo(
+                core.ScsArchivePath, [part1.ScsArchivePath, part2.ScsArchivePath], "wf_earth19", "ets2");
+            Assert.True(verify.Valid, verify.Message);
+            Assert.Empty(verify.Validation!.Errors);
+            Assert.Equal("real", verify.Validation.Metrics["ferry_mode"]);
+            Assert.True(Convert.ToInt32(verify.Validation.Metrics["ferry_item_count"]) >= 2);
+            Assert.True(Convert.ToBoolean(verify.Validation.Metrics["cross_part_ferry_connected"]));
+
+            // NEW-P1-07: In real-game mode, an unplaced .sui port stub ('p01_unplaced') cannot satisfy
+            // cross-part ferry connectivity even if part1 has another placed in-world Ferry ('p01_gw')!
+            var p1WithUnplaced = Path.Combine(tmp, "wf_earth19_p01_unplaced_ets2.scs");
+            using (var srcZip = System.IO.Compression.ZipFile.OpenRead(part1.ScsArchivePath))
+            using (var dstZip = System.IO.Compression.ZipFile.Open(p1WithUnplaced, System.IO.Compression.ZipArchiveMode.Create))
+            {
+                foreach (var entry in srcZip.Entries)
+                {
+                    var ne = dstZip.CreateEntry(entry.FullName);
+                    using var s = entry.Open();
+                    using var d = ne.Open();
+                    s.CopyTo(d);
+                }
+                var stub = dstZip.CreateEntry("def/ferry/p01_unplaced.sui");
+                using var sw = new StreamWriter(stub.Open(), new System.Text.UTF8Encoding(false));
+                sw.Write("ferry_data: ferry.p01_unplaced\n{\n\tferry_name: \"Unplaced Stub\"\n}\n");
+            }
+            var coreOnlyUnplaced = ScsMapBuilder.ExportAtlasCore(
+                new AtlasCoreManifest("wf_earth19", [
+                    new AtlasCorePartSpec("01", "Alps Real 1:19", "p01_unplaced", "Unplaced Stub",
+                        47.14, 9.52, part1.BoundsMinX, part1.BoundsMaxX, part1.BoundsMinZ, part1.BoundsMaxZ,
+                        part1.SpawnPosition ?? [2000f, 12f, 2000f], part1.SpawnRotation),
+                    new AtlasCorePartSpec("02", "Singapore Real 1:19", part2.GatewayFerryToken, part2.GatewayFerryName,
+                        1.35, 103.82, part2.BoundsMinX, part2.BoundsMaxX, part2.BoundsMinZ, part2.BoundsMaxZ,
+                        part2.SpawnPosition ?? [434000f, 12f, 254000f], part2.SpawnRotation),
+                ]),
+                Path.Combine(tmp, "core_unplaced"), "ets2");
+            var unplacedVerify = ModVerifier.VerifyAtlasCombo(
+                coreOnlyUnplaced.ScsArchivePath, [p1WithUnplaced, part2.ScsArchivePath], "wf_earth19", "ets2");
+            Assert.False(unplacedVerify.Valid);
+            Assert.Contains(unplacedVerify.Validation!.Errors, e => e.Contains("unplaced", StringComparison.OrdinalIgnoreCase));
+
+            // P3-P1-03: Two placed gateways ('p01_gw' & 'p02_gw') whose ONLY reciprocal path passes through
+            // an unplaced intermediate .sui hub ('p01_unplaced') MUST fail real-game verification!
+            var bridgeViaUnplacedCore = Path.Combine(tmp, "wf_earth19_core_bridge_unplaced_ets2.scs");
+            using (var srcZip = System.IO.Compression.ZipFile.OpenRead(core.ScsArchivePath))
+            using (var dstZip = System.IO.Compression.ZipFile.Open(bridgeViaUnplacedCore, System.IO.Compression.ZipArchiveMode.Create))
+            {
+                foreach (var entry in srcZip.Entries)
+                {
+                    if (entry.FullName.StartsWith("def/ferry/connection/", StringComparison.OrdinalIgnoreCase)) continue;
+                    var ne = dstZip.CreateEntry(entry.FullName);
+                    using var s = entry.Open();
+                    using var d = ne.Open();
+                    s.CopyTo(d);
+                }
+                foreach (var (a, b) in new[] { ("p01_gw", "p01_unplaced"), ("p01_unplaced", "p01_gw"), ("p01_unplaced", "p02_gw"), ("p02_gw", "p01_unplaced") })
+                {
+                    var ce = dstZip.CreateEntry($"def/ferry/connection/{a}_{b}.sii");
+                    using var sw = new StreamWriter(ce.Open(), new System.Text.UTF8Encoding(false));
+                    sw.Write($"SiiNunit\n{{\nferry_connection : conn.{a}.{b}\n{{\n\tprice: 200\n\ttime: 60\n\tdistance: 50\n}}\n}}\n");
+                }
+            }
+            var interVerify = ModVerifier.VerifyAtlasCombo(
+                bridgeViaUnplacedCore, [p1WithUnplaced, part2.ScsArchivePath], "wf_earth19", "ets2");
+            Assert.False(interVerify.Valid);
+            Assert.Contains(interVerify.Validation!.Errors, e => e.Contains("unplaced", StringComparison.OrdinalIgnoreCase));
+        }
+        finally
+        {
+            if (Directory.Exists(tmp)) Directory.Delete(tmp, recursive: true);
+        }
+    }
+
     private static (bool HitAny, int MatchCount) CountReachableMatchingRoads(
         TruckLib.ScsMap.Prefab startPrefab,
         Predicate<TruckLib.ScsMap.Road> isMatch)

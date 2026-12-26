@@ -1,3 +1,13 @@
+use crate::atlas19::{
+    ATLAS_WORLD_SCALE, ATLAS19_CURATED_REGIONS, Atlas19CoreRecord, Atlas19PartRecord,
+    Atlas19Registry, DEFAULT_ATLAS_WORLD, allocate_atlas19_slot, allocate_next_custom_part_tag,
+    atlas19_root, canonical_core_archive_base, canonical_core_archive_name,
+    canonical_part_archive_base, canonical_part_archive_name, compute_core_input_fingerprint,
+    compute_local_tile_bounds, find_curated_region, infer_continent_from_lat_lon,
+    is_core_fresh_for_parts, is_valid_gateway_ferry_token, is_valid_part_tag,
+    load_registry_checked as load_atlas19_registry, normalize_atlas_slug,
+    preferred_anchor_for_lat_lon, save_registry_atomic as save_atlas19_registry,
+};
 use crate::plugin::{
     PluginEvent, PluginManifest, PluginRegistry, run_plugin_command, run_plugin_command_structured,
 };
@@ -71,13 +81,103 @@ fn active_build_key(id: &str) -> String {
     }
 }
 
+/// Cross-process OS lock protecting a single project's IR across `build_project`,
+/// `delete_project`, and `atlas19_export_part` even when two Studio processes share a workspace (P3-P1-04).
+struct ProjectOsLock(std::fs::File);
+
+impl ProjectOsLock {
+    fn try_acquire(
+        workspace_root: &std::path::Path,
+        project_id: &str,
+    ) -> Result<Self, (StatusCode, Json<PluginEvent>)> {
+        let locks_dir = workspace_root.join("projects").join(".locks");
+        ensure_dir_chain_no_reparse(workspace_root, &locks_dir)?;
+        std::fs::create_dir_all(&locks_dir)
+            .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?;
+        ensure_dir_chain_no_reparse(workspace_root, &locks_dir)?;
+        let key = active_build_key(project_id);
+        let lock_path = locks_dir.join(format!("{key}.lock"));
+        if lock_path.symlink_metadata().is_ok() {
+            ensure_not_symlink_or_reparse_strict(&lock_path, false)?;
+        }
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|e| {
+                json_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Failed to open cross-process project lockfile: {e}"),
+                )
+            })?;
+        file.try_lock().map_err(|err| match err {
+            std::fs::TryLockError::WouldBlock => json_err(
+                StatusCode::CONFLICT,
+                format!(
+                    "Another WorldForge Studio process is currently building, deleting, or exporting project '{project_id}'; wait for it to finish."
+                ),
+            ),
+            std::fs::TryLockError::Error(io_err) => json_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to acquire project OS lock: {io_err}"),
+            ),
+        })?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for ProjectOsLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 struct ActiveBuildGuard {
     builds: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
     key: String,
+    _os_lock: Option<ProjectOsLock>,
+}
+
+impl ActiveBuildGuard {
+    fn try_acquire(
+        builds: &Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+        workspace_root: &std::path::Path,
+        project_id: &str,
+        cancel_flag: Arc<AtomicBool>,
+        busy_msg: String,
+    ) -> Result<Self, (StatusCode, Json<PluginEvent>)> {
+        let key = active_build_key(project_id);
+        {
+            let mut map = builds
+                .lock()
+                .map_err(|_| json_err(StatusCode::INTERNAL_SERVER_ERROR, "Build lock poisoned"))?;
+            if map.contains_key(&key) {
+                return Err(json_err(StatusCode::CONFLICT, busy_msg));
+            }
+            map.insert(key.clone(), cancel_flag);
+        }
+        let os_lock = match ProjectOsLock::try_acquire(workspace_root, project_id) {
+            Ok(l) => Some(l),
+            Err(err) => {
+                if let Ok(mut map) = builds.lock() {
+                    map.remove(&key);
+                }
+                return Err(err);
+            }
+        };
+        Ok(Self {
+            builds: builds.clone(),
+            key,
+            _os_lock: os_lock,
+        })
+    }
 }
 
 impl Drop for ActiveBuildGuard {
     fn drop(&mut self) {
+        let _ = self._os_lock.take();
         if let Ok(mut map) = self.builds.lock() {
             map.remove(&self.key);
         }
@@ -482,6 +582,7 @@ pub struct PbfCatalogEntry {
     pub key: &'static str,
     pub label: &'static str,
     pub url: &'static str,
+    pub canonical_filename: String,
     pub browse_url: &'static str,
     pub approx_mb: u32,
     pub scope: &'static str,
@@ -2813,6 +2914,10 @@ async fn list_geofabrik_catalog(State(state): State<AppState>) -> Json<Vec<PbfCa
                     key: spec.key,
                     label: spec.label,
                     url: spec.url,
+                    canonical_filename: format!(
+                        "{}.osm.pbf",
+                        pbf_canonical_stem(spec).to_ascii_lowercase()
+                    ),
                     browse_url: spec.browse_url,
                     approx_mb: spec.approx_mb,
                     scope: spec.scope,
@@ -2848,6 +2953,17 @@ pub fn build_router(state: AppState) -> Router {
             post(atlas_plan_sectors).layer(DefaultBodyLimit::max(MAX_HTTP_BOUNDARY_BYTES)),
         )
         .route("/api/atlas/route", post(atlas_route))
+        .route("/api/atlas19/status", get(atlas19_status))
+        .route("/api/atlas19/export-part", post(atlas19_export_part))
+        .route("/api/atlas19/toggle-part", post(atlas19_toggle_part))
+        .route("/api/atlas19/remove-part", post(atlas19_remove_part))
+        .route("/api/atlas19/rebuild-core", post(atlas19_rebuild_core))
+        .route("/api/atlas19/verify-combo", post(atlas19_verify_combo))
+        .route("/api/atlas19/install-ets2", post(atlas19_install_ets2))
+        .route(
+            "/api/atlas19/validate-editor",
+            post(atlas19_validate_editor),
+        )
         .route(
             "/api/sources/geofabrik/supported",
             get(list_supported_geofabrik),
@@ -5092,24 +5208,13 @@ async fn delete_project(
     if !is_safe_segment(&id) {
         return Err(json_err(StatusCode::BAD_REQUEST, "Invalid project id"));
     }
-    let lock_key = active_build_key(&id);
-    let delete_guard = {
-        let mut map = state
-            .active_builds
-            .lock()
-            .map_err(|_| json_err(StatusCode::INTERNAL_SERVER_ERROR, "Build lock poisoned"))?;
-        if map.contains_key(&lock_key) {
-            return Err(json_err(
-                StatusCode::CONFLICT,
-                format!("Cannot delete '{id}' while a build or delete is in progress"),
-            ));
-        }
-        map.insert(lock_key.clone(), Arc::new(AtomicBool::new(false)));
-        ActiveBuildGuard {
-            builds: state.active_builds.clone(),
-            key: lock_key,
-        }
-    };
+    let delete_guard = ActiveBuildGuard::try_acquire(
+        &state.active_builds,
+        &state.workspace_root,
+        &id,
+        Arc::new(AtomicBool::new(false)),
+        format!("Cannot delete '{id}' while a build or delete is in progress"),
+    )?;
     let projects_root = state.workspace_root.join("projects");
     let proj_dir = projects_root.join(&id);
     let id_log = id.clone();
@@ -5230,26 +5335,15 @@ async fn build_project(
         return Err(json_err(StatusCode::BAD_REQUEST, "Invalid project id"));
     }
 
-    // Per-project build mutex: refuse concurrent overlapping builds/deletes on the same project
+    // Per-project build mutex + cross-process OS lock: refuse concurrent overlapping builds/deletes/exports
     let cancel_flag = Arc::new(AtomicBool::new(false));
-    let lock_key = active_build_key(&id);
-    {
-        let mut map = state
-            .active_builds
-            .lock()
-            .map_err(|_| json_err(StatusCode::INTERNAL_SERVER_ERROR, "Build lock poisoned"))?;
-        if map.contains_key(&lock_key) {
-            return Err(json_err(
-                StatusCode::CONFLICT,
-                format!("A build is already running for project '{id}'"),
-            ));
-        }
-        map.insert(lock_key.clone(), cancel_flag.clone());
-    }
-    let build_guard = ActiveBuildGuard {
-        builds: state.active_builds.clone(),
-        key: lock_key,
-    };
+    let build_guard = ActiveBuildGuard::try_acquire(
+        &state.active_builds,
+        &state.workspace_root,
+        &id,
+        cancel_flag.clone(),
+        format!("A build is already running for project '{id}'"),
+    )?;
 
     // Global build concurrency cap (2 active builds max) so heavy planet/boundary builds never starve CPU/RAM (P0-01)
     let global_build_permit = global_build_semaphore()
@@ -7991,6 +8085,23 @@ fn install_verified_scs_atomic(
     id: &str,
     game: &str,
 ) -> Result<PathBuf, (StatusCode, Json<PluginEvent>)> {
+    if !is_safe_segment(id) || (game != "ets2" && game != "ats") {
+        return Err(json_err(
+            StatusCode::BAD_REQUEST,
+            format!("Invalid destination archive identifier '{id}' for game '{game}'"),
+        ));
+    }
+    let file_name = format!("{id}_{game}.scs");
+    let mut name_comps = std::path::Path::new(&file_name).components();
+    match (name_comps.next(), name_comps.next()) {
+        (Some(std::path::Component::Normal(_)), None) => {}
+        _ => {
+            return Err(json_err(
+                StatusCode::BAD_REQUEST,
+                format!("Destination archive name '{file_name}' must be a single normal filename"),
+            ));
+        }
+    }
     if let Some(game_home) = mod_dir.parent() {
         ensure_dir_chain_no_reparse(game_home, mod_dir)?;
     }
@@ -8001,12 +8112,18 @@ fn install_verified_scs_atomic(
     let mut rand_bytes = [0u8; 6];
     let _ = getrandom::fill(&mut rand_bytes);
     let nonce = hex::encode(rand_bytes);
-    let dst_scs = mod_dir.join(format!("{id}_{game}.scs"));
+    let dst_scs = mod_dir.join(&file_name);
+    if dst_scs.parent() != Some(mod_dir) {
+        return Err(json_err(
+            StatusCode::BAD_REQUEST,
+            "Destination archive path escaped mod directory",
+        ));
+    }
     if dst_scs.symlink_metadata().is_ok() {
         ensure_not_symlink_or_reparse_strict(&dst_scs, false)?;
     }
-    let staged_scs = mod_dir.join(format!("{id}_{game}.scs.{nonce}.tmp"));
-    let backup_scs = mod_dir.join(format!("{id}_{game}.scs.{nonce}.bak"));
+    let staged_scs = mod_dir.join(format!("{file_name}.{nonce}.tmp"));
+    let backup_scs = mod_dir.join(format!("{file_name}.{nonce}.bak"));
 
     {
         let mut src_f = std::fs::File::open(src_scs).map_err(|e| {
@@ -8057,11 +8174,23 @@ fn install_verified_scs_atomic(
     if let Err(e) = std::fs::rename(&staged_scs, &dst_scs) {
         let _ = std::fs::remove_file(&staged_scs);
         if had_existing && backup_scs.exists() {
-            let _ = std::fs::rename(&backup_scs, &dst_scs);
+            if let Err(rb_err) = std::fs::rename(&backup_scs, &dst_scs) {
+                return Err(json_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!(
+                        "Failed to finalize installed mod ({e}); INCONSISTENT DESTINATION — backup restoration also failed ({rb_err}); recovery copy preserved at '{}'",
+                        backup_scs.display()
+                    ),
+                ));
+            }
+            return Err(json_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to finalize installed mod (restored backup): {e}"),
+            ));
         }
         return Err(json_err(
             StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Failed to finalize installed mod (restored backup): {e}"),
+            format!("Failed to finalize installed mod: {e}"),
         ));
     }
 
@@ -8119,7 +8248,9 @@ async fn install_ets2_mod(
         } else {
             "Euro Truck Simulator 2"
         };
-        let mod_dir = docs.join(game_folder).join("mod");
+        let game_home = docs.join(game_folder);
+        let _dest_os_lock = DestinationInstallOsLock::try_acquire(&docs, &game_home)?;
+        let mod_dir = game_home.join("mod");
         ensure_dir_chain_no_reparse(&docs, &mod_dir)?;
         let dst_scs =
             install_verified_scs_atomic(&src_scs, &expected_sha, &mod_dir, &id_clone, game)?;
@@ -8947,6 +9078,7 @@ async fn create_ets2_profile(
                 "Euro Truck Simulator 2"
             };
             let game_home = docs.join(game_folder);
+            let _dest_os_lock = DestinationInstallOsLock::try_acquire(&docs, &game_home)?;
             let mod_dir = game_home.join("mod");
             let profiles_dir = game_home.join("profiles");
 
@@ -9225,7 +9357,9 @@ async fn launch_ets2_editor(
         } else {
             "Euro Truck Simulator 2"
         };
-        let mod_dir = docs.join(game_folder).join("mod");
+        let game_home = docs.join(game_folder);
+        let _dest_os_lock = DestinationInstallOsLock::try_acquire(&docs, &game_home)?;
+        let mod_dir = game_home.join("mod");
         ensure_dir_chain_no_reparse(&docs, &mod_dir)?;
         let _ = install_verified_scs_atomic(&src_scs, &expected_sha, &mod_dir, &id_clone, game)?;
 
@@ -9318,24 +9452,13 @@ async fn validate_ets2_editor_oneshot(
         .get("scs")
         .cloned()
         .ok_or_else(|| json_err(StatusCode::NOT_FOUND, "SCS exporter plugin not registered"))?;
-    let lock_key = active_build_key(&id);
-    let proj_guard = {
-        let mut map = state
-            .active_builds
-            .lock()
-            .map_err(|_| json_err(StatusCode::INTERNAL_SERVER_ERROR, "Build lock poisoned"))?;
-        if map.contains_key(&lock_key) {
-            return Err(json_err(
-                StatusCode::CONFLICT,
-                format!("Project '{id}' is currently busy with a build, delete, or validation"),
-            ));
-        }
-        map.insert(lock_key.clone(), Arc::new(AtomicBool::new(false)));
-        ActiveBuildGuard {
-            builds: state.active_builds.clone(),
-            key: lock_key,
-        }
-    };
+    let proj_guard = ActiveBuildGuard::try_acquire(
+        &state.active_builds,
+        &state.workspace_root,
+        &id,
+        Arc::new(AtomicBool::new(false)),
+        format!("Project '{id}' is currently busy with a build, delete, or validation"),
+    )?;
     let export_dir = state
         .workspace_root
         .join("projects")
@@ -9734,6 +9857,3125 @@ async fn job_ws(
         }
     })
     .into_response()
+}
+
+// ── Multi-Part 1:19 Global Atlas (`wf_earth19`) ────────────────────────────────────────────────
+
+#[derive(Default)]
+struct Atlas19RwState {
+    readers: usize,
+    writer: bool,
+}
+
+static ATLAS19_RW: OnceLock<Mutex<HashMap<PathBuf, Atlas19RwState>>> = OnceLock::new();
+
+fn atlas19_workspace_lock_key(workspace_root: &std::path::Path) -> PathBuf {
+    std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf())
+}
+
+fn open_atlas19_os_lock_file(
+    workspace_root: &std::path::Path,
+) -> Result<std::fs::File, (StatusCode, Json<PluginEvent>)> {
+    let root = atlas19_root(workspace_root);
+    ensure_dir_chain_no_reparse(workspace_root, &root)?;
+    std::fs::create_dir_all(&root)
+        .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?;
+    ensure_dir_chain_no_reparse(workspace_root, &root)?;
+    let lock_path = root.join(".atlas19.lock");
+    if lock_path.symlink_metadata().is_ok() {
+        ensure_not_symlink_or_reparse_strict(&lock_path, false)?;
+    }
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|e| {
+            json_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to open cross-process Atlas lockfile: {e}"),
+            )
+        })
+}
+
+/// Shared non-blocking read lease (both in-process AND cross-process via OS shared file lock).
+/// Global lock acquisition order across the server is strictly:
+/// `Atlas19Lease` -> `DESTINATION_MOD_LOCK` (+ cross-process install lock) -> `EDITOR_VALIDATION_LOCK`.
+struct Atlas19ReadGuard {
+    key: PathBuf,
+    _os_lock: std::fs::File,
+}
+
+impl Atlas19ReadGuard {
+    fn try_acquire(
+        workspace_root: &std::path::Path,
+    ) -> Result<Self, (StatusCode, Json<PluginEvent>)> {
+        let key = atlas19_workspace_lock_key(workspace_root);
+        let os_file = open_atlas19_os_lock_file(workspace_root)?;
+        let m = ATLAS19_RW.get_or_init(|| Mutex::new(HashMap::new()));
+        {
+            let mut map = m.lock().map_err(|_| {
+                json_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Atlas 1:19 lock poisoned",
+                )
+            })?;
+            let st = map.entry(key.clone()).or_default();
+            if st.writer {
+                return Err(json_err(
+                    StatusCode::CONFLICT,
+                    "A 1:19 Global Atlas export, toggle, removal, or core rebuild is currently running; wait for it to finish.",
+                ));
+            }
+            st.readers += 1;
+        }
+        if let Err(err) = os_file.try_lock_shared() {
+            if let Ok(mut map) = m.lock()
+                && let Some(st) = map.get_mut(&key)
+            {
+                st.readers = st.readers.saturating_sub(1);
+            }
+            return match err {
+                std::fs::TryLockError::WouldBlock => Err(json_err(
+                    StatusCode::CONFLICT,
+                    "Another WorldForge Studio process is currently modifying the 1:19 Global Atlas workspace; wait for it to finish.",
+                )),
+                std::fs::TryLockError::Error(io_err) => Err(json_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Failed to acquire shared Atlas workspace lock: {io_err}"),
+                )),
+            };
+        }
+        Ok(Self {
+            key,
+            _os_lock: os_file,
+        })
+    }
+}
+
+impl Drop for Atlas19ReadGuard {
+    fn drop(&mut self) {
+        let _ = self._os_lock.unlock();
+        if let Some(m) = ATLAS19_RW.get()
+            && let Ok(mut map) = m.lock()
+            && let Some(st) = map.get_mut(&self.key)
+        {
+            st.readers = st.readers.saturating_sub(1);
+        }
+    }
+}
+
+/// Exclusive non-blocking write lease (both in-process AND cross-process via OS exclusive file lock).
+struct Atlas19WriteGuard {
+    key: PathBuf,
+    _os_lock: std::fs::File,
+}
+
+impl Atlas19WriteGuard {
+    fn try_acquire(
+        workspace_root: &std::path::Path,
+    ) -> Result<Self, (StatusCode, Json<PluginEvent>)> {
+        let key = atlas19_workspace_lock_key(workspace_root);
+        let os_file = open_atlas19_os_lock_file(workspace_root)?;
+        let m = ATLAS19_RW.get_or_init(|| Mutex::new(HashMap::new()));
+        {
+            let mut map = m.lock().map_err(|_| {
+                json_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Atlas 1:19 lock poisoned",
+                )
+            })?;
+            let st = map.entry(key.clone()).or_default();
+            if st.writer || st.readers > 0 {
+                return Err(json_err(
+                    StatusCode::CONFLICT,
+                    "Another 1:19 Global Atlas operation (export, verify, install, or editor validation) is currently running; wait for it to finish.",
+                ));
+            }
+            st.writer = true;
+        }
+        if let Err(err) = os_file.try_lock() {
+            if let Ok(mut map) = m.lock()
+                && let Some(st) = map.get_mut(&key)
+            {
+                st.writer = false;
+            }
+            return match err {
+                std::fs::TryLockError::WouldBlock => Err(json_err(
+                    StatusCode::CONFLICT,
+                    "Another WorldForge Studio process is currently using the 1:19 Global Atlas workspace; wait for it to finish.",
+                )),
+                std::fs::TryLockError::Error(io_err) => Err(json_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Failed to acquire exclusive Atlas workspace lock: {io_err}"),
+                )),
+            };
+        }
+        Ok(Self {
+            key,
+            _os_lock: os_file,
+        })
+    }
+}
+
+impl Drop for Atlas19WriteGuard {
+    fn drop(&mut self) {
+        let _ = self._os_lock.unlock();
+        if let Some(m) = ATLAS19_RW.get()
+            && let Ok(mut map) = m.lock()
+            && let Some(st) = map.get_mut(&self.key)
+        {
+            st.writer = false;
+        }
+    }
+}
+
+/// Cross-process lock guarding a destination ETS2/ATS `Documents/<Game>` directory against
+/// concurrent installs from two separate WorldForge Studio processes (NEW-P1-03).
+struct DestinationInstallOsLock(std::fs::File);
+
+impl DestinationInstallOsLock {
+    fn try_acquire(
+        docs: &std::path::Path,
+        game_home: &std::path::Path,
+    ) -> Result<Self, (StatusCode, Json<PluginEvent>)> {
+        ensure_dir_chain_no_reparse(docs, game_home)?;
+        std::fs::create_dir_all(game_home)
+            .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?;
+        ensure_dir_chain_no_reparse(docs, game_home)?;
+        let lock_path = game_home.join(".worldforge_install.lock");
+        if lock_path.symlink_metadata().is_ok() {
+            ensure_not_symlink_or_reparse_strict(&lock_path, false)?;
+        }
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|e| {
+                json_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Failed to open destination install lockfile: {e}"),
+                )
+            })?;
+        file.try_lock().map_err(|err| match err {
+            std::fs::TryLockError::WouldBlock => json_err(
+                StatusCode::CONFLICT,
+                "Another WorldForge Studio process is currently installing mods into this game folder; wait for it to finish.",
+            ),
+            std::fs::TryLockError::Error(io_err) => json_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to acquire destination install lock: {io_err}"),
+            ),
+        })?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for DestinationInstallOsLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+fn load_atlas19_registry_err(
+    workspace_root: &std::path::Path,
+) -> Result<Atlas19Registry, (StatusCode, Json<PluginEvent>)> {
+    ensure_dir_chain_no_reparse(workspace_root, &atlas19_root(workspace_root))?;
+    load_atlas19_registry(workspace_root).map_err(|e| {
+        json_err(
+            StatusCode::BAD_REQUEST,
+            format!("Unable to load 1:19 Global Atlas registry safely: {e}"),
+        )
+    })
+}
+
+fn validated_part_archive_base_and_name(
+    part: &Atlas19PartRecord,
+    game: &str,
+) -> Result<(String, String), (StatusCode, Json<PluginEvent>)> {
+    if part.game_target != game {
+        return Err(json_err(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "Atlas part p{} belongs to '{}' instead of '{game}'",
+                part.part_tag, part.game_target
+            ),
+        ));
+    }
+    let expected_base =
+        canonical_part_archive_base(&part.part_tag, &part.slug).ok_or_else(|| {
+            json_err(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "Atlas part registry record has invalid tag '{}' or slug '{}'",
+                    part.part_tag, part.slug
+                ),
+            )
+        })?;
+    let expected_name = canonical_part_archive_name(&part.part_tag, &part.slug, game)
+        .ok_or_else(|| json_err(StatusCode::BAD_REQUEST, "Invalid Atlas part archive name"))?;
+    if part.archive_name != expected_name {
+        return Err(json_err(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "Atlas part p{} registry archive_name '{}' disagrees with canonical '{expected_name}'",
+                part.part_tag, part.archive_name
+            ),
+        ));
+    }
+    Ok((expected_base, expected_name))
+}
+
+fn validated_core_archive_name(
+    core: &Atlas19CoreRecord,
+    game: &str,
+) -> Result<(String, String), (StatusCode, Json<PluginEvent>)> {
+    if core.game_target != game {
+        return Err(json_err(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "Atlas Core belongs to '{}' instead of '{game}'",
+                core.game_target
+            ),
+        ));
+    }
+    let expected_base = canonical_core_archive_base();
+    let expected_name = canonical_core_archive_name(game)
+        .ok_or_else(|| json_err(StatusCode::BAD_REQUEST, "Invalid Atlas Core archive name"))?;
+    if core.archive_name != expected_name {
+        return Err(json_err(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "Atlas Core registry archive_name '{}' disagrees with canonical '{expected_name}'",
+                core.archive_name
+            ),
+        ));
+    }
+    Ok((expected_base, expected_name))
+}
+
+fn resolve_expected_atlas19_part_archive(
+    workspace_root: &std::path::Path,
+    part: &Atlas19PartRecord,
+    game: &str,
+) -> Result<(PathBuf, String, String), (StatusCode, Json<PluginEvent>)> {
+    let (base, expected_name) = validated_part_archive_base_and_name(part, game)?;
+    let parts_dir = atlas19_root(workspace_root).join("parts");
+    ensure_dir_chain_no_reparse(workspace_root, &parts_dir)?;
+    let canon_parts = std::fs::canonicalize(&parts_dir).map_err(|_| {
+        json_err(
+            StatusCode::NOT_FOUND,
+            "1:19 Global Atlas parts directory does not exist yet",
+        )
+    })?;
+    let expected_path = parts_dir.join(&expected_name);
+    ensure_not_symlink_or_reparse_strict(&expected_path, false)?;
+    let canon_expected = std::fs::canonicalize(&expected_path).map_err(|_| {
+        json_err(
+            StatusCode::NOT_FOUND,
+            format!("Atlas part archive missing: {expected_name}"),
+        )
+    })?;
+    if canon_expected.parent() != Some(canon_parts.as_path()) {
+        return Err(json_err(
+            StatusCode::BAD_REQUEST,
+            "Atlas part archive escaped atlas19/parts directory",
+        ));
+    }
+    if !part.archive_path.is_empty() {
+        let recorded_canon = std::fs::canonicalize(&part.archive_path).map_err(|_| {
+            json_err(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "Atlas part p{} recorded archive_path does not match expected archive '{expected_name}'",
+                    part.part_tag
+                ),
+            )
+        })?;
+        if recorded_canon != canon_expected {
+            return Err(json_err(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "Atlas part p{} recorded archive_path disagrees with canonical '{expected_name}'",
+                    part.part_tag
+                ),
+            ));
+        }
+    }
+    Ok((canon_expected, base, expected_name))
+}
+
+fn resolve_expected_atlas19_core_archive(
+    workspace_root: &std::path::Path,
+    core: &Atlas19CoreRecord,
+    game: &str,
+) -> Result<(PathBuf, String, String), (StatusCode, Json<PluginEvent>)> {
+    let (base, expected_name) = validated_core_archive_name(core, game)?;
+    let core_dir = atlas19_root(workspace_root).join("core");
+    ensure_dir_chain_no_reparse(workspace_root, &core_dir)?;
+    let canon_core = std::fs::canonicalize(&core_dir).map_err(|_| {
+        json_err(
+            StatusCode::NOT_FOUND,
+            "1:19 Global Atlas core directory does not exist yet",
+        )
+    })?;
+    let expected_path = core_dir.join(&expected_name);
+    ensure_not_symlink_or_reparse_strict(&expected_path, false)?;
+    let canon_expected = std::fs::canonicalize(&expected_path).map_err(|_| {
+        json_err(
+            StatusCode::NOT_FOUND,
+            format!("Atlas Core archive missing: {expected_name}"),
+        )
+    })?;
+    if canon_expected.parent() != Some(canon_core.as_path()) {
+        return Err(json_err(
+            StatusCode::BAD_REQUEST,
+            "Atlas Core archive escaped atlas19/core directory",
+        ));
+    }
+    if !core.archive_path.is_empty() {
+        let recorded_canon = std::fs::canonicalize(&core.archive_path).map_err(|_| {
+            json_err(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "Atlas Core recorded archive_path does not match expected archive '{expected_name}'"
+                ),
+            )
+        })?;
+        if recorded_canon != canon_expected {
+            return Err(json_err(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "Atlas Core recorded archive_path disagrees with canonical '{expected_name}'"
+                ),
+            ));
+        }
+    }
+    Ok((canon_expected, base, expected_name))
+}
+
+fn ensure_atlas19_subdir_safe(
+    workspace_root: &std::path::Path,
+    subdir: &str,
+) -> Result<PathBuf, (StatusCode, Json<PluginEvent>)> {
+    let dir = atlas19_root(workspace_root).join(subdir);
+    ensure_dir_chain_no_reparse(workspace_root, &dir)?;
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?;
+    ensure_dir_chain_no_reparse(workspace_root, &dir)?;
+    Ok(dir)
+}
+
+/// Validates the full directory chain (`workspace_root -> atlas19 -> core`) before returning the
+/// canonical retired Core archive path for deletion (NEW-P1-01). Returns `Ok(None)` if `atlas19/core`
+/// does not exist yet, and fails closed if any parent directory is a symlink or Windows reparse point.
+fn resolve_safe_retired_core_path(
+    workspace_root: &std::path::Path,
+    game: &str,
+) -> Result<Option<PathBuf>, (StatusCode, Json<PluginEvent>)> {
+    let core_name = canonical_core_archive_name(game)
+        .ok_or_else(|| json_err(StatusCode::BAD_REQUEST, "Invalid Core archive name"))?;
+    let core_dir = atlas19_root(workspace_root).join("core");
+    ensure_dir_chain_no_reparse(workspace_root, &core_dir)?;
+    match std::fs::symlink_metadata(&core_dir) {
+        Ok(_) => ensure_not_symlink_or_reparse_strict(&core_dir, true)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(json_err(
+                StatusCode::BAD_REQUEST,
+                format!("Cannot inspect atlas19/core directory: {e}"),
+            ));
+        }
+    }
+    let canon_core_dir = std::fs::canonicalize(&core_dir)
+        .map_err(|e| json_err(StatusCode::BAD_REQUEST, format!("{e}")))?;
+    Ok(Some(canon_core_dir.join(core_name)))
+}
+
+fn random_hex_nonce() -> String {
+    let mut b = [0u8; 6];
+    let _ = getrandom::fill(&mut b);
+    hex::encode(b)
+}
+
+/// Holds backup paths for a promoted `.scs` + `.scs.meta.json` archive pair so a failed Core or
+/// registry commit can cleanly roll back to the previous generation without losing live files.
+struct PromotedArchivePair {
+    live_scs: PathBuf,
+    live_meta: PathBuf,
+    bak_scs: Option<PathBuf>,
+    bak_meta: Option<PathBuf>,
+}
+
+impl PromotedArchivePair {
+    fn promote(
+        staged_scs: &std::path::Path,
+        staged_meta: &std::path::Path,
+        live_scs: PathBuf,
+        live_meta: PathBuf,
+    ) -> Result<Self, (StatusCode, Json<PluginEvent>)> {
+        let nonce = random_hex_nonce();
+        let mut bak_scs = None;
+        let mut bak_meta = None;
+        if live_scs.symlink_metadata().is_ok() {
+            ensure_not_symlink_or_reparse_strict(&live_scs, false)?;
+            let b = PathBuf::from(format!("{}.{nonce}.bak", live_scs.display()));
+            std::fs::copy(&live_scs, &b).map_err(|e| {
+                json_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Failed to back up existing archive before promotion: {e}"),
+                )
+            })?;
+            bak_scs = Some(b);
+        }
+        if live_meta.symlink_metadata().is_ok() {
+            ensure_not_symlink_or_reparse_strict(&live_meta, false)?;
+            let b = PathBuf::from(format!("{}.{nonce}.bak", live_meta.display()));
+            std::fs::copy(&live_meta, &b).map_err(|e| {
+                if let Some(ref bs) = bak_scs {
+                    let _ = std::fs::remove_file(bs);
+                }
+                json_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Failed to back up existing receipt before promotion: {e}"),
+                )
+            })?;
+            bak_meta = Some(b);
+        }
+
+        if let Err(e) = std::fs::rename(staged_scs, &live_scs) {
+            if let Some(ref bs) = bak_scs {
+                let _ = std::fs::remove_file(bs);
+            }
+            if let Some(ref bm) = bak_meta {
+                let _ = std::fs::remove_file(bm);
+            }
+            return Err(json_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to promote staged archive: {e}"),
+            ));
+        }
+
+        if let Err(e) = std::fs::rename(staged_meta, &live_meta) {
+            let mut rb_errs = Vec::new();
+            if let Some(ref bs) = bak_scs {
+                if let Err(re) = std::fs::rename(bs, &live_scs) {
+                    rb_errs.push(format!(
+                        "restore '{}' from '{}' failed: {re}",
+                        live_scs.display(),
+                        bs.display()
+                    ));
+                }
+            } else if let Err(re) = std::fs::remove_file(&live_scs) {
+                rb_errs.push(format!(
+                    "remove newly promoted '{}' failed: {re}",
+                    live_scs.display()
+                ));
+            }
+            if rb_errs.is_empty() {
+                if let Some(ref bm) = bak_meta {
+                    let _ = std::fs::remove_file(bm);
+                }
+                return Err(json_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Failed to promote staged receipt (restored archive): {e}"),
+                ));
+            }
+            return Err(json_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!(
+                    "Failed to promote staged receipt ({e}); INCONSISTENT GENERATION — rollback failed (recovery .bak files preserved): {}",
+                    rb_errs.join("; ")
+                ),
+            ));
+        }
+
+        Ok(Self {
+            live_scs,
+            live_meta,
+            bak_scs,
+            bak_meta,
+        })
+    }
+
+    /// Restores the prior `.scs` and `.scs.meta.json` generation, returning every restoration
+    /// failure explicitly while preserving `.bak` recovery artifacts when any rename fails (NEW-P1-02).
+    fn rollback(self) -> Result<(), Vec<String>> {
+        let mut errs = Vec::new();
+        if let Some(bs) = self.bak_scs {
+            if let Err(e) = std::fs::rename(&bs, &self.live_scs) {
+                errs.push(format!(
+                    "Could not restore '{}' from preserved backup '{}': {e}",
+                    self.live_scs.display(),
+                    bs.display()
+                ));
+            }
+        } else if self.live_scs.symlink_metadata().is_ok()
+            && let Err(e) = std::fs::remove_file(&self.live_scs)
+        {
+            errs.push(format!(
+                "Could not remove newly promoted archive '{}': {e}",
+                self.live_scs.display()
+            ));
+        }
+        if let Some(bm) = self.bak_meta {
+            if let Err(e) = std::fs::rename(&bm, &self.live_meta) {
+                errs.push(format!(
+                    "Could not restore '{}' from preserved backup '{}': {e}",
+                    self.live_meta.display(),
+                    bm.display()
+                ));
+            }
+        } else if self.live_meta.symlink_metadata().is_ok()
+            && let Err(e) = std::fs::remove_file(&self.live_meta)
+        {
+            errs.push(format!(
+                "Could not remove newly promoted receipt '{}': {e}",
+                self.live_meta.display()
+            ));
+        }
+        if errs.is_empty() { Ok(()) } else { Err(errs) }
+    }
+
+    fn commit_cleanup(self, warnings: &mut Vec<String>) {
+        if let Some(bs) = self.bak_scs
+            && let Err(e) = std::fs::remove_file(&bs)
+        {
+            warnings.push(format!("Could not remove backup '{}': {e}", bs.display()));
+        }
+        if let Some(bm) = self.bak_meta
+            && let Err(e) = std::fs::remove_file(&bm)
+        {
+            warnings.push(format!(
+                "Could not remove receipt backup '{}': {e}",
+                bm.display()
+            ));
+        }
+    }
+}
+
+fn format_with_rollback_errors(primary_msg: String, rollback_errs: &[String]) -> String {
+    if rollback_errs.is_empty() {
+        primary_msg
+    } else {
+        format!(
+            "{primary_msg}; INCONSISTENT GENERATION — rollback failed (recovery .bak files preserved): {}",
+            rollback_errs.join("; ")
+        )
+    }
+}
+
+struct StagedAtlasCore {
+    stage_dir: PathBuf,
+    staged_scs: PathBuf,
+    staged_meta: PathBuf,
+    live_scs: PathBuf,
+    live_meta: PathBuf,
+    record: Atlas19CoreRecord,
+}
+
+fn write_parts_json_tempfile(
+    part_paths: &[String],
+) -> Result<tempfile::TempPath, (StatusCode, Json<PluginEvent>)> {
+    use std::io::Write;
+    let mut tf = tempfile::Builder::new()
+        .prefix("wf_atlas_parts_")
+        .suffix(".json")
+        .tempfile()
+        .map_err(|e| {
+            json_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to create parts manifest temp file: {e}"),
+            )
+        })?;
+    let json = serde_json::to_vec(part_paths)
+        .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?;
+    tf.write_all(&json)
+        .and_then(|_| tf.flush())
+        .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?;
+    // Close the write handle immediately (required on Windows so child exporter-scs can open it)
+    // while retaining RAII auto-deletion via TempPath!
+    Ok(tf.into_temp_path())
+}
+
+/// Encodes a string value safely for quoted SCS SII literals (strips control chars / line breaks,
+/// escapes backslashes and double quotes so arbitrary display names can never break `profile.sii`).
+fn encode_sii_string(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str(r"\\"),
+            '"' => out.push_str(r#"\""#),
+            '\r' | '\n' | '\t' => out.push(' '),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out.trim().to_string()
+}
+
+#[derive(Deserialize)]
+struct Atlas19GameQuery {
+    #[serde(default = "default_ets2_game")]
+    game: String,
+}
+
+fn default_ets2_game() -> String {
+    "ets2".to_string()
+}
+
+#[derive(Deserialize)]
+struct Atlas19ExportPartRequest {
+    project_id: String,
+    #[serde(default = "default_ets2_game")]
+    game_target: String,
+    #[serde(default)]
+    catalog_slug: Option<String>,
+    #[serde(default)]
+    display_title: Option<String>,
+    #[serde(default = "default_base_dlc")]
+    dlc_mode: String,
+    #[serde(default = "default_balanced_perf")]
+    perf_tier: String,
+    #[serde(default)]
+    building_budget: Option<u32>,
+    #[serde(default = "default_true")]
+    rebuild_core: bool,
+    #[serde(default)]
+    allow_synthetic_catalog: bool,
+}
+
+fn default_base_dlc() -> String {
+    "base".to_string()
+}
+
+fn default_balanced_perf() -> String {
+    "balanced".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+struct Atlas19TogglePartRequest {
+    part_tag: String,
+    #[serde(default = "default_ets2_game")]
+    game_target: String,
+    enabled: bool,
+}
+
+#[derive(Deserialize)]
+struct Atlas19RemovePartRequest {
+    part_tag: String,
+    #[serde(default = "default_ets2_game")]
+    game_target: String,
+}
+
+#[derive(Deserialize)]
+struct Atlas19GameActionRequest {
+    #[serde(default = "default_ets2_game")]
+    game_target: String,
+    #[serde(default = "default_true")]
+    create_profile: bool,
+}
+
+#[derive(Serialize)]
+struct Atlas19CatalogItemStatus {
+    part_tag: &'static str,
+    slug: &'static str,
+    name: &'static str,
+    continent: &'static str,
+    bbox: [f64; 4],
+    center: [f64; 2],
+    pbf_key: &'static str,
+    country_codes: &'static [&'static str],
+    est_sectors_19: u32,
+    est_archive_mb: u32,
+    preferred_sector_x: i32,
+    preferred_sector_z: i32,
+    pbf_cached: bool,
+    pbf_local_path: Option<String>,
+    built: bool,
+    enabled: bool,
+    built_project_id: Option<String>,
+    emitted_sector_count: usize,
+    archive_bytes: u64,
+}
+
+#[derive(Serialize)]
+struct Atlas19Summary {
+    total_curated_regions: usize,
+    built_part_count: usize,
+    active_part_count: usize,
+    total_emitted_sectors: usize,
+    total_archive_bytes: u64,
+    total_roads: u64,
+    total_buildings: u64,
+    ferry_connection_count: usize,
+    core_ready: bool,
+    recommended_max_simultaneous_sectors: usize,
+    ram_advisory: Option<String>,
+}
+
+#[derive(Serialize)]
+struct Atlas19StatusResponse {
+    atlas_world: String,
+    scale: String,
+    game_target: String,
+    catalog: Vec<Atlas19CatalogItemStatus>,
+    parts: Vec<Atlas19PartRecord>,
+    core: Option<Atlas19CoreRecord>,
+    summary: Atlas19Summary,
+}
+
+/// Builds canonical tag-sorted Core manifest JSON & deterministic input fingerprint so
+/// registry record permutations always yield byte-identical Core inputs, spawn selection,
+/// and >10-part cyclic ferry-ring topology (P3-P2-02).
+fn build_canonical_core_manifest_and_fingerprint<'a>(
+    parts: &'a [Atlas19PartRecord],
+    game: &str,
+) -> (Vec<&'a Atlas19PartRecord>, serde_json::Value, String) {
+    let mut active_parts: Vec<&Atlas19PartRecord> = parts
+        .iter()
+        .filter(|p| p.game_target == game && p.enabled)
+        .collect();
+    active_parts.sort_by(|a, b| a.part_tag.cmp(&b.part_tag));
+    let manifest_parts: Vec<serde_json::Value> = active_parts
+        .iter()
+        .map(|p| {
+            serde_json::json!({
+                "part_tag": p.part_tag,
+                "label": p.label,
+                "gateway_ferry_token": p.gateway_ferry_token,
+                "gateway_ferry_name": p.gateway_ferry_name,
+                "origin_lat": p.origin_lat,
+                "origin_lon": p.origin_lon,
+                "bounds_min_x": p.bounds_min_x,
+                "bounds_max_x": p.bounds_max_x,
+                "bounds_min_z": p.bounds_min_z,
+                "bounds_max_z": p.bounds_max_z,
+                "spawn_position": p.spawn_position,
+                "spawn_rotation": p.spawn_rotation,
+            })
+        })
+        .collect();
+    let core_manifest_json = serde_json::json!({
+        "atlas_world": DEFAULT_ATLAS_WORLD,
+        "parts": manifest_parts,
+    });
+    let input_fingerprint = compute_core_input_fingerprint(&active_parts, game);
+    (active_parts, core_manifest_json, input_fingerprint)
+}
+
+/// Stages a new Core archive into an isolated directory under `atlas19/core/.stage_<nonce>` without
+/// mutating the currently live Core archive or `registry.json` (P1-02).
+fn stage_atlas19_core_sync(
+    workspace_root: &std::path::Path,
+    plugin: &PluginManifest,
+    reg: &Atlas19Registry,
+    game: &str,
+) -> Result<Option<StagedAtlasCore>, (StatusCode, Json<PluginEvent>)> {
+    let (active_parts, core_manifest_json, input_fingerprint) =
+        build_canonical_core_manifest_and_fingerprint(&reg.parts, game);
+    let core_dir = ensure_atlas19_subdir_safe(workspace_root, "core")?;
+
+    if active_parts.is_empty() {
+        return Ok(None);
+    }
+
+    // NEW-P0-01: Validate every active part's tag, owned gateway token grammar, and uniqueness
+    // BEFORE creating any staging files or invoking exporter-scs!
+    let mut seen_tags = HashSet::new();
+    let mut seen_gateways = HashSet::new();
+    for p in &active_parts {
+        if !is_valid_part_tag(&p.part_tag) {
+            return Err(json_err(
+                StatusCode::BAD_REQUEST,
+                format!("Invalid Atlas part tag '{}' in registry", p.part_tag),
+            ));
+        }
+        if !seen_tags.insert(p.part_tag.to_ascii_lowercase()) {
+            return Err(json_err(
+                StatusCode::CONFLICT,
+                format!("Duplicate Atlas part tag 'p{}' in active set", p.part_tag),
+            ));
+        }
+        if !is_valid_gateway_ferry_token(&p.gateway_ferry_token, &p.part_tag) {
+            return Err(json_err(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "Invalid or unowned gateway_ferry_token '{}' for Atlas part 'p{}'",
+                    p.gateway_ferry_token, p.part_tag
+                ),
+            ));
+        }
+        if !seen_gateways.insert(p.gateway_ferry_token.to_ascii_lowercase()) {
+            return Err(json_err(
+                StatusCode::CONFLICT,
+                format!(
+                    "Duplicate gateway_ferry_token '{}' across active Atlas parts",
+                    p.gateway_ferry_token
+                ),
+            ));
+        }
+    }
+
+    let core_name = canonical_core_archive_name(game)
+        .ok_or_else(|| json_err(StatusCode::BAD_REQUEST, "Invalid Core archive name"))?;
+    let live_scs = core_dir.join(&core_name);
+    let live_meta = core_dir.join(format!("{core_name}.meta.json"));
+
+    let stage_dir = core_dir.join(format!(".stage_core_{game}_{}", random_hex_nonce()));
+    std::fs::create_dir(&stage_dir)
+        .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?;
+
+    let stage_result: Result<StagedAtlasCore, (StatusCode, Json<PluginEvent>)> = (|| {
+        let manifest_path = stage_dir.join(format!("core_manifest_{game}.json"));
+        let manifest_bytes = serde_json::to_vec_pretty(&core_manifest_json)
+            .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?;
+        write_file_exclusive(&manifest_path, &manifest_bytes)?;
+
+        let manifest_str = manifest_path.to_string_lossy().to_string();
+        let out_str = stage_dir.to_string_lossy().to_string();
+        let ev = run_plugin_command_structured(
+            plugin,
+            "export-core",
+            &[
+                "--manifest",
+                &manifest_str,
+                "--out",
+                &out_str,
+                "--game",
+                game,
+            ],
+        )
+        .map_err(|e| json_err(StatusCode::BAD_REQUEST, format!("Core export failed: {e}")))?;
+        if ev.status != "ok" {
+            return Err(json_err(StatusCode::BAD_REQUEST, ev.message));
+        }
+
+        let staged_scs = stage_dir.join(&core_name);
+        let staged_meta = stage_dir.join(format!("{core_name}.meta.json"));
+        let actual_sha = compute_file_sha256(&staged_scs)?;
+        let core_bytes = std::fs::metadata(&staged_scs).map_or(0, |m| m.len());
+        // NEW-P1-04: Validate Core receipt strictly (matching Part receipt rigor; no default fallback!)
+        let meta_text = std::fs::read_to_string(&staged_meta).map_err(|e| {
+            json_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Missing exported Atlas Core receipt: {e}"),
+            )
+        })?;
+        let meta_val: serde_json::Value = serde_json::from_str(&meta_text).map_err(|e| {
+            json_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Invalid exported Atlas Core receipt JSON: {e}"),
+            )
+        })?;
+        let meta_sha = meta_val
+            .get("sha256")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if !meta_sha.eq_ignore_ascii_case(&actual_sha) {
+            return Err(json_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Exported Atlas Core SHA-256 mismatch against receipt",
+            ));
+        }
+        let pkg_ver = meta_val
+            .get("package_version")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                json_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Exported Atlas Core receipt missing package_version",
+                )
+            })?
+            .to_string();
+        let receipt_part_count = meta_val
+            .get("part_count")
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| {
+                json_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Exported Atlas Core receipt missing part_count",
+                )
+            })? as usize;
+        if receipt_part_count != active_parts.len() {
+            return Err(json_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!(
+                    "Exported Atlas Core receipt part_count ({receipt_part_count}) disagrees with active parts ({})",
+                    active_parts.len()
+                ),
+            ));
+        }
+        let ferry_count = meta_val
+            .get("ferry_connection_count")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize;
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+
+        let record = Atlas19CoreRecord {
+            game_target: game.to_string(),
+            archive_name: core_name.clone(),
+            archive_path: live_scs.to_string_lossy().to_string(),
+            archive_sha256: actual_sha,
+            archive_bytes: core_bytes,
+            package_version: pkg_ver,
+            part_count: active_parts.len(),
+            ferry_connection_count: ferry_count,
+            included_part_tags: active_parts.iter().map(|p| p.part_tag.clone()).collect(),
+            input_fingerprint,
+            updated_at_unix: now_unix,
+        };
+
+        Ok(StagedAtlasCore {
+            stage_dir: stage_dir.clone(),
+            staged_scs,
+            staged_meta,
+            live_scs,
+            live_meta,
+            record,
+        })
+    })();
+
+    if stage_result.is_err() {
+        let _ = std::fs::remove_dir_all(&stage_dir);
+    }
+    stage_result.map(Some)
+}
+
+fn delete_retired_archive_pair(scs_path: &std::path::Path, warnings: &mut Vec<String>) {
+    if scs_path.symlink_metadata().is_ok() {
+        match ensure_not_symlink_or_reparse_strict(scs_path, false) {
+            Ok(()) => {
+                if let Err(e) = std::fs::remove_file(scs_path) {
+                    warnings.push(format!(
+                        "Could not remove retired archive '{}': {e}",
+                        scs_path.display()
+                    ));
+                }
+            }
+            Err(_) => {
+                warnings.push(format!(
+                    "Skipped deleting unexpected non-regular archive path '{}'",
+                    scs_path.display()
+                ));
+            }
+        }
+    }
+    let meta = PathBuf::from(format!("{}.meta.json", scs_path.display()));
+    if meta.symlink_metadata().is_ok() {
+        match ensure_not_symlink_or_reparse_strict(&meta, false) {
+            Ok(()) => {
+                if let Err(e) = std::fs::remove_file(&meta) {
+                    warnings.push(format!(
+                        "Could not remove retired receipt '{}': {e}",
+                        meta.display()
+                    ));
+                }
+            }
+            Err(_) => {
+                warnings.push(format!(
+                    "Skipped deleting unexpected non-regular receipt path '{}'",
+                    meta.display()
+                ));
+            }
+        }
+    }
+}
+
+async fn atlas19_status(
+    State(state): State<AppState>,
+    Query(q): Query<Atlas19GameQuery>,
+) -> Result<Json<Atlas19StatusResponse>, (StatusCode, Json<PluginEvent>)> {
+    let game = parse_game_target(&q.game)?;
+    let ws = state.workspace_root.clone();
+    let resp = tokio::task::spawn_blocking(move || {
+        let reg = load_atlas19_registry_err(&ws)?;
+        let pbf_dir = ws.join("pbf");
+        let game_parts: Vec<Atlas19PartRecord> = reg
+            .parts
+            .iter()
+            .filter(|p| p.game_target == game)
+            .cloned()
+            .collect();
+        let by_tag: HashMap<String, &Atlas19PartRecord> = game_parts
+            .iter()
+            .map(|p| (p.part_tag.to_ascii_lowercase(), p))
+            .collect();
+
+        let catalog: Vec<Atlas19CatalogItemStatus> = ATLAS19_CURATED_REGIONS
+            .iter()
+            .map(|c| {
+                let (pbf_cached, pbf_local_path) = geofabrik_spec_for_key(c.pbf_key)
+                    .map(|spec| {
+                        let (pbf_path, _) = pbf_cache_paths(spec, &pbf_dir);
+                        if pbf_path.is_file() {
+                            (true, Some(pbf_path.to_string_lossy().to_string()))
+                        } else {
+                            (false, None)
+                        }
+                    })
+                    .unwrap_or((false, None));
+                let built_rec = by_tag.get(c.part_tag).copied();
+                Atlas19CatalogItemStatus {
+                    part_tag: c.part_tag,
+                    slug: c.slug,
+                    name: c.name,
+                    continent: c.continent,
+                    bbox: c.bbox,
+                    center: c.center,
+                    pbf_key: c.pbf_key,
+                    country_codes: c.country_codes,
+                    est_sectors_19: c.est_sectors_19,
+                    est_archive_mb: c.est_archive_mb,
+                    preferred_sector_x: c.preferred_sector_x,
+                    preferred_sector_z: c.preferred_sector_z,
+                    pbf_cached,
+                    pbf_local_path,
+                    built: built_rec.is_some(),
+                    enabled: built_rec.is_some_and(|r| r.enabled),
+                    built_project_id: built_rec.map(|r| r.project_id.clone()),
+                    emitted_sector_count: built_rec.map_or(0, |r| r.emitted_sectors.len()),
+                    archive_bytes: built_rec.map_or(0, |r| r.archive_bytes),
+                }
+            })
+            .collect();
+
+        let core = reg.cores.get(game).cloned();
+        let active_parts: Vec<&Atlas19PartRecord> =
+            game_parts.iter().filter(|p| p.enabled).collect();
+        let core_ready = core
+            .as_ref()
+            .is_some_and(|c| is_core_fresh_for_parts(c, &active_parts, game));
+        let total_emitted_sectors: usize = active_parts
+            .iter()
+            .map(|p| p.emitted_sectors.len())
+            .sum();
+        let total_archive_bytes: u64 = active_parts.iter().map(|p| p.archive_bytes).sum::<u64>()
+            + if core_ready {
+                core.as_ref().map_or(0, |c| c.archive_bytes)
+            } else {
+                0
+            };
+        let total_roads: u64 = active_parts.iter().map(|p| u64::from(p.road_count)).sum();
+        let total_buildings: u64 = active_parts
+            .iter()
+            .map(|p| u64::from(p.building_count))
+            .sum();
+        let recommended_max = 2000usize;
+        let ram_advisory = if total_emitted_sectors > recommended_max {
+            Some(format!(
+                "{total_emitted_sectors} active 1:19 sectors exceed the ~{recommended_max}-sector smooth-RAM sweet spot (~20+ GB RAM). Keep all parts installed and toggle continents on/off per session as needed."
+            ))
+        } else {
+            None
+        };
+
+        Ok::<Atlas19StatusResponse, (StatusCode, Json<PluginEvent>)>(Atlas19StatusResponse {
+            atlas_world: DEFAULT_ATLAS_WORLD.to_string(),
+            scale: ATLAS_WORLD_SCALE.to_string(),
+            game_target: game.to_string(),
+            catalog,
+            parts: game_parts.clone(),
+            summary: Atlas19Summary {
+                total_curated_regions: ATLAS19_CURATED_REGIONS.len(),
+                built_part_count: game_parts.len(),
+                active_part_count: active_parts.len(),
+                total_emitted_sectors,
+                total_archive_bytes,
+                total_roads,
+                total_buildings,
+                ferry_connection_count: if core_ready {
+                    core.as_ref().map_or(0, |c| c.ferry_connection_count)
+                } else {
+                    0
+                },
+                core_ready,
+                recommended_max_simultaneous_sectors: recommended_max,
+                ram_advisory,
+            },
+            core: if core_ready { core } else { None },
+        })
+    })
+    .await
+    .map_err(|_| json_err(StatusCode::INTERNAL_SERVER_ERROR, "Atlas status panicked"))??;
+    Ok(Json(resp))
+}
+
+async fn atlas19_export_part(
+    State(state): State<AppState>,
+    Json(req): Json<Atlas19ExportPartRequest>,
+) -> Result<Json<PluginEvent>, (StatusCode, Json<PluginEvent>)> {
+    if !is_safe_segment(&req.project_id)
+        || !is_safe_segment(&req.dlc_mode)
+        || !is_safe_segment(&req.perf_tier)
+    {
+        return Err(json_err(
+            StatusCode::BAD_REQUEST,
+            "Invalid Atlas 1:19 export parameters",
+        ));
+    }
+    let game = parse_game_target(&req.game_target)?;
+    let plugin = state
+        .registry
+        .get("scs")
+        .cloned()
+        .ok_or_else(|| json_err(StatusCode::NOT_FOUND, "SCS exporter plugin not registered"))?;
+
+    // P1-04 & P3-P1-04: Acquire both in-process AND cross-process OS project lease BEFORE reading manifest.json!
+    let build_guard = ActiveBuildGuard::try_acquire(
+        &state.active_builds,
+        &state.workspace_root,
+        &req.project_id,
+        Arc::new(AtomicBool::new(false)),
+        format!(
+            "Project '{}' is currently building or being modified; wait for it to finish before exporting to 1:19 Global Atlas.",
+            req.project_id
+        ),
+    )?;
+
+    let ws = state.workspace_root.clone();
+    let progress_tx = state.progress_tx.clone();
+
+    let (part_rec, core_rec, coverage_warning, cleanup_warnings) = tokio::task::spawn_blocking(move || {
+        let _project_lease = build_guard;
+        let _atlas_write = Atlas19WriteGuard::try_acquire(&ws)?;
+
+        let proj_dir = ws.join("projects").join(&req.project_id);
+        let ir_root = proj_dir.join("ir/v1");
+        let manifest_path = ir_root.join("manifest.json");
+        if !manifest_path.is_file() {
+            return Err(json_err(
+                StatusCode::CONFLICT,
+                format!(
+                    "Project '{}' has no compiled IR yet. Click Build World at 1:19 scale first.",
+                    req.project_id
+                ),
+            ));
+        }
+        let manifest = read_manifest(&ir_root)
+            .map_err(|e| json_err(StatusCode::BAD_REQUEST, format!("Unreadable manifest: {e}")))?;
+        if manifest.scale != ScaleMode::OneToNineteen {
+            return Err(json_err(
+                StatusCode::CONFLICT,
+                format!(
+                    "1:19 Global Atlas requires full 1:19 scale (OneToNineteen), but '{}' was compiled at {:?}. Rebuild it at 1:19 scale without shrinking!",
+                    req.project_id, manifest.scale
+                ),
+            ));
+        }
+
+        let proj_meta_val: serde_json::Value = std::fs::read_to_string(proj_dir.join("project.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        let proj_meta_name = proj_meta_val
+            .get("selection_name")
+            .and_then(|x| x.as_str())
+            .map(str::to_string);
+        let proj_pbf_path = proj_meta_val
+            .get("pbf_path")
+            .and_then(|x| x.as_str())
+            .unwrap_or("");
+
+        let mut reg = load_atlas19_registry_err(&ws)?;
+        let existing_same = reg
+            .parts
+            .iter()
+            .find(|p| p.game_target == game && p.project_id == req.project_id)
+            .cloned();
+
+        // NEW-P2-03: Preserve an already-registered project's curated catalog identity across
+        // reopen -> rebuild -> re-export when `catalog_slug` is omitted!
+        let effective_catalog_slug: Option<String> = req
+            .catalog_slug
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| existing_same.as_ref().and_then(|ex| ex.catalog_slug.clone()));
+
+        let curated = match effective_catalog_slug.as_deref() {
+            Some(slug_raw) => {
+                let c = find_curated_region(slug_raw).ok_or_else(|| {
+                    json_err(
+                        StatusCode::BAD_REQUEST,
+                        format!("Unknown 1:19 Global Atlas catalog region '{slug_raw}'"),
+                    )
+                })?;
+                // P2-06: Verify built project origin actually falls within the advertised curated region!
+                let [s, w, n, e] = c.bbox;
+                let lat = manifest.origin_lat;
+                let lon = manifest.origin_lon;
+                if lat < s - 1.0 || lat > n + 1.0 || lon < w - 1.0 || lon > e + 1.0 {
+                    return Err(json_err(
+                        StatusCode::CONFLICT,
+                        format!(
+                            "Built project '{}' ({lat:.2}, {lon:.2}) lies outside curated region '{}' bbox; rebuild that region or add without catalog_slug.",
+                            req.project_id, c.name
+                        ),
+                    ));
+                }
+                Some(c)
+            }
+            None => None,
+        };
+
+        // P2-06 & NEW-P2-02: Determine PBF source identity via canonical extract filenames (not loose substring matching!)
+        let mut coverage_warning: Option<String> = None;
+        if let Some(c) = curated
+            && !proj_pbf_path.is_empty()
+            && let Some(req_spec) = geofabrik_spec_for_key(c.pbf_key)
+            && req_spec.scope == "continent"
+        {
+            let pbf_fname = std::path::Path::new(proj_pbf_path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let matched_spec = pbf_extract_catalog().iter().find(|spec| {
+                let canonical_name = format!("{}.osm.pbf", pbf_canonical_stem(spec).to_ascii_lowercase());
+                let url_fname = spec
+                    .url
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                pbf_fname == canonical_name || (!url_fname.is_empty() && pbf_fname == url_fname)
+            });
+            let covers_full_region = matched_spec
+                .is_some_and(|sp| sp.key == "EARTH" || sp.key == req_spec.key);
+            if !covers_full_region {
+                let detected_label = matched_spec
+                    .map(|sp| format!("{} ({})", sp.label, sp.key))
+                    .unwrap_or_else(|| format!("custom extract '{pbf_fname}'"));
+                coverage_warning = Some(format!(
+                    "Partial source coverage: '{}' spans multiple countries (recommended PBF: {} / {}) but was built from {}.",
+                    c.name, c.pbf_key, req_spec.label, detected_label
+                ));
+            }
+        }
+
+        let used_tags: HashSet<String> = reg
+            .parts
+            .iter()
+            .filter(|p| p.game_target == game)
+            .map(|p| p.part_tag.to_ascii_lowercase())
+            .collect();
+
+        let part_tag = if let Some(c) = curated {
+            c.part_tag.to_string()
+        } else if let Some(ref ex) = existing_same {
+            ex.part_tag.clone()
+        } else {
+            allocate_next_custom_part_tag(&used_tags).ok_or_else(|| {
+                json_err(
+                    StatusCode::CONFLICT,
+                    "All 1,260 custom 1:19 Global Atlas part tags are in use",
+                )
+            })?
+        };
+        if !is_valid_part_tag(&part_tag) {
+            return Err(json_err(StatusCode::BAD_REQUEST, "Invalid part tag"));
+        }
+
+        let previous_same_tag = reg
+            .parts
+            .iter()
+            .find(|p| p.game_target == game && p.part_tag.eq_ignore_ascii_case(&part_tag))
+            .cloned();
+
+        let slug = curated
+            .map(|c| c.slug.to_string())
+            .unwrap_or_else(|| normalize_atlas_slug(&req.project_id));
+        let label = req
+            .display_title
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| curated.map(|c| c.name.to_string()))
+            .or(proj_meta_name)
+            .unwrap_or_else(|| req.project_id.clone());
+        let continent = curated
+            .map(|c| c.continent.to_string())
+            .unwrap_or_else(|| {
+                infer_continent_from_lat_lon(manifest.origin_lat, manifest.origin_lon).to_string()
+            });
+
+        let local_bounds = compute_local_tile_bounds(&manifest.tiles);
+        let (pref_x, pref_z) = curated
+            .map(|c| (c.preferred_sector_x, c.preferred_sector_z))
+            .unwrap_or_else(|| preferred_anchor_for_lat_lon(manifest.origin_lat, manifest.origin_lon));
+
+        let game_parts_only: Vec<Atlas19PartRecord> = reg
+            .parts
+            .iter()
+            .filter(|p| p.game_target == game)
+            .cloned()
+            .collect();
+        let (off_x, off_z, padded_box) = allocate_atlas19_slot(
+            &game_parts_only,
+            Some(&part_tag),
+            local_bounds,
+            pref_x,
+            pref_z,
+        );
+
+        let parts_dir = ensure_atlas19_subdir_safe(&ws, "parts")?;
+        let archive_base = canonical_part_archive_base(&part_tag, &slug)
+            .ok_or_else(|| json_err(StatusCode::BAD_REQUEST, "Invalid canonical part archive base"))?;
+        let archive_name = canonical_part_archive_name(&part_tag, &slug, game)
+            .ok_or_else(|| json_err(StatusCode::BAD_REQUEST, "Invalid canonical part archive name"))?;
+        let live_scs = parts_dir.join(&archive_name);
+        let live_meta = parts_dir.join(format!("{archive_name}.meta.json"));
+
+        // P1-02: Stage export into isolated temp subdir so previous generation stays intact on failure!
+        let part_stage_dir = parts_dir.join(format!(".stage_p{part_tag}_{}", random_hex_nonce()));
+        std::fs::create_dir(&part_stage_dir)
+            .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?;
+
+        type Atlas19ExportOutcome = Result<
+            (Atlas19PartRecord, Option<Atlas19CoreRecord>, Vec<String>),
+            (StatusCode, Json<PluginEvent>),
+        >;
+        let export_outcome: Atlas19ExportOutcome = (|| {
+            emit_progress(
+                &progress_tx,
+                &req.project_id,
+                "atlas19_export",
+                1,
+                3,
+                &format!(
+                    "Exporting 1:19 Global Atlas part p{part_tag} ({label}) at sector offset ({off_x:+},{off_z:+})..."
+                ),
+            );
+
+            let ir_str = ir_root.to_string_lossy().to_string();
+            let out_str = part_stage_dir.to_string_lossy().to_string();
+            let ox_str = off_x.to_string();
+            let oz_str = off_z.to_string();
+            let budget_str = req.building_budget.map(|b| b.clamp(50, 10_000).to_string());
+            let mut args: Vec<&str> = vec![
+                "--ir",
+                &ir_str,
+                "--out",
+                &out_str,
+                "--name",
+                &archive_base,
+                "--atlas-world",
+                DEFAULT_ATLAS_WORLD,
+                "--part-tag",
+                &part_tag,
+                "--sector-offset-x",
+                &ox_str,
+                "--sector-offset-z",
+                &oz_str,
+                "--display-title",
+                &label,
+                "--dlc-mode",
+                &req.dlc_mode,
+                "--perf",
+                &req.perf_tier,
+                "--game",
+                game,
+            ];
+            if let Some(ref b) = budget_str {
+                args.push("--building-budget");
+                args.push(b);
+            }
+            if req.allow_synthetic_catalog {
+                args.push("--allow-synthetic-catalog");
+            }
+
+            let ev = run_plugin_command_structured(&plugin, "export", &args)
+                .map_err(|e| json_err(StatusCode::BAD_REQUEST, format!("Atlas part export failed: {e}")))?;
+            if ev.status != "ok" {
+                return Err(json_err(StatusCode::BAD_REQUEST, ev.message));
+            }
+
+            let staged_scs = part_stage_dir.join(&archive_name);
+            let staged_meta = part_stage_dir.join(format!("{archive_name}.meta.json"));
+            let actual_sha = compute_file_sha256(&staged_scs)?;
+            let archive_bytes = std::fs::metadata(&staged_scs).map_or(0, |m| m.len());
+            let meta_text = std::fs::read_to_string(&staged_meta).map_err(|e| {
+                json_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Missing exported part receipt: {e}"),
+                )
+            })?;
+            let meta_val: serde_json::Value = serde_json::from_str(&meta_text).map_err(|e| {
+                json_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Invalid exported part receipt JSON: {e}"),
+                )
+            })?;
+            let meta_sha = meta_val.get("sha256").and_then(|v| v.as_str()).unwrap_or("");
+            if !meta_sha.eq_ignore_ascii_case(&actual_sha) {
+                return Err(json_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Exported Atlas part SHA-256 mismatch against receipt",
+                ));
+            }
+
+            let emitted_sectors: Vec<[i32; 2]> = meta_val
+                .get("emitted_sectors")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
+            if emitted_sectors.is_empty() {
+                return Err(json_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Exported Atlas part emitted 0 map sectors",
+                ));
+            }
+
+            let spawn_position: [f32; 3] = meta_val
+                .get("spawn_position")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or([(off_x * 4000 + 2000) as f32, 12.0, (off_z * 4000 + 2000) as f32]);
+            let spawn_rotation: [f32; 4] = meta_val
+                .get("spawn_rotation")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or([0.0, 0.0, 0.0, 1.0]);
+            let now_unix = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+
+            let gateway_token = meta_val
+                .get("gateway_ferry_token")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if !is_valid_gateway_ferry_token(&gateway_token, &part_tag) {
+                return Err(json_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!(
+                        "Exported Atlas part receipt reported invalid gateway_ferry_token '{gateway_token}' for part p{part_tag}"
+                    ),
+                ));
+            }
+            let new_rec = Atlas19PartRecord {
+                part_tag: part_tag.clone(),
+                project_id: req.project_id.clone(),
+                slug: slug.clone(),
+                label: label.clone(),
+                continent,
+                catalog_slug: curated.map(|c| c.slug.to_string()),
+                game_target: game.to_string(),
+                archive_name: archive_name.clone(),
+                archive_path: live_scs.to_string_lossy().to_string(),
+                archive_sha256: actual_sha,
+                archive_bytes,
+                package_version: meta_val
+                    .get("package_version")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                sector_offset_x: off_x,
+                sector_offset_z: off_z,
+                local_tile_bounds: local_bounds,
+                padded_sector_box: padded_box,
+                emitted_sectors,
+                gateway_ferry_token: gateway_token,
+                gateway_ferry_name: meta_val
+                    .get("gateway_ferry_name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                origin_lat: manifest.origin_lat,
+                origin_lon: manifest.origin_lon,
+                bounds_min_x: meta_val
+                    .get("bounds_min_x")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or((padded_box[0] * 4000) as f64) as f32,
+                bounds_max_x: meta_val
+                    .get("bounds_max_x")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(((padded_box[1] + 1) * 4000) as f64) as f32,
+                bounds_min_z: meta_val
+                    .get("bounds_min_z")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or((padded_box[2] * 4000) as f64) as f32,
+                bounds_max_z: meta_val
+                    .get("bounds_max_z")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(((padded_box[3] + 1) * 4000) as f64) as f32,
+                spawn_position,
+                spawn_rotation,
+                road_count: meta_val
+                    .get("road_count")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as u32,
+                building_count: meta_val
+                    .get("building_count")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as u32,
+                enabled: true,
+                updated_at_unix: now_unix,
+            };
+
+            // Build candidate next registry before promoting anything
+            reg.parts
+                .retain(|p| !(p.game_target == game && p.part_tag.eq_ignore_ascii_case(&part_tag)));
+            reg.parts.push(new_rec.clone());
+            reg.parts.sort_by(|a, b| a.part_tag.cmp(&b.part_tag));
+
+            let staged_core = if req.rebuild_core {
+                emit_progress(
+                    &progress_tx,
+                    &req.project_id,
+                    "atlas19_core",
+                    2,
+                    3,
+                    "Rebuilding shared 1:19 Global Atlas Core (.mbd, 1024px DXT5 materials & cross-part ocean ferries)...",
+                );
+                stage_atlas19_core_sync(&ws, &plugin, &reg, game)?
+            } else {
+                // P1-05: Never leave a stale Core marked ready when parts changed without rebuilding Core!
+                reg.cores.remove(game);
+                None
+            };
+
+            let core_rec = staged_core.as_ref().map(|sc| sc.record.clone());
+            if let Some(ref c) = core_rec {
+                reg.cores.insert(game.to_string(), c.clone());
+            }
+
+            // Promote staged Part + staged Core atomically with explicit rollback reporting if anything fails!
+            // Also validate retired Core directory chain BEFORE committing when rebuild_core == false (NEW-P1-01).
+            let retired_core_to_delete = if !req.rebuild_core {
+                resolve_safe_retired_core_path(&ws, game)?
+            } else {
+                None
+            };
+            let promoted_part =
+                PromotedArchivePair::promote(&staged_scs, &staged_meta, live_scs.clone(), live_meta)?;
+            let mut core_stage_dir_cleanup: Option<PathBuf> = None;
+            let promoted_core = match staged_core {
+                Some(sc) => {
+                    core_stage_dir_cleanup = Some(sc.stage_dir.clone());
+                    match PromotedArchivePair::promote(
+                        &sc.staged_scs,
+                        &sc.staged_meta,
+                        sc.live_scs,
+                        sc.live_meta,
+                    ) {
+                        Ok(p) => Some(p),
+                        Err((st, Json(ev))) => {
+                            let mut rb_errs = Vec::new();
+                            if let Err(e) = promoted_part.rollback() {
+                                rb_errs.extend(e);
+                            }
+                            let _ = std::fs::remove_dir_all(&sc.stage_dir);
+                            return Err(json_err(st, format_with_rollback_errors(ev.message, &rb_errs)));
+                        }
+                    }
+                }
+                None => None,
+            };
+
+            if let Err(e) = save_atlas19_registry(&ws, &reg) {
+                let mut rb_errs = Vec::new();
+                if let Some(pc) = promoted_core
+                    && let Err(re) = pc.rollback()
+                {
+                    rb_errs.extend(re);
+                }
+                if let Err(re) = promoted_part.rollback() {
+                    rb_errs.extend(re);
+                }
+                if let Some(ref d) = core_stage_dir_cleanup {
+                    let _ = std::fs::remove_dir_all(d);
+                }
+                return Err(json_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format_with_rollback_errors(format!("Failed to save Atlas registry: {e}"), &rb_errs),
+                ));
+            }
+
+            // Commit succeeded! Now clean up backups, staging dirs, and retired old-filename archives.
+            let mut cleanup_warnings = Vec::new();
+            promoted_part.commit_cleanup(&mut cleanup_warnings);
+            if let Some(pc) = promoted_core {
+                pc.commit_cleanup(&mut cleanup_warnings);
+            }
+            if let Some(ref d) = core_stage_dir_cleanup
+                && let Err(e) = std::fs::remove_dir_all(d)
+            {
+                cleanup_warnings.push(format!("Could not remove Core staging dir: {e}"));
+            }
+            if let Some(prev) = previous_same_tag
+                && prev.archive_name != new_rec.archive_name
+                && let Ok((old_canon, _, _)) =
+                    resolve_expected_atlas19_part_archive(&ws, &prev, game)
+            {
+                delete_retired_archive_pair(&old_canon, &mut cleanup_warnings);
+            }
+            if let Some(ref stale_core) = retired_core_to_delete {
+                delete_retired_archive_pair(stale_core, &mut cleanup_warnings);
+            }
+
+            emit_progress(
+                &progress_tx,
+                &req.project_id,
+                "atlas19_done",
+                3,
+                3,
+                &format!(
+                    "Added 1:19 Global Atlas part p{part_tag} ({label}, {} sectors, port {})",
+                    new_rec.emitted_sectors.len(),
+                    new_rec.gateway_ferry_token
+                ),
+            );
+            Ok((new_rec, core_rec, cleanup_warnings))
+        })();
+
+        let _ = std::fs::remove_dir_all(&part_stage_dir);
+        let (new_rec, core_rec, cleanup_warnings) = export_outcome?;
+        Ok::<
+            (
+                Atlas19PartRecord,
+                Option<Atlas19CoreRecord>,
+                Option<String>,
+                Vec<String>,
+            ),
+            (StatusCode, Json<PluginEvent>),
+        >((new_rec, core_rec, coverage_warning, cleanup_warnings))
+    })
+    .await
+    .map_err(|_| json_err(StatusCode::INTERNAL_SERVER_ERROR, "Atlas export panicked"))??;
+
+    let mut msg = format!(
+        "Exported 1:19 Global Atlas part p{} ({}, {} sectors, port '{}'){}",
+        part_rec.part_tag,
+        part_rec.label,
+        part_rec.emitted_sectors.len(),
+        part_rec.gateway_ferry_token,
+        if core_rec.is_some() {
+            " & updated shared Core"
+        } else {
+            " (Core invalidated — rebuild Core before installing)"
+        }
+    );
+    if let Some(ref cw) = coverage_warning {
+        msg.push_str(&format!(" — Warning: {cw}"));
+    }
+    if !cleanup_warnings.is_empty() {
+        msg.push_str(&format!(
+            " (cleanup warning: {})",
+            cleanup_warnings.join("; ")
+        ));
+    }
+
+    Ok(Json(PluginEvent {
+        status: "ok".to_string(),
+        message: msg,
+        data: Some(serde_json::json!({
+            "part": part_rec,
+            "core": core_rec,
+            "coverage_warning": coverage_warning,
+            "cleanup_warnings": cleanup_warnings,
+        })),
+    }))
+}
+
+async fn atlas19_toggle_part(
+    State(state): State<AppState>,
+    Json(req): Json<Atlas19TogglePartRequest>,
+) -> Result<Json<PluginEvent>, (StatusCode, Json<PluginEvent>)> {
+    if !is_valid_part_tag(&req.part_tag) {
+        return Err(json_err(StatusCode::BAD_REQUEST, "Invalid part tag"));
+    }
+    let game = parse_game_target(&req.game_target)?;
+    let plugin = state
+        .registry
+        .get("scs")
+        .cloned()
+        .ok_or_else(|| json_err(StatusCode::NOT_FOUND, "SCS exporter plugin not registered"))?;
+    let ws = state.workspace_root.clone();
+    let tag_for_msg = req.part_tag.clone();
+    let enabled_for_msg = req.enabled;
+
+    let (label, core_rec, cleanup_warnings) =
+        tokio::task::spawn_blocking(move || {
+            let _atlas_write = Atlas19WriteGuard::try_acquire(&ws)?;
+            let mut reg = load_atlas19_registry_err(&ws)?;
+            let part = reg
+                .parts
+                .iter_mut()
+                .find(|p| p.game_target == game && p.part_tag.eq_ignore_ascii_case(&req.part_tag))
+                .ok_or_else(|| {
+                    json_err(
+                        StatusCode::NOT_FOUND,
+                        format!("Atlas part p{} not found for {}", req.part_tag, game),
+                    )
+                })?;
+            part.enabled = req.enabled;
+            let label = part.label.clone();
+
+            let staged_core = stage_atlas19_core_sync(&ws, &plugin, &reg, game)?;
+            let retired_core_to_delete = if staged_core.is_none() {
+                resolve_safe_retired_core_path(&ws, game)?
+            } else {
+                None
+            };
+            let core_rec = staged_core.as_ref().map(|sc| sc.record.clone());
+            match &core_rec {
+                Some(c) => {
+                    reg.cores.insert(game.to_string(), c.clone());
+                }
+                None => {
+                    reg.cores.remove(game);
+                }
+            }
+
+            let mut core_stage_dir: Option<PathBuf> = None;
+            let promoted_core = match staged_core {
+                Some(sc) => {
+                    core_stage_dir = Some(sc.stage_dir.clone());
+                    match PromotedArchivePair::promote(
+                        &sc.staged_scs,
+                        &sc.staged_meta,
+                        sc.live_scs,
+                        sc.live_meta,
+                    ) {
+                        Ok(p) => Some(p),
+                        Err(e) => {
+                            let _ = std::fs::remove_dir_all(&sc.stage_dir);
+                            return Err(e);
+                        }
+                    }
+                }
+                None => None,
+            };
+
+            if let Err(e) = save_atlas19_registry(&ws, &reg) {
+                let mut rb_errs = Vec::new();
+                if let Some(pc) = promoted_core
+                    && let Err(re) = pc.rollback()
+                {
+                    rb_errs.extend(re);
+                }
+                if let Some(ref d) = core_stage_dir {
+                    let _ = std::fs::remove_dir_all(d);
+                }
+                return Err(json_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format_with_rollback_errors(
+                        format!("Failed to save Atlas registry: {e}"),
+                        &rb_errs,
+                    ),
+                ));
+            }
+
+            let mut cleanup_warnings = Vec::new();
+            if let Some(pc) = promoted_core {
+                pc.commit_cleanup(&mut cleanup_warnings);
+            } else if let Some(ref retired_core) = retired_core_to_delete {
+                delete_retired_archive_pair(retired_core, &mut cleanup_warnings);
+            }
+            if let Some(ref d) = core_stage_dir {
+                let _ = std::fs::remove_dir_all(d);
+            }
+
+            Ok::<(String, Option<Atlas19CoreRecord>, Vec<String>), (StatusCode, Json<PluginEvent>)>(
+                (label, core_rec, cleanup_warnings),
+            )
+        })
+        .await
+        .map_err(|_| json_err(StatusCode::INTERNAL_SERVER_ERROR, "Atlas toggle panicked"))??;
+
+    Ok(Json(PluginEvent {
+        status: "ok".to_string(),
+        message: format!(
+            "{} 1:19 Global Atlas part p{} ({}) & updated Core{}",
+            if enabled_for_msg {
+                "Enabled"
+            } else {
+                "Disabled"
+            },
+            tag_for_msg,
+            label,
+            if cleanup_warnings.is_empty() {
+                String::new()
+            } else {
+                format!(" (cleanup warning: {})", cleanup_warnings.join("; "))
+            }
+        ),
+        data: Some(serde_json::json!({
+            "core": core_rec,
+            "cleanup_warnings": cleanup_warnings,
+        })),
+    }))
+}
+
+async fn atlas19_remove_part(
+    State(state): State<AppState>,
+    Json(req): Json<Atlas19RemovePartRequest>,
+) -> Result<Json<PluginEvent>, (StatusCode, Json<PluginEvent>)> {
+    if !is_valid_part_tag(&req.part_tag) {
+        return Err(json_err(StatusCode::BAD_REQUEST, "Invalid part tag"));
+    }
+    let game = parse_game_target(&req.game_target)?;
+    let plugin = state
+        .registry
+        .get("scs")
+        .cloned()
+        .ok_or_else(|| json_err(StatusCode::NOT_FOUND, "SCS exporter plugin not registered"))?;
+    let ws = state.workspace_root.clone();
+    let tag_for_msg = req.part_tag.clone();
+
+    let (removed_label, core_rec, cleanup_warnings) = tokio::task::spawn_blocking(move || {
+        let _atlas_write = Atlas19WriteGuard::try_acquire(&ws)?;
+        let mut reg = load_atlas19_registry_err(&ws)?;
+        let idx = reg
+            .parts
+            .iter()
+            .position(|p| p.game_target == game && p.part_tag.eq_ignore_ascii_case(&req.part_tag))
+            .ok_or_else(|| {
+                json_err(
+                    StatusCode::NOT_FOUND,
+                    format!("Atlas part p{} not found for {}", req.part_tag, game),
+                )
+            })?;
+
+        // P1-01 & P1-02: Validate the exact expected part archive path BEFORE touching disk,
+        // and NEVER delete the existing archive until replacement Core & registry are committed!
+        let removed_preview = reg.parts[idx].clone();
+        let (_, expected_part_name) = validated_part_archive_base_and_name(&removed_preview, game)?;
+        let parts_dir = ensure_atlas19_subdir_safe(&ws, "parts")?;
+        let expected_part_path = parts_dir.join(&expected_part_name);
+        let retired_part_to_delete = if expected_part_path.symlink_metadata().is_ok() {
+            let (canon, _, _) = resolve_expected_atlas19_part_archive(&ws, &removed_preview, game)?;
+            Some(canon)
+        } else {
+            None
+        };
+
+        let removed = reg.parts.remove(idx);
+
+        // Stage replacement Core BEFORE committing anything; if this fails, prior part + Core + registry remain 100% intact!
+        let staged_core = stage_atlas19_core_sync(&ws, &plugin, &reg, game)?;
+        let retired_core_to_delete = if staged_core.is_none() {
+            resolve_safe_retired_core_path(&ws, game)?
+        } else {
+            None
+        };
+        let core_rec = staged_core.as_ref().map(|sc| sc.record.clone());
+        match &core_rec {
+            Some(c) => {
+                reg.cores.insert(game.to_string(), c.clone());
+            }
+            None => {
+                reg.cores.remove(game);
+            }
+        }
+
+        let mut core_stage_dir: Option<PathBuf> = None;
+        let promoted_core = match staged_core {
+            Some(sc) => {
+                core_stage_dir = Some(sc.stage_dir.clone());
+                match PromotedArchivePair::promote(
+                    &sc.staged_scs,
+                    &sc.staged_meta,
+                    sc.live_scs,
+                    sc.live_meta,
+                ) {
+                    Ok(p) => Some(p),
+                    Err(e) => {
+                        let _ = std::fs::remove_dir_all(&sc.stage_dir);
+                        return Err(e);
+                    }
+                }
+            }
+            None => None,
+        };
+
+        if let Err(e) = save_atlas19_registry(&ws, &reg) {
+            let mut rb_errs = Vec::new();
+            if let Some(pc) = promoted_core
+                && let Err(re) = pc.rollback()
+            {
+                rb_errs.extend(re);
+            }
+            if let Some(ref d) = core_stage_dir {
+                let _ = std::fs::remove_dir_all(d);
+            }
+            return Err(json_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format_with_rollback_errors(
+                    format!("Failed to save Atlas registry: {e}"),
+                    &rb_errs,
+                ),
+            ));
+        }
+
+        // Commit succeeded! Now delete retired part archive (and retired Core if 0 parts remain), reporting any cleanup errors!
+        let mut cleanup_warnings = Vec::new();
+        if let Some(pc) = promoted_core {
+            pc.commit_cleanup(&mut cleanup_warnings);
+        } else if let Some(ref retired_core) = retired_core_to_delete {
+            delete_retired_archive_pair(retired_core, &mut cleanup_warnings);
+        }
+        if let Some(ref d) = core_stage_dir {
+            let _ = std::fs::remove_dir_all(d);
+        }
+        if let Some(ref retired_part) = retired_part_to_delete {
+            delete_retired_archive_pair(retired_part, &mut cleanup_warnings);
+        }
+
+        Ok::<(String, Option<Atlas19CoreRecord>, Vec<String>), (StatusCode, Json<PluginEvent>)>((
+            removed.label,
+            core_rec,
+            cleanup_warnings,
+        ))
+    })
+    .await
+    .map_err(|_| json_err(StatusCode::INTERNAL_SERVER_ERROR, "Atlas remove panicked"))??;
+
+    Ok(Json(PluginEvent {
+        status: "ok".to_string(),
+        message: format!(
+            "Removed 1:19 Global Atlas part p{} ({}) & updated Core{}",
+            tag_for_msg,
+            removed_label,
+            if cleanup_warnings.is_empty() {
+                String::new()
+            } else {
+                format!(" (cleanup warning: {})", cleanup_warnings.join("; "))
+            }
+        ),
+        data: Some(serde_json::json!({
+            "core": core_rec,
+            "cleanup_warnings": cleanup_warnings,
+        })),
+    }))
+}
+
+async fn atlas19_rebuild_core(
+    State(state): State<AppState>,
+    Json(req): Json<Atlas19GameActionRequest>,
+) -> Result<Json<PluginEvent>, (StatusCode, Json<PluginEvent>)> {
+    let game = parse_game_target(&req.game_target)?;
+    let plugin = state
+        .registry
+        .get("scs")
+        .cloned()
+        .ok_or_else(|| json_err(StatusCode::NOT_FOUND, "SCS exporter plugin not registered"))?;
+    let ws = state.workspace_root.clone();
+
+    let (core_rec, cleanup_warnings) = tokio::task::spawn_blocking(move || {
+        let _atlas_write = Atlas19WriteGuard::try_acquire(&ws)?;
+        let mut reg = load_atlas19_registry_err(&ws)?;
+        let staged_core = stage_atlas19_core_sync(&ws, &plugin, &reg, game)?;
+        let retired_core_to_delete = if staged_core.is_none() {
+            resolve_safe_retired_core_path(&ws, game)?
+        } else {
+            None
+        };
+        let core_rec = staged_core.as_ref().map(|sc| sc.record.clone());
+        match &core_rec {
+            Some(c) => {
+                reg.cores.insert(game.to_string(), c.clone());
+            }
+            None => {
+                reg.cores.remove(game);
+            }
+        }
+
+        let mut core_stage_dir: Option<PathBuf> = None;
+        let promoted_core = match staged_core {
+            Some(sc) => {
+                core_stage_dir = Some(sc.stage_dir.clone());
+                match PromotedArchivePair::promote(
+                    &sc.staged_scs,
+                    &sc.staged_meta,
+                    sc.live_scs,
+                    sc.live_meta,
+                ) {
+                    Ok(p) => Some(p),
+                    Err(e) => {
+                        let _ = std::fs::remove_dir_all(&sc.stage_dir);
+                        return Err(e);
+                    }
+                }
+            }
+            None => None,
+        };
+
+        if let Err(e) = save_atlas19_registry(&ws, &reg) {
+            let mut rb_errs = Vec::new();
+            if let Some(pc) = promoted_core
+                && let Err(re) = pc.rollback()
+            {
+                rb_errs.extend(re);
+            }
+            if let Some(ref d) = core_stage_dir {
+                let _ = std::fs::remove_dir_all(d);
+            }
+            return Err(json_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format_with_rollback_errors(
+                    format!("Failed to save Atlas registry: {e}"),
+                    &rb_errs,
+                ),
+            ));
+        }
+
+        let mut cleanup_warnings = Vec::new();
+        if let Some(pc) = promoted_core {
+            pc.commit_cleanup(&mut cleanup_warnings);
+        } else if let Some(ref retired_core) = retired_core_to_delete {
+            delete_retired_archive_pair(retired_core, &mut cleanup_warnings);
+        }
+        if let Some(ref d) = core_stage_dir {
+            let _ = std::fs::remove_dir_all(d);
+        }
+
+        Ok::<(Option<Atlas19CoreRecord>, Vec<String>), (StatusCode, Json<PluginEvent>)>((
+            core_rec,
+            cleanup_warnings,
+        ))
+    })
+    .await
+    .map_err(|_| json_err(StatusCode::INTERNAL_SERVER_ERROR, "Atlas core panicked"))??;
+
+    let msg = match &core_rec {
+        Some(c) => format!(
+            "Rebuilt {} Core ({} active parts, {} cross-part ocean ferry links)",
+            c.archive_name, c.part_count, c.ferry_connection_count
+        ),
+        None => "Cleared Core archive (0 active parts selected)".to_string(),
+    };
+    Ok(Json(PluginEvent {
+        status: "ok".to_string(),
+        message: msg,
+        data: Some(serde_json::json!({
+            "core": core_rec,
+            "cleanup_warnings": cleanup_warnings,
+        })),
+    }))
+}
+
+async fn atlas19_verify_combo(
+    State(state): State<AppState>,
+    Json(req): Json<Atlas19GameActionRequest>,
+) -> Result<Json<PluginEvent>, (StatusCode, Json<PluginEvent>)> {
+    let game = parse_game_target(&req.game_target)?;
+    let plugin = state
+        .registry
+        .get("scs")
+        .cloned()
+        .ok_or_else(|| json_err(StatusCode::NOT_FOUND, "SCS exporter plugin not registered"))?;
+    let ws = state.workspace_root.clone();
+
+    let ev = tokio::task::spawn_blocking(move || {
+        let _atlas_read = Atlas19ReadGuard::try_acquire(&ws)?;
+        let reg = load_atlas19_registry_err(&ws)?;
+        let active_parts: Vec<&Atlas19PartRecord> = reg
+            .parts
+            .iter()
+            .filter(|p| p.game_target == game && p.enabled)
+            .collect();
+        if active_parts.is_empty() {
+            return Err(json_err(
+                StatusCode::CONFLICT,
+                "Enable at least one 1:19 Global Atlas part before verifying the combo",
+            ));
+        }
+        let core = reg.cores.get(game).ok_or_else(|| {
+            json_err(
+                StatusCode::CONFLICT,
+                "No 1:19 Global Atlas Core archive built yet. Rebuild Core before verifying.",
+            )
+        })?;
+        if !is_core_fresh_for_parts(core, &active_parts, game) {
+            return Err(json_err(
+                StatusCode::CONFLICT,
+                "1:19 Global Atlas Core is stale for the current active parts; rebuild Core before verifying.",
+            ));
+        }
+
+        // NEW-P1-04: Bind static combo verification to exact registry SHA-256 checksums!
+        let (core_canon, _, _) = resolve_expected_atlas19_core_archive(&ws, core, game)?;
+        let core_sha = compute_file_sha256(&core_canon)?;
+        if !core_sha.eq_ignore_ascii_case(&core.archive_sha256) {
+            return Err(json_err(
+                StatusCode::CONFLICT,
+                "1:19 Atlas Core SHA-256 mismatch against registry; rebuild Core before verifying",
+            ));
+        }
+        let mut part_paths = Vec::with_capacity(active_parts.len());
+        for p in &active_parts {
+            let (p_canon, _, _) = resolve_expected_atlas19_part_archive(&ws, p, game)?;
+            let p_sha = compute_file_sha256(&p_canon)?;
+            if !p_sha.eq_ignore_ascii_case(&p.archive_sha256) {
+                return Err(json_err(
+                    StatusCode::CONFLICT,
+                    format!(
+                        "1:19 Atlas Part p{} ({}) SHA-256 mismatch against registry; re-export before verifying",
+                        p.part_tag, p.label
+                    ),
+                ));
+            }
+            part_paths.push(p_canon.to_string_lossy().to_string());
+        }
+        let parts_tf = write_parts_json_tempfile(&part_paths)?;
+        let core_str = core_canon.to_string_lossy().to_string();
+        let parts_file_str = parts_tf.to_string_lossy().to_string();
+
+        run_plugin_command_structured(
+            &plugin,
+            "verify-combo",
+            &[
+                "--core",
+                &core_str,
+                "--parts-file",
+                &parts_file_str,
+                "--map",
+                DEFAULT_ATLAS_WORLD,
+                "--game",
+                game,
+            ],
+        )
+        .map_err(|e| json_err(StatusCode::BAD_REQUEST, format!("{e}")))
+    })
+    .await
+    .map_err(|_| json_err(StatusCode::INTERNAL_SERVER_ERROR, "Combo verify panicked"))??;
+
+    Ok(Json(ev))
+}
+
+/// Safely refreshes ONLY the `active_mods` lines + `save_time` inside an existing plaintext
+/// WorldForge-owned `profile.sii`, preserving every career field (experience, stats, company,
+/// saves) and encoding every mod entry cleanly via `encode_sii_string`. Returns `None` if the
+/// file is binary-encoded by ETS2 (never corrupts binary saves!).
+fn refresh_plaintext_profile_active_mods(
+    raw: &str,
+    mod_entries: &[String],
+    now_unix: u64,
+) -> Option<String> {
+    if !raw.trim_start().starts_with("SiiNunit") || !raw.contains("user_profile") {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut inserted_mods = false;
+    for line in raw.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("active_mods:") {
+            out.push(format!(" active_mods: {}", mod_entries.len()));
+            for (idx, entry) in mod_entries.iter().enumerate() {
+                let encoded = encode_sii_string(entry);
+                out.push(format!(" active_mods[{idx}]: \"{encoded}\""));
+            }
+            inserted_mods = true;
+            continue;
+        }
+        if trimmed.starts_with("active_mods[") {
+            continue;
+        }
+        if trimmed.starts_with("save_time:") {
+            out.push(format!(" save_time: {now_unix}"));
+            continue;
+        }
+        out.push(line.to_string());
+    }
+    if !inserted_mods {
+        return None;
+    }
+    Some(out.join("\n") + "\n")
+}
+
+/// Whole-combo staged archive unit for atomic multi-mod installation with unified rollback (NEW-P1-05).
+struct StagedComboDestArchive {
+    dst_scs: PathBuf,
+    staged_scs: PathBuf,
+    backup_scs: Option<PathBuf>,
+    promoted: bool,
+}
+
+fn stage_combo_archive_in_mod_dir(
+    src_scs: &std::path::Path,
+    expected_sha: &str,
+    mod_dir: &std::path::Path,
+    id: &str,
+    game: &str,
+    nonce: &str,
+) -> Result<StagedComboDestArchive, (StatusCode, Json<PluginEvent>)> {
+    if !is_safe_segment(id) || (game != "ets2" && game != "ats") {
+        return Err(json_err(
+            StatusCode::BAD_REQUEST,
+            format!("Invalid destination archive identifier '{id}' for game '{game}'"),
+        ));
+    }
+    let file_name = format!("{id}_{game}.scs");
+    let mut name_comps = std::path::Path::new(&file_name).components();
+    match (name_comps.next(), name_comps.next()) {
+        (Some(std::path::Component::Normal(_)), None) => {}
+        _ => {
+            return Err(json_err(
+                StatusCode::BAD_REQUEST,
+                format!("Destination archive name '{file_name}' must be a single normal filename"),
+            ));
+        }
+    }
+    let dst_scs = mod_dir.join(&file_name);
+    if dst_scs.parent() != Some(mod_dir) {
+        return Err(json_err(
+            StatusCode::BAD_REQUEST,
+            "Destination archive path escaped mod directory",
+        ));
+    }
+    if dst_scs.symlink_metadata().is_ok() {
+        ensure_not_symlink_or_reparse_strict(&dst_scs, false)?;
+    }
+    let staged_scs = mod_dir.join(format!("{file_name}.{nonce}.tmp"));
+    {
+        let mut src_f = std::fs::File::open(src_scs).map_err(|e| {
+            json_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to open source archive: {e}"),
+            )
+        })?;
+        let mut dst_f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&staged_scs)
+            .map_err(|e| {
+                json_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Failed to create exclusive staged archive: {e}"),
+                )
+            })?;
+        std::io::copy(&mut src_f, &mut dst_f).map_err(|e| {
+            let _ = std::fs::remove_file(&staged_scs);
+            json_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to stage archive copy: {e}"),
+            )
+        })?;
+    }
+    let staged_sha = compute_file_sha256(&staged_scs)?;
+    if !staged_sha.eq_ignore_ascii_case(expected_sha) {
+        let _ = std::fs::remove_file(&staged_scs);
+        return Err(json_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!(
+                "Staged archive '{file_name}' checksum mismatch after copy; destination left untouched."
+            ),
+        ));
+    }
+    Ok(StagedComboDestArchive {
+        dst_scs,
+        staged_scs,
+        backup_scs: None,
+        promoted: false,
+    })
+}
+
+fn rollback_combo_dest_archives(items: &mut [StagedComboDestArchive]) -> Vec<String> {
+    let mut rb_errs = Vec::new();
+    for item in items.iter_mut().rev() {
+        if item.staged_scs.symlink_metadata().is_ok() {
+            let _ = std::fs::remove_file(&item.staged_scs);
+        }
+        if item.promoted {
+            if let Some(ref bak) = item.backup_scs {
+                if let Err(e) = std::fs::rename(bak, &item.dst_scs) {
+                    rb_errs.push(format!(
+                        "Could not restore '{}' from preserved backup '{}': {e}",
+                        item.dst_scs.display(),
+                        bak.display()
+                    ));
+                } else {
+                    item.backup_scs = None;
+                }
+            } else if item.dst_scs.symlink_metadata().is_ok()
+                && let Err(e) = std::fs::remove_file(&item.dst_scs)
+            {
+                rb_errs.push(format!(
+                    "Could not remove newly installed archive '{}': {e}",
+                    item.dst_scs.display()
+                ));
+            }
+            item.promoted = false;
+        } else if let Some(ref bak) = item.backup_scs
+            && bak.symlink_metadata().is_ok()
+        {
+            let _ = std::fs::remove_file(bak);
+            item.backup_scs = None;
+        }
+    }
+    rb_errs
+}
+
+/// Transactional career profile creation/refresh helper (P3-P1-01).
+/// Every `?` returns cleanly to the caller so `atlas19_install_ets2` can roll back all promoted
+/// archives atomically if ANY step fails, and previous `profile.bak.sii` state is strictly
+/// preserved/restored (or removed if none existed previously) with explicit rollback error propagation.
+#[allow(clippy::too_many_arguments)]
+fn commit_atlas19_profile_sync_inner(
+    profiles_dir: &std::path::Path,
+    profile_dir: &std::path::Path,
+    profile_name: &str,
+    hex_dir: &str,
+    map_module: &str,
+    game: &str,
+    profile_exists: bool,
+    existing_profile_raw: Option<&str>,
+    mod_entries: &[String],
+    part_tags: &[String],
+    now_unix: u64,
+    fail_stage: Option<&str>,
+) -> Result<String, (StatusCode, Json<PluginEvent>)> {
+    if profile_exists {
+        let psii_path = profile_dir.join("profile.sii");
+        let bak_path = profile_dir.join("profile.bak.sii");
+        if let Some(raw) = existing_profile_raw
+            && let Some(updated) = refresh_plaintext_profile_active_mods(raw, mod_entries, now_unix)
+        {
+            let nonce = random_hex_nonce();
+            let tmp_bak = profile_dir.join(format!("profile.bak.{nonce}.tmp"));
+            let tmp_cur = profile_dir.join(format!("profile.{nonce}.tmp"));
+            let had_existing_bak = bak_path.symlink_metadata().is_ok();
+            let prev_bak_snapshot = if had_existing_bak {
+                let snap = profile_dir.join(format!("profile.prevbak.{nonce}.tmp"));
+                std::fs::copy(&bak_path, &snap).map_err(|e| {
+                    json_err(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("Failed to snapshot existing profile.bak.sii: {e}"),
+                    )
+                })?;
+                Some(snap)
+            } else {
+                None
+            };
+
+            let bak_write_res = if fail_stage == Some("backup_create") {
+                Err(json_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Injected failure during existing-profile backup creation",
+                ))
+            } else {
+                write_file_exclusive(&tmp_bak, raw.as_bytes())
+            };
+            if let Err(err) = bak_write_res {
+                if let Some(ref s) = prev_bak_snapshot {
+                    let _ = std::fs::remove_file(s);
+                }
+                return Err(err);
+            }
+            if let Err(e) = std::fs::rename(&tmp_bak, &bak_path) {
+                let _ = std::fs::remove_file(&tmp_bak);
+                if let Some(ref s) = prev_bak_snapshot {
+                    let _ = std::fs::remove_file(s);
+                }
+                return Err(json_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Failed to rotate previous profile backup: {e}"),
+                ));
+            }
+
+            let cur_res = write_file_exclusive(&tmp_cur, updated.as_bytes()).and_then(|_| {
+                if fail_stage == Some("profile_replace") {
+                    let _ = std::fs::remove_file(&tmp_cur);
+                    Err(json_err(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "Injected failure during final profile.sii replacement",
+                    ))
+                } else {
+                    std::fs::rename(&tmp_cur, &psii_path).map_err(|err| {
+                        let _ = std::fs::remove_file(&tmp_cur);
+                        json_err(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            format!("Failed to replace profile.sii: {err}"),
+                        )
+                    })
+                }
+            });
+            if let Err((st, Json(ev))) = cur_res {
+                let mut bak_rb_errs = Vec::new();
+                if let Some(ref snap) = prev_bak_snapshot {
+                    if let Err(re) = std::fs::rename(snap, &bak_path) {
+                        bak_rb_errs.push(format!(
+                            "Could not restore previous profile.bak.sii from '{}': {re}",
+                            snap.display()
+                        ));
+                    }
+                } else if bak_path.symlink_metadata().is_ok()
+                    && let Err(re) = std::fs::remove_file(&bak_path)
+                {
+                    bak_rb_errs.push(format!(
+                        "Could not remove newly created profile.bak.sii: {re}"
+                    ));
+                }
+                return Err(json_err(
+                    st,
+                    format_with_rollback_errors(ev.message, &bak_rb_errs),
+                ));
+            }
+            if let Some(ref snap) = prev_bak_snapshot {
+                let _ = std::fs::remove_file(snap);
+            }
+            return Ok("updated_active_mods".to_string());
+        }
+        return Ok("preserved_binary_career".to_string());
+    }
+
+    std::fs::create_dir_all(profiles_dir)
+        .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?;
+    ensure_not_symlink_or_reparse_strict(profiles_dir, true)?;
+    let stage_dir = profiles_dir.join(format!(".wf_stage_{hex_dir}_{}", random_hex_nonce()));
+    std::fs::create_dir(&stage_dir)
+        .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?;
+
+    let stage_res: Result<(), (StatusCode, Json<PluginEvent>)> = (|| {
+        std::fs::create_dir(stage_dir.join("save"))
+            .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?;
+        let brand = if game == "ats" { "peterbilt" } else { "volvo" };
+        let mut mod_lines = format!(" active_mods: {}\n", mod_entries.len());
+        for (i, entry) in mod_entries.iter().enumerate() {
+            let encoded = encode_sii_string(entry);
+            mod_lines.push_str(&format!(" active_mods[{i}]: \"{encoded}\"\n"));
+        }
+        let enc_profile_name = encode_sii_string(profile_name);
+        let profile_sii = format!(
+            "SiiNunit\n{{\nuser_profile : _nameless.wf.earth19 {{\n face: 0\n brand: {brand}\n map_path: \"{map_module}\"\n logo: logo_0\n company_name: \"WorldForge Global Logistics\"\n male: true\n cached_experience: 0\n cached_distance: 0\n user_data: 0\n{mod_lines} customization: 0\n cached_stats: 0\n cached_discovery: 0\n version: 4\n online_user_name: \"\"\n online_password: \"\"\n profile_name: \"{enc_profile_name}\"\n creation_time: {now_unix}\n save_time: {now_unix}\n}}\n}}\n"
+        );
+        let marker_json = serde_json::json!({
+            "managed_by": "WorldForge",
+            "version": "0.15.0",
+            "atlas_world": DEFAULT_ATLAS_WORLD,
+            "game": game,
+            "profile_name": profile_name,
+            "map_path": map_module,
+            "part_tags": part_tags,
+        })
+        .to_string();
+        write_file_exclusive(&stage_dir.join("profile.sii"), profile_sii.as_bytes())?;
+        write_file_exclusive(&stage_dir.join("profile.bak.sii"), profile_sii.as_bytes())?;
+        write_file_exclusive(
+            &stage_dir.join(".worldforge_profile.json"),
+            marker_json.as_bytes(),
+        )?;
+        std::fs::rename(&stage_dir, profile_dir).map_err(|e| {
+            json_err(
+                StatusCode::CONFLICT,
+                format!("Failed to finalize career profile '{profile_name}': {e}"),
+            )
+        })?;
+        Ok(())
+    })();
+    if let Err(err) = stage_res {
+        let _ = std::fs::remove_dir_all(&stage_dir);
+        return Err(err);
+    }
+    Ok("created".to_string())
+}
+
+/// Production multi-archive promotion + profile commit + unified rollback coordinator (Steps 3–6).
+#[allow(clippy::too_many_arguments)]
+fn promote_and_commit_atlas19_install_sync(
+    staged_items: &mut [StagedComboDestArchive],
+    batch_nonce: &str,
+    create_profile: bool,
+    profiles_dir: &std::path::Path,
+    profile_dir: &std::path::Path,
+    profile_name: &str,
+    hex_dir: &str,
+    map_module: &str,
+    game: &str,
+    profile_exists: bool,
+    existing_profile_raw: Option<&str>,
+    mod_entries: &[String],
+    part_tags: &[String],
+    now_unix: u64,
+    fail_stage: Option<&str>,
+) -> Result<(String, Vec<String>), (StatusCode, Json<PluginEvent>)> {
+    // NEW-P1-05 Step 3: Back up ALL pre-existing live destination archives BEFORE renaming ANY file!
+    for idx in 0..staged_items.len() {
+        if staged_items[idx].dst_scs.symlink_metadata().is_ok() {
+            let dst_display = staged_items[idx].dst_scs.display().to_string();
+            let bak = PathBuf::from(format!("{dst_display}.{batch_nonce}.bak"));
+            if let Err(e) = std::fs::copy(&staged_items[idx].dst_scs, &bak) {
+                let _ = rollback_combo_dest_archives(staged_items);
+                return Err(json_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Failed to back up existing destination mod '{dst_display}': {e}"),
+                ));
+            }
+            staged_items[idx].backup_scs = Some(bak);
+        }
+    }
+
+    // NEW-P1-05 Step 4: Promote ALL staged archives atomically; on ANY failure, roll back the ENTIRE combo!
+    for idx in 0..staged_items.len() {
+        if let Err(e) = std::fs::rename(&staged_items[idx].staged_scs, &staged_items[idx].dst_scs) {
+            let failed_name = staged_items[idx].dst_scs.display().to_string();
+            let rb_errs = rollback_combo_dest_archives(staged_items);
+            return Err(json_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format_with_rollback_errors(
+                    format!("Failed to promote installed mod '{failed_name}': {e}"),
+                    &rb_errs,
+                ),
+            ));
+        }
+        staged_items[idx].promoted = true;
+    }
+
+    // NEW-P1-05 & P3-P1-01 Step 5: Commit career profile via isolated transactional helper so EVERY
+    // `?` / I/O failure routes cleanly through unified multi-archive rollback (zero early-return leaks!).
+    let mut profile_status = "skipped".to_string();
+    if create_profile {
+        match commit_atlas19_profile_sync_inner(
+            profiles_dir,
+            profile_dir,
+            profile_name,
+            hex_dir,
+            map_module,
+            game,
+            profile_exists,
+            existing_profile_raw,
+            mod_entries,
+            part_tags,
+            now_unix,
+            fail_stage,
+        ) {
+            Ok(st) => profile_status = st,
+            Err((st_code, Json(ev))) => {
+                let rb_errs = rollback_combo_dest_archives(staged_items);
+                return Err(json_err(
+                    st_code,
+                    format_with_rollback_errors(ev.message, &rb_errs),
+                ));
+            }
+        }
+    }
+
+    // NEW-P1-05 Step 6: Commit succeeded! Now delete all retained `.bak` files cleanly.
+    let mut cleanup_warnings = Vec::new();
+    for item in staged_items.iter() {
+        if let Some(ref bak) = item.backup_scs
+            && bak.symlink_metadata().is_ok()
+            && let Err(e) = std::fs::remove_file(bak)
+        {
+            cleanup_warnings.push(format!(
+                "Could not remove destination backup '{}': {e}",
+                bak.display()
+            ));
+        }
+    }
+
+    Ok((profile_status, cleanup_warnings))
+}
+
+async fn atlas19_install_ets2(
+    State(state): State<AppState>,
+    Json(req): Json<Atlas19GameActionRequest>,
+) -> Result<Json<PluginEvent>, (StatusCode, Json<PluginEvent>)> {
+    let game = parse_game_target(&req.game_target)?;
+    let ws = state.workspace_root.clone();
+    let docs_override = state.documents_dir_override.clone();
+
+    let (installed_count, profile_name, profile_status, cleanup_warnings) = tokio::task::spawn_blocking(move || {
+        // Strict lock order: Atlas19Lease -> DESTINATION_MOD_LOCK -> DestinationInstallOsLock
+        let _atlas_read = Atlas19ReadGuard::try_acquire(&ws)?;
+        let reg = load_atlas19_registry_err(&ws)?;
+        let active_parts: Vec<Atlas19PartRecord> = reg
+            .parts
+            .iter()
+            .filter(|p| p.game_target == game && p.enabled)
+            .cloned()
+            .collect();
+        if active_parts.is_empty() {
+            return Err(json_err(
+                StatusCode::CONFLICT,
+                "No enabled 1:19 Global Atlas parts to install",
+            ));
+        }
+        let active_refs: Vec<&Atlas19PartRecord> = active_parts.iter().collect();
+        let core = reg.cores.get(game).cloned().ok_or_else(|| {
+            json_err(
+                StatusCode::CONFLICT,
+                "No 1:19 Global Atlas Core archive built yet. Rebuild Core before installing.",
+            )
+        })?;
+        if !is_core_fresh_for_parts(&core, &active_refs, game) {
+            return Err(json_err(
+                StatusCode::CONFLICT,
+                "1:19 Global Atlas Core is stale for the current active parts; rebuild Core before installing.",
+            ));
+        }
+
+        // Verify exact canonical paths + SHA-256 of Core + EVERY active Part BEFORE touching Documents!
+        let (core_src, core_base, _) = resolve_expected_atlas19_core_archive(&ws, &core, game)?;
+        let core_sha = compute_file_sha256(&core_src)?;
+        if !core_sha.eq_ignore_ascii_case(&core.archive_sha256) {
+            return Err(json_err(
+                StatusCode::CONFLICT,
+                "1:19 Atlas Core SHA-256 mismatch; rebuild Core before installing",
+            ));
+        }
+        let mut verified_parts = Vec::with_capacity(active_parts.len());
+        for p in &active_parts {
+            let (p_src, p_base, _) = resolve_expected_atlas19_part_archive(&ws, p, game)?;
+            let p_sha = compute_file_sha256(&p_src)?;
+            if !p_sha.eq_ignore_ascii_case(&p.archive_sha256) {
+                return Err(json_err(
+                    StatusCode::CONFLICT,
+                    format!(
+                        "1:19 Atlas Part p{} ({}) SHA-256 mismatch; re-export before installing",
+                        p.part_tag, p.label
+                    ),
+                ));
+            }
+            verified_parts.push((p.clone(), p_src, p_base, p_sha));
+        }
+
+        let _dest_guard = destination_mod_lock().lock().map_err(|_| {
+            json_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Destination lock poisoned",
+            )
+        })?;
+        let docs = resolve_documents_dir_opt(docs_override.as_deref())?;
+        let game_folder = if game == "ats" {
+            "American Truck Simulator"
+        } else {
+            "Euro Truck Simulator 2"
+        };
+        let game_home = docs.join(game_folder);
+        let _dest_os_lock = DestinationInstallOsLock::try_acquire(&docs, &game_home)?;
+        let mod_dir = game_home.join("mod");
+        let profiles_dir = game_home.join("profiles");
+
+        ensure_dir_chain_no_reparse(&docs, &mod_dir)?;
+        if req.create_profile {
+            ensure_dir_chain_no_reparse(&docs, &profiles_dir)?;
+        }
+
+        let profile_name = if game == "ats" {
+            "WF_earth19_ats".to_string()
+        } else {
+            "WF_earth19_atlas".to_string()
+        };
+        let hex_dir = hex::encode_upper(profile_name.as_bytes());
+        let profile_dir = profiles_dir.join(&hex_dir);
+        let map_module = format!("/map/{DEFAULT_ATLAS_WORLD}.mbd");
+
+        // NEW-P1-05 Step 1: Preflight profile ownership & symlink checks BEFORE modifying ANY archive in mod/!
+        let mut profile_exists = false;
+        let mut existing_profile_raw: Option<String> = None;
+        if req.create_profile {
+            profile_exists = match std::fs::symlink_metadata(&profile_dir) {
+                Ok(_) => {
+                    ensure_not_symlink_or_reparse_strict(&profile_dir, true)?;
+                    true
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                Err(e) => {
+                    return Err(json_err(
+                        StatusCode::BAD_REQUEST,
+                        format!("Cannot inspect profile directory: {e}"),
+                    ));
+                }
+            };
+            if profile_exists {
+                let marker_path = profile_dir.join(".worldforge_profile.json");
+                ensure_not_symlink_or_reparse_strict(&marker_path, false).map_err(|_| {
+                    json_err(
+                        StatusCode::CONFLICT,
+                        format!(
+                            "Profile '{profile_name}' already exists without a WorldForge ownership marker; refusing to touch mod/ or profiles/."
+                        ),
+                    )
+                })?;
+                let marker_val: serde_json::Value = std::fs::read_to_string(&marker_path)
+                    .ok()
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or_default();
+                let owned = marker_val.get("managed_by").and_then(|v| v.as_str())
+                    == Some("WorldForge")
+                    && marker_val.get("atlas_world").and_then(|v| v.as_str())
+                        == Some(DEFAULT_ATLAS_WORLD)
+                    && marker_val.get("game").and_then(|v| v.as_str()) == Some(game);
+                if !owned {
+                    return Err(json_err(
+                        StatusCode::CONFLICT,
+                        format!(
+                            "Profile '{profile_name}' is owned by another project; refusing to touch mod/ or profiles/."
+                        ),
+                    ));
+                }
+                let psii_path = profile_dir.join("profile.sii");
+                let bak_path = profile_dir.join("profile.bak.sii");
+                ensure_not_symlink_or_reparse_strict(&psii_path, false)?;
+                if bak_path.symlink_metadata().is_ok() {
+                    ensure_not_symlink_or_reparse_strict(&bak_path, false)?;
+                }
+                // P3-P1-01: Propagate I/O errors reading profile.sii (never misclassify read errors as binary saves!)
+                let psii_bytes = std::fs::read(&psii_path).map_err(|e| {
+                    json_err(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("Failed to read existing profile '{}': {e}", psii_path.display()),
+                    )
+                })?;
+                existing_profile_raw = String::from_utf8(psii_bytes).ok();
+            }
+        }
+
+        // Prepare mod_dir safely
+        std::fs::create_dir_all(&mod_dir)
+            .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?;
+        ensure_not_symlink_or_reparse_strict(&mod_dir, true)?;
+
+        // NEW-P1-05 Step 2: Stage ALL archives (Core + every active Part) into mod/*.tmp and verify EVERY SHA-256!
+        let batch_nonce = random_hex_nonce();
+        let mut staged_items: Vec<StagedComboDestArchive> = Vec::with_capacity(1 + verified_parts.len());
+        let mut mod_entries = Vec::with_capacity(1 + verified_parts.len());
+
+        let stage_all_res: Result<(), (StatusCode, Json<PluginEvent>)> = (|| {
+            staged_items.push(stage_combo_archive_in_mod_dir(
+                &core_src,
+                &core_sha,
+                &mod_dir,
+                &core_base,
+                game,
+                &batch_nonce,
+            )?);
+            mod_entries.push(format!(
+                "{core_base}_{game}|WorldForge 1:19 Global Atlas Core ({})",
+                game.to_uppercase()
+            ));
+            for (p, p_src, p_base, p_sha) in &verified_parts {
+                staged_items.push(stage_combo_archive_in_mod_dir(
+                    p_src,
+                    p_sha,
+                    &mod_dir,
+                    p_base,
+                    game,
+                    &batch_nonce,
+                )?);
+                mod_entries.push(format!(
+                    "{p_base}_{game}|WorldForge 1:19 Atlas p{}: {}",
+                    p.part_tag, p.label
+                ));
+            }
+            Ok(())
+        })();
+        if let Err(err) = stage_all_res {
+            let _ = rollback_combo_dest_archives(&mut staged_items);
+            return Err(err);
+        }
+
+        // NEW-P1-05 & P3-P1-01 Steps 3–6: Execute unified production promote + profile commit + rollback coordinator!
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let part_tags: Vec<String> = active_parts.iter().map(|p| p.part_tag.clone()).collect();
+        let (profile_status, cleanup_warnings) = promote_and_commit_atlas19_install_sync(
+            &mut staged_items,
+            &batch_nonce,
+            req.create_profile,
+            &profiles_dir,
+            &profile_dir,
+            &profile_name,
+            &hex_dir,
+            &map_module,
+            game,
+            profile_exists,
+            existing_profile_raw.as_deref(),
+            &mod_entries,
+            &part_tags,
+            now_unix,
+            None,
+        )?;
+
+        Ok::<(usize, String, String, Vec<String>), (StatusCode, Json<PluginEvent>)>((
+            1 + verified_parts.len(),
+            profile_name,
+            profile_status,
+            cleanup_warnings,
+        ))
+    })
+    .await
+    .map_err(|_| json_err(StatusCode::INTERNAL_SERVER_ERROR, "Atlas install panicked"))??;
+
+    let mut msg = match profile_status.as_str() {
+        "created" => format!(
+            "Installed {installed_count} verified 1:19 Global Atlas archives (Core + {} part(s)) & created career profile '{profile_name}' (/map/{DEFAULT_ATLAS_WORLD}.mbd).",
+            installed_count.saturating_sub(1)
+        ),
+        "updated_active_mods" => format!(
+            "Installed {installed_count} verified 1:19 Global Atlas archives & refreshed active_mods in '{profile_name}' (preserved saves)."
+        ),
+        "preserved_binary_career" => format!(
+            "Installed {installed_count} verified 1:19 Global Atlas archives & preserved existing '{profile_name}' career save (enable any newly added parts in Mod Manager)."
+        ),
+        _ => format!("Installed {installed_count} verified 1:19 Global Atlas archives into mod/."),
+    };
+    if !cleanup_warnings.is_empty() {
+        msg.push_str(&format!(
+            " (cleanup warning: {})",
+            cleanup_warnings.join("; ")
+        ));
+    }
+
+    Ok(Json(PluginEvent {
+        status: "ok".to_string(),
+        message: msg,
+        data: Some(serde_json::json!({
+            "installed_archives": installed_count,
+            "profile_name": profile_name,
+            "profile_status": profile_status,
+            "map_module": format!("/map/{DEFAULT_ATLAS_WORLD}.mbd"),
+            "cleanup_warnings": cleanup_warnings,
+        })),
+    }))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EditorRunOutcome {
+    MapLoaded,
+    TimedOut,
+    LogExceededLimit,
+    ExitedEarly(Option<i32>),
+}
+
+async fn atlas19_validate_editor(
+    State(state): State<AppState>,
+    Json(req): Json<Atlas19GameActionRequest>,
+) -> Result<Json<PluginEvent>, (StatusCode, Json<PluginEvent>)> {
+    let game = parse_game_target(&req.game_target)?;
+    let plugin = state
+        .registry
+        .get("scs")
+        .cloned()
+        .ok_or_else(|| json_err(StatusCode::NOT_FOUND, "SCS exporter plugin not registered"))?;
+    let ws = state.workspace_root.clone();
+
+    let ev = tokio::task::spawn_blocking(move || {
+        // Strict global lock order: Atlas19Lease -> EDITOR_VALIDATION_LOCK
+        let atlas_read = Atlas19ReadGuard::try_acquire(&ws)?;
+        let editor_lock = EDITOR_VALIDATION_LOCK.get_or_init(|| Mutex::new(()));
+        let _editor_guard = editor_lock.try_lock().map_err(|_| {
+            json_err(
+                StatusCode::CONFLICT,
+                "Another ETS2/ATS Map Editor validation is already running; wait for it to finish.",
+            )
+        })?;
+
+        let reg = load_atlas19_registry_err(&ws)?;
+        let active_parts: Vec<Atlas19PartRecord> = reg
+            .parts
+            .iter()
+            .filter(|p| p.game_target == game && p.enabled)
+            .cloned()
+            .collect();
+        if active_parts.is_empty() {
+            return Err(json_err(
+                StatusCode::CONFLICT,
+                "Enable at least one 1:19 Global Atlas part before running ETS2 editor validation",
+            ));
+        }
+        let active_refs: Vec<&Atlas19PartRecord> = active_parts.iter().collect();
+        let core = reg.cores.get(game).cloned().ok_or_else(|| {
+            json_err(
+                StatusCode::CONFLICT,
+                "No 1:19 Global Atlas Core archive built yet. Rebuild Core before validating.",
+            )
+        })?;
+        if !is_core_fresh_for_parts(&core, &active_refs, game) {
+            return Err(json_err(
+                StatusCode::CONFLICT,
+                "1:19 Global Atlas Core is stale for the current active parts; rebuild Core before validating.",
+            ));
+        }
+
+        let (core_src, core_base, _) = resolve_expected_atlas19_core_archive(&ws, &core, game)?;
+        let core_sha = compute_file_sha256(&core_src)?;
+        if !core_sha.eq_ignore_ascii_case(&core.archive_sha256) {
+            return Err(json_err(
+                StatusCode::CONFLICT,
+                "1:19 Atlas Core SHA-256 mismatch; rebuild Core before editor validation",
+            ));
+        }
+        let mut verified_parts = Vec::with_capacity(active_parts.len());
+        for p in &active_parts {
+            let (p_src, p_base, _) = resolve_expected_atlas19_part_archive(&ws, p, game)?;
+            let p_sha = compute_file_sha256(&p_src)?;
+            if !p_sha.eq_ignore_ascii_case(&p.archive_sha256) {
+                return Err(json_err(
+                    StatusCode::CONFLICT,
+                    format!(
+                        "1:19 Atlas Part p{} ({}) SHA-256 mismatch; re-export before editor validation",
+                        p.part_tag, p.label
+                    ),
+                ));
+            }
+            verified_parts.push((p_src, p_base, p_sha));
+        }
+
+        let game_folder = if game == "ats" {
+            "American Truck Simulator"
+        } else {
+            "Euro Truck Simulator 2"
+        };
+        let exe = find_steam_game_exe(game).ok_or_else(|| {
+            json_err(
+                StatusCode::NOT_FOUND,
+                format!(
+                    "{} executable not found across Steam libraries",
+                    game.to_uppercase()
+                ),
+            )
+        })?;
+
+        let iso_tmp = tempfile::Builder::new()
+            .prefix("wf_edit_atlas19_")
+            .tempdir()
+            .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?;
+        let iso_home = iso_tmp.path();
+        let iso_game_home = iso_home.join(game_folder);
+        let iso_mod_dir = iso_game_home.join("mod");
+
+        // Stage immutable copies into iso_mod_dir under Atlas19ReadGuard, then verify THOSE exact staged files!
+        let iso_core_scs =
+            install_verified_scs_atomic(&core_src, &core_sha, &iso_mod_dir, &core_base, game)?;
+        let mut iso_part_paths = Vec::with_capacity(verified_parts.len());
+        for (p_src, p_base, p_sha) in &verified_parts {
+            let dst = install_verified_scs_atomic(p_src, p_sha, &iso_mod_dir, p_base, game)?;
+            iso_part_paths.push(dst.to_string_lossy().to_string());
+        }
+        // Snapshot is now 100% immutable inside iso_mod_dir; release shared read lease before 90s editor wait.
+        drop(atlas_read);
+
+        let log_path = iso_game_home.join("editor.log.txt");
+        let mut cmd = std::process::Command::new(&exe);
+        if let Some(parent) = exe.parent() {
+            cmd.current_dir(parent);
+        }
+        cmd.env(
+            "SteamAppId",
+            if game == "ats" { "270880" } else { "227300" },
+        );
+        cmd.args([
+            "-homedir",
+            &iso_home.to_string_lossy(),
+            "-noworkshop",
+            "-nointro",
+            "-windowed",
+            "-unlimitedlog",
+            "-edit",
+            DEFAULT_ATLAS_WORLD,
+        ]);
+        let child = cmd.spawn().map_err(|e| {
+            json_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to start editor: {e}"),
+            )
+        })?;
+        let mut child_guard = ChildKillGuard(Some(child));
+
+        const MAX_LOG_BYTES: usize = 16 * 1024 * 1024;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+        let mut run_outcome = EditorRunOutcome::TimedOut;
+        while std::time::Instant::now() < deadline {
+            if let Some(ref mut ch) = child_guard.0
+                && let Ok(Some(exit_status)) = ch.try_wait()
+            {
+                let (loaded, exceeded) =
+                    log_contains_marker_bounded(&log_path, "Map loaded", MAX_LOG_BYTES);
+                run_outcome = if loaded {
+                    EditorRunOutcome::MapLoaded
+                } else if exceeded {
+                    EditorRunOutcome::LogExceededLimit
+                } else {
+                    EditorRunOutcome::ExitedEarly(exit_status.code())
+                };
+                break;
+            }
+            let (loaded, exceeded) =
+                log_contains_marker_bounded(&log_path, "Map loaded", MAX_LOG_BYTES);
+            if loaded {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                run_outcome = EditorRunOutcome::MapLoaded;
+                break;
+            }
+            if exceeded {
+                run_outcome = EditorRunOutcome::LogExceededLimit;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(600));
+        }
+        child_guard.terminate();
+
+        // P1-06: Fail explicitly on timeout, oversized log, or premature exit without full 'Map loaded'!
+        match run_outcome {
+            EditorRunOutcome::MapLoaded => {}
+            EditorRunOutcome::TimedOut => {
+                return Err(json_err(
+                    StatusCode::BAD_REQUEST,
+                    "ETS2/ATS Map Editor timed out after 90s before completing 'Map loaded'",
+                ));
+            }
+            EditorRunOutcome::LogExceededLimit => {
+                return Err(json_err(
+                    StatusCode::BAD_REQUEST,
+                    "ETS2/ATS Map Editor log exceeded 16 MiB limit before completing 'Map loaded'",
+                ));
+            }
+            EditorRunOutcome::ExitedEarly(code) => {
+                return Err(json_err(
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "ETS2/ATS Map Editor exited prematurely (code {code:?}) before completing 'Map loaded'"
+                    ),
+                ));
+            }
+        }
+
+        let parts_tf = write_parts_json_tempfile(&iso_part_paths)?;
+        let core_str = iso_core_scs.to_string_lossy().to_string();
+        let parts_file_str = parts_tf.to_string_lossy().to_string();
+        let log_str = log_path.to_string_lossy().to_string();
+        run_plugin_command_structured(
+            &plugin,
+            "verify-combo-log",
+            &[
+                "--log",
+                &log_str,
+                "--core",
+                &core_str,
+                "--parts-file",
+                &parts_file_str,
+                "--map",
+                DEFAULT_ATLAS_WORLD,
+                "--game",
+                game,
+            ],
+        )
+        .map_err(|e| json_err(StatusCode::BAD_REQUEST, format!("{e}")))
+    })
+    .await
+    .map_err(|_| {
+        json_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Atlas editor validation panicked",
+        )
+    })??;
+
+    Ok(Json(ev))
 }
 
 #[cfg(test)]
@@ -10763,5 +14005,671 @@ mod tests {
         assert_eq!(format_eta_short(45), "45s");
         assert_eq!(format_eta_short(125), "2m 05s");
         assert_eq!(format_eta_short(3725), "1h 02m");
+
+        // v0.15.0: Plaintext profile active_mods refresh preserves career fields and refuses binary files
+        let sample_sii = "SiiNunit\n{\nuser_profile : _nameless.wf.earth19 {\n company_name: \"My Logistics\"\n cached_experience: 9500\n active_mods: 1\n active_mods[0]: \"wf_earth19_core_ets2|Core\"\n save_time: 100\n}\n}\n";
+        let refreshed = super::refresh_plaintext_profile_active_mods(
+            sample_sii,
+            &[
+                "wf_earth19_core_ets2|Core".to_string(),
+                "wf_earth19_p01_alps_ets2|Alps".to_string(),
+            ],
+            200,
+        )
+        .expect("plaintext profile.sii must refresh cleanly");
+        assert!(refreshed.contains("company_name: \"My Logistics\""));
+        assert!(refreshed.contains("cached_experience: 9500"));
+        assert!(refreshed.contains("active_mods: 2"));
+        assert!(refreshed.contains("active_mods[1]: \"wf_earth19_p01_alps_ets2|Alps\""));
+        assert!(refreshed.contains("save_time: 200"));
+        assert!(
+            super::refresh_plaintext_profile_active_mods("ScsC\x00\x01binary", &[], 200).is_none(),
+            "Binary ETS2 profile.sii must never be overwritten"
+        );
+
+        // v0.15.0 Pass-1 hardening regression tests:
+        // P0-01: install_verified_scs_atomic rejects traversal, slash, absolute, or invalid game targets
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let src = tmp.path().join("src.scs");
+            std::fs::write(&src, b"PK\x05\x06").unwrap();
+            let sha = super::compute_file_sha256(&src).unwrap();
+            let mod_dir = tmp.path().join("mod");
+            for bad_id in ["../evil", r"..\evil", "/abs/path", r"C:\evil", "a/b", ""] {
+                assert!(
+                    super::install_verified_scs_atomic(&src, &sha, &mod_dir, bad_id, "ets2")
+                        .is_err(),
+                    "install_verified_scs_atomic must reject unsafe id '{bad_id}'"
+                );
+            }
+            assert!(
+                super::install_verified_scs_atomic(&src, &sha, &mod_dir, "good_id", "badgame")
+                    .is_err()
+            );
+            let ok_dst =
+                super::install_verified_scs_atomic(&src, &sha, &mod_dir, "good_id", "ets2")
+                    .expect("safe id must install cleanly");
+            assert_eq!(ok_dst.parent(), Some(mod_dir.as_path()));
+        }
+
+        // P0-01 & P1-01: validated_part_archive_base_and_name & resolve_expected_atlas19_part_archive reject escaped/mismatched records
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let parts_dir = tmp.path().join("atlas19/parts");
+            std::fs::create_dir_all(&parts_dir).unwrap();
+            let good_path = parts_dir.join("wf_earth19_p10_alps_ets2.scs");
+            std::fs::write(&good_path, b"scs").unwrap();
+            let outside_path = tmp.path().join("outside.scs");
+            std::fs::write(&outside_path, b"evil").unwrap();
+
+            let mut rec = crate::atlas19::Atlas19PartRecord {
+                part_tag: "10".to_string(),
+                project_id: "alps".to_string(),
+                slug: "alps".to_string(),
+                label: "Alps".to_string(),
+                continent: "Europe".to_string(),
+                catalog_slug: None,
+                game_target: "ets2".to_string(),
+                archive_name: "../outside_ets2.scs".to_string(),
+                archive_path: outside_path.to_string_lossy().to_string(),
+                archive_sha256: "a".repeat(64),
+                archive_bytes: 4,
+                package_version: "0.15.0-wf.11111111".to_string(),
+                sector_offset_x: 0,
+                sector_offset_z: 0,
+                local_tile_bounds: [0, 0, 0, 0],
+                padded_sector_box: [-1, 1, -1, 1],
+                emitted_sectors: vec![[0, 0]],
+                gateway_ferry_token: "p10_gw".to_string(),
+                gateway_ferry_name: "Alps Port".to_string(),
+                origin_lat: 47.0,
+                origin_lon: 9.5,
+                bounds_min_x: 0.0,
+                bounds_max_x: 4000.0,
+                bounds_min_z: 0.0,
+                bounds_max_z: 4000.0,
+                spawn_position: [0.0, 0.0, 0.0],
+                spawn_rotation: [0.0, 0.0, 0.0, 1.0],
+                road_count: 1,
+                building_count: 1,
+                enabled: true,
+                updated_at_unix: 1,
+            };
+            assert!(
+                super::resolve_expected_atlas19_part_archive(tmp.path(), &rec, "ets2").is_err(),
+                "Escaped archive_name must be rejected"
+            );
+            rec.archive_name = "wf_earth19_p10_alps_ets2.scs".to_string();
+            assert!(
+                super::resolve_expected_atlas19_part_archive(tmp.path(), &rec, "ets2").is_err(),
+                "Disagreeing recorded archive_path outside atlas19/parts must be rejected"
+            );
+            rec.archive_path = good_path.to_string_lossy().to_string();
+            assert!(super::resolve_expected_atlas19_part_archive(tmp.path(), &rec, "ets2").is_ok());
+        }
+
+        // P1-02: PromotedArchivePair rollback restores the exact prior generation bytes!
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let live_scs = tmp.path().join("live.scs");
+            let live_meta = tmp.path().join("live.scs.meta.json");
+            let staged_scs = tmp.path().join("staged.scs");
+            let staged_meta = tmp.path().join("staged.scs.meta.json");
+            std::fs::write(&live_scs, b"old-scs-bytes").unwrap();
+            std::fs::write(&live_meta, b"{\"ver\":\"old\"}").unwrap();
+            std::fs::write(&staged_scs, b"new-scs-bytes").unwrap();
+            std::fs::write(&staged_meta, b"{\"ver\":\"new\"}").unwrap();
+
+            let promoted = super::PromotedArchivePair::promote(
+                &staged_scs,
+                &staged_meta,
+                live_scs.clone(),
+                live_meta.clone(),
+            )
+            .expect("promote");
+            assert_eq!(std::fs::read(&live_scs).unwrap(), b"new-scs-bytes");
+            promoted.rollback().expect("rollback must succeed");
+            assert_eq!(std::fs::read(&live_scs).unwrap(), b"old-scs-bytes");
+            assert_eq!(std::fs::read(&live_meta).unwrap(), b"{\"ver\":\"old\"}");
+
+            // NEW-P1-02: Inject a rollback failure (block restore destination with a directory)
+            // and verify rollback returns Err(...) while preserving recovery .bak files!
+            let staged2_scs = tmp.path().join("staged2.scs");
+            let staged2_meta = tmp.path().join("staged2.scs.meta.json");
+            std::fs::write(&staged2_scs, b"v3-scs").unwrap();
+            std::fs::write(&staged2_meta, b"{\"ver\":\"v3\"}").unwrap();
+            let promoted2 = super::PromotedArchivePair::promote(
+                &staged2_scs,
+                &staged2_meta,
+                live_scs.clone(),
+                live_meta.clone(),
+            )
+            .expect("promote2");
+            let saved_bak = promoted2.bak_scs.clone().expect("backup path must exist");
+            std::fs::remove_file(&live_scs).unwrap();
+            std::fs::create_dir(&live_scs).unwrap();
+            let rb_res = promoted2.rollback();
+            assert!(
+                rb_res.is_err(),
+                "Blocked rollback must return Err rather than failing silently"
+            );
+            assert!(
+                saved_bak.is_file(),
+                "Recovery .bak file must remain preserved when rollback fails"
+            );
+            let _ = std::fs::remove_dir(&live_scs);
+        }
+
+        // NEW-P1-01: resolve_safe_retired_core_path rejects redirected symlink / Windows junction at atlas19/core!
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let victim_dir = tmp.path().join("victim_core");
+            std::fs::create_dir_all(&victim_dir).unwrap();
+            let atlas_dir = tmp.path().join("atlas19");
+            std::fs::create_dir_all(&atlas_dir).unwrap();
+            let core_link = atlas_dir.join("core");
+            #[cfg(windows)]
+            {
+                let status = std::process::Command::new("cmd")
+                    .args([
+                        "/C",
+                        "mklink",
+                        "/J",
+                        &core_link.to_string_lossy(),
+                        &victim_dir.to_string_lossy(),
+                    ])
+                    .status()
+                    .unwrap();
+                assert!(status.success());
+            }
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&victim_dir, &core_link).unwrap();
+            }
+            assert!(
+                super::resolve_safe_retired_core_path(tmp.path(), "ets2").is_err(),
+                "Redirected atlas19/core directory must be rejected on stale-Core cleanup"
+            );
+        }
+
+        // P1-03: RW lease allows concurrent readers, blocks writer during read, blocks readers/writers during write
+        {
+            let ws = tempfile::tempdir().unwrap();
+            let r1 = super::Atlas19ReadGuard::try_acquire(ws.path()).expect("r1");
+            let r2 = super::Atlas19ReadGuard::try_acquire(ws.path()).expect("r2");
+            assert!(super::Atlas19WriteGuard::try_acquire(ws.path()).is_err());
+            drop(r1);
+            assert!(super::Atlas19WriteGuard::try_acquire(ws.path()).is_err());
+            drop(r2);
+            let w1 = super::Atlas19WriteGuard::try_acquire(ws.path()).expect("w1");
+            assert!(super::Atlas19ReadGuard::try_acquire(ws.path()).is_err());
+            assert!(super::Atlas19WriteGuard::try_acquire(ws.path()).is_err());
+            drop(w1);
+            let _r3 = super::Atlas19ReadGuard::try_acquire(ws.path()).expect("r3");
+        }
+
+        // P1-10: SII string encoder escapes quotes, backslashes, and strips line breaks/control chars
+        let encoded = super::encode_sii_string("Part \"A\" \\ Line1\r\nLine2\x07");
+        assert_eq!(encoded, r#"Part \"A\" \\ Line1  Line2"#);
+        assert!(!encoded.contains('\n') && !encoded.contains('\r'));
+        let refreshed_esc = super::refresh_plaintext_profile_active_mods(
+            sample_sii,
+            &["wf_earth19_p10_a_ets2|Bad \"Quote\"\nBreak".to_string()],
+            300,
+        )
+        .expect("escaped refresh");
+        assert!(
+            refreshed_esc
+                .contains(r#"active_mods[0]: "wf_earth19_p10_a_ets2|Bad \"Quote\" Break""#),
+            "Unexpected escaped profile line: {refreshed_esc}"
+        );
+    }
+
+    /// Helper subprocess for `cross_process_atlas19_lock_blocks_second_process` (NEW-P1-03).
+    #[test]
+    #[ignore]
+    fn cross_process_lock_holder_helper() {
+        use std::io::{Read, Write};
+        let lock_path = std::env::var("WF_HOLD_LOCK_PATH").expect("WF_HOLD_LOCK_PATH");
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .expect("open lockfile");
+        file.try_lock()
+            .expect("child must acquire exclusive OS lock");
+        let mut out = std::io::stdout();
+        out.write_all(b"LOCKED\n").unwrap();
+        out.flush().unwrap();
+        let mut buf = Vec::new();
+        let _ = std::io::stdin().read_to_end(&mut buf);
+        let _ = file.unlock();
+    }
+
+    /// NEW-P1-03: Verifies two independent OS processes coordinate via `.atlas19.lock`.
+    #[test]
+    fn cross_process_atlas19_lock_blocks_second_process() {
+        use std::io::{BufRead, BufReader};
+        let ws = tempfile::tempdir().unwrap();
+        let atlas_dir = ws.path().join("atlas19");
+        std::fs::create_dir_all(&atlas_dir).unwrap();
+        let lock_path = atlas_dir.join(".atlas19.lock");
+
+        let exe = std::env::current_exe().expect("test binary path");
+        let mut child = std::process::Command::new(&exe)
+            .args([
+                "--exact",
+                "api::tests::cross_process_lock_holder_helper",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("WF_HOLD_LOCK_PATH", &lock_path)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn lock holder process");
+
+        let stdout = child.stdout.take().unwrap();
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line).expect("read child stdout");
+            assert!(n > 0, "Child exited before signaling LOCKED");
+            if line.trim() == "LOCKED" {
+                break;
+            }
+        }
+
+        // While child OS process holds exclusive lock, parent's shared read AND exclusive write MUST return 409 Conflict!
+        let r_err = super::Atlas19ReadGuard::try_acquire(ws.path())
+            .err()
+            .expect("Read guard must be blocked by another process holding exclusive lock");
+        assert_eq!(r_err.0, axum::http::StatusCode::CONFLICT);
+        let w_err = super::Atlas19WriteGuard::try_acquire(ws.path())
+            .err()
+            .expect("Write guard must be blocked by another process holding exclusive lock");
+        assert_eq!(w_err.0, axum::http::StatusCode::CONFLICT);
+
+        // Close child stdin -> child unlocks and exits -> parent can now acquire exclusive lock cleanly!
+        drop(child.stdin.take());
+        let status = child.wait().expect("wait child");
+        assert!(status.success());
+        let _w_ok = super::Atlas19WriteGuard::try_acquire(ws.path())
+            .expect("Write guard must succeed once child process releases OS lock");
+
+        // P3-P1-04: Also verify cross-process OS contention for ProjectOsLock AND DestinationInstallOsLock!
+        let proj_locks = ws.path().join("projects").join(".locks");
+        std::fs::create_dir_all(&proj_locks).unwrap();
+        let proj_lock_path =
+            proj_locks.join(format!("{}.lock", super::active_build_key("demo_proj")));
+        let mut child_proj = std::process::Command::new(&exe)
+            .args([
+                "--exact",
+                "api::tests::cross_process_lock_holder_helper",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("WF_HOLD_LOCK_PATH", &proj_lock_path)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn project lock holder");
+        let mut rdr_p = BufReader::new(child_proj.stdout.take().unwrap());
+        loop {
+            line.clear();
+            let n = rdr_p.read_line(&mut line).unwrap();
+            assert!(n > 0);
+            if line.trim() == "LOCKED" {
+                break;
+            }
+        }
+        let builds_map: std::sync::Arc<
+            std::sync::Mutex<
+                std::collections::HashMap<String, std::sync::Arc<std::sync::atomic::AtomicBool>>,
+            >,
+        > = Default::default();
+        let p_err = super::ActiveBuildGuard::try_acquire(
+            &builds_map,
+            ws.path(),
+            "demo_proj",
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            "busy".to_string(),
+        )
+        .err()
+        .expect("ActiveBuildGuard must reject project locked by another process");
+        assert_eq!(p_err.0, axum::http::StatusCode::CONFLICT);
+        drop(child_proj.stdin.take());
+        assert!(child_proj.wait().unwrap().success());
+        let _p_ok = super::ActiveBuildGuard::try_acquire(
+            &builds_map,
+            ws.path(),
+            "demo_proj",
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            "busy".to_string(),
+        )
+        .expect("ActiveBuildGuard must succeed after child unlocks");
+
+        let docs_tmp = tempfile::tempdir().unwrap();
+        let game_home = docs_tmp.path().join("Euro Truck Simulator 2");
+        std::fs::create_dir_all(&game_home).unwrap();
+        let dest_lock_path = game_home.join(".worldforge_install.lock");
+        let mut child_dest = std::process::Command::new(&exe)
+            .args([
+                "--exact",
+                "api::tests::cross_process_lock_holder_helper",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("WF_HOLD_LOCK_PATH", &dest_lock_path)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn dest lock holder");
+        let mut rdr_d = BufReader::new(child_dest.stdout.take().unwrap());
+        loop {
+            line.clear();
+            let n = rdr_d.read_line(&mut line).unwrap();
+            assert!(n > 0);
+            if line.trim() == "LOCKED" {
+                break;
+            }
+        }
+        let d_err = super::DestinationInstallOsLock::try_acquire(docs_tmp.path(), &game_home)
+            .err()
+            .expect("DestinationInstallOsLock must reject game folder locked by another process");
+        assert_eq!(d_err.0, axum::http::StatusCode::CONFLICT);
+        drop(child_dest.stdin.take());
+        assert!(child_dest.wait().unwrap().success());
+        let _d_ok = super::DestinationInstallOsLock::try_acquire(docs_tmp.path(), &game_home)
+            .expect("DestinationInstallOsLock must succeed after child unlocks");
+    }
+
+    /// P3-P1-01 & Pass-4 Regression A: Exercises the ACTUAL production transaction coordinator
+    /// (`promote_and_commit_atlas19_install_sync`) across 4 post-promotion failure modes WITHOUT manually
+    /// calling archive rollback, asserting byte-identical restoration of every archive AND regular
+    /// `profile.sii` / `profile.bak.sii` files!
+    #[test]
+    fn post_promotion_profile_failures_roll_back_archives_and_profile_backups() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mod_dir = tmp.path().join("mod");
+        let profiles_dir = tmp.path().join("profiles");
+        std::fs::create_dir_all(&mod_dir).unwrap();
+        std::fs::create_dir_all(&profiles_dir).unwrap();
+
+        // Pre-existing live Core + Part v1 archives in mod/
+        let live_core = mod_dir.join("wf_earth19_core_ets2.scs");
+        let live_part = mod_dir.join("wf_earth19_p10_alps_ets2.scs");
+        std::fs::write(&live_core, b"OLD-CORE-V1").unwrap();
+        std::fs::write(&live_part, b"OLD-PART-V1").unwrap();
+
+        let src_dir = tmp.path().join("src");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let new_core = src_dir.join("core_v2.scs");
+        let new_part = src_dir.join("part_v2.scs");
+        std::fs::write(&new_core, b"NEW-CORE-V2").unwrap();
+        std::fs::write(&new_part, b"NEW-PART-V2").unwrap();
+        let sha_core = super::compute_file_sha256(&new_core).unwrap();
+        let sha_part = super::compute_file_sha256(&new_part).unwrap();
+
+        let stage_only = |nonce: &str| {
+            vec![
+                super::stage_combo_archive_in_mod_dir(
+                    &new_core,
+                    &sha_core,
+                    &mod_dir,
+                    "wf_earth19_core",
+                    "ets2",
+                    nonce,
+                )
+                .unwrap(),
+                super::stage_combo_archive_in_mod_dir(
+                    &new_part,
+                    &sha_part,
+                    &mod_dir,
+                    "wf_earth19_p10_alps",
+                    "ets2",
+                    nonce,
+                )
+                .unwrap(),
+            ]
+        };
+
+        let hex_dir = hex::encode_upper(b"WF_earth19_atlas");
+        let prof_dir = profiles_dir.join(&hex_dir);
+        let mods = vec!["wf_earth19_core_ets2|Core".to_string()];
+        let tags = vec!["10".to_string()];
+        let orig_sii = "SiiNunit\n{\nuser_profile : _nameless.wf.earth19 {\n active_mods: 1\n active_mods[0]: \"old|Old\"\n save_time: 100\n}\n}\n";
+
+        // Case 1: New-profile creation fails after archive promotion (target profile_dir blocked by non-empty dir).
+        std::fs::create_dir_all(&prof_dir).unwrap();
+        std::fs::write(prof_dir.join("blocker.txt"), b"busy").unwrap();
+        let mut items1 = stage_only("run1");
+        let res1 = super::promote_and_commit_atlas19_install_sync(
+            &mut items1,
+            "run1",
+            true,
+            &profiles_dir,
+            &prof_dir,
+            "WF_earth19_atlas",
+            &hex_dir,
+            "/map/wf_earth19.mbd",
+            "ets2",
+            false,
+            None,
+            &mods,
+            &tags,
+            1000,
+            None,
+        );
+        assert!(res1.is_err());
+        assert_eq!(std::fs::read(&live_core).unwrap(), b"OLD-CORE-V1");
+        assert_eq!(std::fs::read(&live_part).unwrap(), b"OLD-PART-V1");
+        std::fs::remove_dir_all(&prof_dir).unwrap();
+
+        // Prepare a REAL regular profile.sii file for Cases 2, 3, and 4!
+        std::fs::create_dir_all(&prof_dir).unwrap();
+        let psii_path = prof_dir.join("profile.sii");
+        let bak_path = prof_dir.join("profile.bak.sii");
+        std::fs::write(&psii_path, orig_sii.as_bytes()).unwrap();
+
+        // Case 2: Existing-profile backup creation fails after archive promotion (with prior backup present).
+        std::fs::write(&bak_path, b"ORIGINAL-BACKUP-V0").unwrap();
+        let mut items2 = stage_only("run2");
+        let res2 = super::promote_and_commit_atlas19_install_sync(
+            &mut items2,
+            "run2",
+            true,
+            &profiles_dir,
+            &prof_dir,
+            "WF_earth19_atlas",
+            &hex_dir,
+            "/map/wf_earth19.mbd",
+            "ets2",
+            true,
+            Some(orig_sii),
+            &mods,
+            &tags,
+            2000,
+            Some("backup_create"),
+        );
+        assert!(res2.is_err());
+        assert_eq!(std::fs::read(&live_core).unwrap(), b"OLD-CORE-V1");
+        assert_eq!(std::fs::read(&live_part).unwrap(), b"OLD-PART-V1");
+        assert_eq!(std::fs::read(&psii_path).unwrap(), orig_sii.as_bytes());
+        assert_eq!(std::fs::read(&bak_path).unwrap(), b"ORIGINAL-BACKUP-V0");
+
+        // Case 3: Final profile.sii replacement fails when NO prior profile.bak.sii existed ->
+        // production rollback MUST restore both archives, keep regular profile.sii byte-identical,
+        // AND remove the newly created profile.bak.sii!
+        std::fs::remove_file(&bak_path).unwrap();
+        let mut items3 = stage_only("run3");
+        let res3 = super::promote_and_commit_atlas19_install_sync(
+            &mut items3,
+            "run3",
+            true,
+            &profiles_dir,
+            &prof_dir,
+            "WF_earth19_atlas",
+            &hex_dir,
+            "/map/wf_earth19.mbd",
+            "ets2",
+            true,
+            Some(orig_sii),
+            &mods,
+            &tags,
+            3000,
+            Some("profile_replace"),
+        );
+        assert!(res3.is_err());
+        assert_eq!(std::fs::read(&live_core).unwrap(), b"OLD-CORE-V1");
+        assert_eq!(std::fs::read(&live_part).unwrap(), b"OLD-PART-V1");
+        assert_eq!(std::fs::read(&psii_path).unwrap(), orig_sii.as_bytes());
+        assert!(
+            !bak_path.exists(),
+            "Failed first refresh must not leave an orphaned profile.bak.sii behind"
+        );
+
+        // Case 4: Final profile.sii replacement fails WITH a pre-existing profile.bak.sii ->
+        // production rollback MUST restore both archives, keep regular profile.sii byte-identical,
+        // AND restore original profile.bak.sii byte-identically!
+        std::fs::write(&bak_path, b"ORIGINAL-BACKUP-V0").unwrap();
+        let mut items4 = stage_only("run4");
+        let res4 = super::promote_and_commit_atlas19_install_sync(
+            &mut items4,
+            "run4",
+            true,
+            &profiles_dir,
+            &prof_dir,
+            "WF_earth19_atlas",
+            &hex_dir,
+            "/map/wf_earth19.mbd",
+            "ets2",
+            true,
+            Some(orig_sii),
+            &mods,
+            &tags,
+            4000,
+            Some("profile_replace"),
+        );
+        assert!(res4.is_err());
+        assert_eq!(std::fs::read(&live_core).unwrap(), b"OLD-CORE-V1");
+        assert_eq!(std::fs::read(&live_part).unwrap(), b"OLD-PART-V1");
+        assert_eq!(std::fs::read(&psii_path).unwrap(), orig_sii.as_bytes());
+        assert_eq!(
+            std::fs::read(&bak_path).unwrap(),
+            b"ORIGINAL-BACKUP-V0",
+            "Pre-existing profile.bak.sii must be restored byte-identically on failed refresh"
+        );
+    }
+
+    /// P3-P2-02 & Pass-4 Regression B: Two permutations of the exact same 11-part registry (>10 parts
+    /// so the cyclic ferry ring is active!) MUST yield identical canonical manifest part order,
+    /// identical fingerprint, identical global spawn part, and identical ferry-ring endpoints!
+    #[test]
+    fn canonical_core_manifest_and_fingerprint_invariant_across_11_part_permutations() {
+        let make_part = |idx: usize| {
+            let tag = format!("{:02}", 10 + idx);
+            crate::atlas19::Atlas19PartRecord {
+                part_tag: tag.clone(),
+                project_id: format!("proj_{tag}"),
+                slug: format!("r{tag}"),
+                label: format!("Region {tag}"),
+                continent: "Europe".to_string(),
+                catalog_slug: None,
+                game_target: "ets2".to_string(),
+                sector_offset_x: (idx as i32) * 20,
+                sector_offset_z: (idx as i32) * 10,
+                local_tile_bounds: [0, 0, 0, 0],
+                padded_sector_box: [
+                    (idx as i32) * 20 - 1,
+                    (idx as i32) * 20 + 1,
+                    (idx as i32) * 10 - 1,
+                    (idx as i32) * 10 + 1,
+                ],
+                emitted_sectors: vec![[idx as i32, 0]],
+                gateway_ferry_token: format!("p{tag}_gw"),
+                gateway_ferry_name: format!("Port {tag}"),
+                archive_name: format!("wf_earth19_p{tag}_r{tag}_ets2.scs"),
+                archive_path: format!("/tmp/p{tag}.scs"),
+                archive_sha256: format!("{:064x}", idx + 1),
+                archive_bytes: 1024,
+                package_version: format!("0.15.0-wf.{:08x}", idx + 1),
+                road_count: 100,
+                building_count: 500,
+                origin_lat: 10.0 + idx as f64,
+                origin_lon: 20.0 + idx as f64,
+                bounds_min_x: 0.0,
+                bounds_max_x: 4000.0,
+                bounds_min_z: 0.0,
+                bounds_max_z: 4000.0,
+                spawn_position: [1000.0 + idx as f32, 10.0, 2000.0],
+                spawn_rotation: [0.0, 0.0, 0.0, 1.0],
+                enabled: true,
+                updated_at_unix: 1000 + idx as u64,
+            }
+        };
+        let perm_a: Vec<_> = [7, 2, 10, 0, 5, 9, 1, 8, 3, 6, 4]
+            .into_iter()
+            .map(make_part)
+            .collect();
+        let perm_b: Vec<_> = (0..11).rev().map(make_part).collect();
+
+        let (parts_a, manifest_a, fp_a) =
+            super::build_canonical_core_manifest_and_fingerprint(&perm_a, "ets2");
+        let (parts_b, manifest_b, fp_b) =
+            super::build_canonical_core_manifest_and_fingerprint(&perm_b, "ets2");
+
+        assert_eq!(parts_a.len(), 11);
+        assert_eq!(parts_b.len(), 11);
+        assert_eq!(manifest_a, manifest_b);
+        assert_eq!(fp_a, fp_b);
+        // Spawn selection uses parts[0] -> must be identical ("10")
+        assert_eq!(parts_a[0].part_tag, "10");
+        assert_eq!(parts_a[0].spawn_position, parts_b[0].spawn_position);
+        // Production >10-part topology (ScsMapBuilder.cs:2414-2424): cyclic successor `(i + 1) % n`
+        // plus the 4 geographically nearest neighbors by Haversine distance in canonical manifest order.
+        let haversine_km = |lat1: f64, lon1: f64, lat2: f64, lon2: f64| -> f64 {
+            let dlat = (lat2 - lat1).to_radians();
+            let dlon = (lon2 - lon1).to_radians();
+            let a = (dlat / 2.0).sin().powi(2)
+                + lat1.to_radians().cos() * lat2.to_radians().cos() * (dlon / 2.0).sin().powi(2);
+            6371.0 * 2.0 * a.sqrt().atan2((1.0 - a).sqrt())
+        };
+        let ferry_links = |ps: &[&crate::atlas19::Atlas19PartRecord]| -> Vec<(String, String)> {
+            let n = ps.len();
+            let mut out = Vec::new();
+            for i in 0..n {
+                out.push((
+                    ps[i].gateway_ferry_token.clone(),
+                    ps[(i + 1) % n].gateway_ferry_token.clone(),
+                ));
+                let mut others: Vec<(f64, usize)> = (0..n)
+                    .filter(|&j| j != i)
+                    .map(|j| {
+                        (
+                            haversine_km(
+                                ps[i].origin_lat,
+                                ps[i].origin_lon,
+                                ps[j].origin_lat,
+                                ps[j].origin_lon,
+                            ),
+                            j,
+                        )
+                    })
+                    .collect();
+                others.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                for (_, j) in others.into_iter().take(4) {
+                    out.push((
+                        ps[i].gateway_ferry_token.clone(),
+                        ps[j].gateway_ferry_token.clone(),
+                    ));
+                }
+            }
+            out
+        };
+        assert_eq!(ferry_links(&parts_a), ferry_links(&parts_b));
     }
 }

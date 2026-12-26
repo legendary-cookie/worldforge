@@ -292,6 +292,7 @@ export interface PbfCatalogEntry {
   key: string;
   label: string;
   url: string;
+  canonical_filename?: string;
   browse_url: string;
   approx_mb: number;
   scope: "country" | "continent" | "planet";
@@ -742,5 +743,199 @@ export async function pickPbfFile(): Promise<{ path: string | null }> {
     headers: authHeaders(),
   });
   if (!res.ok) return { path: null };
+  return res.json();
+}
+
+// ── Multi-Part 1:19 Global Atlas (`wf_earth19`) ────────────────────────────────────────────────
+
+export interface Atlas19CatalogItem {
+  part_tag: string;
+  slug: string;
+  name: string;
+  continent: string;
+  bbox: [number, number, number, number];
+  center: [number, number];
+  pbf_key: string;
+  country_codes: string[];
+  est_sectors_19: number;
+  est_archive_mb: number;
+  preferred_sector_x: number;
+  preferred_sector_z: number;
+  pbf_cached: boolean;
+  pbf_local_path: string | null;
+  built: boolean;
+  enabled: boolean;
+  built_project_id: string | null;
+  emitted_sector_count: number;
+  archive_bytes: number;
+}
+
+export interface Atlas19PartRecord {
+  part_tag: string;
+  project_id: string;
+  slug: string;
+  label: string;
+  continent: string;
+  catalog_slug: string | null;
+  game_target: string;
+  archive_name: string;
+  archive_path: string;
+  archive_sha256: string;
+  archive_bytes: number;
+  package_version: string;
+  sector_offset_x: number;
+  sector_offset_z: number;
+  local_tile_bounds: [number, number, number, number];
+  padded_sector_box: [number, number, number, number];
+  emitted_sectors: [number, number][];
+  gateway_ferry_token: string;
+  gateway_ferry_name: string;
+  origin_lat: number;
+  origin_lon: number;
+  road_count: number;
+  building_count: number;
+  enabled: boolean;
+  updated_at_unix: number;
+}
+
+export interface Atlas19CoreRecord {
+  game_target: string;
+  archive_name: string;
+  archive_path: string;
+  archive_sha256: string;
+  archive_bytes: number;
+  package_version: string;
+  part_count: number;
+  ferry_connection_count: number;
+  included_part_tags: string[];
+  updated_at_unix: number;
+}
+
+export interface Atlas19Summary {
+  total_curated_regions: number;
+  built_part_count: number;
+  active_part_count: number;
+  total_emitted_sectors: number;
+  total_archive_bytes: number;
+  total_roads: number;
+  total_buildings: number;
+  ferry_connection_count: number;
+  core_ready: boolean;
+  recommended_max_simultaneous_sectors: number;
+  ram_advisory: string | null;
+}
+
+export interface Atlas19StatusResponse {
+  atlas_world: string;
+  scale: string;
+  game_target: string;
+  catalog: Atlas19CatalogItem[];
+  parts: Atlas19PartRecord[];
+  core: Atlas19CoreRecord | null;
+  summary: Atlas19Summary;
+}
+
+export async function getAtlas19Status(
+  gameTarget = "ets2",
+  signal?: AbortSignal
+): Promise<Atlas19StatusResponse> {
+  const res = await fetch(
+    `/api/atlas19/status?game=${encodeURIComponent(gameTarget)}`,
+    { signal }
+  );
+  if (!res.ok) {
+    throw new Error(await readApiError(res, "Failed to load 1:19 Global Atlas status"));
+  }
+  return res.json();
+}
+
+export async function exportAtlas19Part(payload: {
+  project_id: string;
+  game_target?: string;
+  catalog_slug?: string | null;
+  display_title?: string | null;
+  dlc_mode?: string;
+  perf_tier?: string;
+  building_budget?: number;
+  rebuild_core?: boolean;
+}): Promise<PluginEvent> {
+  const res = await fetch("/api/atlas19/export-part", {
+    method: "POST",
+    headers: authHeaders({ "Content-Type": "application/json" }),
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    throw new Error(await readApiError(res, "Failed to export 1:19 Global Atlas part"));
+  }
+  return res.json();
+}
+
+export async function toggleAtlas19Part(
+  partTag: string,
+  enabled: boolean,
+  gameTarget = "ets2"
+): Promise<PluginEvent> {
+  const res = await fetch("/api/atlas19/toggle-part", {
+    method: "POST",
+    headers: authHeaders({ "Content-Type": "application/json" }),
+    body: JSON.stringify({ part_tag: partTag, enabled, game_target: gameTarget }),
+  });
+  if (!res.ok) {
+    throw new Error(await readApiError(res, "Failed to toggle 1:19 Global Atlas part"));
+  }
+  return res.json();
+}
+
+export async function removeAtlas19Part(
+  partTag: string,
+  gameTarget = "ets2"
+): Promise<PluginEvent> {
+  const res = await fetch("/api/atlas19/remove-part", {
+    method: "POST",
+    headers: authHeaders({ "Content-Type": "application/json" }),
+    body: JSON.stringify({ part_tag: partTag, game_target: gameTarget }),
+  });
+  if (!res.ok) {
+    throw new Error(await readApiError(res, "Failed to remove 1:19 Global Atlas part"));
+  }
+  return res.json();
+}
+
+export async function verifyAtlas19Combo(gameTarget = "ets2"): Promise<PluginEvent> {
+  const res = await fetch("/api/atlas19/verify-combo", {
+    method: "POST",
+    headers: authHeaders({ "Content-Type": "application/json" }),
+    body: JSON.stringify({ game_target: gameTarget }),
+  });
+  if (!res.ok) {
+    throw new Error(await readApiError(res, "1:19 Global Atlas combo verification failed"));
+  }
+  return res.json();
+}
+
+export async function installAtlas19Ets2(
+  gameTarget = "ets2",
+  createProfile = true
+): Promise<PluginEvent> {
+  const res = await fetch("/api/atlas19/install-ets2", {
+    method: "POST",
+    headers: authHeaders({ "Content-Type": "application/json" }),
+    body: JSON.stringify({ game_target: gameTarget, create_profile: createProfile }),
+  });
+  if (!res.ok) {
+    throw new Error(await readApiError(res, "Failed to install 1:19 Global Atlas"));
+  }
+  return res.json();
+}
+
+export async function validateAtlas19Editor(gameTarget = "ets2"): Promise<PluginEvent> {
+  const res = await fetch("/api/atlas19/validate-editor", {
+    method: "POST",
+    headers: authHeaders({ "Content-Type": "application/json" }),
+    body: JSON.stringify({ game_target: gameTarget }),
+  });
+  if (!res.ok) {
+    throw new Error(await readApiError(res, "ETS2 editor validation for 1:19 Atlas failed"));
+  }
   return res.json();
 }

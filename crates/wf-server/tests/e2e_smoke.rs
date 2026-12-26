@@ -1525,3 +1525,431 @@ async fn v0120_boundary_polygon_tiling_macro_scales_and_overpass_cap() {
     assert_eq!(upd_info["current_version"], env!("CARGO_PKG_VERSION"));
     assert!(upd_info["in_place_supported"].is_boolean());
 }
+
+#[tokio::test]
+async fn v0150_atlas19_multipart_status_export_verify_and_install() {
+    let dir = tempdir().unwrap();
+    let ws_root = dir.path().to_path_buf();
+    let ui_dir = dir.path().join("ui");
+    let iso_docs = dir.path().join("docs");
+    std::fs::create_dir_all(&ui_dir).unwrap();
+    std::fs::create_dir_all(&iso_docs).unwrap();
+    std::fs::write(ui_dir.join("index.html"), "<html><body>ok</body></html>").unwrap();
+
+    // Point registry at the real repo plugins/ directory so the compiled exporter-scs runs end-to-end!
+    let repo_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let plugins_dir = repo_root.join("plugins");
+
+    let (progress_tx, _) = broadcast::channel(32);
+    let state = AppState {
+        workspace_root: ws_root.clone(),
+        ui_dist_dir: ui_dir,
+        registry: Arc::new(PluginRegistry::discover(&plugins_dir).unwrap()),
+        progress_tx,
+        auth_token: None,
+        allowed_origin: None,
+        ui_error_html: None,
+        active_builds: Default::default(),
+        documents_dir_override: Some(iso_docs.clone()),
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, build_router(state)).await.unwrap();
+    });
+    let client = reqwest::Client::new();
+
+    // 1. GET /api/atlas19/status returns all 33 curated 1:19 Earth regions
+    let st0: serde_json::Value = client
+        .get(format!("http://{addr}/api/atlas19/status?game=ets2"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(st0["atlas_world"], "wf_earth19");
+    assert_eq!(st0["scale"], "OneToNineteen");
+    assert_eq!(st0["catalog"].as_array().unwrap().len(), 33);
+    assert_eq!(st0["summary"]["built_part_count"], 0);
+
+    // 2. Build a non-1:19 project and confirm /api/atlas19/export-part rejects shrunk scales with 409!
+    let shrunk = client
+        .post(format!("http://{addr}/api/projects/shrunk_test/build"))
+        .json(&serde_json::json!({
+            "origin_lat": 47.14,
+            "origin_lon": 9.52,
+            "scale": "OneToFifty",
+            "preset": "Fast",
+            "offline_demo": true,
+            "bbox": [47.05, 9.45, 47.25, 9.65],
+            "max_tiles": 1,
+            "selection_name": "Shrunk Test"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(shrunk.status(), reqwest::StatusCode::OK);
+    let reject = client
+        .post(format!("http://{addr}/api/atlas19/export-part"))
+        .json(&serde_json::json!({
+            "project_id": "shrunk_test",
+            "game_target": "ets2"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reject.status(), reqwest::StatusCode::CONFLICT);
+
+    // 3. Build TWO real offline-demo 1:19 projects (Alps & Singapore), export both into wf_earth19!
+    for (pid, lat, lon, bbox, label) in [
+        (
+            "atlas_alps_19",
+            47.14,
+            9.52,
+            [47.05, 9.45, 47.25, 9.65],
+            "Alps 1:19",
+        ),
+        (
+            "atlas_sg_19",
+            1.35,
+            103.82,
+            [1.26, 103.68, 1.45, 103.98],
+            "Singapore 1:19",
+        ),
+    ] {
+        let b_res = client
+            .post(format!("http://{addr}/api/projects/{pid}/build"))
+            .json(&serde_json::json!({
+                "origin_lat": lat,
+                "origin_lon": lon,
+                "scale": "OneToNineteen",
+                "preset": "Fast",
+                "offline_demo": true,
+                "bbox": bbox,
+                "max_tiles": 1,
+                "selection_name": label
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(b_res.status(), reqwest::StatusCode::OK);
+
+        let e_res = client
+            .post(format!("http://{addr}/api/atlas19/export-part"))
+            .json(&serde_json::json!({
+                "project_id": pid,
+                "game_target": "ets2",
+                "display_title": label,
+                "dlc_mode": "base",
+                "perf_tier": "balanced",
+                "allow_synthetic_catalog": true
+            }))
+            .send()
+            .await
+            .unwrap();
+        let e_status = e_res.status();
+        let e_body = e_res.text().await.unwrap();
+        assert_eq!(
+            e_status,
+            reqwest::StatusCode::OK,
+            "export-part failed: {e_body}"
+        );
+    }
+
+    // 4. Status now reports 2 active parts, Core ready with 2 cross-part ferry links!
+    let st1: serde_json::Value = client
+        .get(format!("http://{addr}/api/atlas19/status?game=ets2"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(st1["summary"]["built_part_count"], 2);
+    assert_eq!(st1["summary"]["active_part_count"], 2);
+    assert_eq!(st1["summary"]["core_ready"], true);
+    assert!(
+        st1["summary"]["ferry_connection_count"].as_u64().unwrap() >= 2,
+        "Expected >=2 ferry connections, got st1={}",
+        serde_json::to_string_pretty(&st1).unwrap()
+    );
+
+    // 5. POST /api/atlas19/verify-combo passes with 0 collisions & 0 errors!
+    let ver_res = client
+        .post(format!("http://{addr}/api/atlas19/verify-combo"))
+        .json(&serde_json::json!({ "game_target": "ets2" }))
+        .send()
+        .await
+        .unwrap();
+    let ver_status = ver_res.status();
+    let ver_body = ver_res.text().await.unwrap();
+    assert_eq!(
+        ver_status,
+        reqwest::StatusCode::OK,
+        "verify-combo failed: {ver_body}"
+    );
+    let ver_json: serde_json::Value = serde_json::from_str(&ver_body).unwrap();
+    assert_eq!(
+        ver_json["status"], "ok",
+        "verify-combo returned error: {ver_body}"
+    );
+
+    // 6. POST /api/atlas19/install-ets2 installs Core + 2 Parts & creates WF_earth19_atlas profile!
+    let inst_res = client
+        .post(format!("http://{addr}/api/atlas19/install-ets2"))
+        .json(&serde_json::json!({ "game_target": "ets2", "create_profile": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(inst_res.status(), reqwest::StatusCode::OK);
+    let inst_json: serde_json::Value = inst_res.json().await.unwrap();
+    assert_eq!(inst_json["data"]["installed_archives"], 3);
+    assert_eq!(inst_json["data"]["profile_name"], "WF_earth19_atlas");
+    assert_eq!(inst_json["data"]["profile_status"], "created");
+    let mod_dir = iso_docs.join("Euro Truck Simulator 2/mod");
+    assert!(mod_dir.join("wf_earth19_core_ets2.scs").is_file());
+    let prof_hex = hex::encode_upper("WF_earth19_atlas".as_bytes());
+    let psii = std::fs::read_to_string(
+        iso_docs
+            .join("Euro Truck Simulator 2/profiles")
+            .join(&prof_hex)
+            .join("profile.sii"),
+    )
+    .unwrap();
+    assert!(psii.contains(r#"map_path: "/map/wf_earth19.mbd""#));
+    assert!(psii.contains("active_mods: 3"));
+
+    // 7. Toggle part p11 off & re-install -> preserves career & updates active_mods to 2!
+    let tog_res = client
+        .post(format!("http://{addr}/api/atlas19/toggle-part"))
+        .json(&serde_json::json!({ "part_tag": "11", "game_target": "ets2", "enabled": false }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tog_res.status(), reqwest::StatusCode::OK);
+    let inst2: serde_json::Value = client
+        .post(format!("http://{addr}/api/atlas19/install-ets2"))
+        .json(&serde_json::json!({ "game_target": "ets2", "create_profile": true }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(inst2["data"]["profile_status"], "updated_active_mods");
+    let psii2 = std::fs::read_to_string(
+        iso_docs
+            .join("Euro Truck Simulator 2/profiles")
+            .join(&prof_hex)
+            .join("profile.sii"),
+    )
+    .unwrap();
+    assert!(psii2.contains("active_mods: 2"));
+
+    // 8. P1-10: profile.bak.sii MUST preserve the PREVIOUS valid profile (active_mods: 3), NOT the new one!
+    let bak2 = std::fs::read_to_string(
+        iso_docs
+            .join("Euro Truck Simulator 2/profiles")
+            .join(&prof_hex)
+            .join("profile.bak.sii"),
+    )
+    .unwrap();
+    assert!(
+        bak2.contains("active_mods: 3"),
+        "profile.bak.sii must preserve the previous valid profile (3 mods), got: {bak2}"
+    );
+
+    // 9. P1-05: Re-exporting a part with rebuild_core=false invalidates Core (core_ready=false, verify/install return 409)
+    let no_core_res = client
+        .post(format!("http://{addr}/api/atlas19/export-part"))
+        .json(&serde_json::json!({
+            "project_id": "atlas_alps_19",
+            "game_target": "ets2",
+            "display_title": "Alps \"Quoted\" 1:19",
+            "dlc_mode": "base",
+            "perf_tier": "balanced",
+            "rebuild_core": false,
+            "allow_synthetic_catalog": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_core_res.status(), reqwest::StatusCode::OK);
+    let st_stale: serde_json::Value = client
+        .get(format!("http://{addr}/api/atlas19/status?game=ets2"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(st_stale["summary"]["core_ready"], false);
+    assert!(st_stale["core"].is_null());
+    let ver_stale = client
+        .post(format!("http://{addr}/api/atlas19/verify-combo"))
+        .json(&serde_json::json!({ "game_target": "ets2" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ver_stale.status(), reqwest::StatusCode::CONFLICT);
+    let inst_stale = client
+        .post(format!("http://{addr}/api/atlas19/install-ets2"))
+        .json(&serde_json::json!({ "game_target": "ets2", "create_profile": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(inst_stale.status(), reqwest::StatusCode::CONFLICT);
+
+    // 10. Rebuild Core -> ready again -> install with quoted display title produces escaped SII!
+    let reb_res = client
+        .post(format!("http://{addr}/api/atlas19/rebuild-core"))
+        .json(&serde_json::json!({ "game_target": "ets2" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reb_res.status(), reqwest::StatusCode::OK);
+    let inst3 = client
+        .post(format!("http://{addr}/api/atlas19/install-ets2"))
+        .json(&serde_json::json!({ "game_target": "ets2", "create_profile": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(inst3.status(), reqwest::StatusCode::OK);
+    let psii3 = std::fs::read_to_string(
+        iso_docs
+            .join("Euro Truck Simulator 2/profiles")
+            .join(&prof_hex)
+            .join("profile.sii"),
+    )
+    .unwrap();
+    assert!(
+        psii3.contains(r#"Alps \"Quoted\" 1:19"#),
+        "Quoted part label must be SII-escaped in profile.sii: {psii3}"
+    );
+
+    // 11. NEW-P1-05: Preflight profile ownership conflict MUST leave EVERY previously installed .scs byte-identical!
+    let core_dst = mod_dir.join("wf_earth19_core_ets2.scs");
+    let before_core_bytes = std::fs::read(&core_dst).unwrap();
+    let prof_dir = iso_docs
+        .join("Euro Truck Simulator 2/profiles")
+        .join(&prof_hex);
+    let marker_file = prof_dir.join(".worldforge_profile.json");
+    let saved_marker = std::fs::read(&marker_file).unwrap();
+    std::fs::write(&marker_file, br#"{"managed_by":"OtherTool"}"#).unwrap();
+    let fail_inst = client
+        .post(format!("http://{addr}/api/atlas19/install-ets2"))
+        .json(&serde_json::json!({ "game_target": "ets2", "create_profile": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(fail_inst.status(), reqwest::StatusCode::CONFLICT);
+    assert_eq!(
+        std::fs::read(&core_dst).unwrap(),
+        before_core_bytes,
+        "Failed combo install must leave pre-existing installed Core byte-identical"
+    );
+    std::fs::write(&marker_file, saved_marker).unwrap();
+
+    // 12. NEW-P2-03: Curated region identity (tag 01, slug eu_central, archive name) survives rebuild + re-export WITHOUT catalog_slug!
+    let b_cur = client
+        .post(format!(
+            "http://{addr}/api/projects/curated_eu_central/build"
+        ))
+        .json(&serde_json::json!({
+            "origin_lat": 50.45,
+            "origin_lon": 15.0,
+            "scale": "OneToNineteen",
+            "preset": "Fast",
+            "offline_demo": true,
+            "bbox": [49.9, 14.4, 50.9, 15.6],
+            "max_tiles": 1,
+            "selection_name": "Central Europe & Alps"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(b_cur.status(), reqwest::StatusCode::OK);
+    let e_cur1: serde_json::Value = client
+        .post(format!("http://{addr}/api/atlas19/export-part"))
+        .json(&serde_json::json!({
+            "project_id": "curated_eu_central",
+            "game_target": "ets2",
+            "catalog_slug": "eu_central",
+            "allow_synthetic_catalog": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(e_cur1["data"]["part"]["part_tag"], "01");
+    assert_eq!(e_cur1["data"]["part"]["catalog_slug"], "eu_central");
+    assert_eq!(
+        e_cur1["data"]["part"]["archive_name"],
+        "wf_earth19_p01_eu_central_ets2.scs"
+    );
+    // Rebuild the curated project and re-export WITHOUT passing catalog_slug (simulating reopen -> rebuild -> add)
+    let b_cur2 = client
+        .post(format!(
+            "http://{addr}/api/projects/curated_eu_central/build"
+        ))
+        .json(&serde_json::json!({
+            "origin_lat": 50.45,
+            "origin_lon": 15.0,
+            "scale": "OneToNineteen",
+            "preset": "Fast",
+            "offline_demo": true,
+            "bbox": [49.9, 14.4, 50.9, 15.6],
+            "max_tiles": 1,
+            "selection_name": "Central Europe & Alps"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(b_cur2.status(), reqwest::StatusCode::OK);
+    let e_cur2: serde_json::Value = client
+        .post(format!("http://{addr}/api/atlas19/export-part"))
+        .json(&serde_json::json!({
+            "project_id": "curated_eu_central",
+            "game_target": "ets2",
+            "allow_synthetic_catalog": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(e_cur2["data"]["part"]["part_tag"], "01");
+    assert_eq!(e_cur2["data"]["part"]["catalog_slug"], "eu_central");
+    assert_eq!(
+        e_cur2["data"]["part"]["archive_name"],
+        "wf_earth19_p01_eu_central_ets2.scs"
+    );
+
+    // 13. NEW-P1-04: Replacing an archive on disk with different bytes causes verify-combo to return 409 SHA-256 mismatch!
+    let p01_path = ws_root.join("atlas19/parts/wf_earth19_p01_eu_central_ets2.scs");
+    let orig_p01_bytes = std::fs::read(&p01_path).unwrap();
+    let mut altered = orig_p01_bytes.clone();
+    altered.push(0x00);
+    std::fs::write(&p01_path, altered).unwrap();
+    let tampered_ver = client
+        .post(format!("http://{addr}/api/atlas19/verify-combo"))
+        .json(&serde_json::json!({ "game_target": "ets2" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        tampered_ver.status(),
+        reqwest::StatusCode::CONFLICT,
+        "verify-combo must reject archive whose SHA-256 disagrees with registry"
+    );
+    std::fs::write(&p01_path, orig_p01_bytes).unwrap();
+}

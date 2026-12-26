@@ -1,4 +1,5 @@
 pub mod api;
+pub mod atlas19;
 pub mod plugin;
 
 #[cfg(test)]

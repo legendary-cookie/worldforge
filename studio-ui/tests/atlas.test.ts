@@ -892,3 +892,331 @@ test("v0.14.0: transfer speed, ETA clock, and extended multi-stream WS progress 
   }
   assert.equal(loggedRun2, 2, "Consecutive identical transfer must log fresh start and completion");
 });
+
+test("v0.15.0: Multi-Part 1:19 Global Atlas client API exports are defined cleanly", async () => {
+  const api = await import("../src/api.ts");
+  for (const fn of [
+    "getAtlas19Status",
+    "exportAtlas19Part",
+    "toggleAtlas19Part",
+    "removeAtlas19Part",
+    "verifyAtlas19Combo",
+    "installAtlas19Ets2",
+    "validateAtlas19Editor",
+  ]) {
+    assert.equal(typeof (api as Record<string, unknown>)[fn], "function", `Missing API export ${fn}`);
+  }
+});
+
+test("v0.15.0 Pass-1 fixes: catalog region focus clears saved project target & stale PBF, and combo banner handles Validation/error outcomes accurately", async () => {
+  const {
+    computeCatalogRegionFocusTransition,
+    extractPluginValidation,
+    resolveComboBannerTone,
+  } = await import("../src/utils.ts");
+
+  // P0-02: Opening saved project A and then loading curated Atlas region B MUST clear openedProjectId
+  // and produce a distinct build target projectId (never overwriting project A!)
+  const savedProjectA = "saved_berlin_custom_a1b2c3";
+  const uncachedRegion = computeCatalogRegionFocusTransition(
+    {
+      slug: "eu_west",
+      name: "Western Europe & British Isles",
+      bbox: [41.3, -10.6, 60.9, 9.6],
+      est_sectors_19: 210,
+      pbf_cached: false,
+      pbf_local_path: null,
+    },
+    4096
+  );
+  assert.equal(uncachedRegion.openedProjectId, null);
+  assert.notEqual(uncachedRegion.projectId, savedProjectA);
+  assert.equal(uncachedRegion.activeCatalogSlug, "eu_west");
+  assert.equal(uncachedRegion.scale, "OneToNineteen");
+  // P2-06: Uncached region MUST clear incompatible PBF and switch back to live source
+  assert.equal(uncachedRegion.pbfPath, "");
+  assert.equal(uncachedRegion.sourceKind, "live");
+
+  const cachedRegion = computeCatalogRegionFocusTransition(
+    {
+      slug: "eu_central",
+      name: "Central Europe & Alps",
+      bbox: [45.8, 5.8, 55.1, 24.2],
+      est_sectors_19: 168,
+      pbf_cached: true,
+      pbf_local_path: "/ws/pbf/europe-latest.osm.pbf",
+    },
+    4096
+  );
+  assert.equal(cachedRegion.pbfPath, "/ws/pbf/europe-latest.osm.pbf");
+  assert.equal(cachedRegion.sourceKind, "pbf");
+
+  // P1-09: Extract both uppercase `Validation` (C# VerifyResult) and lowercase `validation`,
+  // and NEVER render a green `"ok"` banner when outcome !== "ok" or certification failed!
+  const failedCSharpPayload = {
+    Validation: {
+      certification_status: "failed",
+      playable_certified: false,
+      levels: [{ id: "archive_integrity", label: "1. Archive", status: "failed", detail: "bad" }],
+      errors: ["Overlapping sector"],
+      warnings: [],
+    },
+  };
+  const parsedFailed = extractPluginValidation(failedCSharpPayload);
+  assert.ok(parsedFailed);
+  assert.equal(parsedFailed!.certification_status, "failed");
+  assert.equal(resolveComboBannerTone("error", parsedFailed), "warn");
+  assert.equal(resolveComboBannerTone("ok", parsedFailed), "warn");
+  assert.equal(resolveComboBannerTone("error", null), "warn");
+  assert.equal(resolveComboBannerTone(null, null), "warn");
+
+  const passedPayload = {
+    Validation: {
+      certification_status: "editor_validated",
+      playable_certified: false,
+      levels: [{ id: "ets2_editor_validation", label: "3. Editor", status: "passed", detail: "0 errors" }],
+      errors: [],
+      warnings: [],
+    },
+  };
+  const parsedPassed = extractPluginValidation(passedPayload);
+  assert.equal(resolveComboBannerTone("ok", parsedPassed), "ok");
+  assert.equal(resolveComboBannerTone("error", parsedPassed), "warn");
+
+  // NEW-P2-01: Cross-game view projection zeroes nav counts, parts, AND catalog Active/Paused pills
+  // whenever status belongs to another game target or is null after a failed refresh!
+  const { projectAtlas19PanelView, resolvePreferredPbfExtract } = await import("../src/utils.ts");
+  const ets2Status = {
+    game_target: "ets2",
+    summary: { built_part_count: 2, active_part_count: 2, core_ready: true },
+    parts: [{ part_tag: "01" }, { part_tag: "02" }],
+    catalog: [
+      {
+        slug: "eu_central",
+        built: true,
+        enabled: true,
+        built_project_id: "eu_central_1",
+        emitted_sector_count: 9,
+        archive_bytes: 123456,
+      },
+    ],
+  };
+  const ets2View = projectAtlas19PanelView(ets2Status, "ets2");
+  assert.equal(ets2View.statusMatchesGame, true);
+  assert.equal(ets2View.navBuiltCount, 2);
+  assert.equal(ets2View.catalog[0].built, true);
+  assert.equal(ets2View.catalog[0].enabled, true);
+
+  const atsStaleView = projectAtlas19PanelView(ets2Status, "ats");
+  assert.equal(atsStaleView.statusMatchesGame, false);
+  assert.equal(atsStaleView.navBuiltCount, 0);
+  assert.equal(atsStaleView.parts.length, 0);
+  assert.equal(atsStaleView.hasActiveParts, false);
+  assert.equal(atsStaleView.catalog[0].built, false);
+  assert.equal(atsStaleView.catalog[0].enabled, false);
+
+  const atsFailedView = projectAtlas19PanelView(null, "ats");
+  assert.equal(atsFailedView.statusMatchesGame, false);
+  assert.equal(atsFailedView.navBuiltCount, 0);
+  assert.equal(atsFailedView.hasActiveParts, false);
+
+  // NEW-P2-02: Uncached multi-country curated pack (Central Europe & Alps -> pbf_key=EUROPE, countryCode=DE)
+  // MUST recommend EUROPE (not single-country DE!) inside the ordinary Build inspector!
+  const recPbf = resolvePreferredPbfExtract({
+    pbfCatalog: [{ key: "DE" }, { key: "EUROPE" }, { key: "EARTH" }],
+    activeCatalogPbfKey: "EUROPE",
+    selectedPlaces: [
+      {
+        id: "atlas19_eu_central",
+        name: "Central Europe & Alps",
+        scope: "region",
+        countryCode: "DE",
+      },
+    ],
+    fallbackCountryCode: "DE",
+    continentKeyForName: (n) => (n?.toLowerCase() === "europe" ? "EUROPE" : null),
+    countryContinentForCode: () => "Europe",
+  });
+  assert.equal(recPbf?.key, "EUROPE");
+
+  // P3-P2-05, P4-P2-01 & P4-P2-02: Pre-build coverage warning, canonical filename parity,
+  // delayed status reconciliation, and coverage-unverified fallback when PBF catalog is unavailable!
+  const { checkCuratedPbfCoverageWarning, reconcileCuratedProjectIdentity } = await import("../src/utils.ts");
+  const mockPbfCatalog = [
+    {
+      key: "DE",
+      label: "Germany",
+      scope: "country",
+      url: "https://download.geofabrik.de/europe/germany-latest.osm.pbf",
+      canonical_filename: "germany.osm.pbf",
+      local_path: null,
+    },
+    {
+      key: "EUROPE",
+      label: "Europe",
+      scope: "continent",
+      url: "https://download.geofabrik.de/europe-latest.osm.pbf",
+      canonical_filename: "europe.osm.pbf",
+      local_path: null,
+    },
+    {
+      key: "EARTH",
+      label: "Planet Earth",
+      scope: "planet",
+      url: "https://planet.openstreetmap.org/pbf/planet-latest.osm.pbf",
+      canonical_filename: "planet.osm.pbf",
+      local_path: null,
+    },
+  ];
+  const warnDe = checkCuratedPbfCoverageWarning({
+    activeCatalogName: "Central Europe & Alps",
+    activeCatalogPbfKey: "EUROPE",
+    pbfPath: "C:\\maps\\germany-latest.osm.pbf",
+    pbfCatalog: mockPbfCatalog,
+  });
+  assert.ok(warnDe && warnDe.includes("Partial source coverage") && warnDe.includes("EUROPE"));
+
+  const warnDeCanon = checkCuratedPbfCoverageWarning({
+    activeCatalogName: "Central Europe & Alps",
+    activeCatalogPbfKey: "EUROPE",
+    pbfPath: "C:\\external\\germany.osm.pbf",
+    pbfCatalog: mockPbfCatalog,
+  });
+  assert.ok(warnDeCanon && warnDeCanon.includes("Partial source coverage") && warnDeCanon.includes("Germany"));
+
+  const okEurope = checkCuratedPbfCoverageWarning({
+    activeCatalogName: "Central Europe & Alps",
+    activeCatalogPbfKey: "EUROPE",
+    pbfPath: "C:\\maps\\europe-latest.osm.pbf",
+    pbfCatalog: mockPbfCatalog,
+  });
+  assert.equal(okEurope, null);
+
+  // P4-P2-02: Canonical filenames (europe.osm.pbf & planet.osm.pbf) accepted BOTH without and with local_path!
+  for (const withCachedPaths of [false, true]) {
+    const cat = mockPbfCatalog.map((e) => ({
+      ...e,
+      local_path: withCachedPaths ? `C:\\cache\\${e.key.toLowerCase()}-latest.osm.pbf` : null,
+    }));
+    assert.equal(
+      checkCuratedPbfCoverageWarning({
+        activeCatalogName: "Central Europe & Alps",
+        activeCatalogPbfKey: "EUROPE",
+        pbfPath: "D:\\external\\europe.osm.pbf",
+        pbfCatalog: cat,
+      }),
+      null
+    );
+    assert.equal(
+      checkCuratedPbfCoverageWarning({
+        activeCatalogName: "Central Europe & Alps",
+        activeCatalogPbfKey: "EUROPE",
+        pbfPath: "D:\\external\\planet.osm.pbf",
+        pbfCatalog: cat,
+      }),
+      null
+    );
+  }
+
+  const okPlanet = checkCuratedPbfCoverageWarning({
+    activeCatalogName: "Central Europe & Alps",
+    activeCatalogPbfKey: "EUROPE",
+    pbfPath: "C:\\maps\\planet-latest.osm.pbf",
+    pbfCatalog: mockPbfCatalog,
+  });
+  assert.equal(okPlanet, null);
+
+  // P4-P2-01: Reopening a curated project BEFORE Atlas status loads, then receiving delayed status,
+  // reconciles curated identity, retains it across a subsequent failed refresh, and surfaces warning!
+  const beforeStatus = reconcileCuratedProjectIdentity({
+    openedProjectId: "curated_eu_central",
+    gameTarget: "ets2",
+    atlas19Status: null,
+    currentSlug: null,
+    currentPbfKey: null,
+    currentName: null,
+  });
+  assert.equal(beforeStatus.slug, null);
+
+  const afterStatus = reconcileCuratedProjectIdentity({
+    openedProjectId: "curated_eu_central",
+    gameTarget: "ets2",
+    atlas19Status: {
+      game_target: "ets2",
+      parts: [{ project_id: "curated_eu_central", catalog_slug: "eu_central" }],
+      catalog: [{ slug: "eu_central", name: "Central Europe & Alps", pbf_key: "EUROPE" }],
+    },
+    currentSlug: beforeStatus.slug,
+    currentPbfKey: beforeStatus.pbfKey,
+    currentName: beforeStatus.name,
+  });
+  assert.equal(afterStatus.slug, "eu_central");
+  assert.equal(afterStatus.pbfKey, "EUROPE");
+  assert.equal(afterStatus.name, "Central Europe & Alps");
+
+  const afterTransientFail = reconcileCuratedProjectIdentity({
+    openedProjectId: "curated_eu_central",
+    gameTarget: "ets2",
+    atlas19Status: null,
+    currentSlug: afterStatus.slug,
+    currentPbfKey: afterStatus.pbfKey,
+    currentName: afterStatus.name,
+  });
+  assert.equal(afterTransientFail.pbfKey, "EUROPE");
+  const delayedWarn = checkCuratedPbfCoverageWarning({
+    activeCatalogName: afterTransientFail.name,
+    activeCatalogPbfKey: afterTransientFail.pbfKey,
+    pbfPath: "C:\\maps\\germany-latest.osm.pbf",
+    pbfCatalog: mockPbfCatalog,
+  });
+  assert.ok(delayedWarn && delayedWarn.includes("Partial source coverage"));
+
+  // P5-P2-01: Opening a registered curated project while Atlas status is pending, switching
+  // to Local PBF BEFORE status arrives (which clears openedProjectId), and then receiving
+  // Atlas status MUST still reconcile curated identity and trigger the partial-coverage warning!
+  const { computeDataSourceChangeTransition } = await import("../src/utils.ts");
+  const openedId = "central_europe_alps_611e46";
+  const afterSourceSwitch = computeDataSourceChangeTransition("pbf", openedId);
+  assert.equal(afterSourceSwitch.openedProjectId, null);
+  assert.equal(afterSourceSwitch.curatedLookupProjectId, openedId);
+  assert.equal(afterSourceSwitch.sourceKind, "pbf");
+  assert.equal(afterSourceSwitch.offlineDemo, false);
+
+  const reconciledAfterSourceSwitch = reconcileCuratedProjectIdentity({
+    openedProjectId: afterSourceSwitch.openedProjectId,
+    curatedLookupProjectId: afterSourceSwitch.curatedLookupProjectId,
+    fallbackProjectId: openedId,
+    gameTarget: "ets2",
+    atlas19Status: {
+      game_target: "ets2",
+      parts: [{ project_id: openedId, catalog_slug: "eu_central" }],
+      catalog: [{ slug: "eu_central", name: "Central Europe & Alps", pbf_key: "EUROPE" }],
+    },
+    currentSlug: null,
+    currentPbfKey: null,
+    currentName: null,
+  });
+  assert.equal(reconciledAfterSourceSwitch.slug, "eu_central");
+  assert.equal(reconciledAfterSourceSwitch.pbfKey, "EUROPE");
+  assert.equal(reconciledAfterSourceSwitch.name, "Central Europe & Alps");
+  const warnAfterEarlyPbfSwitch = checkCuratedPbfCoverageWarning({
+    activeCatalogName: reconciledAfterSourceSwitch.name,
+    activeCatalogPbfKey: reconciledAfterSourceSwitch.pbfKey,
+    pbfPath: "C:\\maps\\germany.osm.pbf",
+    pbfCatalog: mockPbfCatalog,
+  });
+  assert.ok(
+    warnAfterEarlyPbfSwitch &&
+      warnAfterEarlyPbfSwitch.includes("Partial source coverage") &&
+      warnAfterEarlyPbfSwitch.includes("EUROPE")
+  );
+
+  // P4-P2-01: When PBF catalog fails to load ([]), emit an explicit coverage-unverified warning!
+  const unverifiedWarn = checkCuratedPbfCoverageWarning({
+    activeCatalogName: "Central Europe & Alps",
+    activeCatalogPbfKey: "EUROPE",
+    pbfPath: "C:\\maps\\germany-latest.osm.pbf",
+    pbfCatalog: [],
+  });
+  assert.ok(unverifiedWarn && unverifiedWarn.includes("Source coverage unverified"));
+});

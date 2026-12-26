@@ -1,6 +1,5 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::broadcast;
 use wf_server::api::{AppState, build_router, generate_session_token};
@@ -45,8 +44,8 @@ async fn main() -> Result<()> {
             let token = generate_session_token();
             let (progress_tx, _) = broadcast::channel(64);
             let state = AppState {
-                workspace_root: PathBuf::from(".wf-cache"),
-                ui_dist_dir: PathBuf::from("studio-ui/dist"),
+                workspace_root: cwd.join(".wf-cache"),
+                ui_dist_dir: cwd.join("studio-ui/dist"),
                 registry,
                 progress_tx,
                 auth_token: Some(token),

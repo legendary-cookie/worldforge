@@ -848,3 +848,336 @@ export function nextProgressLogDecision(
     nextCompletedKey: prevCompletedKey,
   };
 }
+
+/** Extracts a ValidationReport from either `Validation` (C# VerifyResult) or `validation` payloads. */
+export function extractPluginValidation(
+  data: Record<string, unknown> | undefined | null
+): ValidationReport | null {
+  if (!data) return null;
+  return parseValidationReport(data.Validation ?? data.validation);
+}
+
+/**
+ * Determines the visual tone for a 1:19 Global Atlas combo status banner.
+ * Only displays green `"ok"` when the action explicitly succeeded (`outcome === "ok"`)
+ * AND the parsed validation report (if present) did not fail.
+ */
+export function resolveComboBannerTone(
+  outcome: "ok" | "error" | null,
+  validation: ValidationReport | null
+): "ok" | "warn" {
+  if (outcome !== "ok") return "warn";
+  if (validation?.certification_status === "failed") return "warn";
+  return "ok";
+}
+
+export interface CatalogFocusTransition {
+  openedProjectId: null;
+  activeCatalogSlug: string;
+  scale: "OneToNineteen";
+  maxTiles: number;
+  fullCoverageMode: false;
+  pbfPath: string;
+  sourceKind: "pbf" | "live";
+  offlineDemo: false;
+  projectId: string;
+}
+
+/**
+ * Computes the complete clean state transition when loading a curated 1:19 Global Atlas region.
+ * Always clears any previously opened saved project (`openedProjectId = null`) and clears
+ * incompatible PBF paths when the target region's extract is not cached locally.
+ */
+export function computeCatalogRegionFocusTransition(
+  reg: {
+    slug: string;
+    name: string;
+    bbox: [number, number, number, number];
+    est_sectors_19: number;
+    pbf_cached: boolean;
+    pbf_local_path: string | null;
+  },
+  maxSectorBudget: number
+): CatalogFocusTransition {
+  const hasCachedPbf = Boolean(reg.pbf_cached && reg.pbf_local_path);
+  return {
+    openedProjectId: null,
+    activeCatalogSlug: reg.slug,
+    scale: "OneToNineteen",
+    maxTiles: Math.min(maxSectorBudget, Math.max(64, reg.est_sectors_19)),
+    fullCoverageMode: false,
+    pbfPath: hasCachedPbf ? reg.pbf_local_path! : "",
+    sourceKind: hasCachedPbf ? "pbf" : "live",
+    offlineDemo: false,
+    projectId: slugify(reg.name, reg.bbox),
+  };
+}
+
+/**
+ * Projects a game-scoped view of `Atlas19StatusResponse` so switching ETS2 <-> ATS or
+ * receiving a failed status refresh NEVER leaks another game's Active/Paused badges,
+ * built-part counts, or action availability (NEW-P2-01).
+ */
+export function projectAtlas19PanelView<
+  TPart,
+  TSummary extends { built_part_count: number; active_part_count: number; core_ready: boolean },
+  TCatalog extends {
+    built: boolean;
+    enabled: boolean;
+    built_project_id: string | null;
+    emitted_sector_count: number;
+    archive_bytes: number;
+  },
+>(
+  status: {
+    game_target: string;
+    summary: TSummary;
+    parts: TPart[];
+    catalog: TCatalog[];
+  } | null,
+  gameTarget: "ets2" | "ats"
+): {
+  statusMatchesGame: boolean;
+  summary: TSummary | undefined;
+  parts: TPart[];
+  catalog: TCatalog[];
+  navBuiltCount: number;
+  hasActiveParts: boolean;
+} {
+  const statusMatchesGame = Boolean(status && status.game_target === gameTarget);
+  if (!status || !statusMatchesGame) {
+    const cleanCatalog = (status?.catalog ?? []).map((item) => ({
+      ...item,
+      built: false,
+      enabled: false,
+      built_project_id: null,
+      emitted_sector_count: 0,
+      archive_bytes: 0,
+    }));
+    return {
+      statusMatchesGame: false,
+      summary: undefined,
+      parts: [],
+      catalog: cleanCatalog,
+      navBuiltCount: 0,
+      hasActiveParts: false,
+    };
+  }
+  return {
+    statusMatchesGame: true,
+    summary: status.summary,
+    parts: status.parts,
+    catalog: status.catalog,
+    navBuiltCount: status.summary.built_part_count,
+    hasActiveParts: status.summary.active_part_count > 0 && Boolean(status.summary.core_ready),
+  };
+}
+
+/**
+ * Selects the recommended Geofabrik/Planet PBF extract for the active map selection.
+ * Prioritizes `activeCatalogPbfKey` when a curated 1:19 Global Atlas pack is active so
+ * multi-country packs (e.g. Central Europe & Alps -> EUROPE) recommend their full-coverage
+ * extract BEFORE building instead of a single constituent country (NEW-P2-02).
+ */
+export function resolvePreferredPbfExtract<T extends { key: string }>(params: {
+  pbfCatalog: T[];
+  activeCatalogPbfKey?: string | null;
+  selectedPlaces: { id: string; name: string; scope: string; countryCode?: string }[];
+  fallbackCountryCode?: string | null;
+  continentKeyForName: (name?: string) => string | null;
+  countryContinentForCode: (cc: string) => string | undefined;
+}): T | null {
+  const {
+    pbfCatalog,
+    activeCatalogPbfKey,
+    selectedPlaces,
+    fallbackCountryCode,
+    continentKeyForName,
+    countryContinentForCode,
+  } = params;
+  if (pbfCatalog.length === 0) return null;
+  const byKey = new Map(pbfCatalog.map((e) => [e.key.toUpperCase(), e]));
+
+  if (activeCatalogPbfKey) {
+    const exact = byKey.get(activeCatalogPbfKey.toUpperCase());
+    if (exact) return exact;
+  }
+
+  if (selectedPlaces.length === 1) {
+    const p = selectedPlaces[0];
+    if (p.id === "earth") return byKey.get("EARTH") ?? null;
+    if (p.scope === "continent") {
+      const ck = continentKeyForName(p.id) ?? continentKeyForName(p.name);
+      if (ck && byKey.has(ck)) return byKey.get(ck)!;
+    }
+    if (p.countryCode) {
+      const cc = p.countryCode.toUpperCase();
+      const direct = byKey.get(cc === "UK" ? "GB" : cc);
+      if (direct) return direct;
+      const ck = continentKeyForName(countryContinentForCode(cc));
+      if (ck && byKey.has(ck)) return byKey.get(ck)!;
+    }
+  }
+
+  const contKeys = new Set<string>();
+  for (const p of selectedPlaces) {
+    if (p.id === "earth") return byKey.get("EARTH") ?? null;
+    if (p.scope === "continent") {
+      const ck = continentKeyForName(p.id) ?? continentKeyForName(p.name);
+      if (ck) contKeys.add(ck);
+    } else if (p.countryCode) {
+      const ck = continentKeyForName(countryContinentForCode(p.countryCode));
+      if (ck) contKeys.add(ck);
+    }
+  }
+  if (contKeys.size === 1) {
+    const only = Array.from(contKeys)[0];
+    return byKey.get(only) ?? null;
+  }
+  if (contKeys.size > 1) {
+    return byKey.get("EARTH") ?? null;
+  }
+  if (fallbackCountryCode) {
+    const cc = fallbackCountryCode.toUpperCase();
+    return byKey.get(cc === "UK" ? "GB" : cc) ?? null;
+  }
+  return null;
+}
+
+/**
+ * Pure state transition when the user switches Data Source (`live` / `pbf` / `demo`) without
+ * changing the geographic selection: clears `openedProjectId` for a fresh build key while
+ * explicitly preserving `curatedLookupProjectId` so delayed Atlas status still reconciles
+ * curated pre-build coverage warnings (P5-P2-01).
+ */
+export function computeDataSourceChangeTransition<T extends "live" | "pbf" | "demo">(
+  next: T,
+  currentCuratedLookupProjectId: string | null
+): {
+  openedProjectId: null;
+  curatedLookupProjectId: string | null;
+  sourceKind: T;
+  offlineDemo: boolean;
+} {
+  return {
+    openedProjectId: null,
+    curatedLookupProjectId: currentCuratedLookupProjectId,
+    sourceKind: next,
+    offlineDemo: next === "demo",
+  };
+}
+
+/**
+ * Reconciles a reopened project's curated 1:19 Global Atlas identity whenever matching
+ * game-scoped Atlas status arrives, while preserving previously retained identity across
+ * transient status refresh failures and source-only transitions (P4-P2-01, P5-P2-01).
+ */
+export function reconcileCuratedProjectIdentity(params: {
+  openedProjectId: string | null;
+  curatedLookupProjectId?: string | null;
+  fallbackProjectId?: string | null;
+  gameTarget: string;
+  atlas19Status: {
+    game_target: string;
+    parts: { project_id: string; catalog_slug?: string | null }[];
+    catalog: { slug: string; name: string; pbf_key: string }[];
+  } | null;
+  currentSlug: string | null;
+  currentPbfKey: string | null;
+  currentName: string | null;
+}): { slug: string | null; pbfKey: string | null; name: string | null } {
+  const {
+    openedProjectId,
+    curatedLookupProjectId,
+    fallbackProjectId,
+    gameTarget,
+    atlas19Status,
+    currentSlug,
+    currentPbfKey,
+    currentName,
+  } = params;
+  const candidateIds = [openedProjectId, curatedLookupProjectId, fallbackProjectId].filter(
+    (id): id is string => Boolean(id)
+  );
+  if (candidateIds.length === 0 || !atlas19Status || atlas19Status.game_target !== gameTarget) {
+    return { slug: currentSlug, pbfKey: currentPbfKey, name: currentName };
+  }
+  const matchedPart = candidateIds
+    .map((cid) => atlas19Status.parts.find((p) => p.project_id === cid && Boolean(p.catalog_slug)))
+    .find((p) => Boolean(p));
+  if (!matchedPart?.catalog_slug) {
+    // Preserve curated identity if the user explicitly focused a catalog region whose part is not yet exported.
+    if (currentSlug) {
+      const cat = atlas19Status.catalog.find((c) => c.slug === currentSlug);
+      return {
+        slug: currentSlug,
+        pbfKey: cat?.pbf_key ?? currentPbfKey,
+        name: cat?.name ?? currentName,
+      };
+    }
+    return { slug: currentSlug, pbfKey: currentPbfKey, name: currentName };
+  }
+  const matchedCatalog = atlas19Status.catalog.find((c) => c.slug === matchedPart.catalog_slug);
+  return {
+    slug: matchedPart.catalog_slug,
+    pbfKey: matchedCatalog?.pbf_key ?? currentPbfKey,
+    name: matchedCatalog?.name ?? currentName,
+  };
+}
+
+/**
+ * Checks BEFORE clicking Build World whether a manually typed or browsed local `.osm.pbf`
+ * extract covers the full multi-country curated 1:19 Global Atlas region (P3-P2-05, P4-P2-01, P4-P2-02).
+ */
+export function checkCuratedPbfCoverageWarning(params: {
+  activeCatalogName: string | null;
+  activeCatalogPbfKey: string | null;
+  pbfPath: string;
+  pbfCatalog: {
+    key: string;
+    label: string;
+    scope: string;
+    url: string;
+    canonical_filename?: string | null;
+    local_path?: string | null;
+  }[];
+}): string | null {
+  const { activeCatalogName, activeCatalogPbfKey, pbfPath, pbfCatalog } = params;
+  const trimmed = pbfPath.trim();
+  if (!activeCatalogPbfKey || !trimmed) return null;
+  const reqKey = activeCatalogPbfKey.toUpperCase();
+  const fname = trimmed.replace(/\\/g, "/").split("/").pop()?.toLowerCase() ?? "";
+  if (!fname) return null;
+
+  const reqSpec = pbfCatalog.find((e) => e.key.toUpperCase() === reqKey);
+  if (!reqSpec) {
+    // P4-P2-01: When the PBF catalog failed to load or lacks the curated requirement, surface an
+    // explicit coverage-unverified warning instead of silently hiding the guard.
+    const regionLabel = activeCatalogName || reqKey;
+    return `Source coverage unverified: the extract catalog is currently unavailable to confirm whether "${fname}" covers "${regionLabel}" (recommended PBF: ${reqKey}). Verify full regional coverage before building.`;
+  }
+  if (reqSpec.scope !== "continent") return null;
+
+  const matched = pbfCatalog.find((spec) => {
+    const urlFname = spec.url.split("/").pop()?.toLowerCase() ?? "";
+    const derivedCanonical = urlFname.endsWith("-latest.osm.pbf")
+      ? `${urlFname.slice(0, -"-latest.osm.pbf".length)}.osm.pbf`
+      : "";
+    const canonicalFname = spec.canonical_filename?.toLowerCase() ?? derivedCanonical;
+    const localFname = spec.local_path
+      ? (spec.local_path.replace(/\\/g, "/").split("/").pop()?.toLowerCase() ?? "")
+      : "";
+    return (
+      (urlFname !== "" && fname === urlFname) ||
+      (canonicalFname !== "" && fname === canonicalFname) ||
+      (localFname !== "" && fname === localFname)
+    );
+  });
+
+  if (matched && (matched.key.toUpperCase() === "EARTH" || matched.key.toUpperCase() === reqKey)) {
+    return null;
+  }
+  const regionLabel = activeCatalogName || reqSpec.label;
+  const sourceLabel = matched ? `${matched.label} (${matched.key})` : `"${fname}"`;
+  return `Partial source coverage: "${regionLabel}" spans multiple countries (recommended PBF: ${reqSpec.label} / ${reqSpec.key}), but the selected file is ${sourceLabel}. Download ${reqSpec.key} or Planet Earth before building for 100% regional coverage.`;
+}

@@ -131,6 +131,7 @@ internal static class CityGroundDecalBuilder
 
     public static void EnsureGroundMaterialsWritten(ProceduralBuildingGenerator.CustomAssetRegistry registry)
     {
+        if (!registry.EmitSharedMaterials) return;
         var dir = registry.CustomModelDir;
         Directory.CreateDirectory(dir);
         if (File.Exists(Path.Combine(dir, "wf_gnd_city_block.mat"))

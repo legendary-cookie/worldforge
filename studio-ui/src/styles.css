@@ -2310,3 +2310,267 @@ a.banner-action {
   font-weight: 700;
   color: var(--ink-primary);
 }
+
+/* =========================================================================
+   v0.15.0: MULTI-PART 1:19 FULL-QUALITY GLOBAL ATLAS PANEL
+   ========================================================================= */
+
+.atlas19-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.atlas19-hero {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 10px 11px;
+  border-radius: var(--radius-card);
+  border: 1px solid var(--accent-border);
+  background: var(--accent-dim);
+}
+
+.atlas19-hero-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.atlas19-hero-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--ink-primary);
+}
+
+.atlas19-hero-sub {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--ink-secondary);
+}
+
+.atlas19-summary-card {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 10px 11px;
+  border-radius: var(--radius-card);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-inset);
+}
+
+.atlas19-summary-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.atlas19-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.atlas19-section-label {
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  color: var(--ink-secondary);
+}
+
+.atlas19-stats-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 5px;
+}
+
+.atlas19-stat {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px 7px;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  font-size: 10.5px;
+}
+
+.atlas19-stat-k {
+  color: var(--ink-muted);
+}
+
+.atlas19-stat-v {
+  font-weight: 700;
+  color: var(--ink-primary);
+}
+
+.atlas19-combo-actions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.atlas19-add-current {
+  display: flex;
+  flex-direction: column;
+}
+
+.atlas19-hint-note {
+  padding: 8px 10px;
+  border-radius: var(--radius-control);
+  border: 1px dashed var(--border-strong);
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--ink-secondary);
+}
+
+.atlas19-parts-list,
+.atlas19-catalog-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.atlas19-part-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 7px 9px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-inset);
+}
+
+.atlas19-part-row.active {
+  border-color: var(--status-ok-border);
+}
+
+.atlas19-part-row.paused {
+  opacity: 0.72;
+}
+
+.atlas19-part-toggle {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  flex: 1;
+  min-width: 0;
+  cursor: pointer;
+}
+
+.atlas19-part-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.atlas19-part-name,
+.atlas19-region-name {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--ink-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.atlas19-part-meta,
+.atlas19-region-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  font-size: 10px;
+  color: var(--ink-muted);
+}
+
+.atlas19-tag {
+  display: inline-block;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  color: var(--accent);
+  font-size: 10px;
+  font-weight: 700;
+  margin-right: 3px;
+}
+
+.atlas19-inline-actions {
+  display: inline-flex;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.atlas19-continent-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.atlas19-region-card {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 8px 9px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-inset);
+}
+
+.atlas19-region-card.built {
+  border-color: var(--accent-border);
+}
+
+.atlas19-region-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.atlas19-status-pill {
+  flex-shrink: 0;
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--border-subtle);
+  color: var(--ink-secondary);
+}
+
+.atlas19-status-pill.ok {
+  border-color: var(--status-ok-border);
+  background: var(--status-ok-dim);
+  color: var(--status-ok);
+}
+
+.atlas19-status-pill.paused {
+  border-color: var(--border-strong);
+  color: var(--ink-muted);
+}
+
+.atlas19-cached-dot {
+  color: var(--status-ok);
+  font-weight: 700;
+}
+
+.atlas19-region-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 2px;
+}
