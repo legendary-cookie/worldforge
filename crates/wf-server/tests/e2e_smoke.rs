@@ -1094,7 +1094,10 @@ async fn v0110_inspect_point_route_3d_and_standalone_ets2_profile() {
             std::fs::read_dir(&evil_target).unwrap().next().is_none(),
             "Symlinked profiles directory must never receive any writes!"
         );
-        let _ = std::fs::remove_dir(&profiles_dir);
+        #[cfg(windows)]
+        std::fs::remove_dir(&profiles_dir).unwrap();
+        #[cfg(unix)]
+        std::fs::remove_file(&profiles_dir).unwrap();
     }
 
     // NEW-P1-01: Concurrent create-ets2-profile requests for the same project MUST serialize cleanly so
