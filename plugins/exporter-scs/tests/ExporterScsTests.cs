@@ -2904,6 +2904,224 @@ public class ExporterScsTests(ITestOutputHelper output)
         }
     }
 
+    [Fact]
+    public void RealEts2_V0110_FullBlockPaving_Seawalls_IconicBridges_Domes_LedBillboards_And_Gantries()
+    {
+        var probe = GameProbe.Probe(null, "ets2");
+        if (!probe.Found) return;
+
+        var tmp = Path.Combine(Path.GetTempPath(), "wf_scs_v0110_metro_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tmp);
+        try
+        {
+            var buildings = new List<BuildingDto>
+            {
+                // Iconic domed civic landmark + onion dome church + vaulted gallery + skillion modern loft + glowing Times-Sq commercial tower
+                new(501, 26f, [[320, 420], [360, 420], [360, 460], [320, 460]], UseKind: "civic", RoofShape: "dome", Material: "stone", Landmark: true, Name: "Grand Capitol", Address: "1 Civic Plaza"),
+                new(502, 22f, [[410, 420], [440, 420], [440, 450], [410, 450]], UseKind: "church", RoofShape: "onion", Material: "brick", Landmark: true, Name: "St. Basil Chapel"),
+                new(503, 16f, [[560, 425], [600, 425], [600, 455], [560, 455]], UseKind: "commercial", RoofShape: "vault", Material: "glass", Name: "Central Arcade"),
+                new(504, 14f, [[640, 425], [670, 425], [670, 455], [640, 455]], UseKind: "apartments", RoofShape: "skillion", Material: "concrete"),
+                new(505, 58f, [[720, 410], [770, 410], [770, 460], [720, 460]], UseKind: "commercial", RoofShape: "flat", Material: "glass", Name: "Metro Plaza Tower"),
+            };
+            // Populate urban block grid around primary avenues so urban paving grid + LED billboards activate
+            for (int i = 0; i < 18; i++)
+            {
+                var bx = 260 + i * 38;
+                buildings.Add(new BuildingDto((ulong)(600 + i), 24f + (i % 4) * 14f,
+                    [[bx, 540], [bx + 28, 540], [bx + 28, 572], [bx, 572]],
+                    UseKind: i % 2 == 0 ? "commercial" : "office",
+                    Material: i % 3 == 0 ? "glass" : "brick"));
+            }
+
+            var roads = new List<RoadDto>
+            {
+                // 4-lane motorway crossing an urban river via a 320m suspension bridge!
+                new(1, "motorway", 4, 14.0f, [[120.0, 0.0, 500.0], [540.0, 0.0, 500.0]], Name: "Harbor Expressway", RouteRef: "I-95"),
+                new(2, "motorway", 4, 14.0f, [[540.0, 0.0, 500.0], [820.0, 0.0, 500.0]], ZLayer: 1, Name: "East River Bridge", BridgeStructure: "suspension"),
+                new(3, "motorway", 4, 14.0f, [[820.0, 0.0, 500.0], [1600.0, 0.0, 500.0]], Name: "Harbor Expressway", RouteRef: "I-95"),
+                // Secondary arch bridge + cross avenues
+                new(4, "primary", 4, 14.0f, [[360.0, 0.0, 200.0], [360.0, 0.0, 880.0]], Name: "Broadway"),
+                new(5, "primary", 2, 7.5f, [[1100.0, 0.0, 200.0], [1100.0, 0.0, 880.0]], Name: "Riverfront Ave"),
+                new(6, "primary", 2, 7.5f, [[1100.0, 0.0, 740.0], [1340.0, 0.0, 740.0]], ZLayer: 1, Name: "Canal Arch Bridge", BridgeStructure: "arch"),
+                new(7, "primary", 2, 7.5f, [[1340.0, 0.0, 740.0], [1620.0, 0.0, 740.0]], Name: "East Dock Rd"),
+            };
+
+            var water = new List<WaterDto>
+            {
+                // River corridor running N-S under the suspension bridge (triggers 3D granite seawalls!)
+                new(10, true, 160f, [[580.0, 120.0], [740.0, 120.0], [740.0, 920.0], [580.0, 920.0]]),
+            };
+
+            var props = new List<PropDto>
+            {
+                new(20, "bus_stop", 360.0, 0.0, 500.0, 0f, "bus_stop"),
+                new(21, "bus_stop", 960.0, 0.0, 500.0, 0f, "bus_stop"),
+                new(22, "landuse_area", 920.0, 0.0, 680.0, 0f, "beach", [[860, 640], [980, 640], [980, 720], [860, 720]], 0),
+                new(23, "landuse_area", 320.0, 0.0, 700.0, 0f, "industrial", [[260, 660], [380, 660], [380, 740], [260, 740]], 0),
+            };
+
+            var manifest = new ManifestDto(
+                SchemaVersion: "1.0.0",
+                OriginLat: 40.7128,
+                OriginLon: -74.0060,
+                Scale: "OneToOne",
+                Preset: "Balanced",
+                TileSizeM: 4000.0,
+                Tiles: ["t+0000+0000"],
+                Attribution: [new AttributionDto("OpenStreetMap", "ODbL", false)]);
+
+            var ds = new IrDataset(
+                manifest,
+                [
+                    new TileVectorsDto(
+                        "t+0000+0000",
+                        roads,
+                        buildings,
+                        props,
+                        Water: water,
+                        EconomyAdmin:
+                        [
+                            new EconomyAdminDto(1, "city", "Metropolis", 480.0, 500.0),
+                            new EconomyAdminDto(2, "town", "HarborPort", 1100.0, 500.0),
+                        ],
+                        Elevation: new ElevationGridDto(8, 8, new float[64]),
+                        Junctions:
+                        [
+                            new JunctionDto(1, "FourWay", 360.0, 0.0, 500.0, [0.0, Math.PI / 2, Math.PI, -Math.PI / 2]),
+                            new JunctionDto(2, "FourWay", 1100.0, 0.0, 500.0, [0.0, Math.PI / 2, Math.PI, -Math.PI / 2]),
+                        ])
+                ]);
+
+            var res = ScsMapBuilder.Export(ds, tmp, "v0110_metro", "base", "balanced", "ets2", null, true);
+
+            Assert.True(res.SeawallSegmentCount >= 1, $"Expected >= 1 vertical 3D granite seawall segment, got {res.SeawallSegmentCount}");
+            Assert.True(res.IconicBridgeCount >= 1, $"Expected >= 1 procedural 3D iconic bridge superstructure, got {res.IconicBridgeCount}");
+            Assert.True(res.HighwayGantryCount >= 1, $"Expected >= 1 3D overhead motorway gantry portal, got {res.HighwayGantryCount}");
+            Assert.True(res.UrbanBlockTileCount >= 1, $"Expected >= 1 full-block urban granite paving tile, got {res.UrbanBlockTileCount}");
+            Assert.True(res.BusBayCount >= 1, $"Expected >= 1 painted bus bay marking, got {res.BusBayCount}");
+
+            var verify = ModVerifier.Verify(tmp, "v0110_metro", "ets2");
+            Assert.True(verify.Valid, verify.Message);
+            Assert.Empty(verify.Validation!.Errors);
+            Assert.True(Convert.ToInt32(verify.Validation.Metrics["seawall_segment_count"]) >= 1);
+            Assert.True(Convert.ToInt32(verify.Validation.Metrics["iconic_bridge_count"]) >= 1);
+            Assert.True(Convert.ToInt32(verify.Validation.Metrics["highway_gantry_count"]) >= 1);
+            Assert.True(Convert.ToInt32(verify.Validation.Metrics["urban_block_tile_count"]) >= 1);
+
+            var ext = Path.Combine(tmp, "ext");
+            System.IO.Compression.ZipFile.ExtractToDirectory(res.ScsArchivePath, ext);
+            Assert.True(File.Exists(Path.Combine(ext, "model", "wf_custom", "wf_gnd_city_block.mat")));
+            Assert.True(File.Exists(Path.Combine(ext, "model", "wf_custom", "wf_seawall.mat")));
+            Assert.True(File.Exists(Path.Combine(ext, "model", "wf_custom", "wf_billboard_led.mat")));
+            Assert.True(File.Exists(Path.Combine(ext, "model", "wf_custom", "wf_gantry_sign.mat")));
+            Assert.Contains("eut2.lightmap.night.rfx", File.ReadAllText(Path.Combine(ext, "model", "wf_custom", "wf_billboard_led.mat")));
+            Assert.Contains("eut2.dif.spec.rfx", File.ReadAllText(Path.Combine(ext, "model", "wf_custom", "wf_seawall.mat")));
+
+            // Confirm ALL procedural wfb* & wfg* models keep Piece.UseTangents == false and Collision == false
+            foreach (var pmdPath in Directory.GetFiles(Path.Combine(ext, "model", "wf_custom"), "wf*.pmd"))
+            {
+                var loaded = TruckLib.Models.Model.Open(pmdPath);
+                Assert.All(loaded.Parts[0].Pieces, pc => Assert.False(pc.UseTangents));
+            }
+            var reopenedMap = TruckLib.ScsMap.Map.Open(Path.Combine(ext, "map", "v0110_metro.mbd"));
+            var wfgItems = reopenedMap.MapItems.Values.OfType<TruckLib.ScsMap.Model>()
+                .Where(m => m.Name.ToString().StartsWith("wfg", StringComparison.OrdinalIgnoreCase))
+                .ToList();
+            Assert.NotEmpty(wfgItems);
+            Assert.All(wfgItems, m => Assert.False(m.Collision));
+        }
+        finally
+        {
+            if (Directory.Exists(tmp)) Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void Headless_V0110_RectRoadExclusion_OnionNormal_BridgeGuard_And_ProceduralCollisionSafety()
+    {
+        // 1. P1-13: IntersectsRect catches a road crossing cleanly between all 4 corners and center of an 18m paving cell!
+        var midRoad = new RoadClearanceSeg(new System.Numerics.Vector2(-20, 4.45f), new System.Numerics.Vector2(40, 4.45f), false, 4.05f);
+        var rIdx = new LivingCityBuilder.RoadSpatialIndex([midRoad]);
+        Assert.True(rIdx.IntersectsRect(0f, 0f, 18f, 18f, 0.45f), "IntersectsRect must reject 18m paving cell intersected between corners and center");
+        Assert.False(rIdx.IntersectsRect(0f, 20f, 18f, 38f, 0.45f), "IntersectsRect must allow paving cell strictly clear of road corridor");
+
+        // 2. P1-12: Expanding lower onion-dome ring normal faces radially outward AND legitimately downward (Y < 0)!
+        var axis = System.Numerics.Vector3.Zero;
+        var p00 = new System.Numerics.Vector3(8.5f, 0f, 0f);
+        var p10 = new System.Numerics.Vector3(6.01f, 0f, 6.01f);
+        var p01 = new System.Numerics.Vector3(10.6f, 3.0f, 0f);
+        var nOut = ProceduralBuildingGenerator.ComputeRadialOutwardNormal(p00, p10, p01, axis);
+        Assert.True(nOut.X > 0.5f, $"Onion lower bell normal must point radially outward (+X), got {nOut}");
+        Assert.True(nOut.Y < -0.1f, $"Expanding lower onion bell normal must have downward component (Y < 0), got {nOut}");
+
+        // 3. P1-10 & P1-11 & P2-04: Headless bridge generator respects explicit arch tag, skips curved viaducts, and sets Collision == false!
+        var tmp = Path.Combine(Path.GetTempPath(), "wf_scs_v0110_headless_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tmp);
+        try
+        {
+            var map = new TruckLib.ScsMap.Map();
+            var reg = new ProceduralBuildingGenerator.CustomAssetRegistry(tmp);
+            // Straight 110m explicit arch bridge -> MUST produce an arch (NOT overridden to suspension!) with Collision == false
+            var rStraight = TruckLib.ScsMap.Road.Add(map, new System.Numerics.Vector3(0, 6, 0), new System.Numerics.Vector3(110, 6, 0), "ger1");
+            // Sharply curved L-shaped 100m viaduct -> lateral deviation > 5m -> MUST be skipped cleanly!
+            var rCurve1 = TruckLib.ScsMap.Road.Add(map, new System.Numerics.Vector3(300, 6, 0), new System.Numerics.Vector3(350, 6, 30), "ger1");
+            var rCurve2 = rCurve1.Append(new System.Numerics.Vector3(400, 6, 0));
+
+            var roadIdx = new LivingCityBuilder.RoadSpatialIndex([
+                new RoadClearanceSeg(new(0, 0), new(110, 0), true, 4.95f),
+                new RoadClearanceSeg(new(300, 0), new(350, 30), true, 4.95f),
+                new RoadClearanceSeg(new(350, 30), new(400, 0), true, 4.95f),
+            ]);
+            var structs = new Dictionary<ulong, string> { [rStraight.Uid] = "arch" };
+            var uids = new HashSet<ulong> { rStraight.Uid, rCurve1.Uid, rCurve2.Uid };
+            var uniqM = new HashSet<string>();
+            var uniqV = new HashSet<string>();
+
+            var built = ProceduralBuildingGenerator.BuildIconicBridgeSuperstructures(map, reg, structs, uids, roadIdx, uniqM, uniqV);
+            Assert.Equal(1, built);
+
+            var bridgeModels = map.MapItems.Values.OfType<TruckLib.ScsMap.Model>().ToList();
+            Assert.Single(bridgeModels);
+            Assert.False(bridgeModels[0].Collision);
+
+            // P2-04: Verify the 110m explicit "arch" bridge genuinely emitted arch geometry (no suspension beacons, arch height <= 23m)!
+            var archPmdPath = Path.Combine(tmp, "model", "wf_custom", $"{bridgeModels[0].Name}.pmd");
+            var archPmd = TruckLib.Models.Model.Open(archPmdPath);
+            var archMats = archPmd.Looks.SelectMany(l => l.Materials).ToList();
+            Assert.DoesNotContain(archMats, m => m.Contains("wf_beacon_red", StringComparison.OrdinalIgnoreCase));
+            Assert.True(archPmd.BoundingBox.End.Y <= 23.0f, $"Explicit arch must not be overridden into tall suspension towers (maxY={archPmd.BoundingBox.End.Y})");
+
+            // P1-11: Verify FULL tower leg footprint (1.35m half-extent) clearance catches a neighboring road
+            // where the leg CENTER clears the road by 0.55m (> 0.35m) yet the tower body intrudes into the carriageway!
+            var mapFoot = new TruckLib.ScsMap.Map();
+            var regFoot = new ProceduralBuildingGenerator.CustomAssetRegistry(tmp);
+            var rSusp = TruckLib.ScsMap.Road.Add(mapFoot, new System.Numerics.Vector3(0, 6, 0), new System.Numerics.Vector3(110, 6, 0), "ger1");
+            // ger1 halfW = 4.95m -> tower leg center is at Z = +(4.95 + 1.35 + 1.0) = +7.30m.
+            // Place a parallel neighbor road (halfW = 4.95m) at Z = 12.80m -> neighbor edge is at Z = 7.85m (0.55m from leg center,
+            // yet the 1.35m leg footprint reaches Z = 8.65m, intruding 0.80m into the neighbor carriageway!) -> MUST be rejected!
+            var footIdx = new LivingCityBuilder.RoadSpatialIndex([
+                new RoadClearanceSeg(new(0, 0), new(110, 0), true, 4.95f),
+                new RoadClearanceSeg(new(0, 12.80f), new(110, 12.80f), false, 4.95f),
+            ]);
+            var footBuilt = ProceduralBuildingGenerator.BuildIconicBridgeSuperstructures(
+                mapFoot, regFoot, new Dictionary<ulong, string> { [rSusp.Uid] = "suspension" },
+                new HashSet<ulong> { rSusp.Uid }, footIdx, [], []);
+            Assert.Equal(0, footBuilt);
+
+            // Verify generated shared DDS headers pass strict DXT validator!
+            foreach (var ddsName in new[] { "wf_billboard_led.dds", "wf_gantry_sign.dds" })
+            {
+                var ddsPath = Path.Combine(tmp, "model", "wf_custom", ddsName);
+                Assert.True(File.Exists(ddsPath), $"Missing {ddsName}");
+                Assert.Null(ModVerifier.ValidateDxt1DdsFile(ddsPath));
+            }
+        }
+        finally
+        {
+            if (Directory.Exists(tmp)) Directory.Delete(tmp, recursive: true);
+        }
+    }
+
     private static (bool HitAny, int MatchCount) CountReachableMatchingRoads(
         TruckLib.ScsMap.Prefab startPrefab,
         Predicate<TruckLib.ScsMap.Road> isMatch)

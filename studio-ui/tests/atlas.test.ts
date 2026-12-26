@@ -266,6 +266,9 @@ test("summarizeValidationMetrics extracts unified road graph, zero walls, corner
     stepped_part_count: 24,
     dynamic_street_sign_count: 54,
     living_mover_count: 42,
+    seawall_segment_count: 18,
+    iconic_bridge_count: 3,
+    highway_gantry_count: 9,
   });
   assert.equal(v090Pills.find((p) => p.label === "Landmarks")?.value, "14 iconic");
   assert.equal(
@@ -280,6 +283,9 @@ test("summarizeValidationMetrics extracts unified road graph, zero walls, corner
   assert.equal(v090Pills.find((p) => p.label === "3D Towers")?.value, "24 tiers");
   assert.equal(v090Pills.find((p) => p.label === "Street Signs")?.value, "54 live text");
   assert.equal(v090Pills.find((p) => p.label === "Living World")?.value, "42 movers");
+  assert.equal(v090Pills.find((p) => p.label === "Seawalls")?.value, "18 quays");
+  assert.equal(v090Pills.find((p) => p.label === "3D Bridges")?.value, "3 iconic");
+  assert.equal(v090Pills.find((p) => p.label === "Gantries")?.value, "9 portals");
   assert.equal(badPills[2].tone, "bad");
   assert.equal(badPills[3].tone, "warn");
   assert.equal(badPills[4].tone, "bad");

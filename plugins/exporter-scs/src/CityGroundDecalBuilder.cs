@@ -17,16 +17,20 @@ public sealed record CityGroundMetrics(
     int PavedParkingCount = 0,
     int SportsCourtCount = 0,
     int RoadMarkingCount = 0,
-    int ParkLawnCount = 0);
+    int ParkLawnCount = 0,
+    int SeawallSegmentCount = 0,
+    int UrbanBlockTileCount = 0,
+    int BusBayCount = 0);
 
 /// <summary>
-/// v0.10.0 "Photoreal Google Maps Ground" Builder:
-/// Generates non-colliding (Collision = false) block-batched 250m × 250m .pmd/.pmg ground decal meshes
-/// (wfg0001..wfg9999) using native ETS2 1.62 eut2.dif.decal.over.rfx shaders (zero Z-fighting, zero DLCs):
-///   1. Continuous curb-to-building granite flagstone sidewalk aprons &amp; curb-edge sidewalks with weathered contrast
-///   2. 100% complete OSM walk paths (footways, pedestrian streets, green cycle lanes, steps — NO 160-segment cap!)
-///   3. Painted white zebra crosswalks, intersection stop bars, lane arrows &amp; cast-iron street manholes/drains
-///   4. Lush manicured OSM park lawns, paved urban plazas, lined parking lots &amp; marked sports courts!
+/// v0.11.0 "Photoreal Living Metropolis Ground &amp; Waterfront" Builder:
+/// Generates non-colliding (Collision = false) block-batched 250m × 250m .pmd/.pmg ground decal &amp; seawall meshes
+/// (wfg0001..wfg9999) using native ETS2 1.62 eut2.dif.decal.over.rfx &amp; eut2.dif.spec.rfx shaders (zero DLCs):
+///   1. Full-block urban granite paving grid + dark-slate curb trims + boulevard median planter strips (eliminates bare pale gaps!)
+///   2. Continuous curb-to-building granite flagstone sidewalk aprons &amp; 100% complete OSM walk paths + cycleway bike chevrons
+///   3. Painted white zebra crosswalks, stop bars, lane arrows, amber bus/taxi bays &amp; cast-iron street manholes
+///   4. Lush manicured OSM park lawns, beaches, campuses, industrial yards, paved plazas, parking lots &amp; sports courts
+///   5. Vertical 3D granite ashlar waterfront quay walls + coping promenades + iron riverside balustrades!
 /// </summary>
 internal static class CityGroundDecalBuilder
 {
@@ -36,13 +40,18 @@ internal static class CityGroundDecalBuilder
 
     private static readonly (string Name, int QueueBias, float Diffuse)[] GroundMaterials =
     [
+        ("wf_gnd_city_block", 0, 0.68f),
         ("wf_gnd_sidewalk", 0, 0.72f),
         ("wf_gnd_plaza", 0, 0.74f),
         ("wf_gnd_parking", 0, 0.72f),
         ("wf_gnd_court", 0, 0.76f),
         ("wf_gnd_park_lawn", 0, 0.78f),
+        ("wf_gnd_beach", 0, 0.78f),
+        ("wf_gnd_industrial_yard", 0, 0.70f),
+        ("wf_gnd_curb_slate", 1, 0.66f),
         ("wf_gnd_walkway", 1, 0.74f),
         ("wf_gnd_cycleway", 1, 0.76f),
+        ("wf_gnd_bus_bay", 1, 0.78f),
         ("wf_gnd_manhole", 1, 0.72f),
         ("wf_gnd_zebra", 2, 0.84f),
     ];
@@ -124,9 +133,9 @@ internal static class CityGroundDecalBuilder
     {
         var dir = registry.CustomModelDir;
         Directory.CreateDirectory(dir);
-        if (File.Exists(Path.Combine(dir, "wf_gnd_sidewalk.mat"))
-            && File.Exists(Path.Combine(dir, "wf_gnd_manhole.mat"))
-            && File.Exists(Path.Combine(dir, "wf_gnd_park_lawn.mat")))
+        if (File.Exists(Path.Combine(dir, "wf_gnd_city_block.mat"))
+            && File.Exists(Path.Combine(dir, "wf_seawall.mat"))
+            && File.Exists(Path.Combine(dir, "wf_gnd_bus_bay.mat")))
             return;
 
         Parallel.ForEach(GroundMaterials, item =>
@@ -135,6 +144,10 @@ internal static class CityGroundDecalBuilder
             var rgba = PaintGroundTexture512(name);
             ProceduralBuildingGenerator.WriteDecalOverDdsAndTobjAndMat(dir, name, rgba, 512, 512, bias, shininess: 14f, spec: 0.05f, diffuse: diff);
         });
+
+        // 3D solid granite ashlar quay seawall material (eut2.dif.spec.rfx — real vertical lighting & shadows!)
+        var seawallRgba = PaintGroundTexture512("wf_seawall");
+        ProceduralBuildingGenerator.WriteDxt1DdsAndTobjAndMat(dir, "wf_seawall", seawallRgba, 512, 512, shininess: 18f, spec: 0.14f);
     }
 
     public static CityGroundMetrics BuildTileGoogleMapsGround(
@@ -424,21 +437,20 @@ internal static class CityGroundDecalBuilder
                     if (!IsInsideTile(quadMid) || IsWater(quadMid)) continue;
 
                     // Verify ALL 4 corners + midpoint stay clear of crossing/merging road carriageways & junction prefabs!
-                    if (NearAnyPrefabNode(aIn, 16f) || NearAnyPrefabNode(bIn, 16f) || NearAnyPrefabNode(quadMid, 16f))
+                    if (NearAnyPrefabNode(aIn, 12f) || NearAnyPrefabNode(bIn, 12f) || NearAnyPrefabNode(quadMid, 12f))
                         continue;
                     var hitsOtherRoad = false;
                     foreach (var probe in new[] { aIn, aOut, bIn, bOut, quadMid })
                     {
-                        var (crossDist, _, _, _, crossHw) = roadIndex.Query(probe, 35f);
-                        if (crossDist < crossHw + 0.35f) { hitsOtherRoad = true; break; }
+                        if (roadIndex.MinEdgeClearance(probe, 35f) < 0.35f) { hitsOtherRoad = true; break; }
                     }
                     if (hitsOtherRoad) continue;
 
-                    var blk = GetBlock(quadMid, 6);
+                    var blk = GetBlock(quadMid, 12);
                     var pc = blk.GetPiece("wf_gnd_sidewalk");
                     Vector3 CurvPt(Vector2 wp, float yAbs) => new(wp.X - blk.Anchor2D.X, yAbs - blk.BaseY, wp.Y - blk.Anchor2D.Y);
-                    var yAIn = pos0.Y + 0.055f;
-                    var yBIn = pos1.Y + 0.055f;
+                    var yAIn = pos0.Y + 0.058f;
+                    var yBIn = pos1.Y + 0.058f;
                     var yAOut = MathF.Max(SampleY(aOut.X, aOut.Y) + 0.09f, pos0.Y - 0.35f);
                     var yBOut = MathF.Max(SampleY(bOut.X, bOut.Y) + 0.09f, pos1.Y - 0.35f);
 
@@ -447,7 +459,95 @@ internal static class CityGroundDecalBuilder
                         Vector3.UnitY,
                         new Vector2(0f, v0), new Vector2(2.0f, v0), new Vector2(2.0f, v1), new Vector2(0f, v1),
                         NeutralCol);
+
+                    // Crisp 0.50m dark-slate granite curb border framing the road carriageway edge!
+                    var aCurb = new Vector2(pos0.X, pos0.Z) + perp0 * (side * (innerOff + 0.50f));
+                    var bCurb = new Vector2(pos1.X, pos1.Z) + perp1 * (side * (innerOff + 0.50f));
+                    var curbPc = blk.GetPiece("wf_gnd_curb_slate");
+                    ProceduralBuildingGenerator.AddQuadCw(curbPc,
+                        CurvPt(aIn, yAIn + 0.008f), CurvPt(aCurb, yAIn + 0.012f), CurvPt(bCurb, yBIn + 0.012f), CurvPt(bIn, yBIn + 0.008f),
+                        Vector3.UnitY,
+                        new Vector2(0f, v0), new Vector2(1f, v0), new Vector2(1f, v1), new Vector2(0f, v1),
+                        NeutralCol);
                     blk.FeatureCount++;
+                }
+            }
+
+            // Landscaped emerald median planter strips along divided 4-lane/6-lane urban boulevards!
+            var rtStr = rd.RoadType.ToString();
+            if (rtStr is "ger29" or "ger11" or "un22_2m" && segLen >= 22f)
+            {
+                var medSteps = Math.Clamp((int)MathF.Ceiling(segLen / 14f), 1, 8);
+                for (var ms = 0; ms < medSteps; ms++)
+                {
+                    var mt0 = 0.14f + (ms / (float)medSteps) * 0.72f;
+                    var mt1 = 0.14f + ((ms + 1) / (float)medSteps) * 0.72f;
+                    var (mp0, md0, _) = ScsMapBuilder.EvaluateRoadSpline(rd, mt0);
+                    var (mp1, md1, _) = ScsMapBuilder.EvaluateRoadSpline(rd, mt1);
+                    if (md0.LengthSquared() < 1e-4f || md1.LengthSquared() < 1e-4f) continue;
+                    var mMid = new Vector2((mp0.X + mp1.X) * 0.5f, (mp0.Z + mp1.Z) * 0.5f);
+                    if (!IsInsideTile(mMid) || IsWater(mMid) || NearAnyPrefabNode(mMid, 16f)) continue;
+                    var d0n = Vector2.Normalize(md0);
+                    var d1n = Vector2.Normalize(md1);
+                    var p0n = new Vector2(-d0n.Y, d0n.X) * 0.55f;
+                    var p1n = new Vector2(-d1n.Y, d1n.X) * 0.55f;
+                    var a0 = new Vector2(mp0.X, mp0.Z);
+                    var a1 = new Vector2(mp1.X, mp1.Z);
+                    var mBlk = GetBlock(mMid, 6);
+                    var mPc = mBlk.GetPiece("wf_gnd_park_lawn");
+                    Vector3 ML(Vector2 wp, float yAbs) => new(wp.X - mBlk.Anchor2D.X, yAbs - mBlk.BaseY + 0.085f, wp.Y - mBlk.Anchor2D.Y);
+                    ProceduralBuildingGenerator.AddQuadCw(mPc,
+                        ML(a0 - p0n, mp0.Y), ML(a0 + p0n, mp0.Y), ML(a1 + p1n, mp1.Y), ML(a1 - p1n, mp1.Y),
+                        Vector3.UnitY, new(0, 0), new(0.25f, 0), new(0.25f, 1), new(0, 1), NeutralCol);
+                    mBlk.FeatureCount++;
+                }
+            }
+        }
+
+        // 1c. FULL-BLOCK URBAN GRANITE PAVING GRID (18m × 18m cells across all dense downtown blocks!)
+        //     Eliminates bare pale smooth ETS2 base terrain between sidewalks, intersections, and building courtyards!
+        var urbanBlockTileCount = 0;
+        var visitedUrbanCells = new HashSet<(int, int)>();
+        const float urbanCellM = 18f;
+        foreach (var b in placedBuildings)
+        {
+            if (b.MinHeightM > 0.5f) continue;
+            var cx0 = (int)MathF.Floor((b.Center.X - 30f) / urbanCellM);
+            var cx1 = (int)MathF.Floor((b.Center.X + 30f) / urbanCellM);
+            var cz0 = (int)MathF.Floor((b.Center.Y - 30f) / urbanCellM);
+            var cz1 = (int)MathF.Floor((b.Center.Y + 30f) / urbanCellM);
+            for (var gz = cz0; gz <= cz1; gz++)
+            {
+                for (var gx = cx0; gx <= cx1; gx++)
+                {
+                    if (!visitedUrbanCells.Add((gx, gz))) continue;
+                    var x0 = gx * urbanCellM;
+                    var z0 = gz * urbanCellM;
+                    var x1 = x0 + urbanCellM;
+                    var z1 = z0 + urbanCellM;
+                    var mid = new Vector2((x0 + x1) * 0.5f, (z0 + z1) * 0.5f);
+                    if (!IsInsideTile(mid) || IsWater(mid)) continue;
+                    if (reservedZones.Any(z => Vector2.DistanceSquared(mid, z.Center) < (z.Radius + 2f) * (z.Radius + 2f))) continue;
+
+                    var c00 = new Vector2(x0, z0);
+                    var c10 = new Vector2(x1, z0);
+                    var c11 = new Vector2(x1, z1);
+                    var c01 = new Vector2(x0, z1);
+                    if (IsWater(c00) || IsWater(c10) || IsWater(c11) || IsWater(c01)) continue;
+                    // Exact rectangle-vs-road-corridor exclusion so roads passing between corners are NEVER paved over!
+                    if (roadIndex.IntersectsRect(x0, z0, x1, z1, 0.45f))
+                        continue;
+
+                    var blk = GetBlock(mid, 6);
+                    var pc = blk.GetPiece("wf_gnd_city_block");
+                    Vector3 UvPt(Vector2 wp) => new(wp.X - blk.Anchor2D.X, SampleY(wp.X, wp.Y) - blk.BaseY + 0.052f, wp.Y - blk.Anchor2D.Y);
+                    ProceduralBuildingGenerator.AddQuadCw(pc,
+                        UvPt(c00), UvPt(c10), UvPt(c11), UvPt(c01),
+                        Vector3.UnitY,
+                        new(x0 / 6f, z0 / 6f), new(x1 / 6f, z0 / 6f), new(x1 / 6f, z1 / 6f), new(x0 / 6f, z1 / 6f),
+                        NeutralCol);
+                    blk.FeatureCount++;
+                    urbanBlockTileCount++;
                 }
             }
         }
@@ -490,6 +590,13 @@ internal static class CityGroundDecalBuilder
                 "parking" or "parking_lot" => "wf_gnd_parking",
                 "pitch" => "wf_gnd_court",
                 "park" => "wf_gnd_park_lawn",
+                "landuse_area" => (prop.Subkind ?? "").ToLowerInvariant() switch
+                {
+                    "beach" => "wf_gnd_beach",
+                    "industrial" => "wf_gnd_industrial_yard",
+                    "campus" or "meadow" or "forest" => "wf_gnd_park_lawn",
+                    _ => null,
+                },
                 _ => null,
             };
             if (mat is null) continue;
@@ -504,13 +611,14 @@ internal static class CityGroundDecalBuilder
             var localPoly = ProceduralBuildingGenerator.CleanFootprintPolygon(prop.PointsXy, offX, offZ, center);
             if (localPoly.Count < 3 || localPoly.Count > 64) continue;
 
-            var uvScale = prop.Kind == "parking" ? 10.0f : (prop.Kind == "pitch" ? 18.0f : (prop.Kind == "park" ? 14.0f : 5.0f));
-            var yLift = prop.Kind == "park" ? 0.068f : 0.08f;
+            var uvScale = mat == "wf_gnd_parking" ? 10.0f : (mat == "wf_gnd_court" ? 18.0f : (mat is "wf_gnd_park_lawn" or "wf_gnd_beach" ? 14.0f : 6.0f));
+            var yLift = mat is "wf_gnd_park_lawn" or "wf_gnd_beach" or "wf_gnd_industrial_yard" ? 0.066f : 0.08f;
             AddDrapedPolygon(center, localPoly, mat, yLift: yLift, uvScale: uvScale, clipRoadVerts: true);
             if (prop.Kind == "plaza") plazaCount++;
             else if (prop.Kind is "parking" or "parking_lot") parkingCount++;
-            else if (prop.Kind == "park") parkLawnCount++;
-            else courtCount++;
+            else if (prop.Kind == "park" || mat == "wf_gnd_park_lawn") parkLawnCount++;
+            else if (prop.Kind == "pitch") courtCount++;
+            else plazaCount++;
         }
 
         // 4. PAINTED WHITE ZEBRA CROSSWALKS, STOP BARS, LANE ARROWS & STREET MANHOLE COVERS!
@@ -714,7 +822,160 @@ internal static class CityGroundDecalBuilder
             EmitZebraAtRoadPose(new Vector3(roadProj.X, exactY, roadProj.Y), roadDir, roadHalfW);
         }
 
-        // 5. Serialize all non-empty ground decal blocks as Collision = false wfg0001..wfg9999 models!
+        // 4d. Painted Amber-Ochre Urban Bus / Taxi Curb Bays at real OSM bus_stop POIs + avenues!
+        var busBayCount = 0;
+        var busBayPts = new List<Vector2>();
+        void EmitBusBayAt(Vector3 pose3, Vector2 dirNorm, float rhw, float sideSign)
+        {
+            var perp = new Vector2(-dirNorm.Y, dirNorm.X);
+            var c = new Vector2(pose3.X, pose3.Z) + perp * (sideSign * MathF.Max(1.8f, rhw - 1.35f));
+            if (busBayPts.Any(p => Vector2.DistanceSquared(p, c) < 42f * 42f)) return;
+            var blk = GetBlock(c, 6);
+            var bp = blk.GetPiece("wf_gnd_bus_bay");
+            var by = pose3.Y - blk.BaseY + 0.066f;
+            Vector3 BL(Vector2 wp) => new(wp.X - blk.Anchor2D.X, by, wp.Y - blk.Anchor2D.Y);
+            const float halfL = 6.2f;
+            const float halfW = 1.15f;
+            ProceduralBuildingGenerator.AddQuadCw(bp,
+                BL(c - dirNorm * halfL - perp * halfW), BL(c - dirNorm * halfL + perp * halfW),
+                BL(c + dirNorm * halfL + perp * halfW), BL(c + dirNorm * halfL - perp * halfW),
+                Vector3.UnitY, new(0, 0), new(1, 0), new(1, 2), new(0, 2), NeutralCol);
+            blk.FeatureCount++;
+            busBayPts.Add(c);
+            busBayCount++;
+            roadMarkingCount++;
+        }
+
+        // Real OSM bus_stop props snap directly to the adjacent urban road curb
+        foreach (var pr in tile.Props.Where(p => p.Kind == "bus_stop"))
+        {
+            if (busBayCount >= 45) break;
+            var rawPt = new Vector2((float)pr.X + offX, (float)pr.Z + offZ);
+            if (!IsInsideTile(rawPt) || IsWater(rawPt)) continue;
+            var (rDist, _, rDir, rProj, rHalfW) = roadIndex.Query(rawPt, 24f);
+            if (rDist > 18f || rDir.LengthSquared() < 0.25f) continue;
+            if (NearAnyPrefabNode(rProj, 16f)) continue;
+            var d = Vector2.Normalize(rDir);
+            var perp = new Vector2(-d.Y, d.X);
+            var side = Vector2.Dot(rawPt - rProj, perp) >= 0f ? 1f : -1f;
+            var exactY = SampleY(rProj.X, rProj.Y);
+            EmitBusBayAt(new Vector3(rProj.X, exactY, rProj.Y), d, rHalfW, side);
+        }
+
+        foreach (var rd in tileRoads)
+        {
+            if (busBayCount >= 45) break;
+            var segLen = Vector2.Distance(
+                new Vector2(rd.Node.Position.X, rd.Node.Position.Z),
+                new Vector2(rd.ForwardNode.Position.X, rd.ForwardNode.Position.Z));
+            if (segLen < 34f || (rd.Uid % 5UL != 1)) continue;
+            var rtStr = rd.RoadType.ToString();
+            if (rtStr is "ger14" or "ger11" or "un33_2m" or "un22_2m") continue;
+            var (pos3, dir2, _) = ScsMapBuilder.EvaluateRoadSpline(rd, 0.5f);
+            var pt2 = new Vector2(pos3.X, pos3.Z);
+            if (!IsInsideTile(pt2) || IsWater(pt2) || !HasUrbanBuildingNear(pt2, 55f) || dir2.LengthSquared() < 1e-4f) continue;
+            if (NearAnyPrefabNode(pt2, 22f)) continue;
+            var d = Vector2.Normalize(dir2);
+            var rhw = ScsMapBuilder.GetRoadHalfWidthM(rtStr);
+            var side = ((rd.Uid % 2UL) == 0) ? 1f : -1f;
+            EmitBusBayAt(pos3, d, rhw, side);
+        }
+
+        // 4e. VERTICAL 3D WATERFRONT GRANITE QUAY SEAWALLS & RIVERSIDE BALUSTRADES!
+        //     Replaces bare sloped riverbanks along Hudson, East River, Thames, Seine, Singapore River & Marina Bay!
+        var seawallCount = 0;
+        if (tile.Water is { Count: > 0 })
+        {
+            var railMatCol = Color.FromArgb(255, 62, 66, 72);
+            foreach (var w in tile.Water.Where(w => w.IsPolygon && w.PointsXy.Count >= 3).Take(18))
+            {
+                if (seawallCount >= 320) break;
+                var poly = w.PointsXy.Where(p => p is { Length: >= 2 }).Select(p => new Vector2((float)p[0] + offX, (float)p[1] + offZ)).ToList();
+                if (poly.Count < 3) continue;
+                float mnX = float.MaxValue, mxX = float.MinValue, mnZ = float.MaxValue, mxZ = float.MinValue;
+                foreach (var p in poly) { if (p.X < mnX) mnX = p.X; if (p.X > mxX) mxX = p.X; if (p.Y < mnZ) mnZ = p.Y; if (p.Y > mxZ) mxZ = p.Y; }
+                if (MathF.Min(mxX - mnX, mxZ - mnZ) < 35f) continue;
+
+                // Signed area determines which side of each edge faces water vs land
+                double area2 = 0;
+                for (var i = 0; i < poly.Count; i++)
+                {
+                    var a = poly[i]; var b = poly[(i + 1) % poly.Count];
+                    area2 += (double)a.X * b.Y - (double)b.X * a.Y;
+                }
+                var sign = area2 >= 0 ? 1f : -1f;
+
+                for (var i = 0; i < poly.Count && seawallCount < 320; i++)
+                {
+                    var a = poly[i];
+                    var b = poly[(i + 1) % poly.Count];
+                    var edge = b - a;
+                    var len = edge.Length();
+                    if (len < 6f) continue;
+                    var steps = Math.Clamp((int)MathF.Ceiling(len / 22f), 1, 14);
+                    var dir = edge / len;
+                    // Inward normal pointing INTO the water, outward normal pointing ONTO the riverbank
+                    var toWater = new Vector2(-dir.Y, dir.X) * sign;
+                    var toLand = -toWater;
+                    var nWater3 = new Vector3(toWater.X, 0f, toWater.Y);
+
+                    for (var s = 0; s < steps && seawallCount < 320; s++)
+                    {
+                        var p0 = Vector2.Lerp(a, b, s / (float)steps);
+                        var p1 = Vector2.Lerp(a, b, (s + 1) / (float)steps);
+                        var mid = (p0 + p1) * 0.5f;
+                        if (!IsInsideTile(mid)) continue;
+                        var landProbe = mid + toLand * 6.0f;
+                        if (!HasUrbanBuildingNear(landProbe, 95f)) continue;
+                        if (roadIndex.MinEdgeClearance(mid, 40f) < 5.5f || roadIndex.MinEdgeClearance(landProbe, 40f) < 3.5f) continue;
+
+                        var segL = Vector2.Distance(p0, p1);
+                        var topY0 = MathF.Max(SampleY(p0.X + toLand.X * 2f, p0.Y + toLand.Y * 2f), SampleY(p0.X, p0.Y)) + 0.55f;
+                        var topY1 = MathF.Max(SampleY(p1.X + toLand.X * 2f, p1.Y + toLand.Y * 2f), SampleY(p1.X, p1.Y)) + 0.55f;
+                        var botY0 = topY0 - 4.4f;
+                        var botY1 = topY1 - 4.4f;
+
+                        var blk = GetBlock(mid, 30);
+                        var wallPc = blk.GetPiece("wf_seawall");
+                        Vector3 L(Vector2 wp, float yAbs) => new(wp.X - blk.Anchor2D.X, yAbs - blk.BaseY, wp.Y - blk.Anchor2D.Y);
+
+                        var uLen = MathF.Max(1f, segL / 4.0f);
+                        // 1. Vertical ashlar granite seawall face facing the water
+                        ProceduralBuildingGenerator.AddQuadCw(wallPc,
+                            L(p0, botY0), L(p1, botY1), L(p1, topY1), L(p0, topY0),
+                            nWater3, new(0, 1), new(uLen, 1), new(uLen, 0), new(0, 0), NeutralCol);
+                        // 2. 1.6m wide granite quay coping promenade along the top edge
+                        var l0 = p0 + toLand * 1.6f;
+                        var l1 = p1 + toLand * 1.6f;
+                        ProceduralBuildingGenerator.AddQuadCw(wallPc,
+                            L(p0, topY0), L(p1, topY1), L(l1, topY1), L(l0, topY0),
+                            Vector3.UnitY, new(0, 0), new(uLen, 0), new(uLen, 0.4f), new(0, 0.4f), NeutralCol);
+                        // 3. Cast-iron riverside railing top bar + bollard posts at 0.98m height
+                        var r0 = p0 + toLand * 0.25f;
+                        var r1 = p1 + toLand * 0.25f;
+                        var railH0 = topY0 + 0.98f;
+                        var railH1 = topY1 + 0.98f;
+                        ProceduralBuildingGenerator.AddQuadCw(wallPc,
+                            L(r0, railH0 - 0.12f), L(r1, railH1 - 0.12f), L(r1, railH1), L(r0, railH0),
+                            nWater3, new(0, 0), new(uLen, 0), new(uLen, 0.1f), new(0, 0.1f), railMatCol);
+                        ProceduralBuildingGenerator.AddQuadCw(wallPc,
+                            L(r1, railH1 - 0.12f), L(r0, railH0 - 0.12f), L(r0, railH0), L(r1, railH1),
+                            -nWater3, new(0, 0), new(uLen, 0), new(uLen, 0.1f), new(0, 0.1f), railMatCol);
+                        // Vertical granite/iron stanchion post at segment start
+                        var pA = r0 - dir * 0.08f;
+                        var pB = r0 + dir * 0.08f;
+                        ProceduralBuildingGenerator.AddQuadCw(wallPc,
+                            L(pA, topY0), L(pB, topY0), L(pB, railH0), L(pA, railH0),
+                            nWater3, new(0, 0), new(0.1f, 0), new(0.1f, 0.5f), new(0, 0.5f), railMatCol);
+
+                        blk.FeatureCount++;
+                        seawallCount++;
+                    }
+                }
+            }
+        }
+
+        // 5. Serialize all non-empty ground decal & waterfront seawall blocks as Collision = false wfg0001..wfg9999 models!
         var blockModels = 0;
         foreach (var kv in blocks.OrderBy(k => k.Key.Bz).ThenBy(k => k.Key.Bx))
         {
@@ -728,7 +989,7 @@ internal static class CityGroundDecalBuilder
                 var md = ScsModel.Add(map, new Vector3(blk.Anchor2D.X, blk.BaseY, blk.Anchor2D.Y), new Token(token), "default", "default");
                 md.Node.Rotation = Quaternion.Identity;
                 md.Collision = false; // Zero physics collision so trucks roll smoothly!
-                md.ViewDistance = 750;
+                md.ViewDistance = 850;
                 outUniqueModels.Add(token);
                 outUniqueLookVariants.Add($"{token}|default|default");
                 blockModels++;
@@ -744,7 +1005,10 @@ internal static class CityGroundDecalBuilder
             PavedParkingCount: parkingCount,
             SportsCourtCount: courtCount,
             RoadMarkingCount: roadMarkingCount,
-            ParkLawnCount: parkLawnCount);
+            ParkLawnCount: parkLawnCount,
+            SeawallSegmentCount: seawallCount,
+            UrbanBlockTileCount: urbanBlockTileCount,
+            BusBayCount: busBayCount);
     }
 
     private static byte[] PaintGroundTexture512(string name)
@@ -758,7 +1022,63 @@ internal static class CityGroundDecalBuilder
                 var grain = (((x * 41 + y * 89) ^ ((x >> 2) * 23)) & 15) - 7;
                 var blotch = (((x >> 4) * 37 + (y >> 4) * 71) & 15) - 7;
                 int r, g, b;
-                if (name == "wf_gnd_sidewalk")
+                if (name == "wf_gnd_city_block")
+                {
+                    // Rich mid-dark urban granite/terrazzo city-block paving (eliminates pale bare terrain gaps!)
+                    var joint = (x % 128 < 4) || (y % 128 < 4);
+                    var sub = (x % 64 < 2) || (y % 64 < 2);
+                    var tileVar = (((x / 64) * 29 + (y / 64) * 43) & 15) - 7;
+                    var v = joint ? 68 : (sub ? 92 : 106);
+                    r = v + tileVar + grain / 2 + blotch / 2;
+                    g = v + tileVar + grain / 2 + blotch / 2;
+                    b = v + 2 + tileVar + grain / 2 + blotch / 2;
+                }
+                else if (name == "wf_gnd_curb_slate")
+                {
+                    // High-contrast beveled dark granite curbstone framing urban carriageways
+                    var seg = (y % 96 < 4);
+                    var bevel = x < 90 ? 18 : (x > W - 70 ? -22 : 0);
+                    var v = (seg ? 58 : 84) + bevel + grain / 2;
+                    r = v; g = v + 1; b = v + 3;
+                }
+                else if (name == "wf_gnd_beach")
+                {
+                    // Warm sun-dappled coastal sand / waterfront beach
+                    var ripple = (int)(MathF.Sin(y * 0.09f + MathF.Sin(x * 0.03f) * 2f) * 6f);
+                    r = 186 + ripple + grain / 2 + blotch / 2;
+                    g = 166 + ripple + grain / 2 + blotch / 2;
+                    b = 128 + ripple / 2 + grain / 2;
+                }
+                else if (name == "wf_gnd_industrial_yard")
+                {
+                    // Weathered heavy concrete industrial freight & logistics apron
+                    var seam = (x % 128 < 4) || (y % 128 < 4);
+                    var oil = ((x >> 5) * 19 + (y >> 5) * 31) % 13 == 0 ? -16 : 0;
+                    var v = (seam ? 62 : 94) + oil + grain / 2 + blotch / 2;
+                    r = v; g = v - 1; b = v - 3;
+                }
+                else if (name == "wf_gnd_bus_bay")
+                {
+                    // Warm amber-ochre urban bus/taxi bay curb stripe with dashed border
+                    var edge = (x < 28 || x >= W - 28) && ((y / 48) % 2 == 0);
+                    var cross = (y < 24 || y >= H - 24);
+                    if (edge || cross) { r = 216; g = 166; b = 46; }
+                    else { r = 98 + grain / 2; g = 78 + grain / 2; b = 52 + grain / 2; }
+                }
+                else if (name == "wf_seawall")
+                {
+                    // Weathered vertical granite ashlar stone blocks with waterline moss darkening at bottom!
+                    var row = y / 48;
+                    var off = (row % 2) * 48;
+                    var mortar = (y % 48 < 4) || ((x + off) % 96 < 4);
+                    var blkVar = ((row * 31 + ((x + off) / 96) * 53) & 15) - 7;
+                    var wetMoss = y > H - 150 ? (y - (H - 150)) / 4 : 0;
+                    var v = (mortar ? 62 : 114) + blkVar + grain / 2;
+                    r = v - wetMoss;
+                    g = v - wetMoss / 2;
+                    b = v - 4 - wetMoss;
+                }
+                else if (name == "wf_gnd_sidewalk")
                 {
                     // Rich mid-tone granite/flagstone sidewalk slabs with curb-edge AO grime (zero blown-out white concrete!)
                     var joint = (x % 128 < 4) || (y % 128 < 4);
@@ -783,9 +1103,12 @@ internal static class CityGroundDecalBuilder
                 }
                 else if (name == "wf_gnd_cycleway")
                 {
-                    // Modern emerald-green urban bike lane with crisp white edge stripes (NYC / Singapore / EU!)
+                    // Modern emerald-green urban bike lane with crisp white edge stripes & painted bike chevrons!
                     var edgeLine = x < 18 || x >= W - 18;
-                    if (edgeLine) { r = 204; g = 204; b = 200; }
+                    var cy = y % 256;
+                    var cx = Math.Abs(x - W / 2);
+                    var onChevron = cy >= 96 && cy <= 164 && Math.Abs((cy - 96) - cx) < 12 && cx <= 58;
+                    if (edgeLine || onChevron) { r = 204; g = 204; b = 200; }
                     else { r = 46 + grain / 2; g = 122 + grain / 2; b = 82 + grain / 2; }
                 }
                 else if (name == "wf_gnd_plaza")

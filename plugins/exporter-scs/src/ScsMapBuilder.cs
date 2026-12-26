@@ -82,7 +82,12 @@ public sealed record ExportResult(
     int ParkedCarCount = 0,
     int NeonSignCount = 0,
     int AwningCount = 0,
-    int RoadMarkingCount = 0);
+    int RoadMarkingCount = 0,
+    int SeawallSegmentCount = 0,
+    int IconicBridgeCount = 0,
+    int HighwayGantryCount = 0,
+    int UrbanBlockTileCount = 0,
+    int BusBayCount = 0);
 
 public sealed record GraphReachabilityReport(
     bool StarterHubConnectedToRoadGraph,
@@ -100,7 +105,7 @@ public sealed record GraphReachabilityReport(
 
 public static class ScsMapBuilder
 {
-    public const string ExporterVersion = "0.10.0";
+    public const string ExporterVersion = "0.11.0";
 
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
 
@@ -143,12 +148,12 @@ public static class ScsMapBuilder
 
     private sealed record RoadSeg2D(Vector2 A, Vector2 B, bool IsMajor, float HalfWidthM = 4.95f);
     private sealed record RoadNodeAnchor(Vector3 WorldPos, TileVectorsDto Tile, float OffX, float OffZ, bool IsMajor);
-    private sealed record OsmRoadMeta(string RoadClass, bool IsBridge, TileVectorsDto Tile, float OffX, float OffZ, bool IsMajor, int SegIdx, bool IsUrban = false, bool IsTunnel = false);
+    private sealed record OsmRoadMeta(string RoadClass, bool IsBridge, TileVectorsDto Tile, float OffX, float OffZ, bool IsMajor, int SegIdx, bool IsUrban = false, bool IsTunnel = false, string BridgeStructure = "");
     private sealed record CityRecord(string Token, string DisplayName, float X, float Y, float Z, int Priority, TileVectorsDto Tile, float OffX, float OffZ);
     private sealed record FuelCandidate(TileVectorsDto Tile, float OffX, float OffZ, PropDto Prop);
     private sealed record CompanyPlacementRecord(string CompanyToken, string CityToken, string PrefabToken, Vector3 Position);
     private sealed record SpawnPose(Vector3 Position, Quaternion Rotation, string AnchorType, float GroundClearanceM);
-    private sealed record StitchedRoadChain(string RoadClass, byte Lanes, float WidthM, sbyte ZLayer, List<double[]> PointsXyz, int Priority, string Surface = "asphalt");
+    private sealed record StitchedRoadChain(string RoadClass, byte Lanes, float WidthM, sbyte ZLayer, List<double[]> PointsXyz, int Priority, string Surface = "asphalt", string BridgeStructure = "");
     private sealed record JunctionCandidate(JunctionDto Base, int TwoLaneIncidentCount, int OneLaneIncidentCount, double? MajorAxisAngleRad);
 
     private sealed class RoadGraphState(
@@ -700,7 +705,7 @@ public static class ScsMapBuilder
                                                 AssignRoadCountries(rs, rs.Node.Position, rs.ForwardNode.Position, originSwLat, originSwLon, scaleDiv, assets, defaultCountryId);
                                                 createdOsmRoads.Add(rs);
                                                 osmRoadUids.Add(rs.Uid);
-                                                osmRoadMeta[rs.Uid] = new OsmRoadMeta(road.RoadClass, road.ZLayer > 0, tile, offX, offZ, isMajor, tileRoadSegs, rUrban, road.ZLayer < 0);
+                                                osmRoadMeta[rs.Uid] = new OsmRoadMeta(road.RoadClass, road.ZLayer > 0, tile, offX, offZ, isMajor, tileRoadSegs, rUrban, road.ZLayer < 0, road.BridgeStructure);
                                                 if (IsDividedMotorwayRoad(segRoadLook))
                                                     tileMotorwaySegs3D.Add((rs.Node.Position, rs.ForwardNode.Position));
                                                 roadCount++;
@@ -803,7 +808,7 @@ public static class ScsMapBuilder
                     AssignRoadCountries(seg, seg.Node.Position, seg.ForwardNode.Position, originSwLat, originSwLon, scaleDiv, assets, defaultCountryId);
                     createdOsmRoads.Add(seg);
                     osmRoadUids.Add(seg.Uid);
-                    osmRoadMeta[seg.Uid] = new OsmRoadMeta(road.RoadClass, road.ZLayer > 0, tile, offX, offZ, isMajor, tileRoadSegs, isUrbanSeg, road.ZLayer < 0);
+                    osmRoadMeta[seg.Uid] = new OsmRoadMeta(road.RoadClass, road.ZLayer > 0, tile, offX, offZ, isMajor, tileRoadSegs, isUrbanSeg, road.ZLayer < 0, road.BridgeStructure);
                     if (IsDividedMotorwayRoad(segRoadLook))
                     {
                         tileMotorwaySegs3D.Add((seg.Node.Position, seg.ForwardNode.Position));
@@ -1481,6 +1486,9 @@ public static class ScsMapBuilder
         var neonSignCount = 0;
         var awningCount = 0;
         var roadMarkingCount = 0;
+        var seawallSegmentCount = 0;
+        var urbanBlockTileCount = 0;
+        var busBayCount = 0;
         foreach (var ctx in tileContexts)
         {
             var tile = ctx.Tile;
@@ -1594,6 +1602,9 @@ public static class ScsMapBuilder
             parkingLotCount += groundMetrics.PavedParkingCount;
             pitchPropCount += groundMetrics.SportsCourtCount;
             roadMarkingCount += groundMetrics.RoadMarkingCount;
+            seawallSegmentCount += groundMetrics.SeawallSegmentCount;
+            urbanBlockTileCount += groundMetrics.UrbanBlockTileCount;
+            busBayCount += groundMetrics.BusBayCount;
 
             // v0.10.0 "Photoreal Living Streetscape": regional boulevard curb trees (palms/deciduous/eucalypts/conifers),
             // lush 3D park shade trees, static curb-parked cars, modern glass bus shelters, benches, cafes & waterfront craft!
@@ -1688,6 +1699,49 @@ public static class ScsMapBuilder
         // Build all water surfaces across all tiles quantized to <= 4 distinct flat water planes
         // (ETS2 hard-caps simultaneous water planes at 6; keeping <= 4 guarantees 0 water-level errors at 1500m view distance!).
         BuildQuantizedMapWaterFeatures(map, tileContexts, finalRoads2D, waterMat);
+
+        // v0.11.0 Iconic 3D Bridge Superstructures (suspension towers/cables & tied-arch ribs) +
+        // 3D Overhead Motorway Gantry Portals + Localized Real-World Depot Welcome Signs!
+        var globalRoadIndex = new LivingCityBuilder.RoadSpatialIndex(
+            finalRoads2D.Select(r => new RoadClearanceSeg(r.A, r.B, r.IsMajor, r.HalfWidthM)));
+        var bridgeRoadUids = osmRoadMeta.Where(kv => kv.Value.IsBridge).Select(kv => kv.Key).ToHashSet();
+        var roadBridgeStructures = osmRoadMeta
+            .Where(kv => !string.IsNullOrWhiteSpace(kv.Value.BridgeStructure))
+            .ToDictionary(kv => kv.Key, kv => kv.Value.BridgeStructure);
+        var iconicBridgeCount = ProceduralBuildingGenerator.BuildIconicBridgeSuperstructures(
+            map, customAssetRegistry, roadBridgeStructures, bridgeRoadUids, globalRoadIndex,
+            uniqueBuildingModels, uniqueBuildingLookVariants);
+        var highwayGantryCount = ProceduralBuildingGenerator.BuildOverheadHighwayGantries(
+            map, customAssetRegistry, globalRoadIndex, spawnPos2D,
+            uniqueBuildingModels, uniqueBuildingLookVariants);
+
+        // Place localized real-world district logistics welcome signs beside each connected company depot!
+        if (assets.HasEditableStreetSigns && !assets.IsAts && companyRes.Placements.Count > 0)
+        {
+            var cityNameByToken = citiesToPlace.ToDictionary(c => c.Token, c => c.DisplayName, StringComparer.OrdinalIgnoreCase);
+            string[] depotSuffixes = ["Logistics", "Freight Hub", "Cargo Depot", "Distribution", "Express"];
+            var dIdx = 0;
+            foreach (var cp in companyRes.Placements)
+            {
+                var cDisp = cityNameByToken.TryGetValue(cp.CityToken, out var dn) ? dn : modName;
+                var label = SanitizeSiiString($"{cDisp} {depotSuffixes[dIdx++ % depotSuffixes.Length]}");
+                if (label.Length > 18) label = label[..18].Trim();
+                var signPos = new Vector3(cp.Position.X + 8.5f, cp.Position.Y, cp.Position.Z + 8.5f);
+                if (globalRoadIndex.MinEdgeClearance(new Vector2(signPos.X, signPos.Z), 35f) >= 2.4f)
+                {
+                    var s = TruckLib.ScsMap.Sign.Add(map, signPos, new Token("1443"), "sign_templ.s_w_citypart");
+                    s.Collision = false;
+                    s.SignOverrides.Add(new TruckLib.ScsMap.SignOverride
+                    {
+                        Id = 2332557311u,
+                        AreaName = new Token("ml4"),
+                        Attributes = [new TruckLib.ScsMap.SignOverrideAttribute<string> { Index = 0, Value = label }],
+                    });
+                    s.ViewDistance = 300;
+                    dynamicStreetSignCount++;
+                }
+            }
+        }
 
         // Add seamless 1500m distant horizon terrain skirt + alpine mountain ridges / treeline framing
         // around the entire map perimeter so the far-away horizon blends naturally with zero empty drop-off!
@@ -1907,6 +1961,11 @@ public static class ScsMapBuilder
             neon_sign_count = neonSignCount,
             awning_count = awningCount,
             road_marking_count = roadMarkingCount,
+            seawall_segment_count = seawallSegmentCount,
+            iconic_bridge_count = iconicBridgeCount,
+            highway_gantry_count = highwayGantryCount,
+            urban_block_tile_count = urbanBlockTileCount,
+            bus_bay_count = busBayCount,
             dynamic_street_sign_count = dynamicStreetSignCount,
             living_mover_count = livingMoverCount,
             home_spawn_anchored = homeSpawnAnchored,
@@ -2007,7 +2066,12 @@ public static class ScsMapBuilder
             parkedCarCount,
             neonSignCount,
             awningCount,
-            roadMarkingCount);
+            roadMarkingCount,
+            seawallSegmentCount,
+            iconicBridgeCount,
+            highwayGantryCount,
+            urbanBlockTileCount,
+            busBayCount);
     }
 
     public static bool IsFuelOrRestProp(string? kind) =>
@@ -4441,17 +4505,18 @@ public static class ScsMapBuilder
     /// </summary>
     private static List<StitchedRoadChain> StitchTileRoads(List<RoadDto> rawRoads)
     {
-        var items = new List<(string RoadClass, byte Lanes, float WidthM, string Group, sbyte ZLayer, List<double[]> Pts, double Len, string Surface)>();
+        var items = new List<(string RoadClass, byte Lanes, float WidthM, string Group, sbyte ZLayer, List<double[]> Pts, double Len, string Surface, string BridgeStruct)>();
         foreach (var r in rawRoads)
         {
             if (r.PointsXyz.Count < 2) continue;
             var surf = string.IsNullOrWhiteSpace(r.Surface) ? "asphalt" : r.Surface;
-            items.Add((r.Class, r.Lanes, r.WidthM, RoadStitchGroup(r.Class), r.ZLayer, r.PointsXyz, Math.Max(1.0, EstimateRawLength(r.PointsXyz)), surf));
+            var bStruct = r.BridgeStructure ?? "";
+            items.Add((r.Class, r.Lanes, r.WidthM, RoadStitchGroup(r.Class), r.ZLayer, r.PointsXyz, Math.Max(1.0, EstimateRawLength(r.PointsXyz)), surf, bStruct));
         }
 
         if (items.Count <= 1)
         {
-            return items.Select(x => new StitchedRoadChain(x.RoadClass, x.Lanes, x.WidthM, x.ZLayer, x.Pts, RoadPriority(x.RoadClass), x.Surface)).ToList();
+            return items.Select(x => new StitchedRoadChain(x.RoadClass, x.Lanes, x.WidthM, x.ZLayer, x.Pts, RoadPriority(x.RoadClass), x.Surface, x.BridgeStruct)).ToList();
         }
 
         const double snapTol = 2.5;
@@ -4577,6 +4642,7 @@ public static class ScsMapBuilder
             double wideLength = 0.0;
             double unpavedLength = 0.0;
             double totalWeight = 0.0;
+            var bestBridgeStruct = items[startIdx].BridgeStruct;
 
             var curIdx = startIdx;
             var enterAtEnd = startFromEnd;
@@ -4590,6 +4656,10 @@ public static class ScsMapBuilder
                 {
                     bestPrio = curPrio;
                     bestClass = items[curIdx].RoadClass;
+                }
+                if (string.IsNullOrEmpty(bestBridgeStruct) && !string.IsNullOrEmpty(items[curIdx].BridgeStruct))
+                {
+                    bestBridgeStruct = items[curIdx].BridgeStruct;
                 }
                 var w = items[curIdx].Len;
                 weightedLanes += items[curIdx].Lanes * w;
@@ -4625,7 +4695,7 @@ public static class ScsMapBuilder
                     ? (byte)Math.Max(4, (int)Math.Round(rawAvgLanes))
                     : (byte)Math.Clamp(Math.Round(rawAvgLanes), 1, 8);
                 var effSurface = (totalWeight > 0 && unpavedLength / totalWeight >= 0.5) ? "dirt" : "asphalt";
-                stitched.Add(new StitchedRoadChain(bestClass, effLanes, avgWidth, zLayer, chainPts, bestPrio, effSurface));
+                stitched.Add(new StitchedRoadChain(bestClass, effLanes, avgWidth, zLayer, chainPts, bestPrio, effSurface, bestBridgeStruct));
             }
         }
     }

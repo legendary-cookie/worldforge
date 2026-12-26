@@ -29,6 +29,7 @@ mod tests {
                 z_layer: 0,
                 oneway: false,
                 points_xyz: vec![[0.0, 0.0, 0.0], [100.0, 50.0, 0.0]],
+                ..Default::default()
             },
             RoadFeature {
                 id: 2,
@@ -40,6 +41,7 @@ mod tests {
                 z_layer: 1,
                 oneway: true,
                 points_xyz: vec![[0.0, 10.0, 0.0], [100.0, 10.0, 0.0]],
+                ..Default::default()
             },
         ];
         smooth_and_clamp_roads(&mut roads, 0.08);
@@ -60,6 +62,7 @@ mod tests {
                 z_layer: 0,
                 oneway: false,
                 points_xyz: vec![[0.0, 0.0, 0.0], [100.0, 0.0, 0.0]],
+                ..Default::default()
             },
             RoadFeature {
                 id: 2,
@@ -71,6 +74,7 @@ mod tests {
                 z_layer: 0,
                 oneway: false,
                 points_xyz: vec![[105.0, 0.0, 2.0], [105.0, 0.0, 100.0]],
+                ..Default::default()
             },
             RoadFeature {
                 id: 3,
@@ -82,6 +86,7 @@ mod tests {
                 z_layer: 0,
                 oneway: false,
                 points_xyz: vec![[102.0, 0.0, -100.0], [102.0, 0.0, 0.0]],
+                ..Default::default()
             },
         ];
         let junctions = cluster_junctions(&roads, 18.0);
@@ -100,6 +105,7 @@ mod tests {
             z_layer: 0,
             oneway: false,
             points_xyz: vec![[0.0, 0.0, 0.0], [100.0, 0.0, 0.0]],
+            ..Default::default()
         }];
         let mut buildings = vec![BuildingFeature {
             id: 1,
@@ -113,6 +119,7 @@ mod tests {
             use_kind: "yes".to_string(),
             landmark: false,
             footprint_xy: vec![[40.0, 1.0], [50.0, 1.0], [50.0, 11.0], [40.0, 11.0]],
+            ..Default::default()
         }];
         clear_and_align_buildings(&roads, &mut buildings, 2.0);
         assert!(buildings[0].footprint_xy[0][1] >= 7.0);
@@ -130,6 +137,7 @@ mod tests {
             use_kind: "yes".to_string(),
             landmark: false,
             footprint_xy: vec![[40.0, -4.0], [50.0, -4.0], [50.0, 4.0], [40.0, 4.0]],
+            ..Default::default()
         }];
         clear_and_align_buildings(&roads, &mut elevated, 2.0);
         assert!((elevated[0].footprint_xy[0][1] - (-4.0)).abs() < 1e-6);
@@ -149,6 +157,7 @@ mod tests {
                     z_layer: 0,
                     oneway: true,
                     points_xyz: vec![[0.0, 0.0, 0.0], [1000.0, 0.0, 0.0]],
+                    ..Default::default()
                 },
                 RoadFeature {
                     id: 2,
@@ -160,6 +169,7 @@ mod tests {
                     z_layer: 0,
                     oneway: false,
                     points_xyz: vec![[0.0, 0.0, 10.0], [100.0, 0.0, 10.0]],
+                    ..Default::default()
                 },
             ],
             ..Default::default()
@@ -179,6 +189,7 @@ mod tests {
             origin_lon: 13.405,
             origin_sw_lat: None,
             origin_sw_lon: None,
+            projection_span_lon_deg: None,
             scale: ScaleMode::OneToOne,
             preset: DataPreset::Balanced,
             tile_size_m: 4000.0,
@@ -213,6 +224,7 @@ mod tests {
             origin_lon: 8.54,
             origin_sw_lat: None,
             origin_sw_lon: None,
+            projection_span_lon_deg: None,
             scale: ScaleMode::OneToOne,
             preset: DataPreset::Balanced,
             tile_size_m: 4000.0,
@@ -245,6 +257,7 @@ mod tests {
                             [mid_x, 0.0, 500.0],
                             [900.0, 0.0, 900.0],
                         ],
+                        ..Default::default()
                     }],
                     buildings: vec![BuildingFeature {
                         id: 10,
@@ -263,6 +276,7 @@ mod tests {
                             [220.0, 220.0],
                             [200.0, 220.0],
                         ],
+                        ..Default::default()
                     }],
                     ..Default::default()
                 },
@@ -315,6 +329,7 @@ mod tests {
             origin_lon: 8.54,
             origin_sw_lat: None,
             origin_sw_lon: None,
+            projection_span_lon_deg: None,
             scale: ScaleMode::OneToOne,
             preset: DataPreset::Balanced,
             tile_size_m: 4000.0,
@@ -382,6 +397,7 @@ mod tests {
             origin_lon: 9.555,
             origin_sw_lat: None,
             origin_sw_lon: None,
+            projection_span_lon_deg: None,
             scale: ScaleMode::OneToFive,
             preset: DataPreset::Ultra,
             tile_size_m: 4000.0,
@@ -419,6 +435,7 @@ mod tests {
                     z_layer: 0,
                     oneway: false,
                     points_xyz: vec![[500.0, 0.0, 2000.0], [1000.0, 2122.0, 2000.0]],
+                    ..Default::default()
                 }],
                 ..Default::default()
             },
@@ -477,6 +494,7 @@ mod tests {
             z_layer: 0,
             oneway: false,
             points_xyz: vec![[50.0, 0.0, 0.0], [50.0, 0.0, 100.0]],
+            ..Default::default()
         }];
         let mut buildings = vec![BuildingFeature {
             id: 1,
@@ -490,6 +508,7 @@ mod tests {
             use_kind: "yes".to_string(),
             landmark: false,
             footprint_xy: vec![[40.0, 40.0], [52.0, 40.0], [52.0, 50.0], [40.0, 50.0]],
+            ..Default::default()
         }];
         clear_and_align_buildings(&roads, &mut buildings, 2.0);
         let max_x = buildings[0]
@@ -516,6 +535,7 @@ mod tests {
                 z_layer: 0,
                 oneway: false,
                 points_xyz: vec![[0.0, 0.0, 0.0], [100.0, 0.0, 0.0], [200.0, 0.0, 0.0]],
+                ..Default::default()
             },
             RoadFeature {
                 id: 2,
@@ -527,6 +547,7 @@ mod tests {
                 z_layer: 0,
                 oneway: false,
                 points_xyz: vec![[100.0, 0.0, 0.0], [100.0, 0.0, 100.0]],
+                ..Default::default()
             },
         ];
         let junctions = cluster_junctions(&roads, 18.0);
@@ -553,6 +574,7 @@ mod tests {
                 [15.0, 0.0, 6.0],
                 [20.0, 0.0, 10.0],
             ],
+            ..Default::default()
         }];
         assert_eq!(
             cluster_junctions(&curved, 18.0).len(),
@@ -572,6 +594,7 @@ mod tests {
                 z_layer: 0,
                 oneway: true,
                 points_xyz: vec![[0.0, 0.0, 0.0], [50.0, 0.0, 0.0], [100.0, 0.0, 0.0]],
+                ..Default::default()
             },
             RoadFeature {
                 id: 11,
@@ -583,6 +606,7 @@ mod tests {
                 z_layer: 0,
                 oneway: true,
                 points_xyz: vec![[100.0, 0.0, 10.0], [50.0, 0.0, 10.0], [0.0, 0.0, 10.0]],
+                ..Default::default()
             },
         ];
         assert_eq!(
@@ -603,6 +627,7 @@ mod tests {
                 z_layer: 0,
                 oneway: false,
                 points_xyz: vec![[0.0, 0.0, 50.0], [50.0, 0.0, 50.0], [100.0, 0.0, 50.0]],
+                ..Default::default()
             },
             RoadFeature {
                 id: 21,
@@ -614,6 +639,7 @@ mod tests {
                 z_layer: 0,
                 oneway: false,
                 points_xyz: vec![[50.0, 0.0, 0.0], [50.0, 0.0, 50.0], [50.0, 0.0, 100.0]],
+                ..Default::default()
             },
         ];
         let j = cluster_junctions(&cross, 18.0);
@@ -631,6 +657,7 @@ mod tests {
             origin_lon: 13.405,
             origin_sw_lat: None,
             origin_sw_lon: None,
+            projection_span_lon_deg: None,
             scale: ScaleMode::OneToOne,
             preset: DataPreset::Balanced,
             tile_size_m: 4000.0,
@@ -688,6 +715,7 @@ mod tests {
             z_layer: 0,
             oneway: false,
             points_xyz: vec![[0.0, 0.0, 0.0], [50.0, 10.0, 0.0], [100.0, 0.0, 0.0]],
+            ..Default::default()
         }];
         simplify_roads_rdp(&mut roads, 2.0);
         assert_eq!(
@@ -710,6 +738,7 @@ mod tests {
                 z_layer: -1,
                 oneway: true,
                 points_xyz: vec![[0.0, 20.0, 0.0], [100.0, 20.0, 0.0]],
+                ..Default::default()
             },
             RoadFeature {
                 id: 2,
@@ -721,6 +750,7 @@ mod tests {
                 z_layer: 0,
                 oneway: false,
                 points_xyz: vec![[0.0, 0.0, 0.0], [50.0, 0.0, 0.0]],
+                ..Default::default()
             },
             RoadFeature {
                 id: 3,
@@ -732,6 +762,7 @@ mod tests {
                 z_layer: 0,
                 oneway: false,
                 points_xyz: vec![[0.0, 40.0, 0.0], [50.0, 40.0, 0.0]],
+                ..Default::default()
             },
         ];
         smooth_and_clamp_roads(&mut roads, 0.08);
@@ -771,6 +802,7 @@ mod tests {
             z_layer: 0,
             oneway: false,
             points_xyz: vec![[0.0, 0.0, 100.0], [200.0, 0.0, 100.0]],
+            ..Default::default()
         }];
         carve_roadbeds_into_dem(&mut rasters, &roads, 200.0);
         // Row 10 is road centerline (z=100), cell_m=10, apron=20m -> row 11 is halfway down cosine apron
@@ -803,6 +835,7 @@ mod tests {
             origin_lon: 13.405,
             origin_sw_lat: None,
             origin_sw_lon: None,
+            projection_span_lon_deg: None,
             scale: ScaleMode::OneToOne,
             preset: DataPreset::Balanced,
             tile_size_m: 4000.0,

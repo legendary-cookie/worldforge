@@ -157,6 +157,7 @@ mod tests {
                     [2000.0, 2000.0],
                     [1000.0, 2000.0],
                 ],
+                ..Default::default()
             }],
             water: vec![
                 WaterFeature {
@@ -411,5 +412,56 @@ mod tests {
             .expect("walkway_tunnel missing");
         assert_eq!(wt.z_layer, -1);
         assert_eq!(wt.points_xy.len(), 2);
+    }
+
+    #[test]
+    fn osm_extracts_v0110_bridge_structure_names_addresses_and_landuse_areas() {
+        use super::osm::parse_overpass_json_full;
+
+        let sample = r#"{
+            "elements": [
+                {"type":"node","id":1,"lat":40.7061,"lon":-73.9969},
+                {"type":"node","id":2,"lat":40.7071,"lon":-73.9969},
+                {"type":"node","id":3,"lat":40.7071,"lon":-73.9959},
+                {"type":"node","id":4,"lat":40.7061,"lon":-73.9959},
+                {"type":"way","id":10,"nodes":[1,2],"tags":{"highway":"motorway","name":"Brooklyn Bridge","ref":"I-278","bridge":"yes","bridge:structure":"suspension"}},
+                {"type":"way","id":11,"nodes":[1,2,3,4,1],"tags":{"building":"commercial","name":"Empire State Building","addr:housenumber":"350","addr:street":"Fifth Avenue","roof:shape":"dome","height":"381"}},
+                {"type":"way","id":12,"nodes":[1,2,3,4,1],"tags":{"natural":"beach"}},
+                {"type":"way","id":13,"nodes":[1,2,3,4,1],"tags":{"landuse":"industrial"}}
+            ]
+        }"#;
+        let proj = LocalProjector::new(40.7061, -73.9969);
+        let ext = parse_overpass_json_full(sample, &proj).unwrap();
+
+        assert_eq!(ext.vectors.roads.len(), 1);
+        assert_eq!(ext.vectors.roads[0].name, "Brooklyn Bridge");
+        assert_eq!(ext.vectors.roads[0].route_ref, "I-278");
+        assert_eq!(ext.vectors.roads[0].bridge_structure, "suspension");
+        assert_eq!(ext.vectors.roads[0].z_layer, 1);
+
+        assert_eq!(ext.vectors.buildings.len(), 1);
+        assert_eq!(ext.vectors.buildings[0].name, "Empire State Building");
+        assert_eq!(ext.vectors.buildings[0].address, "350 Fifth Avenue");
+        assert_eq!(ext.vectors.buildings[0].roof_shape, "dome");
+
+        assert!(
+            ext.vectors
+                .props
+                .iter()
+                .any(|p| p.kind == "landuse_area" && p.subkind == "beach")
+        );
+        assert!(
+            ext.vectors
+                .props
+                .iter()
+                .any(|p| p.kind == "landuse_area" && p.subkind == "industrial")
+        );
+
+        // P1-05: PBF way admission admits standalone campus, cemetery, retail, railway & beach polygons
+        use super::osm::classify_pbf_way_tags;
+        assert!(classify_pbf_way_tags([("amenity", "university")]).1);
+        assert!(classify_pbf_way_tags([("landuse", "cemetery")]).1);
+        assert!(classify_pbf_way_tags([("landuse", "retail")]).1);
+        assert!(classify_pbf_way_tags([("natural", "beach")]).1);
     }
 }

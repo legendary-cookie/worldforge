@@ -22,7 +22,9 @@ use wf_export_gltf::{
     GlbExportOptions, LodLevel, export_stitched_world_glb_bytes, export_tile_glb,
 };
 use wf_exporters::{export_beamng_zip, export_fs25_zip, export_minecraft_zip_with_scale};
-use wf_ir::io::read_manifest;
+use wf_ir::io::{
+    read_manifest, read_tile_buildings_and_roads, read_tile_elevation, read_tile_roads,
+};
 use wf_ir::projection::{LocalProjector, TileCoord};
 use wf_ir::schema::{
     AttributionEntry, BuildingFeature, DataPreset, RoadFeature, ScaleMode, TileRasters,
@@ -52,6 +54,7 @@ pub struct AppState {
     pub allowed_origin: Option<String>,
     pub ui_error_html: Option<String>,
     pub active_builds: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    pub documents_dir_override: Option<PathBuf>,
 }
 
 fn active_build_key(id: &str) -> String {
@@ -884,6 +887,15 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/projects/{id}/open-export", post(open_export_folder))
         .route("/api/projects/{id}/install-ets2", post(install_ets2_mod))
         .route(
+            "/api/projects/{id}/create-ets2-profile",
+            post(create_ets2_profile),
+        )
+        .route(
+            "/api/projects/{id}/inspect-point",
+            get(inspect_project_point),
+        )
+        .route("/api/projects/{id}/route-3d", get(get_project_route_3d))
+        .route(
             "/api/projects/{id}/launch-ets2-editor",
             post(launch_ets2_editor),
         )
@@ -1638,6 +1650,7 @@ async fn build_project(
     let mut fallback_reason: Option<String> = None;
     let mut failed_tiles: Vec<String> = Vec::new();
     let mut built_bbox: Option<[f64; 4]> = req.bbox;
+    let mut built_projection_span_lon: Option<f64> = None;
     let inputs: Vec<TileInput> = if req.offline_demo {
         emit_progress(
             &state.progress_tx,
@@ -1761,6 +1774,7 @@ async fn build_project(
             .or(req.bbox)
             .map(|[_, bw, _, be]| (be - bw).abs())
             .unwrap_or(total_span_lon);
+        built_projection_span_lon = Some(span_lon_deg);
         let proj = LocalProjector::new_for_span(south, west, span_lon_deg);
         let (proj_north, proj_east) = proj.unproject(
             f64::from(side_cols) * tile_span_m,
@@ -2587,6 +2601,7 @@ async fn build_project(
         origin_lon: req.origin_lon,
         origin_sw_lat: built_bbox.map(|b| b[0]),
         origin_sw_lon: built_bbox.map(|b| b[1]),
+        projection_span_lon_deg: built_projection_span_lon,
         scale: req.scale,
         preset: req.preset,
         tile_size_m: 4000.0,
@@ -2948,6 +2963,7 @@ fn build_demo_tile_data(grid_size: u32, scale_divisor: f64) -> (TileRasters, Til
             use_kind: "residential".to_string(),
             landmark: i == 0,
             footprint_xy: vec![[bx, by], [bx + bw, by], [bx + bw, by + bd], [bx, by + bd]],
+            ..Default::default()
         });
     }
     let vectors = TileVectors {
@@ -2966,6 +2982,7 @@ fn build_demo_tile_data(grid_size: u32, scale_divisor: f64) -> (TileRasters, Til
                     [1800.0 * div, 12.0, 200.0 * div],
                     [3600.0 * div, 15.0, 200.0 * div],
                 ],
+                ..Default::default()
             },
             RoadFeature {
                 id: 2,
@@ -2981,6 +2998,7 @@ fn build_demo_tile_data(grid_size: u32, scale_divisor: f64) -> (TileRasters, Til
                     [1800.0 * div, 12.0, 200.0 * div],
                     [1800.0 * div, 14.0, 2400.0 * div],
                 ],
+                ..Default::default()
             },
         ],
         buildings,
@@ -3630,6 +3648,15 @@ fn verify_scs_artifact_for_game(
     Ok((scs_path, actual_sha))
 }
 
+fn resolve_documents_dir_opt(
+    override_dir: Option<&std::path::Path>,
+) -> Result<PathBuf, (StatusCode, Json<PluginEvent>)> {
+    if let Some(dir) = override_dir {
+        return Ok(dir.to_path_buf());
+    }
+    resolve_documents_dir()
+}
+
 fn resolve_documents_dir() -> Result<PathBuf, (StatusCode, Json<PluginEvent>)> {
     if let Some(override_dir) = std::env::var_os("WORLDFORGE_DOCUMENTS_DIR")
         .map(PathBuf::from)
@@ -3830,23 +3857,48 @@ fn install_verified_scs_atomic(
     id: &str,
     game: &str,
 ) -> Result<PathBuf, (StatusCode, Json<PluginEvent>)> {
+    if let Some(game_home) = mod_dir.parent() {
+        ensure_dir_chain_no_reparse(game_home, mod_dir)?;
+    }
     std::fs::create_dir_all(mod_dir)
         .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?;
+    ensure_not_symlink_or_reparse_strict(mod_dir, true)?;
 
     let mut rand_bytes = [0u8; 6];
     let _ = getrandom::fill(&mut rand_bytes);
     let nonce = hex::encode(rand_bytes);
     let dst_scs = mod_dir.join(format!("{id}_{game}.scs"));
+    if dst_scs.symlink_metadata().is_ok() {
+        ensure_not_symlink_or_reparse_strict(&dst_scs, false)?;
+    }
     let staged_scs = mod_dir.join(format!("{id}_{game}.scs.{nonce}.tmp"));
     let backup_scs = mod_dir.join(format!("{id}_{game}.scs.{nonce}.bak"));
 
-    std::fs::copy(src_scs, &staged_scs).map_err(|e| {
-        let _ = std::fs::remove_file(&staged_scs);
-        json_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Failed to stage archive copy: {e}"),
-        )
-    })?;
+    {
+        let mut src_f = std::fs::File::open(src_scs).map_err(|e| {
+            json_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to open source archive: {e}"),
+            )
+        })?;
+        let mut dst_f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&staged_scs)
+            .map_err(|e| {
+                json_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Failed to create exclusive staged archive: {e}"),
+                )
+            })?;
+        std::io::copy(&mut src_f, &mut dst_f).map_err(|e| {
+            let _ = std::fs::remove_file(&staged_scs);
+            json_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to stage archive copy: {e}"),
+            )
+        })?;
+    }
 
     let staged_sha = compute_file_sha256(&staged_scs)?;
     if staged_sha != expected_sha {
@@ -3886,6 +3938,12 @@ fn install_verified_scs_atomic(
     Ok(dst_scs)
 }
 
+static DESTINATION_MOD_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn destination_mod_lock() -> &'static Mutex<()> {
+    DESTINATION_MOD_LOCK.get_or_init(|| Mutex::new(()))
+}
+
 async fn install_ets2_mod(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -3904,6 +3962,7 @@ async fn install_ets2_mod(
     let dlc_clone = q.dlc_mode.clone();
     let perf_clone = q.perf_tier.clone();
     let budget_opt = q.building_budget;
+    let docs_override = state.documents_dir_override.clone();
 
     let (dst_scs, expected_sha) = tokio::task::spawn_blocking(move || {
         let (src_scs, expected_sha) = verify_scs_artifact_for_game(
@@ -3914,13 +3973,20 @@ async fn install_ets2_mod(
             perf_clone.as_deref(),
             budget_opt,
         )?;
-        let docs = resolve_documents_dir()?;
+        let _dest_guard = destination_mod_lock().lock().map_err(|_| {
+            json_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Destination lock poisoned",
+            )
+        })?;
+        let docs = resolve_documents_dir_opt(docs_override.as_deref())?;
         let game_folder = if game == "ats" {
             "American Truck Simulator"
         } else {
             "Euro Truck Simulator 2"
         };
         let mod_dir = docs.join(game_folder).join("mod");
+        ensure_dir_chain_no_reparse(&docs, &mod_dir)?;
         let dst_scs =
             install_verified_scs_atomic(&src_scs, &expected_sha, &mod_dir, &id_clone, game)?;
         Ok::<(PathBuf, String), (StatusCode, Json<PluginEvent>)>((dst_scs, expected_sha))
@@ -3937,6 +4003,1065 @@ async fn install_ets2_mod(
             &expected_sha[..12]
         ),
         data: None,
+    }))
+}
+
+#[derive(Deserialize)]
+struct InspectPointQuery {
+    x: f64,
+    z: f64,
+    #[serde(default)]
+    tile: Option<String>,
+}
+
+#[derive(Serialize)]
+struct InspectedBuilding {
+    id: u64,
+    name: String,
+    address: String,
+    use_kind: String,
+    height_m: f32,
+    floors: u32,
+    roof_shape: String,
+    material: String,
+    landmark: bool,
+    distance_m: f64,
+}
+
+#[derive(Serialize)]
+struct InspectedRoad {
+    id: u64,
+    name: String,
+    route_ref: String,
+    road_class: String,
+    lanes: u8,
+    speed_kph: u16,
+    surface: String,
+    bridge_structure: String,
+    distance_m: f64,
+}
+
+#[derive(Serialize)]
+struct InspectedPointResponse {
+    tile_id: String,
+    lat: Option<f64>,
+    lon: Option<f64>,
+    building: Option<InspectedBuilding>,
+    nearest_road: Option<InspectedRoad>,
+}
+
+#[derive(Deserialize)]
+struct Route3DQuery {
+    #[serde(default)]
+    tile: Option<String>,
+}
+
+#[derive(Serialize)]
+struct Route3DResponse {
+    points: Vec<[f32; 3]>,
+    source: &'static str,
+}
+
+static PREVIEW_QUERY_SEMAPHORE: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
+
+fn preview_query_semaphore() -> Arc<tokio::sync::Semaphore> {
+    PREVIEW_QUERY_SEMAPHORE
+        .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(4)))
+        .clone()
+}
+
+/// Runs a blocking preview worker while holding the owned semaphore permit INSIDE the
+/// `spawn_blocking` closure so HTTP request cancellation cannot release the permit early
+/// while the blocking thread is still executing.
+async fn spawn_preview_blocking<T, F>(
+    sem: Arc<tokio::sync::Semaphore>,
+    panic_message: &'static str,
+    f: F,
+) -> Result<T, (StatusCode, Json<PluginEvent>)>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, (StatusCode, Json<PluginEvent>)> + Send + 'static,
+{
+    let permit = sem.acquire_owned().await.map_err(|_| {
+        json_err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Preview query limiter closed",
+        )
+    })?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        f()
+    })
+    .await
+    .map_err(|_| json_err(StatusCode::INTERNAL_SERVER_ERROR, panic_message))?
+}
+
+fn parse_tile_id_strict(tile_id: &str) -> Option<(i32, i32)> {
+    let bytes = tile_id.as_bytes();
+    if bytes.len() != 11 || bytes[0] != b't' {
+        return None;
+    }
+    if !matches!(bytes[1], b'+' | b'-') || !matches!(bytes[6], b'+' | b'-') {
+        return None;
+    }
+    if !bytes[2..6].iter().all(u8::is_ascii_digit) || !bytes[7..11].iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let tx = tile_id[1..6].parse::<i32>().ok()?;
+    let ty = tile_id[6..11].parse::<i32>().ok()?;
+    if (tx == 0 && bytes[1] == b'-') || (ty == 0 && bytes[6] == b'-') {
+        return None;
+    }
+    Some((tx, ty))
+}
+
+fn resolve_contained_tile_dir(
+    ir_root: &std::path::Path,
+    tile_id: &str,
+) -> Result<PathBuf, (StatusCode, Json<PluginEvent>)> {
+    if parse_tile_id_strict(tile_id).is_none() {
+        return Err(json_err(StatusCode::BAD_REQUEST, "Malformed tile id"));
+    }
+    let tiles_root = ir_root.join("tiles");
+    let canon_root = std::fs::canonicalize(&tiles_root)
+        .map_err(|_| json_err(StatusCode::NOT_FOUND, "Compiled tiles directory not found"))?;
+    let candidate = tiles_root.join(tile_id);
+    let canon_tile = std::fs::canonicalize(&candidate)
+        .map_err(|_| json_err(StatusCode::NOT_FOUND, format!("Tile '{tile_id}' not found")))?;
+    if !canon_tile.starts_with(&canon_root) || !canon_tile.is_dir() {
+        return Err(json_err(
+            StatusCode::BAD_REQUEST,
+            "Tile directory escapes project root",
+        ));
+    }
+    Ok(canon_tile)
+}
+
+fn point_in_poly_2d(px: f64, pz: f64, ring: &[[f64; 2]]) -> bool {
+    if ring.len() < 3 {
+        return false;
+    }
+    let mut inside = false;
+    let mut j = ring.len() - 1;
+    for i in 0..ring.len() {
+        let (xi, zi) = (ring[i][0], ring[i][1]);
+        let (xj, zj) = (ring[j][0], ring[j][1]);
+        let crosses = (zi > pz) != (zj > pz);
+        if crosses {
+            let denom = (zj - zi).abs().max(1e-12);
+            let x_int = xi + (pz - zi) * (xj - xi) / if zj >= zi { denom } else { -denom };
+            if px < x_int {
+                inside = !inside;
+            }
+        }
+        j = i;
+    }
+    inside
+}
+
+fn point_seg_dist_2d(px: f64, pz: f64, ax: f64, az: f64, bx: f64, bz: f64) -> f64 {
+    let dx = bx - ax;
+    let dz = bz - az;
+    let len2 = dx * dx + dz * dz;
+    if len2 < 1e-12 {
+        return (px - ax).hypot(pz - az);
+    }
+    let t = (((px - ax) * dx + (pz - az) * dz) / len2).clamp(0.0, 1.0);
+    (px - (ax + dx * t)).hypot(pz - (az + dz * t))
+}
+
+fn sample_elev_slice(
+    width: u32,
+    height: u32,
+    elevation_m: &[f32],
+    tile_size_m: f64,
+    x: f64,
+    z: f64,
+) -> f32 {
+    let w = width as usize;
+    let h = height as usize;
+    if elevation_m.is_empty() || w == 0 || h == 0 || tile_size_m <= 0.0 {
+        return 0.0;
+    }
+    let fx = ((x / tile_size_m) * (w.saturating_sub(1) as f64)).clamp(0.0, (w - 1) as f64);
+    let fz = ((z / tile_size_m) * (h.saturating_sub(1) as f64)).clamp(0.0, (h - 1) as f64);
+    let x0 = fx.floor() as usize;
+    let z0 = fz.floor() as usize;
+    let x1 = (x0 + 1).min(w - 1);
+    let z1 = (z0 + 1).min(h - 1);
+    let tx = (fx - x0 as f64) as f32;
+    let tz = (fz - z0 as f64) as f32;
+    let e00 = elevation_m[z0 * w + x0];
+    let e10 = elevation_m[z0 * w + x1];
+    let e01 = elevation_m[z1 * w + x0];
+    let e11 = elevation_m[z1 * w + x1];
+    let top = e00 + (e10 - e00) * tx;
+    let bot = e01 + (e11 - e01) * tx;
+    top + (bot - top) * tz
+}
+
+fn read_project_bbox_and_route(
+    proj_dir: &std::path::Path,
+) -> (Option<[f64; 4]>, Option<Vec<[f64; 2]>>) {
+    let Ok(text) = std::fs::read_to_string(proj_dir.join("project.json")) else {
+        return (None, None);
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return (None, None);
+    };
+    let bbox = val.get("bbox").and_then(|b| b.as_array()).and_then(|arr| {
+        if arr.len() == 4 {
+            Some([
+                arr[0].as_f64()?,
+                arr[1].as_f64()?,
+                arr[2].as_f64()?,
+                arr[3].as_f64()?,
+            ])
+        } else {
+            None
+        }
+    });
+    let route = val
+        .get("route_waypoints")
+        .and_then(|r| serde_json::from_value::<Vec<[f64; 2]>>(r.clone()).ok());
+    (bbox, route)
+}
+
+async fn inspect_project_point(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<InspectPointQuery>,
+) -> Result<Json<InspectedPointResponse>, (StatusCode, Json<PluginEvent>)> {
+    if !is_safe_segment(&id) {
+        return Err(json_err(StatusCode::BAD_REQUEST, "Invalid project id"));
+    }
+    if !q.x.is_finite() || !q.z.is_finite() || q.x.abs() > 1e7 || q.z.abs() > 1e7 {
+        return Err(json_err(
+            StatusCode::BAD_REQUEST,
+            "Inspection coordinates must be finite and within world bounds",
+        ));
+    }
+    let req_tile = q.tile.clone().unwrap_or_else(|| "__all__".to_string());
+    if req_tile != "__all__" && parse_tile_id_strict(&req_tile).is_none() {
+        return Err(json_err(StatusCode::BAD_REQUEST, "Invalid tile id"));
+    }
+    let proj_dir = state.workspace_root.join("projects").join(&id);
+    let ir_root = proj_dir.join("ir/v1");
+    let x = q.x;
+    let z = q.z;
+
+    let res = spawn_preview_blocking(
+        preview_query_semaphore(),
+        "Inspect worker panicked",
+        move || -> Result<InspectedPointResponse, (StatusCode, Json<PluginEvent>)> {
+            let manifest = read_manifest(&ir_root).map_err(|_| {
+                json_err(
+                    StatusCode::NOT_FOUND,
+                    format!("Built World IR not found for project '{id}'"),
+                )
+            })?;
+            if manifest.tiles.is_empty() {
+                return Err(json_err(
+                    StatusCode::NOT_FOUND,
+                    "Project has no compiled tiles",
+                ));
+            }
+            if !manifest.tile_size_m.is_finite() || manifest.tile_size_m <= 0.0 {
+                return Err(json_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Invalid manifest tile_size_m",
+                ));
+            }
+
+            let mut coords: Vec<(String, i32, i32)> = Vec::with_capacity(manifest.tiles.len());
+            for tid in &manifest.tiles {
+                let Some((tx, ty)) = parse_tile_id_strict(tid) else {
+                    return Err(json_err(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("Manifest contains malformed tile id '{tid}'"),
+                    ));
+                };
+                coords.push((tid.clone(), tx, ty));
+            }
+            let min_tx = coords.iter().map(|c| c.1).min().unwrap_or(0);
+            let max_ty = coords.iter().map(|c| c.2).max().unwrap_or(0);
+            let ts = manifest.tile_size_m;
+
+            let (resolved_tile, tx, ty, local_x, local_z) = if req_tile == "__all__"
+                && coords.len() > 1
+            {
+                let gx_f = (x / ts).floor();
+                let gz_f = (z / ts).floor();
+                if !gx_f.is_finite()
+                    || !gz_f.is_finite()
+                    || !(-10_000.0..=10_000.0).contains(&gx_f)
+                    || !(-10_000.0..=10_000.0).contains(&gz_f)
+                {
+                    return Err(json_err(
+                        StatusCode::BAD_REQUEST,
+                        "Inspection coordinates outside world grid bounds",
+                    ));
+                }
+                let Some(raw_tx) = min_tx.checked_add(gx_f as i32) else {
+                    return Err(json_err(StatusCode::BAD_REQUEST, "Tile X overflow"));
+                };
+                let Some(raw_ty) = max_ty.checked_sub(gz_f as i32) else {
+                    return Err(json_err(StatusCode::BAD_REQUEST, "Tile Y overflow"));
+                };
+                let Some(picked) = coords.iter().find(|c| c.1 == raw_tx && c.2 == raw_ty) else {
+                    return Ok(InspectedPointResponse {
+                        tile_id: String::new(),
+                        lat: None,
+                        lon: None,
+                        building: None,
+                        nearest_road: None,
+                    });
+                };
+                let lx = x - f64::from(picked.1 - min_tx) * ts;
+                let lz = z - f64::from(max_ty - picked.2) * ts;
+                (picked.0.clone(), picked.1, picked.2, lx, lz)
+            } else {
+                let picked = if req_tile == "__all__" {
+                    &coords[0]
+                } else {
+                    coords.iter().find(|c| c.0 == req_tile).ok_or_else(|| {
+                        json_err(
+                            StatusCode::NOT_FOUND,
+                            format!("Tile '{req_tile}' does not belong to project '{id}'"),
+                        )
+                    })?
+                };
+                if x < -20.0 || x > ts + 20.0 || z < -20.0 || z > ts + 20.0 {
+                    return Err(json_err(
+                        StatusCode::BAD_REQUEST,
+                        "Inspection coordinates outside active tile bounds",
+                    ));
+                }
+                (picked.0.clone(), picked.1, picked.2, x, z)
+            };
+
+            let tile_dir = resolve_contained_tile_dir(&ir_root, &resolved_tile)?;
+            let (buildings, roads) = read_tile_buildings_and_roads(&tile_dir).map_err(|_| {
+                json_err(
+                    StatusCode::NOT_FOUND,
+                    format!("Tile '{resolved_tile}' vector tables unavailable"),
+                )
+            })?;
+
+            let mut best_bld: Option<(f64, &BuildingFeature)> = None;
+            for b in &buildings {
+                if b.footprint_xy.len() < 3 {
+                    continue;
+                }
+                if point_in_poly_2d(local_x, local_z, &b.footprint_xy) {
+                    best_bld = Some((0.0, b));
+                    break;
+                }
+                let cx =
+                    b.footprint_xy.iter().map(|p| p[0]).sum::<f64>() / b.footprint_xy.len() as f64;
+                let cz =
+                    b.footprint_xy.iter().map(|p| p[1]).sum::<f64>() / b.footprint_xy.len() as f64;
+                let d = (local_x - cx).hypot(local_z - cz);
+                if d <= 36.0 && best_bld.is_none_or(|(bd, _)| d < bd) {
+                    best_bld = Some((d, b));
+                }
+            }
+
+            let building = best_bld.map(|(dist, b)| InspectedBuilding {
+                id: b.id,
+                name: b.name.clone(),
+                address: b.address.clone(),
+                use_kind: b.use_kind.clone(),
+                height_m: b.height_m,
+                floors: ((b.height_m / 3.3).round() as u32).max(1),
+                roof_shape: b.roof_shape.clone(),
+                material: b.material.clone(),
+                landmark: b.landmark,
+                distance_m: (dist * 10.0).round() / 10.0,
+            });
+
+            let mut best_road: Option<(f64, &RoadFeature)> = None;
+            for r in &roads {
+                if r.points_xyz.len() < 2 {
+                    continue;
+                }
+                let mut min_d = f64::INFINITY;
+                for w in r.points_xyz.windows(2) {
+                    let d = point_seg_dist_2d(local_x, local_z, w[0][0], w[0][2], w[1][0], w[1][2]);
+                    if d < min_d {
+                        min_d = d;
+                    }
+                }
+                if min_d <= 60.0 && best_road.is_none_or(|(bd, _)| min_d < bd) {
+                    best_road = Some((min_d, r));
+                }
+            }
+
+            let nearest_road = best_road.map(|(dist, r)| InspectedRoad {
+                id: r.id,
+                name: r.name.clone(),
+                route_ref: r.route_ref.clone(),
+                road_class: r.class.clone(),
+                lanes: r.lanes,
+                speed_kph: r.speed_kph,
+                surface: r.surface.clone(),
+                bridge_structure: r.bridge_structure.clone(),
+                distance_m: (dist * 10.0).round() / 10.0,
+            });
+
+            let (bbox, _) = read_project_bbox_and_route(&proj_dir);
+            let (lat, lon) = if let (Some(sw_lat), Some(sw_lon)) =
+                (manifest.origin_sw_lat, manifest.origin_sw_lon)
+            {
+                let span_lon = manifest
+                    .projection_span_lon_deg
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .unwrap_or_else(|| bbox.map_or(0.5, |b| (b[3] - b[1]).abs()));
+                let proj = LocalProjector::new_for_span(sw_lat, sw_lon, span_lon);
+                let scale_div = manifest.scale.divisor();
+                let wx = (f64::from(tx) * ts + local_x) * scale_div;
+                let wy = ((f64::from(ty) + 1.0) * ts - local_z) * scale_div;
+                let (la, lo) = proj.unproject(wx, wy);
+                (
+                    Some((la * 1e6).round() / 1e6),
+                    Some((lo * 1e6).round() / 1e6),
+                )
+            } else {
+                (None, None)
+            };
+
+            Ok(InspectedPointResponse {
+                tile_id: resolved_tile,
+                lat,
+                lon,
+                building,
+                nearest_road,
+            })
+        },
+    )
+    .await?;
+
+    Ok(Json(res))
+}
+
+async fn get_project_route_3d(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<Route3DQuery>,
+) -> Result<Json<Route3DResponse>, (StatusCode, Json<PluginEvent>)> {
+    if !is_safe_segment(&id) {
+        return Err(json_err(StatusCode::BAD_REQUEST, "Invalid project id"));
+    }
+    let req_tile = q.tile.clone().unwrap_or_else(|| "__all__".to_string());
+    if req_tile != "__all__" && parse_tile_id_strict(&req_tile).is_none() {
+        return Err(json_err(StatusCode::BAD_REQUEST, "Invalid tile id"));
+    }
+    let proj_dir = state.workspace_root.join("projects").join(&id);
+    let ir_root = proj_dir.join("ir/v1");
+
+    let res = spawn_preview_blocking(
+        preview_query_semaphore(),
+        "Route 3D worker panicked",
+        move || -> Result<Route3DResponse, (StatusCode, Json<PluginEvent>)> {
+            let manifest = read_manifest(&ir_root).map_err(|_| {
+                json_err(
+                    StatusCode::NOT_FOUND,
+                    format!("Built World IR not found for project '{id}'"),
+                )
+            })?;
+            if manifest.tiles.is_empty() {
+                return Ok(Route3DResponse {
+                    points: Vec::new(),
+                    source: "none",
+                });
+            }
+            if !manifest.tile_size_m.is_finite() || manifest.tile_size_m <= 0.0 {
+                return Err(json_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Invalid manifest tile_size_m",
+                ));
+            }
+
+            let mut coords: Vec<(String, i32, i32)> = Vec::with_capacity(manifest.tiles.len());
+            for tid in &manifest.tiles {
+                let Some((tx, ty)) = parse_tile_id_strict(tid) else {
+                    return Err(json_err(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("Manifest contains malformed tile id '{tid}'"),
+                    ));
+                };
+                coords.push((tid.clone(), tx, ty));
+            }
+            let min_tx = coords.iter().map(|c| c.1).min().unwrap_or(0);
+            let max_ty = coords.iter().map(|c| c.2).max().unwrap_or(0);
+            let ts = manifest.tile_size_m;
+            let is_stitched = req_tile == "__all__" && coords.len() > 1;
+            let (single_tid, single_tx, single_ty) = if req_tile == "__all__" {
+                (coords[0].0.clone(), coords[0].1, coords[0].2)
+            } else {
+                let picked = coords.iter().find(|c| c.0 == req_tile).ok_or_else(|| {
+                    json_err(
+                        StatusCode::NOT_FOUND,
+                        format!("Tile '{req_tile}' does not belong to project '{id}'"),
+                    )
+                })?;
+                (picked.0.clone(), picked.1, picked.2)
+            };
+
+            let (bbox, route_waypoints) = read_project_bbox_and_route(&proj_dir);
+            let mut elev_cache: HashMap<String, (u32, u32, Vec<f32>)> = HashMap::new();
+
+            // 1. If the project has valid saved OSRM route waypoints, project into GLB 3D space (capped <= 512 pts & <= 64 tiles)!
+            if let (Some(waypoints), Some(sw_lat), Some(sw_lon)) = (
+                route_waypoints.filter(|w| validate_route_waypoints(w).is_ok()),
+                manifest.origin_sw_lat,
+                manifest.origin_sw_lon,
+            ) {
+                let span_lon = manifest
+                    .projection_span_lon_deg
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .unwrap_or_else(|| bbox.map_or(0.5, |b| (b[3] - b[1]).abs()));
+                let proj = LocalProjector::new_for_span(sw_lat, sw_lon, span_lon);
+                let scale_div = manifest.scale.divisor();
+                let tile_span_m = ts * scale_div;
+                let mut pts_3d: Vec<[f32; 3]> = Vec::new();
+                for &[lat, lon] in &waypoints {
+                    if pts_3d.len() >= MAX_ROUTE_WAYPOINTS {
+                        break;
+                    }
+                    let (wx, wy) = proj.project(lat, lon);
+                    let tx_f = (wx / tile_span_m).floor();
+                    let ty_f = (wy / tile_span_m).floor();
+                    if !tx_f.is_finite()
+                        || !ty_f.is_finite()
+                        || !(-10_000.0..=10_000.0).contains(&tx_f)
+                        || !(-10_000.0..=10_000.0).contains(&ty_f)
+                    {
+                        continue;
+                    }
+                    let tx = tx_f as i32;
+                    let ty = ty_f as i32;
+                    if !is_stitched && (tx != single_tx || ty != single_ty) {
+                        continue;
+                    }
+                    let tid = TileCoord { tx, ty }.to_id();
+                    if !coords.iter().any(|c| c.0 == tid) {
+                        continue;
+                    }
+                    let local_x = (wx - f64::from(tx) * tile_span_m) / scale_div;
+                    let local_z = (tile_span_m - (wy - f64::from(ty) * tile_span_m)) / scale_div;
+                    if !elev_cache.contains_key(&tid)
+                        && elev_cache.len() < 64
+                        && let Ok(tdir) = resolve_contained_tile_dir(&ir_root, &tid)
+                        && let Ok(el) = read_tile_elevation(&tdir)
+                    {
+                        elev_cache.insert(tid.clone(), el);
+                    }
+                    let y = elev_cache.get(&tid).map_or(0.0, |(w, h, data)| {
+                        sample_elev_slice(*w, *h, data, ts, local_x, local_z)
+                    });
+                    let (gx, gz) = if is_stitched {
+                        (
+                            local_x + f64::from(tx - min_tx) * ts,
+                            local_z + f64::from(max_ty - ty) * ts,
+                        )
+                    } else {
+                        (local_x, local_z)
+                    };
+                    if let Some(last) = pts_3d.last()
+                        && (f64::from(last[0]) - gx).hypot(f64::from(last[2]) - gz) < 4.0
+                    {
+                        continue;
+                    }
+                    pts_3d.push([gx as f32, y, gz as f32]);
+                }
+                if pts_3d.len() >= 2 {
+                    return Ok(Route3DResponse {
+                        points: pts_3d,
+                        source: "route",
+                    });
+                }
+            }
+
+            // 2. Fallback for city/region builds without explicit waypoints: longest arterial spine (capped <= 512 pts)!
+            let (pick_tid, pick_tx, pick_ty) = if is_stitched {
+                let mid = &coords[coords.len() / 2];
+                (mid.0.clone(), mid.1, mid.2)
+            } else {
+                (single_tid, single_tx, single_ty)
+            };
+            let tile_dir = resolve_contained_tile_dir(&ir_root, &pick_tid)?;
+            if let Ok(roads) = read_tile_roads(&tile_dir) {
+                let best_road = roads
+                    .iter()
+                    .filter(|r| r.points_xyz.len() >= 2)
+                    .max_by(|a, b| {
+                        let score = |r: &RoadFeature| -> f64 {
+                            let len: f64 = r
+                                .points_xyz
+                                .windows(2)
+                                .map(|w| (w[1][0] - w[0][0]).hypot(w[1][2] - w[0][2]))
+                                .sum();
+                            let bonus = match r.class.as_str() {
+                                "motorway" | "trunk" | "primary" => 1.5,
+                                "secondary" => 1.25,
+                                _ => 1.0,
+                            };
+                            len * bonus
+                        };
+                        score(a).total_cmp(&score(b))
+                    });
+                if let Some(rd) = best_road {
+                    let off_x = if is_stitched {
+                        f64::from(pick_tx - min_tx) * ts
+                    } else {
+                        0.0
+                    };
+                    let off_z = if is_stitched {
+                        f64::from(max_ty - pick_ty) * ts
+                    } else {
+                        0.0
+                    };
+                    let raw_len = rd.points_xyz.len();
+                    let stride = (raw_len / MAX_ROUTE_WAYPOINTS).max(1);
+                    let mut pts: Vec<[f32; 3]> = rd
+                        .points_xyz
+                        .iter()
+                        .step_by(stride)
+                        .take(MAX_ROUTE_WAYPOINTS)
+                        .map(|p| [(p[0] + off_x) as f32, p[1] as f32, (p[2] + off_z) as f32])
+                        .collect();
+                    if let Some(last_raw) = rd.points_xyz.last()
+                        && pts.len() < MAX_ROUTE_WAYPOINTS
+                    {
+                        let last_pt = [
+                            (last_raw[0] + off_x) as f32,
+                            last_raw[1] as f32,
+                            (last_raw[2] + off_z) as f32,
+                        ];
+                        if pts.last() != Some(&last_pt) {
+                            pts.push(last_pt);
+                        }
+                    }
+                    if pts.len() >= 2 {
+                        return Ok(Route3DResponse {
+                            points: pts,
+                            source: "road_spine",
+                        });
+                    }
+                }
+            }
+
+            Ok(Route3DResponse {
+                points: Vec::new(),
+                source: "none",
+            })
+        },
+    )
+    .await?;
+
+    Ok(Json(res))
+}
+
+fn ensure_not_symlink_or_reparse_strict(
+    path: &std::path::Path,
+    expect_dir: bool,
+) -> Result<(), (StatusCode, Json<PluginEvent>)> {
+    let meta = std::fs::symlink_metadata(path).map_err(|e| {
+        json_err(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "Unable to inspect destination metadata '{}': {e}",
+                path.display()
+            ),
+        )
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(json_err(
+            StatusCode::BAD_REQUEST,
+            format!("Refusing to traverse symlink at '{}'", path.display()),
+        ));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(json_err(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "Refusing to traverse Windows reparse point at '{}'",
+                    path.display()
+                ),
+            ));
+        }
+    }
+    if expect_dir && !meta.is_dir() {
+        return Err(json_err(
+            StatusCode::BAD_REQUEST,
+            format!("Expected directory at '{}'", path.display()),
+        ));
+    }
+    if !expect_dir && !meta.is_file() {
+        return Err(json_err(
+            StatusCode::BAD_REQUEST,
+            format!("Expected regular file at '{}'", path.display()),
+        ));
+    }
+    Ok(())
+}
+
+/// Validates every existing path component from `base` down to `target` (fail-closed on metadata errors
+/// other than `NotFound`, rejecting symlinks, Windows reparse points, and non-directory intermediates).
+fn ensure_dir_chain_no_reparse(
+    base: &std::path::Path,
+    target: &std::path::Path,
+) -> Result<(), (StatusCode, Json<PluginEvent>)> {
+    let rel = target.strip_prefix(base).unwrap_or(target);
+    let mut cur = base.to_path_buf();
+    if let Err(e) = std::fs::symlink_metadata(&cur) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            return Err(json_err(
+                StatusCode::BAD_REQUEST,
+                format!("Cannot inspect '{}': {e}", cur.display()),
+            ));
+        }
+    } else {
+        ensure_not_symlink_or_reparse_strict(&cur, true)?;
+    }
+    for comp in rel.components() {
+        cur.push(comp);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(_) => ensure_not_symlink_or_reparse_strict(&cur, true)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(e) => {
+                return Err(json_err(
+                    StatusCode::BAD_REQUEST,
+                    format!("Cannot inspect '{}': {e}", cur.display()),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn write_file_exclusive(
+    path: &std::path::Path,
+    bytes: &[u8],
+) -> Result<(), (StatusCode, Json<PluginEvent>)> {
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|e| {
+            json_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to create '{}' exclusively: {e}", path.display()),
+            )
+        })?;
+    file.write_all(bytes).map_err(|e| {
+        json_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Failed to write '{}': {e}", path.display()),
+        )
+    })
+}
+
+/// Deterministic 24-bit SHA-256 disambiguated standalone ETS2/ATS career profile name:
+/// `WF_<prefix<=9>_<6-hex-sha256>` (<= 19 ASCII chars, paired with ownership marker checks).
+fn sanitize_profile_name(project_id: &str) -> String {
+    let prefix: String = project_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(9)
+        .collect();
+    let hash = hex::encode(Sha256::digest(project_id.as_bytes()));
+    let suffix = &hash[..6];
+    if prefix.is_empty() {
+        format!("WF_Map_{suffix}")
+    } else {
+        format!("WF_{prefix}_{suffix}")
+    }
+}
+
+async fn create_ets2_profile(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<GameTargetQuery>,
+) -> Result<Json<PluginEvent>, (StatusCode, Json<PluginEvent>)> {
+    if !is_safe_segment(&id) {
+        return Err(json_err(StatusCode::BAD_REQUEST, "Invalid project id"));
+    }
+    let game = parse_game_target(&q.game)?;
+    let export_dir = state
+        .workspace_root
+        .join("projects")
+        .join(&id)
+        .join("export");
+    let id_clone = id.clone();
+    let dlc_clone = q.dlc_mode.clone();
+    let perf_clone = q.perf_tier.clone();
+    let budget_opt = q.building_budget;
+    let docs_override = state.documents_dir_override.clone();
+
+    let (profile_name, profile_dir, dst_scs, map_module, preserved_existing) =
+        tokio::task::spawn_blocking(move || {
+            let (src_scs, expected_sha) = verify_scs_artifact_for_game(
+                &export_dir,
+                &id_clone,
+                game,
+                dlc_clone.as_deref(),
+                perf_clone.as_deref(),
+                budget_opt,
+            )?;
+            let _dest_guard = destination_mod_lock().lock().map_err(|_| {
+                json_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Destination lock poisoned",
+                )
+            })?;
+            let docs = resolve_documents_dir_opt(docs_override.as_deref())?;
+            let game_folder = if game == "ats" {
+                "American Truck Simulator"
+            } else {
+                "Euro Truck Simulator 2"
+            };
+            let game_home = docs.join(game_folder);
+            let mod_dir = game_home.join("mod");
+            let profiles_dir = game_home.join("profiles");
+
+            // 1. Fail-closed validation of ENTIRE destination hierarchy BEFORE mutating anything!
+            ensure_dir_chain_no_reparse(&docs, &mod_dir)?;
+            ensure_dir_chain_no_reparse(&docs, &profiles_dir)?;
+
+            let profile_name = sanitize_profile_name(&id_clone);
+            let hex_dir_name = hex::encode_upper(profile_name.as_bytes());
+            let profile_dir = profiles_dir.join(&hex_dir_name);
+            let map_module = format!("/map/{id_clone}.mbd");
+
+            // 2. Ownership & non-clobber check BEFORE installing/updating any mod archive!
+            let profile_exists = match std::fs::symlink_metadata(&profile_dir) {
+                Ok(_) => {
+                    ensure_not_symlink_or_reparse_strict(&profile_dir, true)?;
+                    true
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                Err(e) => {
+                    return Err(json_err(
+                        StatusCode::BAD_REQUEST,
+                        format!("Cannot inspect profile directory: {e}"),
+                    ));
+                }
+            };
+
+            if profile_exists {
+                let marker_path = profile_dir.join(".worldforge_profile.json");
+                ensure_not_symlink_or_reparse_strict(&marker_path, false).map_err(|_| {
+                    json_err(
+                        StatusCode::CONFLICT,
+                        format!(
+                            "Profile '{}' already exists and lacks a valid WorldForge ownership marker; refusing to touch it.",
+                            profile_name
+                        ),
+                    )
+                })?;
+                let marker_text = std::fs::read_to_string(&marker_path).map_err(|_| {
+                    json_err(
+                        StatusCode::CONFLICT,
+                        format!(
+                            "Profile '{}' ownership marker is unreadable; refusing to overwrite.",
+                            profile_name
+                        ),
+                    )
+                })?;
+                let marker_val: serde_json::Value =
+                    serde_json::from_str(&marker_text).map_err(|_| {
+                        json_err(
+                            StatusCode::CONFLICT,
+                            format!(
+                                "Profile '{}' ownership marker is corrupt; refusing to overwrite.",
+                                profile_name
+                            ),
+                        )
+                    })?;
+                let owned = marker_val.get("managed_by").and_then(|v| v.as_str())
+                    == Some("WorldForge")
+                    && marker_val.get("project_id").and_then(|v| v.as_str())
+                        == Some(id_clone.as_str())
+                    && marker_val.get("game").and_then(|v| v.as_str()) == Some(game);
+                if !owned {
+                    return Err(json_err(
+                        StatusCode::CONFLICT,
+                        format!(
+                            "Profile '{}' belongs to a different project/game; refusing to overwrite.",
+                            profile_name
+                        ),
+                    ));
+                }
+                // Existing WorldForge career for this exact project & game: NEVER reset profile.sii or saves!
+                // Only update the verified .scs mod archive safely.
+                let dst_scs = install_verified_scs_atomic(
+                    &src_scs,
+                    &expected_sha,
+                    &mod_dir,
+                    &id_clone,
+                    game,
+                )?;
+                return Ok((profile_name, profile_dir, dst_scs, map_module, true));
+            }
+
+            // 3. New profile: stage complete profile directory atomically via exclusive creation!
+            std::fs::create_dir_all(&profiles_dir).map_err(|e| {
+                json_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Failed to create profiles directory: {e}"),
+                )
+            })?;
+            ensure_not_symlink_or_reparse_strict(&profiles_dir, true)?;
+
+            let mut rand_bytes = [0u8; 6];
+            let _ = getrandom::fill(&mut rand_bytes);
+            let nonce = hex::encode(rand_bytes);
+            let stage_dir = profiles_dir.join(format!(".wf_stage_{hex_dir_name}_{nonce}"));
+            std::fs::create_dir(&stage_dir).map_err(|e| {
+                json_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Failed to reserve staging profile directory: {e}"),
+                )
+            })?;
+
+            let cleanup_stage = |dir: &std::path::Path| {
+                let _ = std::fs::remove_dir_all(dir);
+            };
+
+            if let Err(e) = std::fs::create_dir(stage_dir.join("save")) {
+                cleanup_stage(&stage_dir);
+                return Err(json_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Failed to create staged save directory: {e}"),
+                ));
+            }
+
+            let now_unix = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            let game_upper = game.to_uppercase();
+            let mod_entry = format!("{id_clone}_{game}|WorldForge ({game_upper}): {id_clone}");
+            let brand = if game == "ats" { "peterbilt" } else { "volvo" };
+            let profile_sii = format!(
+                "SiiNunit\n{{\nuser_profile : _nameless.wf.prof {{\n face: 0\n brand: {brand}\n map_path: \"{map_module}\"\n logo: logo_0\n company_name: \"WorldForge Logistics\"\n male: true\n cached_experience: 0\n cached_distance: 0\n user_data: 0\n active_mods: 1\n active_mods[0]: \"{mod_entry}\"\n customization: 0\n cached_stats: 0\n cached_discovery: 0\n version: 4\n online_user_name: \"\"\n online_password: \"\"\n profile_name: \"{profile_name}\"\n creation_time: {now_unix}\n save_time: {now_unix}\n}}\n}}\n"
+            );
+            let marker_json = serde_json::json!({
+                "managed_by": "WorldForge",
+                "version": "0.11.0",
+                "project_id": id_clone,
+                "game": game,
+                "profile_name": profile_name,
+                "map_path": map_module,
+                "mod_sha256": expected_sha,
+            })
+            .to_string();
+
+            if let Err(e) =
+                write_file_exclusive(&stage_dir.join("profile.sii"), profile_sii.as_bytes())
+                    .and_then(|_| {
+                        write_file_exclusive(
+                            &stage_dir.join("profile.bak.sii"),
+                            profile_sii.as_bytes(),
+                        )
+                    })
+                    .and_then(|_| {
+                        write_file_exclusive(
+                            &stage_dir.join(".worldforge_profile.json"),
+                            marker_json.as_bytes(),
+                        )
+                    })
+            {
+                cleanup_stage(&stage_dir);
+                return Err(e);
+            }
+
+            // 4. Back up any pre-existing mod so a concurrent profile rename conflict rolls back cleanly!
+            let dst_scs_path = mod_dir.join(format!("{id_clone}_{game}.scs"));
+            let had_prev_mod = dst_scs_path.exists();
+            let mod_backup_path = mod_dir.join(format!("{id_clone}_{game}.scs.prof_{nonce}.bak"));
+            if had_prev_mod {
+                ensure_not_symlink_or_reparse_strict(&dst_scs_path, false).inspect_err(|_| {
+                    cleanup_stage(&stage_dir);
+                })?;
+                if let Err(e) = std::fs::copy(&dst_scs_path, &mod_backup_path) {
+                    cleanup_stage(&stage_dir);
+                    return Err(json_err(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("Failed to back up existing mod before profile publish: {e}"),
+                    ));
+                }
+            }
+
+            let dst_scs = match install_verified_scs_atomic(
+                &src_scs,
+                &expected_sha,
+                &mod_dir,
+                &id_clone,
+                game,
+            ) {
+                Ok(p) => p,
+                Err(e) => {
+                    cleanup_stage(&stage_dir);
+                    let _ = std::fs::remove_file(&mod_backup_path);
+                    return Err(e);
+                }
+            };
+
+            if let Err(e) = std::fs::rename(&stage_dir, &profile_dir) {
+                cleanup_stage(&stage_dir);
+                if had_prev_mod && mod_backup_path.is_file() {
+                    let _ = std::fs::rename(&mod_backup_path, &dst_scs);
+                } else {
+                    let _ = std::fs::remove_file(&dst_scs);
+                    let _ = std::fs::remove_file(&mod_backup_path);
+                }
+                return Err(json_err(
+                    StatusCode::CONFLICT,
+                    format!(
+                        "Failed to publish profile directory '{}' (existing profile conflict or lock): {e}",
+                        profile_name
+                    ),
+                ));
+            }
+            let _ = std::fs::remove_file(&mod_backup_path);
+
+            Ok((profile_name, profile_dir, dst_scs, map_module, false))
+        })
+        .await
+        .map_err(|_| json_err(StatusCode::INTERNAL_SERVER_ERROR, "Profile worker panicked"))??;
+
+    let msg = if preserved_existing {
+        format!(
+            "Career profile '{}' already exists (preserved existing progress & saves); updated {} mod.",
+            profile_name,
+            game.to_uppercase()
+        )
+    } else {
+        format!(
+            "Created local {} career profile '{}' (Steam Cloud OFF, module {}) & installed mod.",
+            game.to_uppercase(),
+            profile_name,
+            map_module
+        )
+    };
+
+    Ok(Json(PluginEvent {
+        status: "ok".to_string(),
+        message: msg,
+        data: Some(serde_json::json!({
+            "profile_name": profile_name,
+            "profile_dir": profile_dir.to_string_lossy(),
+            "mod_path": dst_scs.to_string_lossy(),
+            "map_module": map_module,
+            "preserved_existing": preserved_existing,
+        })),
     }))
 }
 
@@ -3958,6 +5083,7 @@ async fn launch_ets2_editor(
     let dlc_clone = q.dlc_mode.clone();
     let perf_clone = q.perf_tier.clone();
     let budget_opt = q.building_budget;
+    let docs_override = state.documents_dir_override.clone();
 
     let ets2_exe = tokio::task::spawn_blocking(move || {
         let (src_scs, expected_sha) = verify_scs_artifact_for_game(
@@ -3968,13 +5094,20 @@ async fn launch_ets2_editor(
             perf_clone.as_deref(),
             budget_opt,
         )?;
-        let docs = resolve_documents_dir()?;
+        let _dest_guard = destination_mod_lock().lock().map_err(|_| {
+            json_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Destination lock poisoned",
+            )
+        })?;
+        let docs = resolve_documents_dir_opt(docs_override.as_deref())?;
         let game_folder = if game == "ats" {
             "American Truck Simulator"
         } else {
             "Euro Truck Simulator 2"
         };
         let mod_dir = docs.join(game_folder).join("mod");
+        ensure_dir_chain_no_reparse(&docs, &mod_dir)?;
         let _ = install_verified_scs_atomic(&src_scs, &expected_sha, &mod_dir, &id_clone, game)?;
 
         let exe = find_steam_game_exe(game).ok_or_else(|| {
@@ -4334,7 +5467,7 @@ async fn preview_world_glb(
         std::fs::create_dir_all(&preview_dir)?;
         let manifest = read_manifest(&ir_root)?;
         let mut h = Sha256::new();
-        h.update(b"world-glb-v0.4.0");
+        h.update(b"world-glb-v0.11.0");
         for tid in &manifest.tiles {
             h.update(tid.as_bytes());
             if let Ok(th) =
@@ -4642,5 +5775,114 @@ mod tests {
             slice_bbox[2] < 40.82,
             "budgeted corridor bbox must stay tight to selected tiles"
         );
+    }
+
+    #[test]
+    fn parse_tile_id_strict_rejects_negative_zero_and_malformed_ids() {
+        use super::parse_tile_id_strict;
+        assert_eq!(parse_tile_id_strict("t+0000+0000"), Some((0, 0)));
+        assert_eq!(parse_tile_id_strict("t-0001+0042"), Some((-1, 42)));
+        assert_eq!(parse_tile_id_strict("t-0000+0000"), None);
+        assert_eq!(parse_tile_id_strict("t+0000-0000"), None);
+        assert_eq!(parse_tile_id_strict("t-0000-0000"), None);
+        assert_eq!(parse_tile_id_strict("../t+0000+0000"), None);
+    }
+
+    #[tokio::test]
+    async fn preview_blocking_permit_survives_request_cancellation_and_bounds_active_workers() {
+        use super::spawn_preview_blocking;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        };
+
+        let sem = Arc::new(tokio::sync::Semaphore::new(4));
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new(AtomicBool::new(false));
+
+        // 1. Spawn 4 callers that acquire all 4 permits and block inside spawn_blocking
+        let mut first_batch = Vec::new();
+        for _ in 0..4 {
+            let sem_c = sem.clone();
+            let active_c = active.clone();
+            let max_c = max_active.clone();
+            let entered_c = entered.clone();
+            let rel_c = release.clone();
+            first_batch.push(tokio::spawn(async move {
+                spawn_preview_blocking(sem_c, "worker panicked", move || {
+                    let cur = active_c.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_c.fetch_max(cur, Ordering::SeqCst);
+                    entered_c.fetch_add(1, Ordering::SeqCst);
+                    while !rel_c.load(Ordering::SeqCst) {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    active_c.fetch_sub(1, Ordering::SeqCst);
+                    Ok(())
+                })
+                .await
+            }));
+        }
+
+        // Wait until all 4 blocking workers are actively running
+        for _ in 0..200 {
+            if entered.load(Ordering::SeqCst) == 4 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(entered.load(Ordering::SeqCst), 4);
+        assert_eq!(sem.available_permits(), 0);
+
+        // 2. Abort all 4 HTTP caller tasks while their blocking workers are still running!
+        for h in first_batch {
+            h.abort();
+            let _ = h.await;
+        }
+        // Permits MUST still be held by the running blocking workers (0 available!)
+        assert_eq!(
+            sem.available_permits(),
+            0,
+            "cancelling caller futures must not release semaphore permits while workers still run"
+        );
+
+        // 3. Launch 4 more callers; NONE may enter until the first batch finishes!
+        let mut second_batch = Vec::new();
+        for _ in 0..4 {
+            let sem_c = sem.clone();
+            let active_c = active.clone();
+            let max_c = max_active.clone();
+            let entered_c = entered.clone();
+            second_batch.push(tokio::spawn(async move {
+                spawn_preview_blocking(sem_c, "worker panicked", move || {
+                    let cur = active_c.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_c.fetch_max(cur, Ordering::SeqCst);
+                    entered_c.fetch_add(1, Ordering::SeqCst);
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                    active_c.fetch_sub(1, Ordering::SeqCst);
+                    Ok(())
+                })
+                .await
+            }));
+        }
+
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        assert_eq!(
+            entered.load(Ordering::SeqCst),
+            4,
+            "second batch must stay blocked while cancelled batch workers still run"
+        );
+        assert_eq!(max_active.load(Ordering::SeqCst), 4);
+
+        // 4. Release first batch; second batch completes and never exceeds 4 active workers!
+        release.store(true, Ordering::SeqCst);
+        for h in second_batch {
+            h.await.unwrap().unwrap();
+        }
+        assert_eq!(entered.load(Ordering::SeqCst), 8);
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+        assert_eq!(max_active.load(Ordering::SeqCst), 4);
+        assert_eq!(sem.available_permits(), 4);
     }
 }

@@ -44,7 +44,7 @@ fn hash_str(h: &mut Sha256, s: &str) {
 
 fn compute_tile_input_hash(manifest: &WorldManifest, input: &TileInput) -> String {
     let mut hasher = Sha256::new();
-    hash_str(&mut hasher, "wf-compiler-v0.9.0");
+    hash_str(&mut hasher, "wf-compiler-v0.11.0");
     hash_str(&mut hasher, &manifest.schema_version);
     hash_str(&mut hasher, &format!("{:?}", manifest.scale));
     hash_str(&mut hasher, &format!("{:?}", manifest.preset));
@@ -76,6 +76,9 @@ fn compute_tile_input_hash(manifest: &WorldManifest, input: &TileInput) -> Strin
         hasher.update(r.width_m.to_le_bytes());
         hash_str(&mut hasher, &r.surface);
         hasher.update(r.speed_kph.to_le_bytes());
+        hash_str(&mut hasher, &r.name);
+        hash_str(&mut hasher, &r.route_ref);
+        hash_str(&mut hasher, &r.bridge_structure);
         hasher.update((r.points_xyz.len() as u64).to_le_bytes());
         for pt in &r.points_xyz {
             for c in pt {
@@ -110,6 +113,8 @@ fn compute_tile_input_hash(manifest: &WorldManifest, input: &TileInput) -> Strin
         hash_str(&mut hasher, &b.roof_color);
         hash_str(&mut hasher, &b.material);
         hash_str(&mut hasher, &b.use_kind);
+        hash_str(&mut hasher, &b.name);
+        hash_str(&mut hasher, &b.address);
         hasher.update([u8::from(b.landmark)]);
         hasher.update((b.footprint_xy.len() as u64).to_le_bytes());
         for pt in &b.footprint_xy {

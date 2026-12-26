@@ -218,7 +218,10 @@ fn build_i3d_building_meshes(
         let u = (cx_raw / world_w).clamp(0.0, 1.0);
         let v = (cz_raw / world_d).clamp(0.0, 1.0);
         let gy = (sample_bilinear(rasters, u, v) - min_e).max(0.0);
-        let ry = gy + b.height_m.max(3.5);
+        let h_m = b.height_m.max(3.5);
+        let min_h = b.min_height_m.clamp(0.0, (h_m - 1.5).max(0.0));
+        let by = gy + min_h;
+        let ry = gy + h_m;
         let tx = cx_raw * scale_x - terrain_half;
         let tz = cz_raw * scale_z - terrain_half;
         anchors.push((b.id, tx, gy, tz));
@@ -233,31 +236,97 @@ fn build_i3d_building_meshes(
             let len = dx.hypot(dz).max(1e-4);
             let nrm = [-dz / len, 0.0, dx / len];
             walls.push_quad(
-                [p0[0] as f32, gy, p0[1] as f32],
-                [p1[0] as f32, gy, p1[1] as f32],
+                [p0[0] as f32, by, p0[1] as f32],
+                [p1[0] as f32, by, p1[1] as f32],
                 [p1[0] as f32, ry, p1[1] as f32],
                 [p0[0] as f32, ry, p0[1] as f32],
                 nrm,
             );
         }
 
-        // Earcut-triangulated 3D roof cap
-        let mut flat = Vec::with_capacity(n * 2);
-        for pt in &ring {
-            flat.push(pt[0]);
-            flat.push(pt[1]);
-        }
-        if let Ok(tris) = earcutr::earcut(&flat, &[], 2) {
-            let rbase = roofs.verts.len();
-            for pt in &ring {
-                roofs
-                    .verts
-                    .push(([pt[0] as f32, ry, pt[1] as f32], [0.0, 1.0, 0.0]));
+        // Pitched pyramidal/domed roof ONLY on strictly convex footprints (with true sloped normals!), else Earcut flat cap
+        let rs_l = b.roof_shape.to_ascii_lowercase();
+        let peaked = matches!(
+            rs_l.as_str(),
+            "gabled" | "gable" | "hipped" | "pyramidal" | "dome" | "onion"
+        );
+        let is_convex = {
+            let mut sign = 0.0f64;
+            let mut ok = n >= 3;
+            for i in 0..n {
+                let a = ring[i];
+                let bb = ring[(i + 1) % n];
+                let c = ring[(i + 2) % n];
+                let cross = (bb[0] - a[0]) * (c[1] - bb[1]) - (bb[1] - a[1]) * (c[0] - bb[0]);
+                if cross.abs() > 1e-6 {
+                    if sign == 0.0 {
+                        sign = cross;
+                    } else if sign * cross < 0.0 {
+                        ok = false;
+                        break;
+                    }
+                }
             }
-            for tri in tris.as_chunks::<3>().0 {
-                roofs
-                    .tris
-                    .push([rbase + tri[0], rbase + tri[2], rbase + tri[1]]);
+            ok && sign != 0.0
+        };
+        if peaked && n <= 12 && is_convex {
+            let r_max = ring
+                .iter()
+                .map(|p| (p[0] - tx).hypot(p[1] - tz) as f32)
+                .fold(0.0f32, f32::max);
+            let peak_y = ry + (r_max * 0.35).clamp(1.4, 8.5);
+            let apex = [tx as f32, peak_y, tz as f32];
+            for i in 0..n {
+                let p0 = ring[i];
+                let p1 = ring[(i + 1) % n];
+                let a = [p0[0] as f32, ry, p0[1] as f32];
+                let bb = [p1[0] as f32, ry, p1[1] as f32];
+                let ux = bb[0] - a[0];
+                let uy = bb[1] - a[1];
+                let uz = bb[2] - a[2];
+                let vx = apex[0] - a[0];
+                let vy = apex[1] - a[1];
+                let vz = apex[2] - a[2];
+                let mut nx = uy * vz - uz * vy;
+                let mut ny = uz * vx - ux * vz;
+                let mut nz = ux * vy - uy * vx;
+                let nlen = (nx * nx + ny * ny + nz * nz).sqrt();
+                let nrm = if nlen > 1e-6 {
+                    nx /= nlen;
+                    ny /= nlen;
+                    nz /= nlen;
+                    if ny < 0.0 {
+                        [-nx, -ny, -nz]
+                    } else {
+                        [nx, ny, nz]
+                    }
+                } else {
+                    [0.0, 1.0, 0.0]
+                };
+                let rb = roofs.verts.len();
+                roofs.verts.push((a, nrm));
+                roofs.verts.push((bb, nrm));
+                roofs.verts.push((apex, nrm));
+                roofs.tris.push([rb, rb + 1, rb + 2]);
+            }
+        } else {
+            let mut flat = Vec::with_capacity(n * 2);
+            for pt in &ring {
+                flat.push(pt[0]);
+                flat.push(pt[1]);
+            }
+            if let Ok(tris) = earcutr::earcut(&flat, &[], 2) {
+                let rbase = roofs.verts.len();
+                for pt in &ring {
+                    roofs
+                        .verts
+                        .push(([pt[0] as f32, ry, pt[1] as f32], [0.0, 1.0, 0.0]));
+                }
+                for tri in tris.as_chunks::<3>().0 {
+                    roofs
+                        .tris
+                        .push([rbase + tri[0], rbase + tri[2], rbase + tri[1]]);
+                }
             }
         }
     }
@@ -494,7 +563,7 @@ pub fn export_fs25_zip(ir_root: &Path, out_zip: &Path, mod_name: &str) -> Result
         r#"<?xml version="1.0" encoding="utf-8" standalone="no" ?>
 <modDesc descVersion="95">
     <author>WorldForge</author>
-    <version>0.10.0.0</version>
+    <version>0.11.0.0</version>
     <title>
         <en>WorldForge: {safe_name}</en>
     </title>

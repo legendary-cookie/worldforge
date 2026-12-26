@@ -74,6 +74,8 @@ internal static class ProceduralBuildingGenerator
 
     private const string NightWindowMatName = "wf_windows_night";
     private const string NeonSignMatName = "wf_neon_sign";
+    private const string BillboardLedMatName = "wf_billboard_led";
+    private const string GantrySignMatName = "wf_gantry_sign";
     private const string BeaconRedMatName = "wf_beacon_red";
     private const string AwningMatName = "wf_awning";
     private const string TrimMetalMatName = "wf_trim_metal";
@@ -156,6 +158,14 @@ internal static class ProceduralBuildingGenerator
             // Dusk/Night vertical neon & LED commercial signage (Times Sq / Shibuya / Orchard Rd!)
             var neonRgba = PaintNeonSignTexture512();
             WriteNightLightmapDdsAndTobjAndMat(_customModelDir, NeonSignMatName, neonRgba, 512, 512, luminanceOutput: 68f);
+
+            // Dusk/Night Times Sq / Shibuya rooftop mega-LED billboard screens (1024x512 glowing commercial media!)
+            var billboardRgba = PaintBillboardLedTexture1024();
+            WriteNightLightmapDdsAndTobjAndMat(_customModelDir, BillboardLedMatName, billboardRgba, 1024, 512, luminanceOutput: 76f);
+
+            // Overhead motorway directional gantry sign face (1024x512 DXT5 crisp highway shields & lane arrows!)
+            var gantryRgba = PaintGantrySignTexture1024();
+            WriteDxt5DdsAndTobjAndMat(_customModelDir, GantrySignMatName, gantryRgba, 1024, 512, shininess: 22f, spec: 0.22f);
 
             // Crimson skyscraper aviation obstruction beacon (eut2.lightmap.night.rfx)
             var beaconRgba = PaintBeaconRedTexture64();
@@ -695,6 +705,8 @@ internal static class ProceduralBuildingGenerator
                 var awningPiece = builder.GetOrAddPiece(awningMat);
                 var nightPiece = emitNight ? builder.GetOrAddPiece($"/model/wf_custom/{NightWindowMatName}.mat") : null;
                 var neonPiece = emitNight ? builder.GetOrAddPiece($"/model/wf_custom/{NeonSignMatName}.mat") : null;
+                var billboardPiece = emitNight && cand.HeightM >= 18f && cand.DistToRoad <= 48f
+                    ? builder.GetOrAddPiece($"/model/wf_custom/{BillboardLedMatName}.mat") : null;
                 var beaconPiece = cand.HeightM >= 80f ? builder.GetOrAddPiece($"/model/wf_custom/{BeaconRedMatName}.mat") : null;
 
                 var offsetInBlock = new Vector3(
@@ -709,6 +721,7 @@ internal static class ProceduralBuildingGenerator
                     awningPiece,
                     nightPiece,
                     neonPiece,
+                    billboardPiece,
                     beaconPiece,
                     cand.LocalPoly,
                     offsetInBlock,
@@ -809,10 +822,16 @@ internal static class ProceduralBuildingGenerator
         var raw = (b.RoofShape ?? "").Trim().ToLowerInvariant();
         if (raw is "gabled" or "gable" or "pitched") return "gabled";
         if (raw is "hipped" or "half-hipped" or "mansard") return "hipped";
-        if (raw is "pyramidal" or "dome" or "onion" or "cone" or "tent") return "pyramidal";
+        if (raw is "dome" or "half-dome") return "dome";
+        if (raw is "onion") return "onion";
+        if (raw is "round" or "vault" or "arched" or "barrel") return "vault";
+        if (raw is "skillion" or "lean_to" or "mono-pitch") return "skillion";
+        if (raw is "pyramidal" or "cone" or "tent") return "pyramidal";
         if (raw == "flat" && heightM >= 11f) return "flat";
 
         var use = (b.UseKind ?? "").ToLowerInvariant();
+        if (use is "mosque" or "temple" or "museum" or "opera" or "theatre") return "dome";
+        if (use is "station" or "train_station" or "stadium") return "vault";
         if (use is "church" or "cathedral" or "chapel" or "tower") return "pyramidal";
         if (b.MinHeightM < 0.5f && heightM <= 11.5f && vertCount is >= 3 and <= 8
             && use is not ("industrial" or "warehouse" or "commercial" or "supermarket" or "office" or "apartments"))
@@ -972,6 +991,7 @@ internal static class ProceduralBuildingGenerator
         Piece awningPiece,
         Piece? nightPiece,
         Piece? neonPiece,
+        Piece? billboardPiece,
         Piece? beaconPiece,
         List<Vector2> poly,
         Vector3 offset,
@@ -1325,6 +1345,130 @@ internal static class ProceduralBuildingGenerator
                 builtPitched = true;
             }
         }
+        else if (roofShape == "skillion" && poly.Count == 4)
+        {
+            var e01 = Vector2.Distance(poly[0], poly[1]);
+            var e12 = Vector2.Distance(poly[1], poly[2]);
+            Vector2 p0, p1, p2, p3;
+            if (e01 >= e12) { p0 = poly[0]; p1 = poly[1]; p2 = poly[2]; p3 = poly[3]; }
+            else { p0 = poly[1]; p1 = poly[2]; p2 = poly[3]; p3 = poly[0]; }
+            var spanLen = 0.5f * (Vector2.Distance(p0, p1) + Vector2.Distance(p3, p2));
+            var spanWid = 0.5f * (Vector2.Distance(p1, p2) + Vector2.Distance(p3, p0));
+            if (spanLen >= 3f && spanWid >= 3f)
+            {
+                var rise = Math.Clamp(spanWid * 0.22f, 1.4f, 4.5f);
+                var v0 = offset + new Vector3(p0.X, topY, p0.Y);
+                var v1 = offset + new Vector3(p1.X, topY, p1.Y);
+                var v2 = offset + new Vector3(p2.X, topY + rise, p2.Y);
+                var v3 = offset + new Vector3(p3.X, topY + rise, p3.Y);
+                var v2b = offset + new Vector3(p2.X, topY, p2.Y);
+                var v3b = offset + new Vector3(p3.X, topY, p3.Y);
+                AddQuadCw(roofPiece, v0, v1, v2, v3, ComputeUpwardNormal(v0, v1, v2),
+                    new(0, 0), new(spanLen / 4f, 0), new(spanLen / 4f, spanWid / 4f), new(0, spanWid / 4f), roofTint);
+                var backN = Vector3.Normalize(new Vector3(p3.Y - p2.Y, 0f, -(p3.X - p2.X)));
+                AddQuadCw(wallPiece, v2b, v3b, v3, v2, backN, new(0, 1), new(spanLen / 6f, 1), new(spanLen / 6f, 0.5f), new(0, 0.5f), wallTint);
+                var gN1 = Vector3.Normalize(new Vector3(p0.Y - p3.Y, 0f, -(p0.X - p3.X)));
+                var gN2 = Vector3.Normalize(new Vector3(p2.Y - p1.Y, 0f, -(p2.X - p1.X)));
+                AddTriCw(wallPiece, v3b, v0, v3, gN1, new(0, 1), new(spanWid / 6f, 1), new(0, 0.5f), wallTint);
+                AddTriCw(wallPiece, v1, v2b, v2, gN2, new(0, 1), new(spanWid / 6f, 1), new(spanWid / 6f, 0.5f), wallTint);
+                builtPitched = true;
+            }
+        }
+        else if (roofShape == "vault" && poly.Count == 4)
+        {
+            var e01 = Vector2.Distance(poly[0], poly[1]);
+            var e12 = Vector2.Distance(poly[1], poly[2]);
+            Vector2 p0, p1, p2, p3;
+            if (e01 >= e12) { p0 = poly[0]; p1 = poly[1]; p2 = poly[2]; p3 = poly[3]; }
+            else { p0 = poly[1]; p1 = poly[2]; p2 = poly[3]; p3 = poly[0]; }
+            var spanLen = 0.5f * (Vector2.Distance(p0, p1) + Vector2.Distance(p3, p2));
+            var spanWid = 0.5f * (Vector2.Distance(p1, p2) + Vector2.Distance(p3, p0));
+            if (spanLen >= 4f && spanWid >= 4f)
+            {
+                var archH = Math.Clamp(spanWid * 0.32f, 2.0f, 8.5f);
+                const int segs = 6;
+                for (var si = 0; si < segs; si++)
+                {
+                    var t0 = si / (float)segs;
+                    var t1 = (si + 1) / (float)segs;
+                    var y0 = topY + MathF.Sin(t0 * MathF.PI) * archH;
+                    var y1 = topY + MathF.Sin(t1 * MathF.PI) * archH;
+                    var a0 = Vector2.Lerp(p0, p3, t0);
+                    var b0 = Vector2.Lerp(p1, p2, t0);
+                    var a1 = Vector2.Lerp(p0, p3, t1);
+                    var b1 = Vector2.Lerp(p1, p2, t1);
+                    var va0 = offset + new Vector3(a0.X, y0, a0.Y);
+                    var vb0 = offset + new Vector3(b0.X, y0, b0.Y);
+                    var vb1 = offset + new Vector3(b1.X, y1, b1.Y);
+                    var va1 = offset + new Vector3(a1.X, y1, a1.Y);
+                    AddQuadCw(roofPiece, va0, vb0, vb1, va1, ComputeUpwardNormal(va0, vb0, va1),
+                        new(0, t0 * 2f), new(spanLen / 5f, t0 * 2f), new(spanLen / 5f, t1 * 2f), new(0, t1 * 2f), roofTint);
+                }
+                // Close both barrel-vault gable ends with recessed architectural wall triangles
+                var cA = offset + new Vector3((p0.X + p3.X) * 0.5f, topY, (p0.Y + p3.Y) * 0.5f);
+                var cB = offset + new Vector3((p1.X + p2.X) * 0.5f, topY, (p1.Y + p2.Y) * 0.5f);
+                var endN1 = Vector3.Normalize(new Vector3(p0.Y - p3.Y, 0f, -(p0.X - p3.X)));
+                var endN2 = -endN1;
+                for (var si = 0; si < segs; si++)
+                {
+                    var t0 = si / (float)segs; var t1 = (si + 1) / (float)segs;
+                    var y0 = topY + MathF.Sin(t0 * MathF.PI) * archH;
+                    var y1 = topY + MathF.Sin(t1 * MathF.PI) * archH;
+                    var a0 = Vector2.Lerp(p0, p3, t0); var a1 = Vector2.Lerp(p0, p3, t1);
+                    var b0 = Vector2.Lerp(p1, p2, t0); var b1 = Vector2.Lerp(p1, p2, t1);
+                    AddTriCw(wallPiece, cA, offset + new Vector3(a0.X, y0, a0.Y), offset + new Vector3(a1.X, y1, a1.Y), endN1, new(0.5f, 1), new(t0, 0.3f), new(t1, 0.3f), wallTint);
+                    AddTriCw(wallPiece, cB, offset + new Vector3(b1.X, y1, b1.Y), offset + new Vector3(b0.X, y0, b0.Y), endN2, new(0.5f, 1), new(t1, 0.3f), new(t0, 0.3f), wallTint);
+                }
+                builtPitched = true;
+            }
+        }
+        else if (roofShape is "dome" or "onion" && PointInPolygon2D(Vector2.Zero, poly))
+        {
+            // Flat base deck + 8-sided multi-ring geodesic hemisphere/onion dome + cupola lantern!
+            var baseTris = TriangulateSimplePolygon(poly);
+            foreach (var (ia, ib, ic) in baseTris)
+            {
+                AddTriCw(roofPiece,
+                    offset + new Vector3(poly[ia].X, topY, poly[ia].Y),
+                    offset + new Vector3(poly[ib].X, topY, poly[ib].Y),
+                    offset + new Vector3(poly[ic].X, topY, poly[ic].Y),
+                    Vector3.UnitY,
+                    new(poly[ia].X / 8f, poly[ia].Y / 8f), new(poly[ib].X / 8f, poly[ib].Y / 8f), new(poly[ic].X / 8f, poly[ic].Y / 8f), roofTint);
+            }
+            var domeR = Math.Clamp(PolygonEdgeDistanceToOrigin(poly) * 0.82f, 2.5f, 16.0f);
+            var domeH = roofShape == "onion" ? domeR * 1.35f : domeR * 0.92f;
+            const int sides = 8;
+            const int rings = 4;
+            float[] rProf = roofShape == "onion" ? [0.85f, 1.06f, 0.72f, 0.24f, 0.0f] : [1.0f, 0.90f, 0.66f, 0.32f, 0.0f];
+            float[] hProf = [0.0f, 0.28f, 0.58f, 0.84f, 1.0f];
+            var domeTint = roofShape == "onion" ? Color.FromArgb(255, 166, 144, 96) : roofTint;
+            for (var ri = 0; ri < rings; ri++)
+            {
+                var r0 = domeR * rProf[ri]; var r1 = domeR * rProf[ri + 1];
+                var y0 = topY + domeH * hProf[ri]; var y1 = topY + domeH * hProf[ri + 1];
+                for (var si = 0; si < sides; si++)
+                {
+                    var a0 = si * (MathF.PI * 2f / sides);
+                    var a1 = (si + 1) * (MathF.PI * 2f / sides);
+                    var p00 = offset + new Vector3(MathF.Cos(a0) * r0, y0, MathF.Sin(a0) * r0);
+                    var p10 = offset + new Vector3(MathF.Cos(a1) * r0, y0, MathF.Sin(a1) * r0);
+                    if (ri == rings - 1)
+                    {
+                        var apex = offset + new Vector3(0f, y1, 0f);
+                        AddTriCw(roofPiece, p00, p10, apex, ComputeRadialOutwardNormal(p00, p10, apex, offset), new(0, 0), new(1, 0), new(0.5f, 1), domeTint);
+                    }
+                    else
+                    {
+                        var p01 = offset + new Vector3(MathF.Cos(a0) * r1, y1, MathF.Sin(a0) * r1);
+                        var p11 = offset + new Vector3(MathF.Cos(a1) * r1, y1, MathF.Sin(a1) * r1);
+                        AddQuadCw(roofPiece, p00, p10, p11, p01, ComputeRadialOutwardNormal(p00, p10, p01, offset), new(0, 0), new(1, 0), new(1, 1), new(0, 1), domeTint);
+                    }
+                }
+            }
+            // Cupola lantern spire atop dome
+            AddBox(trimPiece, offset + new Vector3(0f, topY + domeH - 0.3f, 0f), MathF.Max(0.45f, domeR * 0.14f), MathF.Max(1.8f, domeH * 0.28f), MathF.Max(0.45f, domeR * 0.14f), trimCol, AddQuadCw);
+            builtPitched = true;
+        }
         else if (roofShape == "pyramidal" && PointInPolygon2D(Vector2.Zero, poly))
         {
             var maxR = poly.Max(p => p.Length());
@@ -1432,6 +1576,37 @@ internal static class ProceduralBuildingGenerator
                             AddTriCw(roofPiece, c3, c0, apex, ComputeUpwardNormal(c3, c0, apex), new(0, 0), new(1, 0), new(0.5f, 1), roofTint);
                         }
                     }
+                    // Times Square / Shibuya / Orchard Rooftop Glowing Mega-LED Commercial Billboard!
+                    if (billboardPiece is not null && hasRoadDir && edgeDist >= 4.5f && topY is >= 18f and <= 75f
+                        && wallPack is "us_glass" or "us_modern_office" or "asian_shop" or "us_brick" or "tropical"
+                        && ((regionZone == "asia" ? (seedId % 4UL == 0) : (seedId % 6UL == 0))))
+                    {
+                        var bFwd = new Vector3(toRoad2D.X, 0f, toRoad2D.Y);
+                        var bSide = new Vector3(-toRoad2D.Y, 0f, toRoad2D.X);
+                        var halfW = Math.Clamp(edgeDist * 0.62f, 2.8f, 6.2f);
+                        var bH = Math.Clamp(halfW * 0.92f, 3.2f, 5.8f);
+                        var baseP = offset + new Vector3(0f, topY + 0.7f, 0f);
+                        // Twin steel rooftop support struts + dark daytime cabinet back + vibrant LED face
+                        AddBox(trimPiece, baseP + bSide * (halfW * 0.65f), 0.18f, bH + 0.6f, 0.18f, Color.FromArgb(255, 68, 72, 78), AddQuadCw);
+                        AddBox(trimPiece, baseP - bSide * (halfW * 0.65f), 0.18f, bH + 0.6f, 0.18f, Color.FromArgb(255, 68, 72, 78), AddQuadCw);
+                        var frameY0 = topY + 1.3f;
+                        var frameY1 = frameY0 + bH;
+                        var pBL = offset - bSide * halfW + new Vector3(0, frameY0, 0);
+                        var pBR = offset + bSide * halfW + new Vector3(0, frameY0, 0);
+                        var pTR = offset + bSide * halfW + new Vector3(0, frameY1, 0);
+                        var pTL = offset - bSide * halfW + new Vector3(0, frameY1, 0);
+                        var backShift = -bFwd * 0.24f;
+                        var darkCab = Color.FromArgb(255, 58, 62, 70);
+                        AddQuadCw(trimPiece, pBL, pBR, pTR, pTL, bFwd, new(0, 0), new(1, 0), new(1, 1), new(0, 1), darkCab);
+                        AddQuadCw(trimPiece, pBR + backShift, pBL + backShift, pTL + backShift, pTR + backShift, -bFwd, new(0, 0), new(1, 0), new(1, 1), new(0, 1), darkCab);
+                        var panelIdx = (int)((seedId >> 7) & 1UL);
+                        var u0B = panelIdx * 0.5f;
+                        var u1B = u0B + 0.5f;
+                        var glowOff = bFwd * 0.05f;
+                        AddQuadCw(billboardPiece, pBL + glowOff, pBR + glowOff, pTR + glowOff, pTL + glowOff, bFwd,
+                            new(u0B, 1), new(u1B, 1), new(u1B, 0), new(u0B, 0), nightCol);
+                        neonsAdded++;
+                    }
                 }
             }
         }
@@ -1458,11 +1633,379 @@ internal static class ProceduralBuildingGenerator
         var awningPiece = builder.GetOrAddPiece($"/model/wf_custom/{AwningMatName}.mat");
         var nightPiece = emitNightGlow ? builder.GetOrAddPiece($"/model/wf_custom/{NightWindowMatName}.mat") : null;
         var (added, _, _, _) = AppendBuildingToPieces(
-            wallPiece, roofPiece, trimPiece, awningPiece, nightPiece, null, null,
+            wallPiece, roofPiece, trimPiece, awningPiece, nightPiece, null, null, null,
             poly, Vector3.Zero, Vector2.Zero, 100f, Vector2.Zero, null,
             minHeightM, heightM, roofShape, "eu_classic", "europe", wallTint, roofTint, 1UL);
         if (!added) return null;
         return builder.Build();
+    }
+
+    /// <summary>
+    /// v0.11.0 Iconic Procedural 3D Bridge Superstructures (Zero DLCs, Collision = false, 8m+ Clear Truck Headroom!):
+    /// Detects OSM suspension, cable-stayed, arch &amp; major water-crossing bridges and emits native .pmd/.pmg
+    /// twin pylon towers, sweeping parabolic steel main cables, vertical hanger rods, tied-arch ribs &amp; aviation beacons!
+    /// </summary>
+    public static int BuildIconicBridgeSuperstructures(
+        Map map,
+        CustomAssetRegistry registry,
+        Dictionary<ulong, string> roadBridgeStructures,
+        HashSet<ulong> bridgeRoadUids,
+        LivingCityBuilder.RoadSpatialIndex roadIndex,
+        HashSet<string> outUniqueModels,
+        HashSet<string> outUniqueLookVariants)
+    {
+        if (bridgeRoadUids.Count == 0) return 0;
+        registry.EnsureSharedMaterialsWritten();
+
+        var bridgeRoads = map.MapItems.Values.OfType<Road>()
+            .Where(r => bridgeRoadUids.Contains(r.Uid))
+            .ToList();
+        if (bridgeRoads.Count == 0) return 0;
+
+        // Group connected bridge road segments into continuous bridge spans
+        var visited = new HashSet<ulong>();
+        var bridgesBuilt = 0;
+        var steelCol = Color.FromArgb(255, 136, 142, 150);
+        var stoneCol = Color.FromArgb(255, 156, 148, 134);
+        var cableCol = Color.FromArgb(255, 88, 94, 102);
+        var beaconCol = Color.FromArgb(255, 128, 128, 128);
+
+        foreach (var seed in bridgeRoads)
+        {
+            if (bridgesBuilt >= 16) break;
+            if (!visited.Add(seed.Uid)) continue;
+
+            var chain = new List<Road> { seed };
+            var queue = new Queue<Road>();
+            queue.Enqueue(seed);
+            while (queue.Count > 0 && chain.Count < 12)
+            {
+                var cur = queue.Dequeue();
+                foreach (var nb in new[] { cur.Node.BackwardItem, cur.Node.ForwardItem, cur.ForwardNode.BackwardItem, cur.ForwardNode.ForwardItem })
+                {
+                    if (nb is Road nr && bridgeRoadUids.Contains(nr.Uid) && visited.Add(nr.Uid))
+                    {
+                        chain.Add(nr);
+                        queue.Enqueue(nr);
+                    }
+                }
+            }
+
+            // Evaluate Hermite-sampled road spline points along EVERY segment in the bridge chain so
+            // curved ramps/viaducts (even curved single-segment bridges!) are accurately detected and rejected!
+            var sampledPts = new List<Vector3>(chain.Count * 5);
+            foreach (var r in chain)
+            {
+                sampledPts.Add(r.Node.Position);
+                sampledPts.Add(ScsMapBuilder.EvaluateRoadSpline(r, 0.25f).Pos);
+                sampledPts.Add(ScsMapBuilder.EvaluateRoadSpline(r, 0.50f).Pos);
+                sampledPts.Add(ScsMapBuilder.EvaluateRoadSpline(r, 0.75f).Pos);
+                sampledPts.Add(r.ForwardNode.Position);
+            }
+            Vector3 pA = sampledPts[0], pB = sampledPts[0];
+            var maxDist = 0f;
+            for (var i = 0; i < sampledPts.Count; i++)
+            {
+                for (var j = i + 1; j < sampledPts.Count; j++)
+                {
+                    var d = Vector2.Distance(new Vector2(sampledPts[i].X, sampledPts[i].Z), new Vector2(sampledPts[j].X, sampledPts[j].Z));
+                    if (d > maxDist) { maxDist = d; pA = sampledPts[i]; pB = sampledPts[j]; }
+                }
+            }
+            if (maxDist < 34f) continue;
+
+            var dir2 = Vector2.Normalize(new Vector2(pB.X - pA.X, pB.Z - pA.Z));
+            var perp2 = new Vector2(-dir2.Y, dir2.X);
+            var pA2 = new Vector2(pA.X, pA.Z);
+            var maxLatDev = 0f;
+            foreach (var pt in sampledPts)
+            {
+                var rel = new Vector2(pt.X, pt.Z) - pA2;
+                var lat = MathF.Abs(Vector2.Dot(rel, perp2));
+                if (lat > maxLatDev) maxLatDev = lat;
+            }
+            if (maxLatDev > 5.0f) continue;
+
+            // Sample actual Hermite-evaluated road deck elevation along the bridge chain!
+            float SampleChainDeckY(float u)
+            {
+                var targetProj = u * maxDist;
+                float bestY = pA.Y + (pB.Y - pA.Y) * u;
+                float bestDiff = float.MaxValue;
+                foreach (var pt in sampledPts)
+                {
+                    var proj = Vector2.Dot(new Vector2(pt.X, pt.Z) - pA2, dir2);
+                    var diff = MathF.Abs(proj - targetProj);
+                    if (diff < bestDiff)
+                    {
+                        bestDiff = diff;
+                        bestY = pt.Y;
+                    }
+                }
+                return bestY;
+            }
+
+            // Explicit OSM bridge:structure tag takes precedence over span-length heuristics!
+            var explicitStruct = chain
+                .Select(r => roadBridgeStructures.GetValueOrDefault(r.Uid, ""))
+                .FirstOrDefault(s => !string.IsNullOrWhiteSpace(s))?.Trim().ToLowerInvariant() ?? "";
+            var isExplicitArch = explicitStruct is "arch" or "truss";
+            var isExplicitSusp = explicitStruct is "suspension" or "cable-stayed";
+            var isSuspension = isExplicitSusp || (!isExplicitArch && maxDist >= 85f);
+            var isArch = !isSuspension && (isExplicitArch || maxDist >= 38f);
+            if (!isSuspension && !isArch) continue;
+
+            var mid = (pA + pB) * 0.5f;
+            var dir3 = new Vector3(dir2.X, 0f, dir2.Y);
+            var perp3 = new Vector3(perp2.X, 0f, perp2.Y);
+            var maxHalfW = chain.Max(r => ScsMapBuilder.GetRoadHalfWidthM(r.RoadType.ToString()));
+            const float towerLegHalf = 1.35f;
+            var sideOff = maxHalfW + towerLegHalf + 1.0f; // Complete 2.7m tower leg strictly outside bridge shoulders!
+
+            // Verify COMPLETE 2.7m × 2.7m suspension pylon tower footprints (plus 0.35m safety margin)
+            // never intersect ANY road corridor (neither the bridge itself nor adjacent ramps/arterials)!
+            if (isSuspension)
+            {
+                var legBlocked = false;
+                foreach (var tf in new[] { 0.22f, 0.78f })
+                {
+                    var bc2 = pA2 + dir2 * (tf * maxDist);
+                    var legL = bc2 - perp2 * sideOff;
+                    var legR = bc2 + perp2 * sideOff;
+                    if (roadIndex.IntersectsRect(legL.X - towerLegHalf, legL.Y - towerLegHalf, legL.X + towerLegHalf, legL.Y + towerLegHalf, 0.35f)
+                        || roadIndex.IntersectsRect(legR.X - towerLegHalf, legR.Y - towerLegHalf, legR.X + towerLegHalf, legR.Y + towerLegHalf, 0.35f))
+                    {
+                        legBlocked = true;
+                        break;
+                    }
+                }
+                if (legBlocked) continue;
+            }
+
+            var builder = new BlockMeshBuilder();
+            var trimPc = builder.GetOrAddPiece($"/model/wf_custom/{TrimMetalMatName}.mat");
+            var stonePc = builder.GetOrAddPiece("/model/wf_custom/wf_civic_stone.mat");
+            var beaconPc = builder.GetOrAddPiece($"/model/wf_custom/{BeaconRedMatName}.mat");
+
+            void AddOrientedBar(Piece pc, Vector3 a, Vector3 b, float halfThick, Color col)
+            {
+                var ab = b - a;
+                var l = ab.Length();
+                if (l < 0.25f) return;
+                var fwd = ab / l;
+                var upRef = MathF.Abs(fwd.Y) < 0.92f ? Vector3.UnitY : Vector3.UnitX;
+                var rgt = Vector3.Normalize(Vector3.Cross(fwd, upRef)) * halfThick;
+                var up = Vector3.Normalize(Vector3.Cross(rgt, fwd)) * halfThick;
+                var nUp = Vector3.Normalize(up); var nRgt = Vector3.Normalize(rgt);
+                AddQuadCw(pc, a - rgt + up, a + rgt + up, b + rgt + up, b - rgt + up, nUp, new(0, 0), new(1, 0), new(1, l / 4f), new(0, l / 4f), col);
+                AddQuadCw(pc, a + rgt - up, a - rgt - up, b - rgt - up, b + rgt - up, -nUp, new(0, 0), new(1, 0), new(1, l / 4f), new(0, l / 4f), col);
+                AddQuadCw(pc, a + rgt + up, a + rgt - up, b + rgt - up, b + rgt + up, nRgt, new(0, 0), new(1, 0), new(1, l / 4f), new(0, l / 4f), col);
+                AddQuadCw(pc, a - rgt - up, a - rgt + up, b - rgt + up, b - rgt - up, -nRgt, new(0, 0), new(1, 0), new(1, l / 4f), new(0, l / 4f), col);
+            }
+
+            if (isSuspension)
+            {
+                var towerH = Math.Clamp(maxDist * 0.26f, 24f, 44f);
+                var towerPiece = explicitStruct == "suspension" ? stonePc : trimPc;
+                var towerTint = explicitStruct == "suspension" ? stoneCol : steelCol;
+                float[] towerFracs = [0.22f, 0.78f];
+                var towerTopsL = new Vector3[2];
+                var towerTopsR = new Vector3[2];
+
+                for (var ti = 0; ti < 2; ti++)
+                {
+                    var rawBase = Vector3.Lerp(pA, pB, towerFracs[ti]);
+                    var baseCenter = new Vector3(rawBase.X, SampleChainDeckY(towerFracs[ti]), rawBase.Z) - mid;
+                    var legL = baseCenter - perp3 * sideOff;
+                    var legR = baseCenter + perp3 * sideOff;
+                    // Twin monumental H-pylon legs descending 12m below deck into piers + rising towerH above!
+                    AddBox(towerPiece, legL + new Vector3(0, -12f, 0), 1.35f, towerH + 12f, 1.35f, towerTint, AddQuadCw);
+                    AddBox(towerPiece, legR + new Vector3(0, -12f, 0), 1.35f, towerH + 12f, 1.35f, towerTint, AddQuadCw);
+                    // Upper portal cross-beams strictly at >= 9.2m and towerH - 2.5m above deck (100% clear truck headroom!)
+                    var crossLowY = baseCenter.Y + MathF.Max(9.5f, towerH * 0.42f);
+                    var crossTopY = baseCenter.Y + towerH - 2.2f;
+                    AddOrientedBar(towerPiece, new Vector3(legL.X, crossLowY, legL.Z), new Vector3(legR.X, crossLowY, legR.Z), 1.05f, towerTint);
+                    AddOrientedBar(towerPiece, new Vector3(legL.X, crossTopY, legL.Z), new Vector3(legR.X, crossTopY, legR.Z), 1.25f, towerTint);
+                    // Crimson aviation beacons atop both pylon peaks
+                    AddBox(beaconPc, new Vector3(legL.X, baseCenter.Y + towerH, legL.Z), 0.48f, 0.9f, 0.48f, beaconCol, AddQuadCw);
+                    AddBox(beaconPc, new Vector3(legR.X, baseCenter.Y + towerH, legR.Z), 0.48f, 0.9f, 0.48f, beaconCol, AddQuadCw);
+                    towerTopsL[ti] = new Vector3(legL.X, baseCenter.Y + towerH - 0.8f, legL.Z);
+                    towerTopsR[ti] = new Vector3(legR.X, baseCenter.Y + towerH - 0.8f, legR.Z);
+                }
+
+                // Sweeping parabolic main suspension cables + vertical suspender hangers along BOTH sides!
+                const int segs = 14;
+                foreach (var side in new[] { -1f, 1f })
+                {
+                    var t0Top = side < 0f ? towerTopsL[0] : towerTopsR[0];
+                    var t1Top = side < 0f ? towerTopsL[1] : towerTopsR[1];
+                    var anchorA = (pA - mid) + perp3 * (side * sideOff) + new Vector3(0, 1.8f, 0);
+                    var anchorB = (pB - mid) + perp3 * (side * sideOff) + new Vector3(0, 1.8f, 0);
+                    // Back-stay cables from bridge abutments to towers
+                    AddOrientedBar(trimPc, anchorA, t0Top, 0.28f, cableCol);
+                    AddOrientedBar(trimPc, t1Top, anchorB, 0.28f, cableCol);
+
+                    // Parabolic main span cable between towers + vertical hangers
+                    var prev = t0Top;
+                    for (var s = 1; s <= segs; s++)
+                    {
+                        var u = s / (float)segs;
+                        var sag = 4f * u * (1f - u) * (towerH * 0.72f);
+                        var cur = Vector3.Lerp(t0Top, t1Top, u) - new Vector3(0f, sag, 0f);
+                        AddOrientedBar(trimPc, prev, cur, 0.30f, cableCol);
+                        if (s < segs && (s % 2 == 0))
+                        {
+                            var deckU = towerFracs[0] + u * (towerFracs[1] - towerFracs[0]);
+                            var rawDeck = Vector3.Lerp(pA, pB, deckU);
+                            var deckPt = new Vector3(rawDeck.X, SampleChainDeckY(deckU), rawDeck.Z) - mid + perp3 * (side * sideOff);
+                            AddOrientedBar(trimPc, deckPt + new Vector3(0, 0.6f, 0), cur, 0.11f, cableCol);
+                        }
+                        prev = cur;
+                    }
+                }
+            }
+            else
+            {
+                // Graceful twin parabolic tied-arch bridge ribs + overhead wind bracing + vertical hangers!
+                var archH = Math.Clamp(maxDist * 0.24f, 12f, 22f);
+                const int segs = 14;
+                var ribPtsL = new Vector3[segs + 1];
+                var ribPtsR = new Vector3[segs + 1];
+                for (var s = 0; s <= segs; s++)
+                {
+                    var u = s / (float)segs;
+                    var rawC = Vector3.Lerp(pA, pB, u);
+                    var c = new Vector3(rawC.X, SampleChainDeckY(u), rawC.Z) - mid;
+                    var rise = MathF.Sin(u * MathF.PI) * archH;
+                    ribPtsL[s] = c - perp3 * sideOff + new Vector3(0, rise, 0);
+                    ribPtsR[s] = c + perp3 * sideOff + new Vector3(0, rise, 0);
+                    if (s > 0)
+                    {
+                        AddOrientedBar(trimPc, ribPtsL[s - 1], ribPtsL[s], 0.52f, steelCol);
+                        AddOrientedBar(trimPc, ribPtsR[s - 1], ribPtsR[s], 0.52f, steelCol);
+                    }
+                    if (s >= 2 && s <= segs - 2)
+                    {
+                        var deckL = c - perp3 * sideOff;
+                        var deckR = c + perp3 * sideOff;
+                        AddOrientedBar(trimPc, deckL, ribPtsL[s], 0.14f, cableCol);
+                        AddOrientedBar(trimPc, deckR, ribPtsR[s], 0.14f, cableCol);
+                        if (rise >= 8.5f && (s % 2 == 0))
+                        {
+                            AddOrientedBar(trimPc, ribPtsL[s], ribPtsR[s], 0.32f, steelCol);
+                        }
+                    }
+                }
+            }
+
+            var pmd = builder.Build();
+            if (pmd is null) continue;
+            var token = registry.RegisterModel("wfb", pmd);
+            if (string.IsNullOrWhiteSpace(token)) continue;
+            var md = ScsModel.Add(map, mid, new Token(token), "default", "default");
+            md.Node.Rotation = Quaternion.Identity;
+            md.Collision = false; // Zero vehicle collision risk!
+            md.ViewDistance = 1500;
+            outUniqueModels.Add(token);
+            outUniqueLookVariants.Add($"{token}|default|default");
+            bridgesBuilt++;
+        }
+        return bridgesBuilt;
+    }
+
+    /// <summary>
+    /// v0.11.0 3D Overhead Motorway &amp; Arterial Gantry Portals (Zero DLCs, Collision = false, 7.2m Clear Headroom!):
+    /// Places brushed-steel overhead lattice gantry portals straddling multi-lane motorways &amp; divided boulevards
+    /// with crisp directional sign panels (legs strictly outside road edges via MinEdgeClearance).
+    /// </summary>
+    public static int BuildOverheadHighwayGantries(
+        Map map,
+        CustomAssetRegistry registry,
+        LivingCityBuilder.RoadSpatialIndex roadIndex,
+        Vector2 spawnPos2D,
+        HashSet<string> outUniqueModels,
+        HashSet<string> outUniqueLookVariants)
+    {
+        registry.EnsureSharedMaterialsWritten();
+        var gantryCount = 0;
+        var placedPts = new List<Vector2>();
+        var prefabPts = map.MapItems.Values.OfType<Prefab>()
+            .SelectMany(pf => pf.Nodes.Select(n => new Vector2(n.Position.X, n.Position.Z)))
+            .ToList();
+        var steelCol = Color.FromArgb(255, 134, 140, 146);
+        var signCol = Color.FromArgb(255, 128, 128, 128);
+
+        var candidateRoads = map.MapItems.Values.OfType<Road>().ToList();
+        foreach (var rd in candidateRoads)
+        {
+            if (gantryCount >= 18) break;
+            var rt = rd.RoadType.ToString();
+            if (rt is not ("ger14" or "ger11" or "ger29" or "un33_2m" or "un22_2m" or "us_hw_3" or "us_hw_2")) continue;
+            var len = Vector2.Distance(
+                new Vector2(rd.Node.Position.X, rd.Node.Position.Z),
+                new Vector2(rd.ForwardNode.Position.X, rd.ForwardNode.Position.Z));
+            if (len < 36f) continue;
+
+            var (pos3, dir2, _) = ScsMapBuilder.EvaluateRoadSpline(rd, 0.5f);
+            if (dir2.LengthSquared() < 1e-4f) continue;
+            var mid2 = new Vector2(pos3.X, pos3.Z);
+            if (Vector2.DistanceSquared(mid2, spawnPos2D) < 42f * 42f) continue;
+            if (placedPts.Any(p => Vector2.DistanceSquared(p, mid2) < 260f * 260f)) continue;
+            if (prefabPts.Any(p => Vector2.DistanceSquared(p, mid2) < 28f * 28f)) continue;
+
+            var d = Vector2.Normalize(dir2);
+            var perp = new Vector2(-d.Y, d.X);
+            var rhw = ScsMapBuilder.GetRoadHalfWidthM(rt);
+            var legOff = rhw + 2.0f;
+            var legL2 = mid2 - perp * legOff;
+            var legR2 = mid2 + perp * legOff;
+            if (roadIndex.MinEdgeClearance(legL2, 35f) < 0.85f || roadIndex.MinEdgeClearance(legR2, 35f) < 0.85f)
+                continue;
+
+            var builder = new BlockMeshBuilder();
+            var trimPc = builder.GetOrAddPiece($"/model/wf_custom/{TrimMetalMatName}.mat");
+            var signPc = builder.GetOrAddPiece($"/model/wf_custom/{GantrySignMatName}.mat");
+
+            // Build local-space gantry aligned to +X = perp, +Z = road direction, then rotate node by yaw!
+            const float clearH = 7.4f;
+            const float trussH = 1.45f;
+            const float signH = 2.15f;
+            var halfSpan = legOff;
+            // Twin steel support columns outside carriageway shoulders
+            AddBox(trimPc, new Vector3(-halfSpan, -1.5f, 0f), 0.34f, clearH + trussH + 1.5f, 0.34f, steelCol, AddQuadCw);
+            AddBox(trimPc, new Vector3(halfSpan, -1.5f, 0f), 0.34f, clearH + trussH + 1.5f, 0.34f, steelCol, AddQuadCw);
+            // Overhead horizontal box truss spanning across all lanes at 7.4m clear headroom
+            AddBox(trimPc, new Vector3(0f, clearH, 0f), halfSpan + 0.45f, 0.34f, 0.32f, steelCol, AddQuadCw);
+            AddBox(trimPc, new Vector3(0f, clearH + trussH, 0f), halfSpan + 0.45f, 0.34f, 0.32f, steelCol, AddQuadCw);
+
+            // Double-sided overhead highway directional sign boards (both approach directions!)
+            var panelHalfW = Math.Clamp(rhw * 0.72f, 3.6f, 6.8f);
+            var sY0 = clearH - 0.15f;
+            var sY1 = sY0 + signH;
+            AddQuadCw(signPc,
+                new(-panelHalfW, sY0, -0.36f), new(panelHalfW, sY0, -0.36f),
+                new(panelHalfW, sY1, -0.36f), new(-panelHalfW, sY1, -0.36f),
+                -Vector3.UnitZ, new(0, 1), new(1, 1), new(1, 0), new(0, 0), signCol);
+            AddQuadCw(signPc,
+                new(panelHalfW, sY0, 0.36f), new(-panelHalfW, sY0, 0.36f),
+                new(-panelHalfW, sY1, 0.36f), new(panelHalfW, sY1, 0.36f),
+                Vector3.UnitZ, new(0, 1), new(1, 1), new(1, 0), new(0, 0), signCol);
+
+            var pmd = builder.Build();
+            if (pmd is null) continue;
+            var token = registry.RegisterModel("wfb", pmd);
+            if (string.IsNullOrWhiteSpace(token)) continue;
+            var yaw = MathF.Atan2(d.X, d.Y);
+            var md = ScsModel.Add(map, pos3, new Token(token), "default", "default");
+            md.Node.Rotation = Quaternion.CreateFromAxisAngle(Vector3.UnitY, yaw);
+            md.Collision = false;
+            md.ViewDistance = 900;
+            outUniqueModels.Add(token);
+            outUniqueLookVariants.Add($"{token}|default|default");
+            placedPts.Add(mid2);
+            gantryCount++;
+        }
+        return gantryCount;
     }
 
     private static void AddBox(
@@ -1491,6 +2034,26 @@ internal static class ProceduralBuildingGenerator
         var n = Vector3.Cross(b - a, c - a);
         if (n.LengthSquared() < 1e-6f) return Vector3.UnitY;
         n = Vector3.Normalize(n);
+        return n.Y < 0f ? -n : n;
+    }
+
+    /// <summary>
+    /// Orients dome / onion-dome ring normals radially outward from the vertical dome axis,
+    /// preserving legitimate negative-Y normal components on expanding lower onion-dome bells!
+    /// </summary>
+    internal static Vector3 ComputeRadialOutwardNormal(Vector3 a, Vector3 b, Vector3 c, Vector3 axisOrigin)
+    {
+        var n = Vector3.Cross(b - a, c - a);
+        if (n.LengthSquared() < 1e-6f) return Vector3.UnitY;
+        n = Vector3.Normalize(n);
+        var triMid = (a + b + c) / 3f;
+        var radial = new Vector3(triMid.X - axisOrigin.X, 0f, triMid.Z - axisOrigin.Z);
+        if (radial.LengthSquared() > 1e-6f)
+        {
+            var dot = n.X * radial.X + n.Z * radial.Z;
+            if (dot < 0f) n = -n;
+            return n;
+        }
         return n.Y < 0f ? -n : n;
     }
 
@@ -2122,6 +2685,109 @@ internal static class ProceduralBuildingGenerator
                 {
                     rgba[idx] = 0; rgba[idx + 1] = 0; rgba[idx + 2] = 0; rgba[idx + 3] = 255;
                 }
+            }
+        }
+        return rgba;
+    }
+
+    private static byte[] PaintBillboardLedTexture1024()
+    {
+        // Two wide 512x512 glowing cosmopolitan LED media screens side-by-side (0..0.5, 0.5..1.0)
+        // Left: electric cyan-blue global news/metro display; Right: warm crimson-gold Times Sq / Shibuya screen!
+        const int W = 1024, H = 512;
+        var rgba = new byte[W * H * 4];
+        for (var y = 0; y < H; y++)
+        {
+            for (var x = 0; x < W; x++)
+            {
+                var panel = x < 512 ? 0 : 1;
+                var lx = x % 512;
+                var idx = (y * W + x) * 4;
+                var inBorder = lx < 14 || lx >= 498 || y < 14 || y >= H - 14;
+                if (inBorder)
+                {
+                    rgba[idx] = 0; rgba[idx + 1] = 0; rgba[idx + 2] = 0; rgba[idx + 3] = 255;
+                    continue;
+                }
+                var scanline = (y % 4 == 0) ? 0.88f : 1.0f;
+                int r, g, b;
+                if (panel == 0)
+                {
+                    // Luminous cyan/teal city ticker + bold geometric white headline bars
+                    var grad = (float)y / H;
+                    r = (int)((18 + grad * 32) * scanline);
+                    g = (int)((112 + (1f - grad) * 96) * scanline);
+                    b = (int)((192 + (1f - grad) * 58) * scanline);
+                    var inHeader = y >= 54 && y <= 148 && lx >= 48 && lx <= 460 && ((lx / 46) % 2 == 0 || y < 96);
+                    var inSub = y >= 210 && y <= 258 && lx >= 64 && lx <= 390;
+                    var inTicker = y >= 380 && y <= 448;
+                    if (inHeader) { r = 246; g = 252; b = 255; }
+                    else if (inSub) { r = 255; g = 204; b = 64; }
+                    else if (inTicker) { r = 24; g = 236; b = 186; }
+                }
+                else
+                {
+                    // Vivid magenta-crimson / amber Tokyo & Broadway commercial LED board
+                    var grad = (float)lx / 512f;
+                    r = (int)((198 + grad * 52) * scanline);
+                    g = (int)((38 + grad * 88) * scanline);
+                    b = (int)((128 - grad * 72) * scanline);
+                    var dx = lx - 140; var dy = y - 240;
+                    var inBadge = dx * dx + dy * dy < 88 * 88;
+                    var inBars = lx >= 260 && lx <= 472 && ((y >= 90 && y <= 156) || (y >= 198 && y <= 248) || (y >= 290 && y <= 338));
+                    if (inBadge) { r = 255; g = 224; b = 76; }
+                    else if (inBars) { r = 255; g = 248; b = 242; }
+                }
+                rgba[idx] = (byte)Math.Clamp(r, 0, 255);
+                rgba[idx + 1] = (byte)Math.Clamp(g, 0, 255);
+                rgba[idx + 2] = (byte)Math.Clamp(b, 0, 255);
+                rgba[idx + 3] = 255;
+            }
+        }
+        return rgba;
+    }
+
+    private static byte[] PaintGantrySignTexture1024()
+    {
+        // High-contrast 1024x512 highway overhead directional gantry board (emerald motorway green, white border,
+        // crisp blue/amber route shields, white destination bars & twin downward lane arrows!)
+        const int W = 1024, H = 512;
+        var rgba = new byte[W * H * 4];
+        for (var y = 0; y < H; y++)
+        {
+            for (var x = 0; x < W; x++)
+            {
+                var idx = (y * W + x) * 4;
+                var border = x < 20 || x >= W - 20 || y < 20 || y >= H - 20;
+                var innerWhite = (x >= 20 && x < 34) || (x >= W - 34 && x < W - 20) || (y >= 20 && y < 34) || (y >= H - 34 && y < H - 20);
+                var divider = Math.Abs(x - W / 2) < 8 && y >= 34 && y < H - 34;
+
+                int r = 24, g = 104, b = 62; // Classic highway reflective green
+                byte spec = 90;
+                if (border) { r = 46; g = 52; b = 58; spec = 40; }
+                else if (innerWhite || divider) { r = 236; g = 240; b = 236; spec = 180; }
+                else
+                {
+                    // Route number shields (top-left blue shield, top-right amber shield)
+                    if (x >= 68 && x <= 198 && y >= 58 && y <= 140) { r = 28; g = 88; b = 182; spec = 140; }
+                    else if (x >= 554 && x <= 684 && y >= 58 && y <= 140) { r = 216; g = 152; b = 32; spec = 140; }
+                    // Destination text bands
+                    else if ((y >= 176 && y <= 220 && ((x >= 68 && x <= 440) || (x >= 554 && x <= 930)))
+                          || (y >= 244 && y <= 278 && ((x >= 68 && x <= 340) || (x >= 554 && x <= 840))))
+                    { r = 238; g = 242; b = 238; spec = 190; }
+                    else
+                    {
+                        // Twin downward white lane arrows centered at x=256 and x=768
+                        foreach (var cx in new[] { 256, 768 })
+                        {
+                            var ax = Math.Abs(x - cx);
+                            var inStem = y >= 312 && y <= 406 && ax <= 18;
+                            var inHead = y > 406 && y <= 462 && ax <= Math.Max(0, 56 - (y - 406));
+                            if (inStem || inHead) { r = 244; g = 246; b = 242; spec = 210; }
+                        }
+                    }
+                }
+                rgba[idx] = (byte)r; rgba[idx + 1] = (byte)g; rgba[idx + 2] = (byte)b; rgba[idx + 3] = spec;
             }
         }
         return rgba;

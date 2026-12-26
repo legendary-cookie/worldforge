@@ -53,6 +53,8 @@ pub struct WorldManifest {
     pub origin_sw_lat: Option<f64>,
     #[serde(default)]
     pub origin_sw_lon: Option<f64>,
+    #[serde(default)]
+    pub projection_span_lon_deg: Option<f64>,
     pub scale: ScaleMode,
     pub preset: DataPreset,
     pub tile_size_m: f64,
@@ -60,7 +62,7 @@ pub struct WorldManifest {
     pub attribution: Vec<AttributionEntry>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RoadFeature {
     pub id: u64,
     pub class: String,
@@ -71,6 +73,12 @@ pub struct RoadFeature {
     pub z_layer: i8,
     pub oneway: bool,
     pub points_xyz: Vec<[f64; 3]>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub route_ref: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub bridge_structure: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -107,7 +115,7 @@ pub struct WaterFeature {
     pub points_xy: Vec<[f64; 2]>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct BuildingFeature {
     pub id: u64,
     pub height_m: f32,
@@ -122,6 +130,10 @@ pub struct BuildingFeature {
     pub use_kind: String,
     pub landmark: bool,
     pub footprint_xy: Vec<[f64; 2]>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub address: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

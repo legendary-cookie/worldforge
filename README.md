@@ -6,6 +6,41 @@ Convert any real-world city, region, country, multi-country combo, continent, or
 
 ---
 
+## What's New in v0.11.0 ("Living Metropolis & Iconic World Edition" — Full-Block Urban Paving & Quay Seawalls, Procedural 3D Suspension/Arch Bridges, True 3D Domes & Rooftop LED Billboards, Overhead Highway Gantries & Localized Depot Welcome Signs, One-Click ETS2 Career Profile Setup, Studio 3D Time-of-Day/OSM Inspector/Flythrough & Multi-Game Parity)
+
+**Zero paid map DLCs required**: Every full-block granite city pavement, dark-slate curb, boulevard median planter, OSM landuse ground surface, amber bus bay, vertical granite ashlar waterfront quay seawall, twin-pylon suspension bridge, tied-arch bridge, true 3D dome/onion/vault/skillion roof, glowing rooftop LED billboard, 3D overhead motorway gantry, and localized depot district welcome sign runs natively on base ETS2 `1.62.4.2s` (`base.scs` + `base_map.scs` + `base_share.scs` + `base_vehicle.scs` + `def.scs`).
+
+- **Seamless Urban Ground & Waterfront Quay Seawalls (`CityGroundDecalBuilder.cs` + `osm.rs`)**:
+  - Replaces bare grass gaps around city buildings with full-block urban granite paving (`wf_gnd_city_block`, using exact Liang–Barsky expanded-rectangle road exclusion), dark-slate curb borders, boulevard median planters, real OSM landuse ground surfaces (`beach`, `industrial`, `campus`, `meadow`, `forest` across both Overpass and PBF), real OSM `bus_stop` amber transit bays (`wf_gnd_bus_bay`), cycleway bike chevrons, and vertical 3D granite ashlar waterfront quay seawalls (`wf_seawall`, `Collision = false`).
+- **Procedural 3D Iconic Bridges, True 3D Roofs & Rooftop LED Billboards (`ProceduralBuildingGenerator.cs` + `ScsMapBuilder.cs`)**:
+  - Builds native binary `.pmd`/`.pmg` **3D twin H-pylon suspension bridges** (parabolic main cables, vertical suspenders, red aviation beacons) and **3D tied-arch bridges** (`wfb*`, `Collision = false`, `8.5m+` headroom, 5-point Hermite spline curvature guard, full `2.7m × 2.7m` tower-leg footprint road clearance, and reversed-road `bridge_structure` metadata propagation).
+  - Adds true 3D **`dome`**, **`onion`** (radially outward normals), **`vault`**, and **`skillion`** roof geometry plus glowing Times Square / Shibuya rooftop LED billboards (`wf_billboard_led`) with independent deterministic placement.
+- **3D Overhead Motorway Gantries & Localized Depot Welcome Signs (`ProceduralBuildingGenerator.cs` + `ScsMapBuilder.cs`)**:
+  - Spans multi-lane highways with non-colliding **3D steel overhead gantry portals** (`wf_gantry_sign`, `7.4m` clear headroom, `MinEdgeClearance >= 0.85m`) and places real base-verified editable district welcome signs (`sign_templ.s_w_citypart`, model `1443`) beside every connected company depot.
+- **One-Click Standalone ETS2/ATS Career Profile Setup (`api.rs` + `App.tsx`)**:
+  - Added `POST /api/projects/{id}/create-ets2-profile` and the **Create Career Profile** Studio button generating a local Steam-Cloud-OFF profile (`WF_<prefix>_<6-hex-sha256>`) pre-bound to `/map/<id>.mbd` with `<id>_<game>.scs` pre-activated, fail-closed symlink/NTFS-reparse checks across the full Documents hierarchy, ownership marker verification preserving existing careers/saves, atomic staged publication with backup rollback, and a shared destination mutex across profile creation, mod installation, and editor launch.
+  - Verified live in ETS2 `1.62.4.2s` main menu (`WF_nyc_v110_223207` auto-selected with `Mods (1 active)` and `0` profile/mod errors).
+- **Studio 3D Preview UX Upgrades (`Viewport3D.tsx` + `App.tsx` + `api.rs`)**:
+  - Added a continuous **`00:00–24:00` Time-of-Day sun & emissive night window glow slider**, **Click-Any-Building OSM Inspector** (`GET /api/projects/{id}/inspect-point` showing real OSM name, street address, floors, height, roof shape, nearest road, and exact WGS84 coordinates with cancellation-safe bounded blocking workers), **Automated 3D Route Flythrough** (`GET /api/projects/{id}/route-3d`, gliding smoothly at `92m` above the route/arterial spine), and `Seawalls` / `3D Bridges` / `Gantries` telemetry pills.
+- **Multi-Game Visual Parity (`wf-export-gltf` + `beamng.rs` + `minecraft.rs` + `fs25.rs`)**:
+  - Added strictly convex pitched/domed roofs with true per-face sloped normals (Earcut fallback for concave footprints) and edge-contained `+Y` skyscraper crowns in glTF, 4-sided 3D bridge pylons and double-sided crossbeams in BeamNG, and elevated `min_height_m` building overhangs preserving clear roads/open air underneath with exact `WORLD_SURFACE`/`MOTION_BLOCKING`/`OCEAN_FLOOR` Anvil heightmaps + urban street trees in Minecraft 1.21.
+
+### Live ETS2 `1.62.4.2s` Verification Showcase (v0.11.0, Base Game Only — Zero Paid DLCs)
+
+| Showcase Region | Roads (`Unified`) | Depots | Unique 3D Buildings | Seawalls / 3D Bridges / Gantries | Urban Blocks / Bus Bays | Native `-edit` + Live `-preview` (`mod_errors`) |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| **New York Midtown** (US) | `791` (`100%`) | `4/4` | `2,376` | `11` / `2` / `18` | `5,594` / `45` | **PASS** — `editor_validated` (`0` edit / `0` preview; career profile `WF_nyc_v110_223207` live-verified) |
+| **Times Sq → Brooklyn Br** (US, 3-tile 10.4 km OSRM Route) | `2,941` (`100%`) | `4/4` | `6,528` | `201` / `16` / `18` | `16,481` / `107` | **PASS** — `editor_validated` (`0` edit / `0` preview, screenshot verified) |
+| **Singapore Orchard Home** (SG, LHT, Pinned) | `85` (`100%`) | `4/4` | `2,376` | `0` / `0` / `0` | `15,679` / `0` | **PASS** — `editor_validated` (`0` edit / `0` preview, screenshot verified) |
+| **Tokyo Shibuya** (JP, LHT) | `701` (`100%`) | `4/4` | `2,376` | `35` / `5` / `9` | `7,053` / `0` | **PASS** — `editor_validated` (`0` edit / `0` preview, screenshot verified) |
+| **Paris Tuileries** (FR) | `880` (`100%`) | `4/4` | `2,176` | `1` / `4` / `6` | `10,261` / `0` | **PASS** — `editor_validated` (`0` edit / `0` preview, screenshot verified) |
+| **London Westminster** (UK, LHT) | `811` (`100%`) | `4/4` | `2,176` | `0` / `2` / `18` | `3,646` / `0` | **PASS** — `editor_validated` (`0` edit / `0` preview, screenshot verified) |
+| **Swiss Alps Gotthard** (CH) | `285` (`100%`) | `2/2` | `387` | `46` / `0` / `0` | `2,762` / `0` | **PASS** — `editor_validated` (`0` edit / `0` preview, screenshot verified) |
+
+> **Honest Certification Note**: All 7 live ETS2 `1.62.4.2s` builds above passed Levels 1–5 (`Archive Integrity`, `Serialized Road & Economy`, `ETS2 Engine Load`, `Native ETS2 Editor Validation`, and `Grounded Vehicle Spawn` with `0` mod errors and visual cabin screenshot inspection), plus automated Studio UI Playwright QA (`0` console/page errors), `133/133` automated tests (`71` Rust + `50` C# + `12` UI), `gitleaks` (`0` leaks), and independent cross-family Codex `gpt-6.3-astra` approval. Levels 6–7 (`Interactive Career Drive & Cargo Delivery` and `Save & Reload`) remain explicitly marked `unverified` in the Validation Ladder until driven interactively in Career Mode (`playable_certified`).
+
+---
+
 ## What's New in v0.10.0 ("Photoreal Cityscape Edition" — 1024px DXT5 Specular Architecture, 3D Architectural Relief, Ground-Contact AO, Regional Street Trees & Tropical Palms, Curb-Parked Cars, Granite Sidewalks, Alpine Horizons & Studio 3D Golden Hour + First-Person Street View)
 
 **Zero paid map DLCs required**: Every `1024×1024` DXT5 (`BC3`) specular-masked building texture, 3D awning/balcony/piloti/cornice/crown/water-tower detail, glowing vertical neon blade sign, crimson skyscraper aviation beacon, regional 3D street tree & tropical palm (`base_share.scs`), static curb-parked car (`base_vehicle.scs`), glass bus shelter, waterfront vessel, Alpine mountain horizon ridge, and mid-tone granite sidewalk runs natively on base ETS2 `1.62.4.2s` (`base.scs` + `base_map.scs` + `base_share.scs` + `base_vehicle.scs` + `def.scs`).

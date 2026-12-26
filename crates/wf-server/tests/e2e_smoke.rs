@@ -21,6 +21,7 @@ async fn live_server_serves_compiled_tile_glb_and_attribution() {
         origin_lon: 13.405,
         origin_sw_lat: Some(52.50),
         origin_sw_lon: Some(13.38),
+        projection_span_lon_deg: None,
         scale: ScaleMode::OneToOne,
         preset: DataPreset::Balanced,
         tile_size_m: 4000.0,
@@ -52,6 +53,7 @@ async fn live_server_serves_compiled_tile_glb_and_attribution() {
                 z_layer: 0,
                 oneway: true,
                 points_xyz: vec![[0.0, 12.0, 0.0], [500.0, 12.0, 0.0]],
+                ..Default::default()
             }],
             ..Default::default()
         },
@@ -68,6 +70,7 @@ async fn live_server_serves_compiled_tile_glb_and_attribution() {
         allowed_origin: None,
         ui_error_html: None,
         active_builds: Default::default(),
+        documents_dir_override: None,
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -417,6 +420,7 @@ async fn auth_token_protects_post_and_ws_and_injects_meta() {
         allowed_origin: Some(format!("http://{addr}")),
         ui_error_html: None,
         active_builds: Default::default(),
+        documents_dir_override: None,
     };
     tokio::spawn(async move {
         axum::serve(listener, build_router(state)).await.unwrap();
@@ -551,6 +555,7 @@ async fn diagnostic_html_served_when_ui_error_set() {
         allowed_origin: None,
         ui_error_html: Some("<h1>UI Missing Diagnostic</h1>".to_string()),
         active_builds: Default::default(),
+        documents_dir_override: None,
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -608,6 +613,7 @@ async fn delete_project_rejects_reparse_and_respects_active_build_lock() {
         allowed_origin: None,
         ui_error_html: None,
         active_builds: active_builds.clone(),
+        documents_dir_override: None,
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -675,6 +681,7 @@ async fn export_supports_minecraft_scale_and_stitched_gltf_all_sectors() {
         origin_lon: 13.405,
         origin_sw_lat: None,
         origin_sw_lon: None,
+        projection_span_lon_deg: None,
         scale: ScaleMode::OneToOne,
         preset: DataPreset::Balanced,
         tile_size_m: 4000.0,
@@ -708,6 +715,7 @@ async fn export_supports_minecraft_scale_and_stitched_gltf_all_sectors() {
         allowed_origin: None,
         ui_error_html: None,
         active_builds: Default::default(),
+        documents_dir_override: None,
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -768,4 +776,374 @@ async fn export_supports_minecraft_scale_and_stitched_gltf_all_sectors() {
             .join("projects/demo/export/ATTRIBUTION.txt")
             .is_file()
     );
+}
+
+#[tokio::test]
+async fn v0110_inspect_point_route_3d_and_standalone_ets2_profile() {
+    use sha2::{Digest, Sha256};
+    use wf_compiler::pipeline::{TileInput, compile_tiles_parallel};
+    use wf_ir::schema::{
+        BuildingFeature, DataPreset, RoadFeature, ScaleMode, TileRasters, TileVectors,
+        WorldManifest,
+    };
+
+    let dir = tempdir().unwrap();
+    let ws_root = dir.path().to_path_buf();
+    let ir_root = ws_root.join("projects/metro/ir/v1");
+    let manifest = WorldManifest {
+        schema_version: "1.0.0".to_string(),
+        origin_lat: 40.7128,
+        origin_lon: -74.0060,
+        origin_sw_lat: Some(40.7000),
+        origin_sw_lon: Some(-74.0200),
+        projection_span_lon_deg: Some(0.05),
+        scale: ScaleMode::OneToOne,
+        preset: DataPreset::Balanced,
+        tile_size_m: 4000.0,
+        tiles: vec!["t+0000+0000".to_string()],
+        attribution: vec![],
+    };
+    let tv = TileVectors {
+        roads: vec![RoadFeature {
+            id: 1,
+            class: "primary".to_string(),
+            lanes: 4,
+            width_m: 14.0,
+            speed_kph: 60,
+            oneway: false,
+            z_layer: 1,
+            surface: "asphalt".to_string(),
+            name: "Brooklyn Bridge".to_string(),
+            route_ref: "I-278".to_string(),
+            bridge_structure: "suspension".to_string(),
+            points_xyz: vec![[500.0, 12.0, 500.0], [900.0, 12.0, 500.0]],
+        }],
+        buildings: vec![BuildingFeature {
+            id: 2,
+            height_m: 120.0,
+            min_height_m: 0.0,
+            ground_y: 12.0,
+            floors: 36,
+            roof_shape: "dome".to_string(),
+            roof_color: "#888".to_string(),
+            material: "glass".to_string(),
+            use_kind: "commercial".to_string(),
+            landmark: true,
+            name: "One World Tower".to_string(),
+            address: "285 Fulton Street".to_string(),
+            footprint_xy: vec![
+                [600.0, 600.0],
+                [660.0, 600.0],
+                [660.0, 660.0],
+                [600.0, 660.0],
+            ],
+        }],
+        ..Default::default()
+    };
+    compile_tiles_parallel(
+        &ir_root,
+        &manifest,
+        vec![TileInput {
+            tile_id: "t+0000+0000".to_string(),
+            rasters: TileRasters {
+                width: 4,
+                height: 4,
+                elevation_m: vec![12.0; 16],
+                landcover: vec![4; 16],
+                canopy_m: vec![0; 16],
+                environment_rgba: vec![128; 64],
+            },
+            vectors: tv,
+        }],
+    )
+    .unwrap();
+
+    // Prepare verified .scs archives + SHA-256 receipts for two long-prefix projects + metro
+    for proj_name in ["metro", "long_city_alpha_111111", "long_city_alpha_222222"] {
+        let export_dir = ws_root.join(format!("projects/{proj_name}/export"));
+        std::fs::create_dir_all(&export_dir).unwrap();
+        let fake_zip = format!("PK\x03\x04worldforge-test-{proj_name}").into_bytes();
+        let scs_path = export_dir.join(format!("{proj_name}_ets2.scs"));
+        std::fs::write(&scs_path, &fake_zip).unwrap();
+        let sha = hex::encode(Sha256::digest(&fake_zip));
+        std::fs::write(
+            export_dir.join(format!("{proj_name}_ets2.scs.meta.json")),
+            serde_json::json!({
+                "project_id": proj_name,
+                "game_target": "ets2",
+                "dlc_mode": "base",
+                "perf_tier": "balanced",
+                "building_budget_per_tile": 1800,
+                "sha256": sha
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+
+    let iso_docs = dir.path().join("iso_docs");
+    std::fs::create_dir_all(&iso_docs).unwrap();
+
+    let (progress_tx, _) = broadcast::channel(8);
+    let state = AppState {
+        workspace_root: ws_root.clone(),
+        ui_dist_dir: ws_root.join("missing"),
+        registry: Arc::new(PluginRegistry::discover(&ws_root.join("plugins")).unwrap()),
+        progress_tx,
+        auth_token: None,
+        allowed_origin: None,
+        ui_error_html: None,
+        active_builds: Default::default(),
+        documents_dir_override: Some(iso_docs.clone()),
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, build_router(state)).await.unwrap();
+    });
+    let client = reqwest::Client::new();
+
+    // 1. GET /api/projects/metro/inspect-point returns exact building + nearest road metadata,
+    //    and rejects unknown tile IDs (404) & out-of-bounds single-tile coordinates (400)!
+    let insp: serde_json::Value = client
+        .get(format!(
+            "http://{addr}/api/projects/metro/inspect-point?x=630&z=630&tile=t%2B0000%2B0000"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(insp["building"]["name"], "One World Tower");
+    assert_eq!(insp["building"]["address"], "285 Fulton Street");
+    assert_eq!(insp["building"]["roof_shape"], "dome");
+    assert!(insp["lat"].as_f64().is_some());
+
+    let bad_tile = client
+        .get(format!(
+            "http://{addr}/api/projects/metro/inspect-point?x=630&z=630&tile=t%2B0099%2B0099"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_tile.status(), reqwest::StatusCode::NOT_FOUND);
+
+    let neg_zero_tile = client
+        .get(format!(
+            "http://{addr}/api/projects/metro/inspect-point?x=630&z=630&tile=t-0000%2B0000"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(neg_zero_tile.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let oob_click = client
+        .get(format!(
+            "http://{addr}/api/projects/metro/inspect-point?x=99999&z=630&tile=t%2B0000%2B0000"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(oob_click.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let insp_road: serde_json::Value = client
+        .get(format!(
+            "http://{addr}/api/projects/metro/inspect-point?x=700&z=505&tile=t%2B0000%2B0000"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(insp_road["nearest_road"]["name"], "Brooklyn Bridge");
+    assert_eq!(insp_road["nearest_road"]["bridge_structure"], "suspension");
+
+    // 2. GET /api/projects/metro/route-3d falls back to primary road spine when no route_waypoints saved
+    let r3d: serde_json::Value = client
+        .get(format!(
+            "http://{addr}/api/projects/metro/route-3d?tile=t%2B0000%2B0000"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r3d["source"], "road_spine");
+    assert!(r3d["points"].as_array().unwrap().len() >= 2);
+
+    // 3. POST /api/projects/{id}/create-ets2-profile:
+    //    (a) creates isolated non-Steam-Cloud career profile without env-var mutation (P2-01)
+    //    (b) distinguishes two long-prefix projects via SHA-256 suffix (P0-01)
+    //    (c) preserves existing career progress on repeat calls (P0-01)
+    //    (d) refuses unowned/tampered marker with 409 WITHOUT overwriting existing .scs mod (P0-01 / P1-01)
+    let prof_resp = client
+        .post(format!(
+            "http://{addr}/api/projects/metro/create-ets2-profile?game=ets2&dlc_mode=base&perf_tier=balanced&building_budget=1800"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(prof_resp.status(), reqwest::StatusCode::OK);
+    let prof_json: serde_json::Value = prof_resp.json().await.unwrap();
+    let prof_dir = std::path::PathBuf::from(prof_json["data"]["profile_dir"].as_str().unwrap());
+    assert!(prof_dir.join("profile.sii").is_file());
+    assert!(prof_dir.join(".worldforge_profile.json").is_file());
+    let sii_text = std::fs::read_to_string(prof_dir.join("profile.sii")).unwrap();
+    assert!(sii_text.contains(r#"map_path: "/map/metro.mbd""#));
+    assert!(sii_text.contains(r#"active_mods[0]: "metro_ets2|WorldForge (ETS2): metro""#));
+    assert!(
+        iso_docs
+            .join("Euro Truck Simulator 2/mod/metro_ets2.scs")
+            .is_file()
+    );
+
+    // Simulate career progression in profile.sii and re-run create-ets2-profile -> MUST preserve progress!
+    let progressed = sii_text.replace("cached_experience: 0", "cached_experience: 98765");
+    std::fs::write(prof_dir.join("profile.sii"), &progressed).unwrap();
+    let repeat_resp = client
+        .post(format!(
+            "http://{addr}/api/projects/metro/create-ets2-profile?game=ets2&dlc_mode=base&perf_tier=balanced&building_budget=1800"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(repeat_resp.status(), reqwest::StatusCode::OK);
+    let repeat_json: serde_json::Value = repeat_resp.json().await.unwrap();
+    assert_eq!(repeat_json["data"]["preserved_existing"], true);
+    assert!(
+        std::fs::read_to_string(prof_dir.join("profile.sii"))
+            .unwrap()
+            .contains("cached_experience: 98765")
+    );
+
+    // Two distinct long-prefix projects MUST resolve to distinct profile directories!
+    let p1: serde_json::Value = client
+        .post(format!(
+            "http://{addr}/api/projects/long_city_alpha_111111/create-ets2-profile?game=ets2&dlc_mode=base&perf_tier=balanced&building_budget=1800"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let p2: serde_json::Value = client
+        .post(format!(
+            "http://{addr}/api/projects/long_city_alpha_222222/create-ets2-profile?game=ets2&dlc_mode=base&perf_tier=balanced&building_budget=1800"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_ne!(
+        p1["data"]["profile_dir"], p2["data"]["profile_dir"],
+        "distinct long-prefix projects must never collide on profile directory"
+    );
+
+    // Tamper/remove ownership marker + write sentinel into mod file -> 409 Conflict MUST leave mod file UNTOUCHED!
+    let mod_file = iso_docs.join("Euro Truck Simulator 2/mod/metro_ets2.scs");
+    std::fs::write(&mod_file, b"SENTINEL_UNTOUCHED").unwrap();
+    std::fs::remove_file(prof_dir.join(".worldforge_profile.json")).unwrap();
+    let clobber_resp = client
+        .post(format!(
+            "http://{addr}/api/projects/metro/create-ets2-profile?game=ets2&dlc_mode=base&perf_tier=balanced&building_budget=1800"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(clobber_resp.status(), reqwest::StatusCode::CONFLICT);
+    assert_eq!(
+        std::fs::read(&mod_file).unwrap(),
+        b"SENTINEL_UNTOUCHED",
+        "409 Conflict must NEVER modify an installed .scs mod!"
+    );
+
+    // P0-02: Symlink/junction redirected `profiles` directory MUST be rejected with 400 Bad Request!
+    let evil_target = dir.path().join("evil_target");
+    std::fs::create_dir_all(&evil_target).unwrap();
+    let profiles_dir = iso_docs.join("Euro Truck Simulator 2/profiles");
+    std::fs::remove_dir_all(&profiles_dir).unwrap();
+    #[cfg(windows)]
+    let link_ok = std::process::Command::new("cmd")
+        .args([
+            "/C",
+            "mklink",
+            "/J",
+            &profiles_dir.to_string_lossy(),
+            &evil_target.to_string_lossy(),
+        ])
+        .status()
+        .is_ok_and(|s| s.success());
+    #[cfg(unix)]
+    let link_ok = std::os::unix::fs::symlink(&evil_target, &profiles_dir).is_ok();
+    if link_ok {
+        let sym_resp = client
+            .post(format!(
+                "http://{addr}/api/projects/metro/create-ets2-profile?game=ets2&dlc_mode=base&perf_tier=balanced&building_budget=1800"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(sym_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+        assert!(
+            std::fs::read_dir(&evil_target).unwrap().next().is_none(),
+            "Symlinked profiles directory must never receive any writes!"
+        );
+        let _ = std::fs::remove_dir(&profiles_dir);
+    }
+
+    // NEW-P1-01: Concurrent create-ets2-profile requests for the same project MUST serialize cleanly so
+    // BOTH the final profile AND the verified installed .scs archive survive intact!
+    let conc_export = ws_root.join("projects/metro_conc/export");
+    std::fs::create_dir_all(&conc_export).unwrap();
+    let conc_zip = b"PK\x03\x04worldforge-concurrent-scs";
+    std::fs::write(conc_export.join("metro_conc_ets2.scs"), conc_zip).unwrap();
+    let conc_sha = hex::encode(Sha256::digest(conc_zip));
+    std::fs::write(
+        conc_export.join("metro_conc_ets2.scs.meta.json"),
+        serde_json::json!({
+            "project_id": "metro_conc",
+            "game_target": "ets2",
+            "dlc_mode": "base",
+            "perf_tier": "balanced",
+            "building_budget_per_tile": 1800,
+            "sha256": conc_sha
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut handles = Vec::new();
+    for _ in 0..6 {
+        let c = client.clone();
+        let url = format!(
+            "http://{addr}/api/projects/metro_conc/create-ets2-profile?game=ets2&dlc_mode=base&perf_tier=balanced&building_budget=1800"
+        );
+        handles.push(tokio::spawn(
+            async move { c.post(url).send().await.unwrap() },
+        ));
+    }
+    let mut final_prof_dir: Option<std::path::PathBuf> = None;
+    for h in handles {
+        let resp = h.await.unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let j: serde_json::Value = resp.json().await.unwrap();
+        final_prof_dir = Some(std::path::PathBuf::from(
+            j["data"]["profile_dir"].as_str().unwrap(),
+        ));
+    }
+    let conc_prof_dir = final_prof_dir.unwrap();
+    assert!(conc_prof_dir.join("profile.sii").is_file());
+    assert!(conc_prof_dir.join(".worldforge_profile.json").is_file());
+    let installed_conc_mod = iso_docs.join("Euro Truck Simulator 2/mod/metro_conc_ets2.scs");
+    assert!(
+        installed_conc_mod.is_file(),
+        "Concurrent profile creation must never delete the installed .scs mod!"
+    );
+    assert_eq!(std::fs::read(&installed_conc_mod).unwrap(), conc_zip);
 }

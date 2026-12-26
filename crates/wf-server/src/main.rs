@@ -53,6 +53,7 @@ async fn main() -> Result<()> {
                 allowed_origin: Some(origin.clone()),
                 ui_error_html: None,
                 active_builds: Default::default(),
+                documents_dir_override: None,
             };
             let app = build_router(state);
             println!("WorldForge server listening on {origin}");

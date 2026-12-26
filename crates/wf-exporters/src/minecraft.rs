@@ -116,8 +116,8 @@ pub fn export_minecraft_zip_with_scale(
     let mut lc_grid = vec![1u8; cell_count];
     // 0=grass, 1=road_asphalt, 2=building, 3=water, 4=road_centerline, 5=sidewalk
     let mut surface_kind = vec![0u8; cell_count];
-    let mut bldg_base_y = vec![0i32; cell_count];
-    let mut bldg_roof_y = vec![0i32; cell_count];
+    let mut bldg_base_y = vec![i32::MIN; cell_count];
+    let mut bldg_roof_y = vec![i32::MIN; cell_count];
     let mut bldg_mat_id = vec![BLK_BRICKS as u8; cell_count];
     let mut bldg_owner = vec![0u32; cell_count];
     let mut bldg_door = vec![0u8; cell_count];
@@ -378,9 +378,8 @@ pub fn export_minecraft_zip_with_scale(
         if b.footprint_xy.len() < 3 {
             continue;
         }
-        let h_blocks = ((f64::from(b.height_m.max(4.0)) / meters_per_block_eff.max(1.5)).round()
-            as i32)
-            .clamp(4, 64);
+        let vert_scale = meters_per_block_eff.max(1.5);
+        let h_blocks = ((f64::from(b.height_m.max(4.0)) / vert_scale).round() as i32).clamp(4, 64);
         let wall_mat = wall_palette_id_for_use(&b.use_kind);
         let min_bx = (((b
             .footprint_xy
@@ -439,23 +438,42 @@ pub fn export_minecraft_zip_with_scale(
         if cells.is_empty() {
             continue;
         }
+        let min_h_blocks = ((f64::from(b.min_height_m.max(0.0)) / vert_scale).round() as i32)
+            .clamp(0, (h_blocks - 2).max(0));
+        let base_y = (max_ground + min_h_blocks).min(308);
         let roof_y = (max_ground + h_blocks).min(312);
         let owner = owner_counter;
         owner_counter = owner_counter.wrapping_add(1).max(1);
-        for &(_, _, idx) in &cells {
-            surface_kind[idx] = 2;
-            lamp_grid[idx] = 0; // never place streetlamp inside a building
-            bldg_base_y[idx] = max_ground;
-            bldg_roof_y[idx] = bldg_roof_y[idx].max(roof_y);
+        let mid_x = (min_bx + max_bx) / 2;
+        let mid_z = (min_bz + max_bz) / 2;
+        let is_crowned = h_blocks >= 12 && (max_bx - min_bx) >= 4 && (max_bz - min_bz) >= 4;
+        for &(bx, bz, idx) in &cells {
+            let crown_bonus = if is_crowned && bx.abs_diff(mid_x) <= 1 && bz.abs_diff(mid_z) <= 1 {
+                (h_blocks / 6).clamp(2, 6)
+            } else {
+                0
+            };
+            let target_roof = (roof_y + crown_bonus).min(314);
+            if min_h_blocks == 0 {
+                // Ground-anchored building replaces surface; elevated overhanging parts keep road/ground open underneath!
+                surface_kind[idx] = 2;
+                lamp_grid[idx] = 0; // never place streetlamp inside a ground-floor building
+            } else if bldg_owner[idx] != 0 {
+                // Do not overwrite an existing building's lower base when an upper tower tier sits on top
+                bldg_roof_y[idx] = bldg_roof_y[idx].max(target_roof);
+                continue;
+            }
+            bldg_base_y[idx] = base_y;
+            bldg_roof_y[idx] = bldg_roof_y[idx].max(target_roof);
             bldg_mat_id[idx] = wall_mat;
             bldg_owner[idx] = owner;
         }
         // Carve a 2-block-high front doorway on the midpoint of the south-facing exterior wall
-        let mid_x = (min_bx + max_bx) / 2;
-        if let Some(&(_, _, door_idx)) = cells
-            .iter()
-            .filter(|&&(bx, _, _)| bx == mid_x)
-            .max_by_key(|&&(_, bz, _)| bz)
+        if min_h_blocks == 0
+            && let Some(&(_, _, door_idx)) = cells
+                .iter()
+                .filter(|&&(bx, _, _)| bx == mid_x)
+                .max_by_key(|&&(_, bz, _)| bz)
         {
             bldg_door[door_idx] = 1;
         }
@@ -470,8 +488,11 @@ pub fn export_minecraft_zip_with_scale(
             let cx = (tx + (hash % 3)).min(size - 3);
             let cz = (tz + ((hash >> 4) % 3)).min(size - 3);
             let c_idx = cz * size + cx;
-            if lc_grid[c_idx] != 2
+            let is_urban_sidewalk_tree =
+                (lc_grid[c_idx] == 4 || lc_grid[c_idx] == 1) && (hash % 5 == 0);
+            if (lc_grid[c_idx] != 2 && !is_urban_sidewalk_tree)
                 || surface_kind[c_idx] != 0
+                || bldg_owner[c_idx] != 0
                 || bridge_y[c_idx] != 0
                 || lamp_grid[c_idx] != 0
             {
@@ -482,7 +503,7 @@ pub fn export_minecraft_zip_with_scale(
             for dz in -1isize..=1 {
                 for dx in -1isize..=1 {
                     let ni = ((cz as isize + dz) as usize) * size + ((cx as isize + dx) as usize);
-                    if surface_kind[ni] != 0 || bridge_y[ni] != 0 {
+                    if surface_kind[ni] != 0 || bldg_owner[ni] != 0 || bridge_y[ni] != 0 {
                         clear = false;
                         break;
                     }
@@ -519,6 +540,7 @@ pub fn export_minecraft_zip_with_scale(
         let idx = sz * size + sx;
         let sk = surface_kind[idx];
         (sk == 0 || sk == 1 || sk == 4 || sk == 5)
+            && bldg_owner[idx] == 0
             && lamp_grid[idx] == 0
             && tree_trunk_h[idx] == 0
             && tree_leaf_base[idx] == 0
@@ -811,8 +833,11 @@ fn build_chunk_nbt(cx: usize, cz: usize, grid: &WorldBlockGrid<'_>) -> Vec<u8> {
         for lx in 0..16 {
             let wx = cx * 16 + lx;
             let idx = wz * size + wx;
-            let mut top_solid = if grid.surface_kind[idx] == 2 {
-                grid.bldg_roof_y[idx] + if grid.is_building_wall(wx, wz) { 1 } else { 0 }
+            let has_bldg = grid.surface_kind[idx] == 2 || grid.bldg_owner[idx] != 0;
+            let mut top_solid = if has_bldg {
+                let bldg_top =
+                    grid.bldg_roof_y[idx] + if grid.is_building_wall(wx, wz) { 1 } else { 0 };
+                grid.heights[idx].max(bldg_top)
             } else {
                 grid.heights[idx]
             };
@@ -839,10 +864,10 @@ fn build_chunk_nbt(cx: usize, cz: usize, grid: &WorldBlockGrid<'_>) -> Vec<u8> {
                 top_all = top_all.max(i32::from(grid.tree_leaf_base[idx]) + 2);
             }
 
-            let floor_y = match grid.surface_kind[idx] {
-                2 => grid.bldg_roof_y[idx] + if grid.is_building_wall(wx, wz) { 1 } else { 0 },
-                3 => bridge_top.unwrap_or_else(|| (grid.heights[idx] - 1).max(-64)),
-                _ => top_solid,
+            let floor_y = if grid.surface_kind[idx] == 3 && grid.bldg_owner[idx] == 0 {
+                bridge_top.unwrap_or_else(|| (grid.heights[idx] - 1).max(-64))
+            } else {
+                top_solid
             };
             hm_surface[lz * 16 + lx] = (top_all + 1) - (-64);
             hm_no_leaves[lz * 16 + lx] = (top_solid + 1) - (-64);
@@ -975,15 +1000,18 @@ fn build_chunk_nbt(cx: usize, cz: usize, grid: &WorldBlockGrid<'_>) -> Vec<u8> {
                             3 => BLK_WATER,
                             _ => BLK_GRASS,
                         }
-                    } else if kind == 2 {
+                    } else if kind == 2 || grid.bldg_owner[cell] != 0 {
                         let base_y = grid.bldg_base_y[cell];
                         let roof_y = grid.bldg_roof_y[cell];
                         let wall_id = u64::from(grid.bldg_mat_id[cell]);
-                        if wy <= base_y || wy == roof_y {
+                        let is_elevated = kind != 2 && base_y > surf_h;
+                        if is_elevated && wy < base_y {
+                            BLK_AIR // Keep open space/roads clear under elevated building:parts!
+                        } else if (!is_elevated && wy <= base_y) || wy == base_y || wy == roof_y {
                             wall_id
                         } else if wy == roof_y + 1 && grid.is_building_wall(wx, wz) {
                             BLK_STONE_BRICKS // Architectural roof parapet trim
-                        } else if wy < roof_y {
+                        } else if wy > base_y && wy < roof_y {
                             if grid.is_building_wall(wx, wz) {
                                 if grid.bldg_door[cell] != 0
                                     && (wy == base_y + 1 || wy == base_y + 2)
@@ -1046,8 +1074,12 @@ fn build_chunk_nbt(cx: usize, cz: usize, grid: &WorldBlockGrid<'_>) -> Vec<u8> {
                         }
                     }
 
-                    // Roadside glowstone streetlamps (2-block stone-brick post + glowstone top)
-                    if grid.lamp_grid[cell] != 0 && wy > surf_h && wy <= surf_h + 3 {
+                    // Roadside glowstone streetlamps (2-block stone-brick post + glowstone top), never piercing elevated slabs
+                    if grid.lamp_grid[cell] != 0
+                        && wy > surf_h
+                        && wy <= surf_h + 3
+                        && (grid.bldg_owner[cell] == 0 || wy < grid.bldg_base_y[cell])
+                    {
                         block_id = if wy == surf_h + 3 {
                             BLK_GLOWSTONE
                         } else {

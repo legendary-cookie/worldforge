@@ -172,6 +172,8 @@ public static class ModVerifier
                         "sidewalk_apron_count", "walk_path_segments_draped", "zebra_crosswalk_count",
                         "stepped_part_count", "boulevard_tree_count", "parked_car_count",
                         "neon_sign_count", "awning_count", "road_marking_count",
+                        "seawall_segment_count", "iconic_bridge_count", "highway_gantry_count",
+                        "urban_block_tile_count", "bus_bay_count",
                         "dynamic_street_sign_count", "living_mover_count"
                     ];
                     foreach (var k in livingCityKeys)

@@ -31,6 +31,7 @@ mod tests {
             origin_lon: 13.405,
             origin_sw_lat: None,
             origin_sw_lon: None,
+            projection_span_lon_deg: None,
             scale: ScaleMode::OneToOne,
             preset: DataPreset::Balanced,
             tile_size_m: 4000.0,
@@ -65,6 +66,7 @@ mod tests {
                     z_layer: 0,
                     oneway: false,
                     points_xyz: vec![[0.0, 5.0, 0.0], [100.0, 5.0, 0.0]],
+                    ..Default::default()
                 }],
                 rails: vec![wf_ir::schema::RailFeature {
                     id: 3,
@@ -90,6 +92,7 @@ mod tests {
                     use_kind: "residential".to_string(),
                     landmark: false,
                     footprint_xy: vec![[20.0, 20.0], [30.0, 20.0], [30.0, 30.0], [20.0, 30.0]],
+                    ..Default::default()
                 }],
                 ..Default::default()
             },
@@ -185,6 +188,7 @@ mod tests {
             origin_lon: 13.405,
             origin_sw_lat: None,
             origin_sw_lon: None,
+            projection_span_lon_deg: None,
             scale: ScaleMode::OneToOne,
             preset: DataPreset::Balanced,
             tile_size_m: 4000.0,
@@ -264,6 +268,7 @@ mod tests {
             origin_lon: 13.405,
             origin_sw_lat: None,
             origin_sw_lon: None,
+            projection_span_lon_deg: None,
             scale: ScaleMode::OneToOne,
             preset: DataPreset::Balanced,
             tile_size_m: 4000.0,
@@ -283,6 +288,7 @@ mod tests {
             use_kind: "residential".to_string(),
             landmark: false,
             footprint_xy: vec![[10.0, 10.0], [20.0, 10.0], [20.0, 20.0], [10.0, 20.0]],
+            ..Default::default()
         };
         for tid in &tiles {
             let td = ir_root.join("tiles").join(tid);
@@ -381,6 +387,7 @@ mod tests {
                 use_kind: "yes".to_string(),
                 landmark: false,
                 footprint_xy: cw_poly,
+                ..Default::default()
             },
             BuildingFeature {
                 id: 2,
@@ -394,6 +401,7 @@ mod tests {
                 use_kind: "yes".to_string(),
                 landmark: false,
                 footprint_xy: ccw_poly,
+                ..Default::default()
             },
         ];
         let sub = crate::buildings::build_building_submeshes_with_uvs(&buildings, &rasters, 100.0);

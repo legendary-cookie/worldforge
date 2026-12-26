@@ -44,6 +44,7 @@ mod tests {
             origin_lon: 13.405,
             origin_sw_lat: Some(52.50),
             origin_sw_lon: Some(13.38),
+            projection_span_lon_deg: None,
             scale: ScaleMode::OneToOne,
             preset: DataPreset::Balanced,
             tile_size_m: 4000.0,
@@ -85,6 +86,7 @@ mod tests {
                 z_layer: 0,
                 oneway: true,
                 points_xyz: vec![[0.0, 10.0, 0.0], [100.0, 10.0, 50.0]],
+                ..Default::default()
             }],
             junctions: vec![JunctionFeature {
                 id: 10,
@@ -113,6 +115,7 @@ mod tests {
                 use_kind: "residential".to_string(),
                 landmark: false,
                 footprint_xy: vec![[10.0, 10.0], [20.0, 10.0], [20.0, 20.0], [10.0, 20.0]],
+                ..Default::default()
             }],
             props: vec![],
             economy_admin: vec![],
@@ -176,6 +179,7 @@ mod tests {
                 z_layer: 0,
                 oneway: false,
                 points_xyz: vec![[i as f64, 0.0, 0.0], [i as f64 + 100.0, 0.0, 50.0]],
+                ..Default::default()
             })
             .collect();
         let vectors = TileVectors {

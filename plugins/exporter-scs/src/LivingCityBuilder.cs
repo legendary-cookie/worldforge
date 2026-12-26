@@ -115,6 +115,67 @@ internal static class LivingCityBuilder
             }
             return false;
         }
+
+        /// <summary>
+        /// Exact segment-vs-expanded-AABB test ensuring NO road corridor (even narrow streets passing
+        /// between cell corners!) intersects a ground paving rectangle [x0..x1] x [z0..z1].
+        /// </summary>
+        public bool IntersectsRect(float x0, float z0, float x1, float z1, float extraMarginM = 0.45f)
+        {
+            const float maxRoadPad = 18f;
+            var pad = maxRoadPad + extraMarginM;
+            var mnCx = (int)MathF.Floor((x0 - pad) / CellSize);
+            var mxCx = (int)MathF.Floor((x1 + pad) / CellSize);
+            var mnCz = (int)MathF.Floor((z0 - pad) / CellSize);
+            var mxCz = (int)MathF.Floor((z1 + pad) / CellSize);
+
+            static bool SegHitsExpandedAabb(Vector2 a, Vector2 b, float rx0, float rz0, float rx1, float rz1)
+            {
+                // Liang-Barsky exact 2D segment-vs-AABB intersection
+                float t0 = 0f, t1 = 1f;
+                var dx = b.X - a.X;
+                var dz = b.Y - a.Y;
+                float[] p = [-dx, dx, -dz, dz];
+                float[] q = [a.X - rx0, rx1 - a.X, a.Y - rz0, rz1 - a.Y];
+                for (var k = 0; k < 4; k++)
+                {
+                    if (MathF.Abs(p[k]) < 1e-6f)
+                    {
+                        if (q[k] < 0f) return false;
+                    }
+                    else
+                    {
+                        var r = q[k] / p[k];
+                        if (p[k] < 0f)
+                        {
+                            if (r > t1) return false;
+                            if (r > t0) t0 = r;
+                        }
+                        else
+                        {
+                            if (r < t0) return false;
+                            if (r < t1) t1 = r;
+                        }
+                    }
+                }
+                return t0 <= t1;
+            }
+
+            for (var cz = mnCz; cz <= mxCz; cz++)
+            {
+                for (var cx = mnCx; cx <= mxCx; cx++)
+                {
+                    if (!_grid.TryGetValue((cx, cz), out var list)) continue;
+                    foreach (var s in list)
+                    {
+                        var m = s.HalfWidthM + extraMarginM;
+                        if (SegHitsExpandedAabb(s.A, s.B, x0 - m, z0 - m, x1 + m, z1 + m))
+                            return true;
+                    }
+                }
+            }
+            return false;
+        }
     }
 
     private static float SampleGroundedY(

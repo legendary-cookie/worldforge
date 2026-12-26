@@ -284,6 +284,7 @@ pub fn synthesize_sparse_buildings_with_seed(
                     },
                     landmark: false,
                     footprint_xy: footprint,
+                    ..Default::default()
                 });
                 existing_centers.push([cx, cz]);
                 next_id += 1;

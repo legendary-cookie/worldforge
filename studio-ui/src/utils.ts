@@ -515,6 +515,33 @@ export function summarizeValidationMetrics(
     });
   }
 
+  const seawalls = num("seawall_segment_count");
+  if (seawalls !== null && seawalls > 0) {
+    pills.push({
+      label: "Seawalls",
+      value: `${seawalls} quays`,
+      tone: "ok",
+    });
+  }
+
+  const iconicBridges = num("iconic_bridge_count");
+  if (iconicBridges !== null && iconicBridges > 0) {
+    pills.push({
+      label: "3D Bridges",
+      value: `${iconicBridges} iconic`,
+      tone: "ok",
+    });
+  }
+
+  const gantries = num("highway_gantry_count");
+  if (gantries !== null && gantries > 0) {
+    pills.push({
+      label: "Gantries",
+      value: `${gantries} portals`,
+      tone: "ok",
+    });
+  }
+
   const rawErrs = num("ets2_raw_error_count");
   const modErrs = num("ets2_mod_error_count");
   if (rawErrs !== null && modErrs !== null) {

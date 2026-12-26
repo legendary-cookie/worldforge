@@ -421,6 +421,102 @@ export async function downloadGeofabrikPbf(
   return res.json();
 }
 
+export interface InspectedBuilding {
+  id: number;
+  name: string;
+  address: string;
+  use_kind: string;
+  height_m: number;
+  floors: number;
+  roof_shape: string;
+  material: string;
+  landmark: boolean;
+  distance_m: number;
+}
+
+export interface InspectedRoad {
+  id: number;
+  name: string;
+  route_ref: string;
+  road_class: string;
+  lanes: number;
+  speed_kph: number;
+  surface: string;
+  bridge_structure: string;
+  distance_m: number;
+}
+
+export interface InspectedPointResponse {
+  tile_id: string;
+  lat: number | null;
+  lon: number | null;
+  building: InspectedBuilding | null;
+  nearest_road: InspectedRoad | null;
+}
+
+export interface Route3DResponse {
+  points: [number, number, number][];
+  source: "route" | "road_spine" | "none";
+}
+
+export async function inspectProjectPoint(
+  projectId: string,
+  x: number,
+  z: number,
+  tileId: string,
+  signal?: AbortSignal
+): Promise<InspectedPointResponse> {
+  const params = new URLSearchParams({
+    x: x.toFixed(2),
+    z: z.toFixed(2),
+    tile: tileId,
+  });
+  const res = await fetch(
+    `/api/projects/${encodeURIComponent(projectId)}/inspect-point?${params.toString()}`,
+    { signal }
+  );
+  if (!res.ok) throw new Error(await readApiError(res, "Point inspect failed"));
+  return res.json();
+}
+
+export async function getProjectRoute3D(
+  projectId: string,
+  tileId: string,
+  signal?: AbortSignal
+): Promise<Route3DResponse> {
+  const params = new URLSearchParams({ tile: tileId });
+  const res = await fetch(
+    `/api/projects/${encodeURIComponent(projectId)}/route-3d?${params.toString()}`,
+    { signal }
+  );
+  if (!res.ok) return { points: [], source: "none" };
+  return res.json();
+}
+
+export async function createEts2Profile(
+  projectId: string,
+  gameTarget = "ets2",
+  dlcMode?: string,
+  perfTier?: string,
+  buildingBudget?: number
+): Promise<PluginEvent> {
+  const params = new URLSearchParams({ game: gameTarget });
+  if (dlcMode) params.set("dlc_mode", dlcMode);
+  if (perfTier) params.set("perf_tier", perfTier);
+  if (typeof buildingBudget === "number") {
+    params.set("building_budget", String(buildingBudget));
+  }
+  const res = await fetch(
+    `/api/projects/${encodeURIComponent(projectId)}/create-ets2-profile?${params.toString()}`,
+    { method: "POST", headers: authHeaders() }
+  );
+  if (!res.ok)
+    throw new Error(
+      await readApiError(res, `Create ${gameTarget.toUpperCase()} profile failed`)
+    );
+  return res.json();
+}
+
 export async function pickPbfFile(): Promise<{ path: string | null }> {
   const res = await fetch("/api/dialog/pick-pbf", {
     method: "POST",

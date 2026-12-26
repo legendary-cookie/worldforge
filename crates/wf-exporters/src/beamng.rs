@@ -272,6 +272,8 @@ fn build_buildings_collada_dae(
         let v = (cz / world_d).clamp(0.0, 1.0);
         let ground_z = (sample_bilinear(rasters, u, v) - min_e).max(0.0);
         let h = b.height_m.max(3.0);
+        let min_h = b.min_height_m.clamp(0.0, (h - 1.5).max(0.0));
+        let base_z = ground_z + min_h;
         let roof_z = ground_z + h;
 
         // Transform to BeamNG Z-up XY: x = wx - half_w, y = half_d - wz
@@ -309,7 +311,7 @@ fn build_buildings_collada_dae(
         let n = ring.len();
 
         // Walls (outward-facing CCW quads with architectural facade UVs)
-        let v_top = h / 12.0;
+        let v_top = (roof_z - base_z).max(1.5) / 12.0;
         for i in 0..n {
             let p0 = ring[i];
             let p1 = ring[(i + 1) % n];
@@ -326,7 +328,7 @@ fn build_buildings_collada_dae(
 
             let vbase = positions.len() / 3;
             positions.extend_from_slice(&[
-                x0, y0, ground_z, x1, y1, ground_z, x1, y1, roof_z, x0, y0, roof_z,
+                x0, y0, base_z, x1, y1, base_z, x1, y1, roof_z, x0, y0, roof_z,
             ]);
             let tbase = uvs.len() / 2;
             uvs.extend_from_slice(&[0.0, 0.0, u1, 0.0, u1, v_top, 0.0, v_top]);
@@ -355,42 +357,121 @@ fn build_buildings_collada_dae(
             ]);
         }
 
-        // Earcut-triangulated roof (handles concave footprints with +Z CCW winding)
-        let rbase = positions.len() / 3;
-        let rtbase = uvs.len() / 2;
-        let rni = normal_count;
-        normals.extend_from_slice(&[0.0, 0.0, 1.0]);
-        normal_count += 1;
-        let mut flat = Vec::with_capacity(n * 2);
-        for pt in &ring {
-            positions.extend_from_slice(&[pt[0] as f32, pt[1] as f32, roof_z]);
-            uvs.extend_from_slice(&[(pt[0] / 8.0) as f32, (pt[1] / 8.0) as f32]);
-            flat.push(pt[0]);
-            flat.push(pt[1]);
-        }
-        let roof_tris = earcutr::earcut(&flat, &[], 2).unwrap_or_default();
-        for tri in roof_tris.as_chunks::<3>().0 {
-            let (i0, i1, i2) = (tri[0], tri[1], tri[2]);
-            let p0 = ring[i0];
-            let p1 = ring[i1];
-            let p2 = ring[i2];
-            let cross = (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p1[1] - p0[1]) * (p2[0] - p0[0]);
-            let (a, b_idx, c) = if cross >= 0.0 {
-                (i0, i1, i2)
-            } else {
-                (i0, i2, i1)
-            };
-            roof_indices.extend_from_slice(&[
-                rbase + a,
-                rni,
-                rtbase + a,
-                rbase + b_idx,
-                rni,
-                rtbase + b_idx,
-                rbase + c,
-                rni,
-                rtbase + c,
-            ]);
+        // Pitched/domed roof ONLY on strictly convex footprints (with true per-face sloped normals!), or Earcut flat roof cap
+        let rs_l = b.roof_shape.to_ascii_lowercase();
+        let is_peaked = matches!(
+            rs_l.as_str(),
+            "gabled" | "gable" | "hipped" | "pyramidal" | "dome" | "onion"
+        );
+        let is_convex = {
+            let mut sign = 0.0f64;
+            let mut ok = n >= 3;
+            for i in 0..n {
+                let a = ring[i];
+                let bb = ring[(i + 1) % n];
+                let c = ring[(i + 2) % n];
+                let cross = (bb[0] - a[0]) * (c[1] - bb[1]) - (bb[1] - a[1]) * (c[0] - bb[0]);
+                if cross.abs() > 1e-6 {
+                    if sign == 0.0 {
+                        sign = cross;
+                    } else if sign * cross < 0.0 {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            ok && sign != 0.0
+        };
+        if is_peaked && n <= 12 && is_convex {
+            let bx = (cx - half_w) as f32;
+            let by = (half_d - cz) as f32;
+            let max_r = ring
+                .iter()
+                .map(|p| (p[0] as f32 - bx).hypot(p[1] as f32 - by))
+                .fold(0.0f32, f32::max);
+            let peak_z = roof_z + (max_r * 0.36).clamp(1.5, 9.0);
+            for i in 0..n {
+                let p0 = ring[i];
+                let p1 = ring[(i + 1) % n];
+                let a = [p0[0] as f32, p0[1] as f32, roof_z];
+                let bb = [p1[0] as f32, p1[1] as f32, roof_z];
+                let c = [bx, by, peak_z];
+                let ux = bb[0] - a[0];
+                let uy = bb[1] - a[1];
+                let uz = bb[2] - a[2];
+                let vx = c[0] - a[0];
+                let vy = c[1] - a[1];
+                let vz = c[2] - a[2];
+                let mut nx = uy * vz - uz * vy;
+                let mut ny = uz * vx - ux * vz;
+                let mut nz = ux * vy - uy * vx;
+                let nlen = (nx * nx + ny * ny + nz * nz).sqrt();
+                if nlen > 1e-6 {
+                    nx /= nlen;
+                    ny /= nlen;
+                    nz /= nlen;
+                } else {
+                    nx = 0.0;
+                    ny = 0.0;
+                    nz = 1.0;
+                }
+                let rni = normal_count;
+                normals.extend_from_slice(&[nx, ny, nz]);
+                normal_count += 1;
+                let vb = positions.len() / 3;
+                let tb = uvs.len() / 2;
+                positions
+                    .extend_from_slice(&[a[0], a[1], a[2], bb[0], bb[1], bb[2], c[0], c[1], c[2]]);
+                uvs.extend_from_slice(&[0.0, 0.0, 1.0, 0.0, 0.5, 1.0]);
+                roof_indices.extend_from_slice(&[
+                    vb,
+                    rni,
+                    tb,
+                    vb + 1,
+                    rni,
+                    tb + 1,
+                    vb + 2,
+                    rni,
+                    tb + 2,
+                ]);
+            }
+        } else {
+            let rbase = positions.len() / 3;
+            let rtbase = uvs.len() / 2;
+            let rni = normal_count;
+            normals.extend_from_slice(&[0.0, 0.0, 1.0]);
+            normal_count += 1;
+            let mut flat = Vec::with_capacity(n * 2);
+            for pt in &ring {
+                positions.extend_from_slice(&[pt[0] as f32, pt[1] as f32, roof_z]);
+                uvs.extend_from_slice(&[(pt[0] / 8.0) as f32, (pt[1] / 8.0) as f32]);
+                flat.push(pt[0]);
+                flat.push(pt[1]);
+            }
+            let roof_tris = earcutr::earcut(&flat, &[], 2).unwrap_or_default();
+            for tri in roof_tris.as_chunks::<3>().0 {
+                let (i0, i1, i2) = (tri[0], tri[1], tri[2]);
+                let p0 = ring[i0];
+                let p1 = ring[i1];
+                let p2 = ring[i2];
+                let cross = (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p1[1] - p0[1]) * (p2[0] - p0[0]);
+                let (a, b_idx, c) = if cross >= 0.0 {
+                    (i0, i1, i2)
+                } else {
+                    (i0, i2, i1)
+                };
+                roof_indices.extend_from_slice(&[
+                    rbase + a,
+                    rni,
+                    rtbase + a,
+                    rbase + b_idx,
+                    rni,
+                    rtbase + b_idx,
+                    rbase + c,
+                    rni,
+                    rtbase + c,
+                ]);
+            }
         }
         exported_count += 1;
     }
@@ -433,7 +514,7 @@ fn build_buildings_collada_dae(
         r##"<?xml version="1.0" encoding="utf-8"?>
 <COLLADA xmlns="http://www.collada.org/2005/11/COLLADASchema" version="1.4.1">
   <asset>
-    <contributor><authoring_tool>WorldForge 0.10.0</authoring_tool></contributor>
+    <contributor><authoring_tool>WorldForge 0.11.0</authoring_tool></contributor>
     <created>2026-01-01T00:00:00Z</created>
     <modified>2026-01-01T00:00:00Z</modified>
     <unit name="meter" meter="1"/>
@@ -708,6 +789,61 @@ fn build_bridges_collada_dae(
                 (len / 6.0, 1.0),
                 &mut parapet_indices,
             );
+            // Iconic bridge suspension/arch twin 3D pylon towers + double-sided high crossbeam with exact outward normals!
+            if seg_idx == 0 && (total_len >= 42.0 || !road.bridge_structure.is_empty()) {
+                let tower_h = (total_len as f32 * 0.22).clamp(14.0, 32.0);
+                let tw = 0.85f32;
+                let fwd = [dx / len, dy / len, 0.0f32];
+                let bwd = [-fwd[0], -fwd[1], 0.0f32];
+                let dir_x = fwd[0] * tw;
+                let dir_y = fwd[1] * tw;
+                let lat_x = right_out[0] * tw;
+                let lat_y = right_out[1] * tw;
+                for (px, py, pz) in [(a_l[0], a_l[1], az), (a_r[0], a_r[1], az)] {
+                    // 4 vertical outward-facing prism faces (right, forward, left, backward) in Z-up CCW order
+                    let c0 = [px - dir_x + lat_x, py - dir_y + lat_y];
+                    let c1 = [px + dir_x + lat_x, py + dir_y + lat_y];
+                    let c2 = [px + dir_x - lat_x, py + dir_y - lat_y];
+                    let c3 = [px - dir_x - lat_x, py - dir_y - lat_y];
+                    let faces = [
+                        (c0, c1, right_out),
+                        (c1, c2, fwd),
+                        (c2, c3, left_out),
+                        (c3, c0, bwd),
+                    ];
+                    for (fa, fb, fnrm) in faces {
+                        push_quad(
+                            [fa[0], fa[1], pz],
+                            [fb[0], fb[1], pz],
+                            [fb[0], fb[1], pz + tower_h],
+                            [fa[0], fa[1], pz + tower_h],
+                            fnrm,
+                            (1.0, tower_h / 6.0),
+                            &mut parapet_indices,
+                        );
+                    }
+                }
+                // High crossbeam at >= 8.5m above deck (both forward and backward faces with matching winding & normals!)
+                let cross_z = az + (tower_h * 0.72).max(8.5);
+                push_quad(
+                    [a_r[0], a_r[1], cross_z],
+                    [a_l[0], a_l[1], cross_z],
+                    [a_l[0], a_l[1], cross_z + 1.4],
+                    [a_r[0], a_r[1], cross_z + 1.4],
+                    fwd,
+                    (hw / 4.0, 1.0),
+                    &mut parapet_indices,
+                );
+                push_quad(
+                    [a_l[0], a_l[1], cross_z],
+                    [a_r[0], a_r[1], cross_z],
+                    [a_r[0], a_r[1], cross_z + 1.4],
+                    [a_l[0], a_l[1], cross_z + 1.4],
+                    bwd,
+                    (hw / 4.0, 1.0),
+                    &mut parapet_indices,
+                );
+            }
             added = true;
         }
         if added {
@@ -757,7 +893,7 @@ fn build_bridges_collada_dae(
         r##"<?xml version="1.0" encoding="utf-8"?>
 <COLLADA xmlns="http://www.collada.org/2005/11/COLLADASchema" version="1.4.1">
   <asset>
-    <contributor><authoring_tool>WorldForge 0.10.0</authoring_tool></contributor>
+    <contributor><authoring_tool>WorldForge 0.11.0</authoring_tool></contributor>
     <created>2026-01-01T00:00:00Z</created>
     <modified>2026-01-01T00:00:00Z</modified>
     <unit name="meter" meter="1"/>

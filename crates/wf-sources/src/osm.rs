@@ -283,6 +283,36 @@ fn push_walkway_or_area_prop(
             props.push(make_geom_prop(id, "plaza", "square", pts_xy, 0));
             return true;
         }
+        if matches!(
+            tags.get("natural").map(String::as_str),
+            Some("beach" | "sand")
+        ) {
+            props.push(make_geom_prop(id, "landuse_area", "beach", pts_xy, 0));
+            return true;
+        }
+        if matches!(
+            tags.get("amenity").map(String::as_str),
+            Some("university" | "college" | "school")
+        ) {
+            props.push(make_geom_prop(id, "landuse_area", "campus", pts_xy, 0));
+            return true;
+        }
+        if let Some(lu) = tags.get("landuse").map(String::as_str) {
+            let sub = match lu {
+                "industrial" | "commercial" | "retail" | "railway" => Some("industrial"),
+                "grass" | "meadow" | "village_green" | "cemetery" => Some("meadow"),
+                "forest" => Some("forest"),
+                _ => None,
+            };
+            if let Some(sub) = sub {
+                props.push(make_geom_prop(id, "landuse_area", sub, pts_xy, 0));
+                return true;
+            }
+        }
+        if tags.get("natural").map(String::as_str) == Some("wood") {
+            props.push(make_geom_prop(id, "landuse_area", "forest", pts_xy, 0));
+            return true;
+        }
     }
     if pts_xy.len() >= 2
         && let Some(bar) = tags.get("barrier").map(String::as_str)
@@ -786,6 +816,26 @@ fn push_road_from_tags(
         .get("surface")
         .cloned()
         .unwrap_or_else(|| "asphalt".to_string());
+    let name = pick_display_name(tags).unwrap_or_default();
+    let route_ref = tags
+        .get("ref")
+        .map(|s| s.split(';').next().unwrap_or(s).trim().to_string())
+        .unwrap_or_default();
+    let bridge_structure = tags
+        .get("bridge:structure")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            tags.get("bridge")
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| {
+                    matches!(
+                        s.as_str(),
+                        "suspension" | "cable-stayed" | "arch" | "truss" | "viaduct"
+                    )
+                })
+        })
+        .unwrap_or_default();
     let mut points_xyz: Vec<[f64; 3]> = pts_xy.into_iter().map(|[x, y]| [x, 0.0, y]).collect();
     if oneway_tag == "-1" {
         points_xyz.reverse();
@@ -800,6 +850,9 @@ fn push_road_from_tags(
         z_layer,
         oneway,
         points_xyz,
+        name,
+        route_ref,
+        bridge_structure,
     });
 }
 
@@ -869,6 +922,14 @@ fn make_building_from_tags(
         .or_else(|| tags.get("roof:material"))
         .map(|s| s.trim().to_ascii_lowercase())
         .unwrap_or_default();
+    let bld_name = pick_display_name(tags).unwrap_or_default();
+    let house_no = tags.get("addr:housenumber").map(|s| s.trim()).unwrap_or("");
+    let street = tags.get("addr:street").map(|s| s.trim()).unwrap_or("");
+    let address = match (house_no.is_empty(), street.is_empty()) {
+        (false, false) => format!("{house_no} {street}"),
+        (true, false) => street.to_string(),
+        _ => String::new(),
+    };
     BuildingFeature {
         id,
         height_m,
@@ -884,6 +945,8 @@ fn make_building_from_tags(
         use_kind,
         landmark: landmark_cls.is_some() || tags.contains_key("wikidata"),
         footprint_xy,
+        name: bld_name,
+        address,
     }
 }
 
@@ -1098,10 +1161,34 @@ pub fn parse_overpass_json_full(raw: &str, proj: &LocalProjector) -> Result<OsmE
         let is_area_prop = matches!(
             tags.get("leisure").map(String::as_str),
             Some(
-                "park" | "garden" | "playground" | "pitch" | "recreation_ground" | "nature_reserve"
+                "park"
+                    | "garden"
+                    | "playground"
+                    | "pitch"
+                    | "recreation_ground"
+                    | "nature_reserve"
+                    | "stadium"
             )
-        ) || tags.get("amenity").map(String::as_str) == Some("parking")
-            || tags.get("place").map(String::as_str) == Some("square");
+        ) || matches!(
+            tags.get("amenity").map(String::as_str),
+            Some("parking" | "university" | "college" | "school")
+        ) || matches!(
+            tags.get("landuse").map(String::as_str),
+            Some(
+                "industrial"
+                    | "commercial"
+                    | "retail"
+                    | "railway"
+                    | "meadow"
+                    | "grass"
+                    | "village_green"
+                    | "forest"
+                    | "cemetery"
+            )
+        ) || matches!(
+            tags.get("natural").map(String::as_str),
+            Some("beach" | "sand" | "wood")
+        ) || tags.get("place").map(String::as_str) == Some("square");
         let lc_code = if !is_water && !is_building {
             landcover_code_from_tags(&tags)
         } else {
@@ -1325,7 +1412,21 @@ where
                         | "nature_reserve"
                         | "stadium"
                 ))
-            || (k == "amenity" && v == "parking")
+            || (k == "amenity" && matches!(v, "parking" | "university" | "college" | "school"))
+            || (k == "landuse"
+                && matches!(
+                    v,
+                    "industrial"
+                        | "commercial"
+                        | "retail"
+                        | "railway"
+                        | "meadow"
+                        | "grass"
+                        | "village_green"
+                        | "forest"
+                        | "cemetery"
+                ))
+            || (k == "natural" && matches!(v, "beach" | "sand" | "wood"))
             || (k == "place" && v == "square")
             || (k == "barrier" && matches!(v, "hedge" | "fence" | "wall"))
             || landcover_code_from_tag(k, v).is_some()
@@ -1451,7 +1552,22 @@ pub fn read_osm_pbf_bbox_full(
                             | "recreation_ground"
                             | "nature_reserve"
                     ))
-                    || (k == "amenity" && v == "parking")
+                    || (k == "amenity"
+                        && matches!(v, "parking" | "university" | "college" | "school"))
+                    || (k == "landuse"
+                        && matches!(
+                            v,
+                            "industrial"
+                                | "commercial"
+                                | "retail"
+                                | "railway"
+                                | "meadow"
+                                | "grass"
+                                | "village_green"
+                                | "forest"
+                                | "cemetery"
+                        ))
+                    || (k == "natural" && matches!(v, "beach" | "sand" | "wood"))
                     || (k == "place" && v == "square")
                 {
                     is_area_prop = true;
@@ -1574,10 +1690,34 @@ pub fn read_osm_pbf_bbox_full(
         let is_area_prop = matches!(
             tags.get("leisure").map(String::as_str),
             Some(
-                "park" | "garden" | "playground" | "pitch" | "recreation_ground" | "nature_reserve"
+                "park"
+                    | "garden"
+                    | "playground"
+                    | "pitch"
+                    | "recreation_ground"
+                    | "nature_reserve"
+                    | "stadium"
             )
-        ) || tags.get("amenity").map(String::as_str) == Some("parking")
-            || tags.get("place").map(String::as_str) == Some("square");
+        ) || matches!(
+            tags.get("amenity").map(String::as_str),
+            Some("parking" | "university" | "college" | "school")
+        ) || matches!(
+            tags.get("landuse").map(String::as_str),
+            Some(
+                "industrial"
+                    | "commercial"
+                    | "retail"
+                    | "railway"
+                    | "meadow"
+                    | "grass"
+                    | "village_green"
+                    | "forest"
+                    | "cemetery"
+            )
+        ) || matches!(
+            tags.get("natural").map(String::as_str),
+            Some("beach" | "sand" | "wood")
+        ) || tags.get("place").map(String::as_str) == Some("square");
         let lc_code = if !is_water && !is_building {
             landcover_code_from_tags(&tags)
         } else {
@@ -1840,7 +1980,7 @@ pub async fn fetch_osm_bbox_full(
     cache: &DiskCache,
     proj: &LocalProjector,
 ) -> Result<OsmExtract> {
-    let key = format!("v8:{south:.5},{west:.5},{north:.5},{east:.5}");
+    let key = format!("v9:{south:.5},{west:.5},{north:.5},{east:.5}");
     if let Some(cached) = cache.get_bytes("overpass", &key)? {
         let raw = String::from_utf8(cached)?;
         return parse_overpass_json_full(&raw, proj);
@@ -1852,11 +1992,11 @@ pub async fn fetch_osm_bbox_full(
         )
     } else {
         format!(
-            "[out:json][timeout:35];(way[\"highway\"~\"motorway|motorway_link|trunk|trunk_link|primary|primary_link|secondary|secondary_link|tertiary|tertiary_link|residential|unclassified|living_street|service|pedestrian|footway|cycleway|steps\"]({south},{west},{north},{east});way[\"building\"]({south},{west},{north},{east});way[\"building:part\"]({south},{west},{north},{east});relation[\"building\"]({south},{west},{north},{east});relation[\"building:part\"]({south},{west},{north},{east});way[\"railway\"]({south},{west},{north},{east});way[\"waterway\"]({south},{west},{north},{east});way[\"natural\"~\"water|wood|scrub|heath|bare_rock|sand|beach|glacier|wetland|grassland\"]({south},{west},{north},{east});relation[\"natural\"=\"water\"]({south},{west},{north},{east});way[\"landuse\"~\"forest|farmland|residential|industrial|commercial|meadow|grass|recreation_ground|quarry|vineyard|orchard\"]({south},{west},{north},{east});way[\"leisure\"~\"park|garden|playground|pitch|recreation_ground|nature_reserve|stadium\"]({south},{west},{north},{east});relation[\"leisure\"~\"park|garden|playground|pitch|recreation_ground|nature_reserve\"]({south},{west},{north},{east});way[\"barrier\"~\"hedge|fence|wall\"]({south},{west},{north},{east});way[\"amenity\"=\"parking\"]({south},{west},{north},{east});relation[\"amenity\"=\"parking\"]({south},{west},{north},{east});way[\"place\"=\"square\"]({south},{west},{north},{east});relation[\"place\"=\"square\"]({south},{west},{north},{east});node[\"place\"~\"city|town|village|suburb|quarter|neighbourhood|hamlet\"]({south},{west},{north},{east});node[\"amenity\"~\"fuel|ferry_terminal|fountain|cafe|bicycle_parking|restaurant|bank|pharmacy|cinema|hospital|school|university|theatre|pub\"]({south},{west},{north},{east});node[\"highway\"~\"services|rest_area|bus_stop|crossing\"]({south},{west},{north},{east});node[\"historic\"~\"monument|memorial\"]({south},{west},{north},{east});node[\"tourism\"~\"monument|artwork|hotel|museum\"]({south},{west},{north},{east});node[\"leisure\"=\"playground\"]({south},{west},{north},{east});node[\"shop\"][\"name\"]({south},{west},{north},{east});node[\"shop\"=\"kiosk\"]({south},{west},{north},{east}););(._;>;);out body;"
+            "[out:json][timeout:35];(way[\"highway\"~\"motorway|motorway_link|trunk|trunk_link|primary|primary_link|secondary|secondary_link|tertiary|tertiary_link|residential|unclassified|living_street|service|pedestrian|footway|cycleway|steps\"]({south},{west},{north},{east});way[\"building\"]({south},{west},{north},{east});way[\"building:part\"]({south},{west},{north},{east});relation[\"building\"]({south},{west},{north},{east});relation[\"building:part\"]({south},{west},{north},{east});way[\"railway\"]({south},{west},{north},{east});way[\"waterway\"]({south},{west},{north},{east});way[\"natural\"~\"water|wood|scrub|heath|bare_rock|sand|beach|glacier|wetland|grassland\"]({south},{west},{north},{east});relation[\"natural\"~\"water|wood|beach|sand\"]({south},{west},{north},{east});way[\"landuse\"~\"forest|farmland|residential|industrial|commercial|retail|railway|meadow|grass|village_green|recreation_ground|cemetery|quarry|vineyard|orchard\"]({south},{west},{north},{east});relation[\"landuse\"~\"forest|industrial|commercial|retail|railway|meadow|grass|village_green|cemetery\"]({south},{west},{north},{east});way[\"leisure\"~\"park|garden|playground|pitch|recreation_ground|nature_reserve|stadium\"]({south},{west},{north},{east});relation[\"leisure\"~\"park|garden|playground|pitch|recreation_ground|nature_reserve|stadium\"]({south},{west},{north},{east});way[\"barrier\"~\"hedge|fence|wall\"]({south},{west},{north},{east});way[\"amenity\"~\"parking|university|college|school\"]({south},{west},{north},{east});relation[\"amenity\"~\"parking|university|college|school\"]({south},{west},{north},{east});way[\"place\"=\"square\"]({south},{west},{north},{east});relation[\"place\"=\"square\"]({south},{west},{north},{east});node[\"place\"~\"city|town|village|suburb|quarter|neighbourhood|hamlet\"]({south},{west},{north},{east});node[\"amenity\"~\"fuel|ferry_terminal|fountain|cafe|bicycle_parking|restaurant|bank|pharmacy|cinema|hospital|school|university|theatre|pub\"]({south},{west},{north},{east});node[\"highway\"~\"services|rest_area|bus_stop|crossing\"]({south},{west},{north},{east});node[\"historic\"~\"monument|memorial\"]({south},{west},{north},{east});node[\"tourism\"~\"monument|artwork|hotel|museum\"]({south},{west},{north},{east});node[\"leisure\"=\"playground\"]({south},{west},{north},{east});node[\"shop\"][\"name\"]({south},{west},{north},{east});node[\"shop\"=\"kiosk\"]({south},{west},{north},{east}););(._;>;);out body;"
         )
     };
     let client = reqwest::Client::builder()
-        .user_agent("WorldForge/0.9.0 (+https://github.com/legendary-cookie/worldforge)")
+        .user_agent("WorldForge/0.11.0 (+https://github.com/legendary-cookie/worldforge)")
         .timeout(std::time::Duration::from_secs(30))
         .build()?;
     let endpoints = [

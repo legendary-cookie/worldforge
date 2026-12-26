@@ -42,6 +42,7 @@ import {
   ValidationReport,
   buildProject,
   cancelBuild,
+  createEts2Profile,
   deleteProject,
   downloadGeofabrikPbf,
   exportHaulpackManifest,
@@ -313,7 +314,7 @@ export default function App() {
   const [statusLine, setStatusLine] = useState("WorldForge Studio ready.");
   const [logOpen, setLogOpen] = useState(false);
   const [activityLog, setActivityLog] = useState<LogEntry[]>([
-    { ts: formatNow(), message: "WorldForge Studio v0.10.0 ready." },
+    { ts: formatNow(), message: "WorldForge Studio v0.11.0 ready." },
   ]);
 
   const reportStatus = useCallback((message: string) => {
@@ -1278,7 +1279,7 @@ export default function App() {
           </div>
           <div className="brand-title">
             <span className="brand-name">WorldForge</span>
-            <span className="brand-tag">v0.10.0</span>
+            <span className="brand-tag">v0.11.0</span>
           </div>
         </div>
 
@@ -1378,6 +1379,7 @@ export default function App() {
           >
             <Viewport3D
               glbUrl={glbUrl}
+              projectId={builtProjectId}
               tiles={builtTiles}
               activeTile={activeTile}
               theme={theme}
@@ -2564,6 +2566,35 @@ export default function App() {
                   Copy to {gameTarget.toUpperCase()}
                 </button>
               </div>
+
+              {selectedPlugin === "scs" && hasExportedCurrentGame && (
+                <button
+                  type="button"
+                  className="btn secondary"
+                  onClick={() => {
+                    if (busy) return;
+                    setBusy(true);
+                    setBusyLabel(`Setting up ${gameTarget.toUpperCase()} profile...`);
+                    void createEts2Profile(
+                      projectId,
+                      gameTarget,
+                      dlcMode,
+                      perfTier,
+                      buildingBudget
+                    )
+                      .then((ev) => reportStatus(ev.message))
+                      .catch((err) =>
+                        reportStatus(`Profile setup error: ${String(err)}`)
+                      )
+                      .finally(() => setBusy(false));
+                  }}
+                  disabled={busy}
+                  title={`Installs/updates the verified ${gameTarget.toUpperCase()} .scs mod and creates a new non-Steam-Cloud career profile for ${projectId}.mbd (never overwrites existing careers)`}
+                >
+                  <House size={14} />
+                  1-Click {gameTarget.toUpperCase()} Career Profile
+                </button>
+              )}
 
               {selectedPlugin === "scs" && hasExportedCurrentGame && (
                 <button

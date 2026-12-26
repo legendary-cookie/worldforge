@@ -277,6 +277,7 @@ mod tests {
             origin_lon: 9.555,
             origin_sw_lat: None,
             origin_sw_lon: None,
+            projection_span_lon_deg: None,
             scale: ScaleMode::OneToOne,
             preset: DataPreset::Balanced,
             tile_size_m: 4000.0,
@@ -311,6 +312,7 @@ mod tests {
                     z_layer: 0,
                     oneway: false,
                     points_xyz: vec![[100.0, 5.0, 100.0], [900.0, 15.0, 900.0]],
+                    ..Default::default()
                 }],
                 buildings: vec![BuildingFeature {
                     id: 2,
@@ -329,6 +331,7 @@ mod tests {
                         [240.0, 240.0],
                         [200.0, 240.0],
                     ],
+                    ..Default::default()
                 }],
                 ..Default::default()
             },
@@ -565,6 +568,7 @@ mod tests {
             origin_lon: 9.555,
             origin_sw_lat: None,
             origin_sw_lon: None,
+            projection_span_lon_deg: None,
             scale: ScaleMode::OneToOne,
             preset: DataPreset::Balanced,
             tile_size_m: 4000.0,
@@ -616,6 +620,7 @@ mod tests {
             origin_lon: 9.555,
             origin_sw_lat: None,
             origin_sw_lon: None,
+            projection_span_lon_deg: None,
             scale: ScaleMode::OneToOne,
             preset: DataPreset::Balanced,
             tile_size_m: 4000.0,
@@ -635,6 +640,7 @@ mod tests {
             use_kind: "residential".to_string(),
             landmark: false,
             footprint_xy: vec![[10.0, 10.0], [20.0, 10.0], [20.0, 20.0], [10.0, 20.0]],
+            ..Default::default()
         };
         for tid in &manifest.tiles {
             let td = ir_root.join("tiles").join(tid);
@@ -677,6 +683,7 @@ mod tests {
             origin_lon: 9.555,
             origin_sw_lat: None,
             origin_sw_lon: None,
+            projection_span_lon_deg: None,
             scale: ScaleMode::OneToOne,
             preset: DataPreset::Balanced,
             tile_size_m: 4000.0,
@@ -721,6 +728,7 @@ mod tests {
                     use_kind: "commercial".to_string(),
                     landmark: false,
                     footprint_xy: l_shape,
+                    ..Default::default()
                 }],
                 ..Default::default()
             },
@@ -802,6 +810,7 @@ mod tests {
             origin_lon: 9.555,
             origin_sw_lat: None,
             origin_sw_lon: None,
+            projection_span_lon_deg: None,
             scale: ScaleMode::OneToOne,
             preset: DataPreset::Balanced,
             tile_size_m: 4000.0,
@@ -872,6 +881,445 @@ mod tests {
     }
 
     #[test]
+    fn minecraft_elevated_building_over_road_preserves_clearance_and_heightmaps() {
+        let dir = tempdir().unwrap();
+        let ir_root = dir.path().join("ir/v1");
+        let manifest = WorldManifest {
+            schema_version: "1.0.0".to_string(),
+            origin_lat: 47.16,
+            origin_lon: 9.555,
+            origin_sw_lat: None,
+            origin_sw_lon: None,
+            projection_span_lon_deg: None,
+            scale: ScaleMode::OneToOne,
+            preset: DataPreset::Balanced,
+            tile_size_m: 4000.0,
+            tiles: vec!["t+0000+0000".to_string()],
+            attribution: vec![],
+        };
+        write_manifest(&ir_root, &manifest).unwrap();
+        let td = ir_root.join("tiles/t+0000+0000");
+        let mut landcover = vec![4u8; 64 * 64];
+        // Rows 33..=35 (~world z = 2060..2220) are a water channel (lc == 5) inside chunk (16, 16)
+        for rz in 33..=35 {
+            for rx in 0..64 {
+                landcover[rz * 64 + rx] = 5;
+            }
+        }
+        write_tile_rasters(
+            &td,
+            &TileRasters {
+                width: 64,
+                height: 64,
+                elevation_m: vec![10.0; 64 * 64],
+                landcover,
+                canopy_m: vec![0; 64 * 64],
+                environment_rgba: vec![128; 64 * 64 * 4],
+            },
+        )
+        .unwrap();
+        // Place:
+        // 1. A wide surface road at z=2015 with an elevated office skybridge (white_concrete) spanning over it
+        // 2. A bridge (z_layer=1) across the z=2085 water channel with a taller elevated civic building (gray_concrete) over both
+        let tv = TileVectors {
+            roads: vec![
+                RoadFeature {
+                    id: 1,
+                    class: "primary".to_string(),
+                    lanes: 4,
+                    width_m: 28.0,
+                    surface: "asphalt".to_string(),
+                    speed_kph: 60,
+                    z_layer: 0,
+                    oneway: false,
+                    points_xyz: vec![[0.0, 10.0, 2015.0], [4000.0, 10.0, 2015.0]],
+                    ..Default::default()
+                },
+                RoadFeature {
+                    id: 3,
+                    class: "primary".to_string(),
+                    lanes: 2,
+                    width_m: 14.0,
+                    surface: "asphalt".to_string(),
+                    speed_kph: 60,
+                    z_layer: 1,
+                    oneway: false,
+                    points_xyz: vec![[1700.0, 10.0, 2085.0], [2300.0, 10.0, 2085.0]],
+                    ..Default::default()
+                },
+            ],
+            buildings: vec![
+                BuildingFeature {
+                    id: 2,
+                    height_m: 80.0,
+                    min_height_m: 32.0,
+                    ground_y: 10.0,
+                    floors: 12,
+                    roof_shape: "flat".to_string(),
+                    roof_color: "#777".to_string(),
+                    material: "concrete".to_string(),
+                    use_kind: "office".to_string(),
+                    landmark: false,
+                    footprint_xy: vec![
+                        [1850.0, 1980.0],
+                        [2150.0, 1980.0],
+                        [2150.0, 2045.0],
+                        [1850.0, 2045.0],
+                    ],
+                    ..Default::default()
+                },
+                BuildingFeature {
+                    id: 5,
+                    height_m: 120.0,
+                    min_height_m: 64.0,
+                    ground_y: 10.0,
+                    floors: 20,
+                    roof_shape: "flat".to_string(),
+                    roof_color: "#777".to_string(),
+                    material: "concrete".to_string(),
+                    use_kind: "civic".to_string(),
+                    landmark: false,
+                    footprint_xy: vec![
+                        [1900.0, 2065.0],
+                        [2100.0, 2065.0],
+                        [2100.0, 2110.0],
+                        [1900.0, 2110.0],
+                    ],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        write_tile_vectors(&td, &tv).unwrap();
+
+        let mc_zip = dir.path().join("mc_overhang.zip");
+        let _ = export_minecraft_zip_with_scale(&ir_root, &mc_zip, "overhangtest", 8).unwrap();
+
+        let mut z = zip::ZipArchive::new(std::fs::File::open(&mc_zip).unwrap()).unwrap();
+        let mut mca_bytes = Vec::new();
+        z.by_name("overhangtest/region/r.0.0.mca")
+            .unwrap()
+            .read_to_end(&mut mca_bytes)
+            .unwrap();
+
+        // Center chunk (cx=16, cz=16 => blocks wx=256..271, wz=256..271 covering world ~2000..2118)
+        let chunk_idx = 16 + 16 * 32;
+        let loc_off = chunk_idx * 4;
+        let sector_off = ((mca_bytes[loc_off] as usize) << 16)
+            | ((mca_bytes[loc_off + 1] as usize) << 8)
+            | (mca_bytes[loc_off + 2] as usize);
+        assert!(sector_off >= 2, "center chunk must exist in region");
+        let byte_off = sector_off * 4096;
+        let mut dec = flate2::read::ZlibDecoder::new(&mca_bytes[byte_off + 5..]);
+        let mut nbt = Vec::new();
+        dec.read_to_end(&mut nbt).unwrap();
+
+        // Real structural NBT reader for Heightmaps and sections[].block_states.{palette,data}
+        struct NbtReader<'a> {
+            buf: &'a [u8],
+            pos: usize,
+        }
+        impl<'a> NbtReader<'a> {
+            fn u8(&mut self) -> u8 {
+                let v = self.buf[self.pos];
+                self.pos += 1;
+                v
+            }
+            fn u16(&mut self) -> u16 {
+                let v = u16::from_be_bytes(self.buf[self.pos..self.pos + 2].try_into().unwrap());
+                self.pos += 2;
+                v
+            }
+            fn i32(&mut self) -> i32 {
+                let v = i32::from_be_bytes(self.buf[self.pos..self.pos + 4].try_into().unwrap());
+                self.pos += 4;
+                v
+            }
+            fn i64(&mut self) -> i64 {
+                let v = i64::from_be_bytes(self.buf[self.pos..self.pos + 8].try_into().unwrap());
+                self.pos += 8;
+                v
+            }
+            fn string(&mut self) -> String {
+                let len = self.u16() as usize;
+                let s = std::str::from_utf8(&self.buf[self.pos..self.pos + len])
+                    .unwrap()
+                    .to_string();
+                self.pos += len;
+                s
+            }
+            fn skip(&mut self, tag: u8) {
+                match tag {
+                    1 => self.pos += 1,
+                    2 => self.pos += 2,
+                    3 | 5 => self.pos += 4,
+                    4 | 6 => self.pos += 8,
+                    7 => {
+                        let n = self.i32() as usize;
+                        self.pos += n;
+                    }
+                    8 => {
+                        let _ = self.string();
+                    }
+                    9 => {
+                        let et = self.u8();
+                        let n = self.i32() as usize;
+                        for _ in 0..n {
+                            self.skip(et);
+                        }
+                    }
+                    10 => loop {
+                        let t = self.u8();
+                        if t == 0 {
+                            break;
+                        }
+                        let _ = self.string();
+                        self.skip(t);
+                    },
+                    11 => {
+                        let n = self.i32() as usize;
+                        self.pos += n * 4;
+                    }
+                    12 => {
+                        let n = self.i32() as usize;
+                        self.pos += n * 8;
+                    }
+                    other => panic!("unexpected NBT tag {other}"),
+                }
+            }
+        }
+
+        struct ParsedSection {
+            y: i32,
+            palette: Vec<String>,
+            data: Option<Vec<i64>>,
+        }
+
+        let mut r = NbtReader { buf: &nbt, pos: 0 };
+        assert_eq!(r.u8(), 10); // root compound
+        let _ = r.string();
+        let mut heightmaps: std::collections::HashMap<String, Vec<i64>> =
+            std::collections::HashMap::new();
+        let mut sections: Vec<ParsedSection> = Vec::new();
+        loop {
+            let tag = r.u8();
+            if tag == 0 {
+                break;
+            }
+            let name = r.string();
+            if tag == 10 && name == "Heightmaps" {
+                loop {
+                    let ht = r.u8();
+                    if ht == 0 {
+                        break;
+                    }
+                    let hname = r.string();
+                    assert_eq!(ht, 12);
+                    let len = r.i32() as usize;
+                    let mut arr = Vec::with_capacity(len);
+                    for _ in 0..len {
+                        arr.push(r.i64());
+                    }
+                    heightmaps.insert(hname, arr);
+                }
+            } else if tag == 9 && name == "sections" {
+                let et = r.u8();
+                assert_eq!(et, 10);
+                let count = r.i32() as usize;
+                for _ in 0..count {
+                    let mut sec_y = 0i32;
+                    let mut palette = Vec::new();
+                    let mut data = None;
+                    loop {
+                        let st = r.u8();
+                        if st == 0 {
+                            break;
+                        }
+                        let sname = r.string();
+                        if st == 1 && sname == "Y" {
+                            sec_y = i32::from(r.u8() as i8);
+                        } else if st == 10 && sname == "block_states" {
+                            loop {
+                                let bt = r.u8();
+                                if bt == 0 {
+                                    break;
+                                }
+                                let bname = r.string();
+                                if bt == 9 && bname == "palette" {
+                                    let pet = r.u8();
+                                    assert_eq!(pet, 10);
+                                    let plen = r.i32() as usize;
+                                    for _ in 0..plen {
+                                        let mut block_name = String::new();
+                                        loop {
+                                            let pt = r.u8();
+                                            if pt == 0 {
+                                                break;
+                                            }
+                                            let pname = r.string();
+                                            if pt == 8 && pname == "Name" {
+                                                block_name = r.string();
+                                            } else {
+                                                r.skip(pt);
+                                            }
+                                        }
+                                        palette.push(block_name);
+                                    }
+                                } else if bt == 12 && bname == "data" {
+                                    let dlen = r.i32() as usize;
+                                    let mut arr = Vec::with_capacity(dlen);
+                                    for _ in 0..dlen {
+                                        arr.push(r.i64());
+                                    }
+                                    data = Some(arr);
+                                } else {
+                                    r.skip(bt);
+                                }
+                            }
+                        } else {
+                            r.skip(st);
+                        }
+                    }
+                    sections.push(ParsedSection {
+                        y: sec_y,
+                        palette,
+                        data,
+                    });
+                }
+            } else {
+                r.skip(tag);
+            }
+        }
+
+        let block_at = |lx: usize, wy: i32, lz: usize| -> &str {
+            let sec_y = wy.div_euclid(16);
+            let ly = wy.rem_euclid(16) as usize;
+            let sec = sections
+                .iter()
+                .find(|s| s.y == sec_y)
+                .expect("section exists");
+            if sec.palette.len() == 1 {
+                return &sec.palette[0];
+            }
+            let data = sec.data.as_ref().expect("packed block_states.data");
+            let idx = ly * 256 + lz * 16 + lx;
+            let bid = (((data[idx / 16] as u64) >> ((idx % 16) * 4)) & 0xF) as usize;
+            &sec.palette[bid]
+        };
+
+        let unpack_hm = |name: &str, lx: usize, lz: usize| -> i32 {
+            let arr = heightmaps.get(name).expect("heightmap exists");
+            let idx = lz * 16 + lx;
+            let li = idx / 7;
+            let bo = (idx % 7) * 9;
+            (((arr[li] as u64) >> bo) & 0x1ff) as i32
+        };
+
+        // 1. Verify an exact overlapping road + elevated office overhang column in block_states.data:
+        //    - Asphalt at road surface Y=64
+        //    - Open minecraft:air clearance at Y=65..67
+        //    - Elevated white_concrete office base slab at Y=68 and roof slab at Y=74
+        //    - All 4 heightmaps match the elevated roof top (Y >= 74 => heightmap >= 139)
+        let mut verified_road_overhang_cols = 0usize;
+        for lz in 0..16 {
+            for lx in 0..16 {
+                if block_at(lx, 64, lz) == "minecraft:black_concrete"
+                    && block_at(lx, 68, lz) == "minecraft:white_concrete"
+                {
+                    for clear_y in 65..68 {
+                        assert_eq!(
+                            block_at(lx, clear_y, lz),
+                            "minecraft:air",
+                            "column ({lx},{lz}) y={clear_y} must stay open air under elevated building"
+                        );
+                    }
+                    assert_eq!(
+                        block_at(lx, 74, lz),
+                        "minecraft:white_concrete",
+                        "column ({lx},{lz}) y=74 must have elevated roof slab"
+                    );
+                    assert_eq!(
+                        block_at(lx, 76, lz),
+                        "minecraft:air",
+                        "column ({lx},{lz}) y=76 above roof/parapet must be air"
+                    );
+                    let expected_top = if block_at(lx, 75, lz) == "minecraft:stone_bricks" {
+                        75
+                    } else {
+                        74
+                    };
+                    let expected_hm = (expected_top + 1) - (-64);
+                    for hm in [
+                        "WORLD_SURFACE",
+                        "MOTION_BLOCKING",
+                        "MOTION_BLOCKING_NO_LEAVES",
+                        "OCEAN_FLOOR",
+                    ] {
+                        assert_eq!(
+                            unpack_hm(hm, lx, lz),
+                            expected_hm,
+                            "heightmap {hm} at road+overhang column ({lx},{lz}) must match elevated roof"
+                        );
+                    }
+                    verified_road_overhang_cols += 1;
+                }
+            }
+        }
+        assert!(
+            verified_road_overhang_cols >= 4,
+            "expected overlapping road+overhang voxel columns, found {verified_road_overhang_cols}"
+        );
+
+        // 2. Verify a water (Y=63) + bridge (Y=67) + taller elevated civic building (Y=71..78+, plus optional crown)
+        //    column has OCEAN_FLOOR matching the elevated building roof (Y >= 78 => hm >= 143), NOT stopping at bridge (Y=67)!
+        let mut verified_water_bridge_overhang_cols = 0usize;
+        for lz in 0..16 {
+            for lx in 0..16 {
+                if block_at(lx, 63, lz) == "minecraft:water"
+                    && (block_at(lx, 67, lz) == "minecraft:black_concrete"
+                        || block_at(lx, 67, lz) == "minecraft:gray_concrete")
+                    && block_at(lx, 71, lz) == "minecraft:gray_concrete"
+                {
+                    let roof_y = (78..=84)
+                        .rev()
+                        .find(|&y| block_at(lx, y, lz) == "minecraft:gray_concrete")
+                        .expect(
+                            "taller elevated building over water+bridge must emit roof at y>=78",
+                        );
+                    assert_eq!(
+                        block_at(lx, roof_y + 2, lz),
+                        "minecraft:air",
+                        "column ({lx},{lz}) above elevated roof/parapet must be air"
+                    );
+                    let expected_top = if block_at(lx, roof_y + 1, lz) == "minecraft:stone_bricks" {
+                        roof_y + 1
+                    } else {
+                        roof_y
+                    };
+                    let expected_hm = (expected_top + 1) - (-64);
+                    for hm in [
+                        "WORLD_SURFACE",
+                        "MOTION_BLOCKING",
+                        "MOTION_BLOCKING_NO_LEAVES",
+                        "OCEAN_FLOOR",
+                    ] {
+                        assert_eq!(
+                            unpack_hm(hm, lx, lz),
+                            expected_hm,
+                            "heightmap {hm} at water+bridge+overhang column ({lx},{lz}) must include elevated building roof"
+                        );
+                    }
+                    verified_water_bridge_overhang_cols += 1;
+                }
+            }
+        }
+        assert!(
+            verified_water_bridge_overhang_cols >= 1,
+            "expected overlapping water+bridge+overhang voxel column, found {verified_water_bridge_overhang_cols}"
+        );
+    }
+
+    #[test]
     fn beamng_minecraft_and_fs25_emit_bridges_tunnels_forests_and_3d_meshes() {
         let dir = tempdir().unwrap();
         let ir_root = dir.path().join("ir/v1");
@@ -881,6 +1329,7 @@ mod tests {
             origin_lon: 8.54,
             origin_sw_lat: None,
             origin_sw_lon: None,
+            projection_span_lon_deg: None,
             scale: ScaleMode::OneToOne,
             preset: DataPreset::Balanced,
             tile_size_m: 4000.0,
@@ -923,6 +1372,7 @@ mod tests {
                         z_layer: 0,
                         oneway: false,
                         points_xyz: vec![[300.0, 40.0, 600.0], [1500.0, 40.0, 600.0]],
+                        ..Default::default()
                     },
                     RoadFeature {
                         id: 11,
@@ -934,6 +1384,7 @@ mod tests {
                         z_layer: 1, // Elevated bridge
                         oneway: false,
                         points_xyz: vec![[800.0, 45.0, 300.0], [800.0, 45.0, 900.0]],
+                        ..Default::default()
                     },
                     RoadFeature {
                         id: 12,
@@ -945,6 +1396,7 @@ mod tests {
                         z_layer: -1, // Underground tunnel
                         oneway: false,
                         points_xyz: vec![[1200.0, 34.0, 1200.0], [1800.0, 34.0, 1200.0]],
+                        ..Default::default()
                     },
                 ],
                 buildings: vec![BuildingFeature {
@@ -964,6 +1416,7 @@ mod tests {
                         [540.0, 840.0],
                         [500.0, 840.0],
                     ],
+                    ..Default::default()
                 }],
                 ..Default::default()
             },

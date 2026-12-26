@@ -101,6 +101,10 @@ pub fn write_tile_rasters(tile_dir: &Path, rasters: &TileRasters) -> Result<()> 
     Ok(())
 }
 
+pub fn read_tile_elevation(tile_dir: &Path) -> Result<(u32, u32, Vec<f32>)> {
+    read_f32_tiff(&tile_dir.join("elevation.tif"))
+}
+
 pub fn read_tile_rasters(tile_dir: &Path) -> Result<TileRasters> {
     let (width, height, elevation_m) = read_f32_tiff(&tile_dir.join("elevation.tif"))?;
     let (_, _, landcover) = read_u8_tiff(&tile_dir.join("landcover.tif"))?;
@@ -114,6 +118,18 @@ pub fn read_tile_rasters(tile_dir: &Path) -> Result<TileRasters> {
         canopy_m,
         environment_rgba,
     })
+}
+
+pub fn read_tile_roads(tile_dir: &Path) -> Result<Vec<RoadFeature>> {
+    read_json_parquet::<RoadFeature>(&tile_dir.join("roads.parquet"))
+}
+
+pub fn read_tile_buildings_and_roads(
+    tile_dir: &Path,
+) -> Result<(Vec<BuildingFeature>, Vec<RoadFeature>)> {
+    let buildings = read_json_parquet::<BuildingFeature>(&tile_dir.join("buildings.parquet"))?;
+    let roads = read_json_parquet::<RoadFeature>(&tile_dir.join("roads.parquet"))?;
+    Ok((buildings, roads))
 }
 
 pub fn write_tile_vectors(tile_dir: &Path, vectors: &TileVectors) -> Result<()> {
