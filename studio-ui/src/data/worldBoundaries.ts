@@ -50,7 +50,7 @@ const WGS84_EP2 = WGS84_E2 / (1.0 - WGS84_E2);
 const TM_K0 = 0.9996;
 const MAX_MERCATOR_LAT = 85.051_128;
 const MAX_EXACT_CELLS = 250_000;
-const MAX_PLANNER_OPS = 12_000_000;
+const MAX_PLANNER_OPS = 24_000_000;
 
 export const MAX_SECTOR_BUDGET = 4096;
 export const MAX_LIVE_OVERPASS_SECTORS = 64;
@@ -642,21 +642,14 @@ function rectIntersectsPolygons(
     if (poly.maxLon < w || poly.minLon > e || poly.maxLat < s || poly.minLat > n) {
       continue;
     }
-    const pts: [number, number][] = [
-      [cx, cy],
-      [w, s],
-      [e, s],
-      [e, n],
-      [w, n],
-    ];
-    for (const [px, py] of pts) {
-      if (opsCounter) {
-        opsCounter.ops += poly.totalRingVerts;
-        if (opsCounter.ops > MAX_PLANNER_OPS) return false;
-      }
-      if (pointInRing(px, py, poly.outer) && !poly.holes.some((h) => pointInRing(px, py, h))) {
-        return true;
-      }
+    // 1. Center inside polygon (Jordan Curve Theorem: if center is outside and no vertex lies
+    //    in rect and no edge crosses rect boundary, the entire rect is outside — 3x faster!)
+    if (opsCounter) {
+      opsCounter.ops += poly.totalRingVerts;
+      if (opsCounter.ops > MAX_PLANNER_OPS) return false;
+    }
+    if (pointInRing(cx, cy, poly.outer) && !poly.holes.some((h) => pointInRing(cx, cy, h))) {
+      return true;
     }
     if (opsCounter) {
       opsCounter.ops += poly.totalRingVerts;
@@ -942,9 +935,10 @@ export function computePolygonSectorPlan(
       totalBucketVerts += polys[b[k]].totalRingVerts;
     }
   }
-  const avgBucketVerts = Math.max(1, Math.floor(totalBucketVerts / Math.max(1, buckets.length)));
-  const estExactOps = totalCells * avgBucketVerts * 5;
-  const useExact = totalCells <= MAX_EXACT_CELLS && estExactOps <= MAX_PLANNER_OPS / 2;
+  const avgBucketVerts = Math.max(1, totalBucketVerts / Math.max(1, buckets.length));
+  const EXACT_FALLBACK_OPS = Math.floor(MAX_PLANNER_OPS / 2);
+  const estExactOps = totalCells * avgBucketVerts * 2.5;
+  const useExact = totalCells <= MAX_EXACT_CELLS && estExactOps <= MAX_PLANNER_OPS * 0.5;
 
   let isExact = useExact;
   let budgetExceeded = false;
@@ -977,16 +971,38 @@ export function computePolygonSectorPlan(
     return false;
   };
 
+  let runApprox = !useExact;
   if (useExact) {
     scanGrid: for (let ty = tyGridMin; ty <= tyGridMax; ty++) {
       for (let tx = txGridMin; tx <= txGridMax; tx++) {
+        if (opsCounter.ops > EXACT_FALLBACK_OPS) {
+          matched.length = 0;
+          isExact = false;
+          budgetExceeded = false;
+          runApprox = true;
+          break scanGrid;
+        }
         testCell(tx, ty);
-        if (budgetExceeded) break scanGrid;
+        if (budgetExceeded || opsCounter.ops > EXACT_FALLBACK_OPS) {
+          matched.length = 0;
+          isExact = false;
+          budgetExceeded = false;
+          runApprox = true;
+          break scanGrid;
+        }
       }
     }
-  } else {
+  }
+  if (runApprox) {
     isExact = false;
-    const samples = totalPolyVerts > 8000 ? 8 : totalPolyVerts > 2000 ? 16 : 32;
+    const remainingOps = Math.max(0, MAX_PLANNER_OPS - opsCounter.ops);
+    const maxSamplePts = Math.floor(remainingOps / 4 / Math.max(1, totalPolyVerts));
+    const samples =
+      totalPolyVerts > 8000 || maxSamplePts < 256
+        ? 8
+        : totalPolyVerts > 2000 || maxSamplePts < 1024
+          ? 16
+          : 32;
     let hits = 0;
     outerSample: for (let sy = 0; sy < samples; sy++) {
       const lat = south + ((north - south) * (sy + 0.5)) / samples;
@@ -1017,6 +1033,9 @@ export function computePolygonSectorPlan(
       const y0 = Math.max(tyGridMin, anchorTy - half);
       const y1 = Math.min(tyGridMax, anchorTy + half);
       const maxR = Math.max(0, anchorTx - x0, x1 - anchorTx, anchorTy - y0, y1 - anchorTy);
+      const SPIRAL_SOFT_OPS = Math.floor((MAX_PLANNER_OPS * 7) / 8);
+      const minSoftMatches = Math.min(budget, 64);
+      const allowSoftStop = totalPolyVerts <= 15_000;
       let stopRing: number | null = null;
       spiralScan: for (let r = 0; r <= maxR; r++) {
         if (r === 0) {
@@ -1031,12 +1050,18 @@ export function computePolygonSectorPlan(
           const ry1 = Math.min(y1, anchorTy + r);
           if (anchorTy - r >= y0) {
             for (let tx = rx0; tx <= rx1; tx++) {
+              if (allowSoftStop && opsCounter.ops >= SPIRAL_SOFT_OPS && matched.length >= minSoftMatches) {
+                break spiralScan;
+              }
               testCell(tx, anchorTy - r);
               if (budgetExceeded) break spiralScan;
             }
           }
           if (anchorTy + r <= y1) {
             for (let tx = rx0; tx <= rx1; tx++) {
+              if (allowSoftStop && opsCounter.ops >= SPIRAL_SOFT_OPS && matched.length >= minSoftMatches) {
+                break spiralScan;
+              }
               testCell(tx, anchorTy + r);
               if (budgetExceeded) break spiralScan;
             }
@@ -1046,12 +1071,18 @@ export function computePolygonSectorPlan(
           if (innerY0 <= innerY1) {
             if (anchorTx - r >= x0) {
               for (let ty = innerY0; ty <= innerY1; ty++) {
+                if (allowSoftStop && opsCounter.ops >= SPIRAL_SOFT_OPS && matched.length >= minSoftMatches) {
+                  break spiralScan;
+                }
                 testCell(anchorTx - r, ty);
                 if (budgetExceeded) break spiralScan;
               }
             }
             if (anchorTx + r <= x1) {
               for (let ty = innerY0; ty <= innerY1; ty++) {
+                if (allowSoftStop && opsCounter.ops >= SPIRAL_SOFT_OPS && matched.length >= minSoftMatches) {
+                  break spiralScan;
+                }
                 testCell(anchorTx + r, ty);
                 if (budgetExceeded) break spiralScan;
               }
@@ -1059,7 +1090,7 @@ export function computePolygonSectorPlan(
           }
         }
         if (matched.length >= budget && stopRing === null) {
-          stopRing = Math.ceil(r * 1.42);
+          stopRing = Math.min(Math.ceil(r * 1.15), r + 6);
         }
         if (stopRing !== null && r >= stopRing) {
           break spiralScan;

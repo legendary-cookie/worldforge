@@ -360,8 +360,11 @@ test("real world boundaries cover Arctic Canada, Greenland, Russia, Svalbard, an
   assert.ok(ca && ca.bbox[2] >= 83.0, `Canada north must reach >= 83°N, got ${ca?.bbox[2]}`);
   assert.ok(gl && gl.bbox[2] >= 83.5, `Greenland north must reach >= 83.5°N, got ${gl?.bbox[2]}`);
   assert.ok(ru && ru.bbox[2] >= 81.0, `Russia north must reach >= 81°N, got ${ru?.bbox[2]}`);
-  assert.ok(no && no.bbox[2] >= 80.5, `Norway+Svalbard north must reach >= 80.5°N, got ${no?.bbox[2]}`);
-  assert.ok(de && de.geom.type === "Polygon");
+  assert.ok(no && no.bbox[2] >= 80.4, `Norway+Svalbard north must reach >= 80.4°N, got ${no?.bbox[2]}`);
+  assert.ok(
+    de && (de.geom.type === "Polygon" || de.geom.type === "MultiPolygon"),
+    "Germany must have crisp Natural Earth 50m polygon/multipolygon border"
+  );
   assert.ok(sg && sg.name === "Singapore");
 
   const earth = ATLAS_PLACES.find((p) => p.id === "earth");
@@ -682,4 +685,141 @@ test("v0.12.0 pass-2 fixes: two-holes land strip, narrow 84N polar exactness, an
     );
     assert.equal(nomPlan.plannedSectors, 16);
   }
+});
+
+test("v0.13.0: formatBytes supports TB/PB and output size estimator scales cleanly across MB, GB, and TB", async () => {
+  const { estimateWorldOutputSizes, formatByteRange, formatBytes } = await import("../src/utils.ts");
+  assert.equal(formatBytes(1024 ** 4 * 1.5), "1.50 TB");
+  assert.equal(formatBytes(1024 ** 5 * 2.25), "2.25 PB");
+  assert.ok(formatByteRange(24 * 1024 ** 2, 54 * 1024 ** 2).includes("MB"));
+  assert.ok(formatByteRange(1.2 * 1024 ** 4, 2.4 * 1024 ** 4).includes("TB"));
+
+  // Single city tile (ETS2 1:1 Balanced) stays in realistic tens of MB
+  const cityEst = estimateWorldOutputSizes({
+    plannedSectors: 1,
+    scale: "OneToOne",
+    preset: "Balanced",
+    offlineDemo: false,
+    pluginId: "scs",
+    perfTier: "balanced",
+    buildingBudget: 1800,
+  });
+  assert.equal(cityEst.storageTier, "light");
+  assert.ok(cityEst.exportMinBytes >= 15 * 1024 ** 2 && cityEst.exportMaxBytes <= 90 * 1024 ** 2);
+
+  // Full Planet Earth (977 sectors, ETS2 1:250) scales cleanly into multi-GB
+  const earthEst = estimateWorldOutputSizes({
+    plannedSectors: 977,
+    scale: "OneToTwoHundredFifty",
+    preset: "Balanced",
+    offlineDemo: false,
+    pluginId: "scs",
+    perfTier: "balanced",
+    buildingBudget: 1800,
+  });
+  assert.ok(earthEst.exportMaxBytes >= 1024 ** 3, "Earth ETS2 mod estimate should reach GB range");
+
+  // Mega 1:1 Minecraft export (4,096 sectors) scales honestly into TB territory!
+  const mcMega = estimateWorldOutputSizes({
+    plannedSectors: 4096,
+    scale: "OneToOne",
+    preset: "Ultra",
+    offlineDemo: false,
+    pluginId: "minecraft",
+    minecraftScale: 1,
+  });
+  assert.equal(mcMega.storageTier, "massive");
+  assert.ok(mcMega.exportMaxBytes >= 1024 ** 4, "4,096-sector 1:1 Minecraft estimate should reach TB range");
+
+  // P2-9 edge cases: boundary rounding, inverted range, NaN sanitization, zero sectors
+  assert.equal(formatBytes(1024 * 1024 - 1), "1.0 MB");
+  assert.equal(formatByteRange(1024 * 1024 - 1, 1024 * 1024), "~1.0 MB");
+  assert.equal(formatByteRange(100, 50), "~50–100 B");
+  assert.equal(formatByteRange(Number.NaN, Number.NaN), "0 B");
+  const zeroEst = estimateWorldOutputSizes({
+    plannedSectors: 0,
+    scale: "OneToOne",
+    preset: "Balanced",
+    offlineDemo: false,
+    pluginId: "scs",
+  });
+  assert.equal(zeroEst.totalMaxBytes, 0);
+  const nanEst = estimateWorldOutputSizes({
+    plannedSectors: Number.NaN,
+    scale: "OneToOne",
+    preset: "Balanced",
+    offlineDemo: false,
+    pluginId: "minecraft",
+    minecraftScale: Number.NaN,
+    buildingBudget: Number.NaN,
+  });
+  assert.equal(nanEst.totalMaxBytes, 0);
+  assert.ok(Number.isFinite(nanEst.exportMaxBytes));
+});
+
+test("v0.13.0 P1-1: all 242 bundled 50m countries plan across all scales at budget=64 and Full Coverage (4096) with ZERO budgetExceeded regressions, while 50k adversarial hole still trips budget", async () => {
+  const { getAllCountryBoundaries } = await import("../src/data/worldBoundaries.ts");
+  const allCountries = getAllCountryBoundaries();
+  assert.equal(allCountries.length, 242);
+
+  // Sweep ALL 242 countries across 1:19, 1:10, 1:5, and 1:1 at BOTH budget=64 AND Full Coverage (budget=4096)!
+  for (const budget of [64, 4096] as const) {
+    for (const c of allCountries) {
+      const center: [number, number] = [(c.bbox[0] + c.bbox[2]) / 2, (c.bbox[1] + c.bbox[3]) / 2];
+      for (const scale of ["OneToNineteen", "OneToTen", "OneToFive", "OneToOne"] as const) {
+        const plan = computePolygonSectorPlan(c.geom, c.bbox, scale, budget, center, false);
+        assert.notEqual(
+          plan.budgetExceeded,
+          true,
+          `${c.name} (${c.iso}) at ${scale} (budget=${budget}) exceeded planner budget`
+        );
+        assert.ok(
+          plan.plannedSectors >= 1,
+          `${c.name} at ${scale} (budget=${budget}) returned 0 sectors`
+        );
+      }
+    }
+  }
+
+  // Adversarial 50,000-vertex hole polygon MUST still trip budgetExceeded cleanly (even on land anchor)
+  const hugeHole: number[][] = [];
+  for (let i = 0; i < 50_000; i++) {
+    const ang = (i / 50_000) * Math.PI * 2;
+    hugeHole.push([5.0 + 2.0 * Math.cos(ang), 5.0 + 2.0 * Math.sin(ang)]);
+  }
+  hugeHole.push(hugeHole[0]);
+  const hugeHolePoly = {
+    type: "Polygon",
+    coordinates: [
+      [
+        [0, 0],
+        [10, 0],
+        [10, 10],
+        [0, 10],
+        [0, 0],
+      ],
+      hugeHole,
+    ],
+  };
+  const advEmptyAnchor = computePolygonSectorPlan(
+    hugeHolePoly,
+    [0, 0, 10, 10],
+    "OneToOne",
+    4096,
+    [5, 5],
+    false
+  );
+  assert.equal(advEmptyAnchor.isExact, false);
+  assert.equal(advEmptyAnchor.budgetExceeded, true);
+
+  const advLandAnchor = computePolygonSectorPlan(
+    hugeHolePoly,
+    [0, 0, 10, 10],
+    "OneToOne",
+    4096,
+    [1, 1],
+    false
+  );
+  assert.equal(advLandAnchor.isExact, false);
+  assert.equal(advLandAnchor.budgetExceeded, true);
 });

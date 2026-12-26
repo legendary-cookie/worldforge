@@ -203,13 +203,20 @@ export async function fetchAtlasBoundary(
   countryCode?: string,
   signal?: AbortSignal,
   lat?: number,
-  lon?: number
+  lon?: number,
+  clipBbox?: [number, number, number, number]
 ): Promise<BoundaryFetchOutcome> {
   const params = new URLSearchParams({ q: query });
   if (scope) params.set("scope", scope);
   if (countryCode) params.set("country_code", countryCode);
   if (typeof lat === "number" && Number.isFinite(lat)) params.set("lat", lat.toFixed(4));
   if (typeof lon === "number" && Number.isFinite(lon)) params.set("lon", lon.toFixed(4));
+  if (clipBbox && clipBbox.every((v) => Number.isFinite(v))) {
+    params.set("clip_south", clipBbox[0].toFixed(3));
+    params.set("clip_west", clipBbox[1].toFixed(3));
+    params.set("clip_north", clipBbox[2].toFixed(3));
+    params.set("clip_east", clipBbox[3].toFixed(3));
+  }
   const res = await fetch(`/api/atlas/boundary?${params.toString()}`, { signal });
   if (!res.ok) return { status: res.status, result: null };
   return { status: res.status, result: await res.json() };
@@ -274,9 +281,31 @@ export async function planAtlasRoute(
   return res.json();
 }
 
+export interface PbfCatalogEntry {
+  key: string;
+  label: string;
+  url: string;
+  browse_url: string;
+  approx_mb: number;
+  scope: "country" | "continent" | "planet";
+  local_path?: string | null;
+  local_bytes?: number | null;
+  last_modified?: string | null;
+}
+
 export async function getSupportedGeofabrikCountries(): Promise<string[]> {
   try {
     const res = await fetch("/api/sources/geofabrik/supported");
+    if (!res.ok) return [];
+    return res.json();
+  } catch {
+    return [];
+  }
+}
+
+export async function getGeofabrikCatalog(): Promise<PbfCatalogEntry[]> {
+  try {
+    const res = await fetch("/api/sources/geofabrik/catalog");
     if (!res.ok) return [];
     return res.json();
   } catch {
@@ -502,15 +531,36 @@ export async function validateEts2EditorOneShot(
 }
 
 export async function downloadGeofabrikPbf(
-  countryCode: string
-): Promise<{ path: string; bytes: number; cached: boolean }> {
+  countryCode: string,
+  forceRefresh = false,
+  signal?: AbortSignal
+): Promise<{
+  path: string;
+  bytes: number;
+  cached: boolean;
+  verified_online?: boolean;
+  last_modified?: string | null;
+  key: string;
+  label: string;
+}> {
   const res = await fetch("/api/sources/geofabrik", {
     method: "POST",
     headers: authHeaders({ "Content-Type": "application/json" }),
-    body: JSON.stringify({ country_code: countryCode }),
+    body: JSON.stringify({ country_code: countryCode, force_refresh: forceRefresh }),
+    signal,
   });
-  if (!res.ok) throw new Error(`Geofabrik download failed: ${res.status}`);
+  if (!res.ok) {
+    throw new Error(await readApiError(res, `Geofabrik download failed (${res.status})`));
+  }
   return res.json();
+}
+
+export async function cancelGeofabrikDownload(countryCode?: string): Promise<void> {
+  await fetch("/api/sources/geofabrik/cancel", {
+    method: "POST",
+    headers: authHeaders({ "Content-Type": "application/json" }),
+    body: JSON.stringify({ country_code: countryCode ?? null }),
+  });
 }
 
 export interface InspectedBuilding {

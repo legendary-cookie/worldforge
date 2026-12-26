@@ -1,5 +1,6 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  ArrowSquareOut,
   ArrowsClockwise,
   CaretLeft,
   CaretRight,
@@ -35,6 +36,7 @@ import {
   AtlasPlanSectorsResponse,
   AttributionEntry,
   DataPreset,
+  PbfCatalogEntry,
   PluginEvent,
   PluginManifest,
   ProgressFrame,
@@ -43,12 +45,14 @@ import {
   ValidationReport,
   buildProject,
   cancelBuild,
+  cancelGeofabrikDownload,
   createEts2Profile,
   deleteProject,
   downloadGeofabrikPbf,
   exportHaulpackManifest,
   exportProject,
   fetchAtlasBoundary,
+  getGeofabrikCatalog,
   getJobWsUrl,
   getProjectBoundary,
   getProjectValidation,
@@ -91,6 +95,8 @@ import MapPicker from "./components/MapPicker";
 import {
   defaultBuildingBudgetForTier,
   estimateBuildingRetention,
+  estimateWorldOutputSizes,
+  formatByteRange,
   formatBytes,
   formatCertificationLabel,
   formatCustomPlaceName,
@@ -255,7 +261,7 @@ export default function App() {
   const hydratedSelectedPlaces = useMemo(
     () =>
       selectedPlaces.map((p) =>
-        p.geojson || !dynamicBoundaries[p.id] ? p : { ...p, geojson: dynamicBoundaries[p.id] }
+        dynamicBoundaries[p.id] ? { ...p, geojson: dynamicBoundaries[p.id] } : p
       ),
     [selectedPlaces, dynamicBoundaries]
   );
@@ -321,6 +327,11 @@ export default function App() {
   } | null>(null);
 
   const [supportedGeofabrik, setSupportedGeofabrik] = useState<string[]>([]);
+  const [pbfCatalog, setPbfCatalog] = useState<PbfCatalogEntry[]>([]);
+  const [downloadingPbfKey, setDownloadingPbfKey] = useState<string | null>(null);
+  const downloadingPbfKeyRef = useRef<string | null>(null);
+  const [confirmLargePbfKey, setConfirmLargePbfKey] = useState<string | null>(null);
+  const pbfDownloadAbortRef = useRef<AbortController | null>(null);
   const [plugins, setPlugins] = useState<PluginManifest[]>([]);
   const [selectedPlugin, setSelectedPlugin] = useState("gltf");
   const [dlcMode, setDlcMode] = useState("base");
@@ -351,7 +362,7 @@ export default function App() {
   const [statusLine, setStatusLine] = useState("WorldForge Studio ready.");
   const [logOpen, setLogOpen] = useState(false);
   const [activityLog, setActivityLog] = useState<LogEntry[]>([
-    { ts: formatNow(), message: "WorldForge Studio v0.12.0 ready." },
+    { ts: formatNow(), message: "WorldForge Studio v0.13.0 ready." },
   ]);
 
   const reportStatus = useCallback((message: string) => {
@@ -430,7 +441,9 @@ export default function App() {
     }
     const missing = selectedPlaces.filter(
       (p) =>
-        !p.geojson &&
+        // Hydrate cities & regions without bundled borders AND upgrade non-antimeridian countries
+        // from offline 50m Natural Earth to exact live OpenStreetMap administrative borders!
+        (!p.geojson || (p.scope === "country" && Math.abs(p.bbox[3] - p.bbox[1]) < 160)) &&
         !dynamicBoundaries[p.id] &&
         !boundaryInflightRef.current.has(p.id) &&
         !boundaryAttemptedRef.current.has(p.id) &&
@@ -444,14 +457,27 @@ export default function App() {
     for (const p of missing) {
       const controller = new AbortController();
       boundaryInflightRef.current.set(p.id, controller);
-      const query = p.parent ? `${p.name}, ${p.parent}` : p.name;
+      // For countries, p.parent is the continent ("Europe"), which Nominatim does not index as an address component.
+      const query =
+        p.scope === "country"
+          ? p.name
+          : p.parent
+            ? `${p.name}, ${p.parent}`
+            : p.name;
+      // Pass bundled country bbox as clip hint so overseas territories (e.g. French Guiana)
+      // never distort European/mainland country framing when hydrating OSM borders.
+      const clipHint =
+        p.scope === "country" && p.geojson && Math.abs(p.bbox[3] - p.bbox[1]) < 160
+          ? p.bbox
+          : undefined;
       fetchAtlasBoundary(
         query,
         p.scope,
         p.countryCode,
         controller.signal,
         p.center[0],
-        p.center[1]
+        p.center[1],
+        clipHint
       )
         .then((outcome) => {
           // Only delete our own controller (never clobber a newer replacement controller! P2-B)
@@ -484,6 +510,7 @@ export default function App() {
       }
       inflight.clear();
       projectBoundaryAbortRef.current?.abort();
+      pbfDownloadAbortRef.current?.abort();
     };
   }, []);
 
@@ -749,10 +776,126 @@ export default function App() {
         ? "demo"
         : "pbf"
       : "live";
+  const recommendedPbfExtract = useMemo<PbfCatalogEntry | null>(() => {
+    if (pbfCatalog.length === 0) return null;
+    const byKey = new Map(pbfCatalog.map((e) => [e.key.toUpperCase(), e]));
+    const continentKeyForName = (cont?: string): string | null => {
+      switch ((cont ?? "").toLowerCase()) {
+        case "europe":
+          return "EUROPE";
+        case "north america":
+        case "north_america":
+          return "NORTH_AMERICA";
+        case "south america":
+        case "south_america":
+          return "SOUTH_AMERICA";
+        case "asia":
+          return "ASIA";
+        case "africa":
+          return "AFRICA";
+        case "oceania":
+          return "OCEANIA";
+        case "antarctica":
+          return "ANTARCTICA";
+        case "earth":
+          return "EARTH";
+        default:
+          return null;
+      }
+    };
+
+    if (selectedPlaces.length === 1) {
+      const p = selectedPlaces[0];
+      if (p.id === "earth") return byKey.get("EARTH") ?? null;
+      if (p.scope === "continent") {
+        const ck = continentKeyForName(p.id) ?? continentKeyForName(p.name);
+        if (ck && byKey.has(ck)) return byKey.get(ck)!;
+      }
+      if (p.countryCode) {
+        const cc = p.countryCode.toUpperCase();
+        const direct = byKey.get(cc === "UK" ? "GB" : cc);
+        if (direct) return direct;
+        const cb = getCountryBoundary(cc);
+        const ck = continentKeyForName(cb?.cont);
+        if (ck && byKey.has(ck)) return byKey.get(ck)!;
+      }
+    }
+
+    // Multi-selection or unmapped country: pick common continent extract, else Planet Earth
+    const contKeys = new Set<string>();
+    for (const p of selectedPlaces) {
+      if (p.id === "earth") return byKey.get("EARTH") ?? null;
+      if (p.scope === "continent") {
+        const ck = continentKeyForName(p.id) ?? continentKeyForName(p.name);
+        if (ck) contKeys.add(ck);
+      } else if (p.countryCode) {
+        const cb = getCountryBoundary(p.countryCode);
+        const ck = continentKeyForName(cb?.cont);
+        if (ck) contKeys.add(ck);
+      }
+    }
+    if (contKeys.size === 1) {
+      const only = Array.from(contKeys)[0];
+      return byKey.get(only) ?? null;
+    }
+    if (contKeys.size > 1) {
+      return byKey.get("EARTH") ?? null;
+    }
+    // Single-country fallback via selectedPlace.countryCode (e.g. search results)
+    if (selectedPlace.countryCode) {
+      const cc = selectedPlace.countryCode.toUpperCase();
+      return byKey.get(cc === "UK" ? "GB" : cc) ?? null;
+    }
+    return null;
+  }, [pbfCatalog, selectedPlaces, selectedPlace.countryCode]);
+
   const canDownloadGeofabrik =
-    selectedPlaces.length === 1 &&
-    Boolean(selectedPlace.countryCode) &&
-    supportedGeofabrik.includes(selectedPlace.countryCode!.toUpperCase());
+    Boolean(recommendedPbfExtract) ||
+    (selectedPlaces.length === 1 &&
+      Boolean(selectedPlace.countryCode) &&
+      supportedGeofabrik.includes(selectedPlace.countryCode!.toUpperCase()));
+
+  const outputSizeEstimate = useMemo(
+    () =>
+      estimateWorldOutputSizes({
+        plannedSectors,
+        scale,
+        preset,
+        offlineDemo,
+        pluginId: selectedPlugin,
+        perfTier,
+        buildingBudget,
+        minecraftScale,
+      }),
+    [
+      plannedSectors,
+      scale,
+      preset,
+      offlineDemo,
+      selectedPlugin,
+      perfTier,
+      buildingBudget,
+      minecraftScale,
+    ]
+  );
+
+  const activeExporterLabel = useMemo(() => {
+    if (selectedPlugin === "scs") return gameTarget.toUpperCase();
+    if (selectedPlugin === "gltf") return "glTF";
+    if (selectedPlugin === "beamng") return "BeamNG";
+    if (selectedPlugin === "minecraft") return `MC 1:${minecraftScale}`;
+    if (selectedPlugin === "fs25") return "FS25";
+    return selectedPlugin.toUpperCase();
+  }, [selectedPlugin, gameTarget, minecraftScale]);
+
+  useEffect(() => {
+    setConfirmLargePbfKey(null);
+  }, [selectedPlace.id]);
+
+  const refreshPbfCatalog = useCallback(async () => {
+    const items = await getGeofabrikCatalog();
+    setPbfCatalog(items);
+  }, []);
 
   useEffect(() => {
     listPlugins()
@@ -767,6 +910,7 @@ export default function App() {
     getSupportedGeofabrikCountries().then((codes) =>
       setSupportedGeofabrik(codes.map((c) => c.toUpperCase()))
     );
+    void refreshPbfCatalog();
 
     void refreshProjects();
 
@@ -789,7 +933,9 @@ export default function App() {
         if (
           parsed.progress &&
           (!parsed.progress.project_id ||
-            parsed.progress.project_id === activeBuildProjectIdRef.current)
+            parsed.progress.project_id === activeBuildProjectIdRef.current ||
+            (parsed.progress.project_id === "pbf_download" &&
+              downloadingPbfKeyRef.current !== null))
         ) {
           setProgress(parsed.progress);
         }
@@ -1659,21 +1805,82 @@ export default function App() {
     }
   };
 
-  const handleDownloadGeofabrik = () => {
-    if (!selectedPlace.countryCode) return;
+  const handleDownloadGeofabrik = (
+    targetExtract?: PbfCatalogEntry | null,
+    forceRefresh = false
+  ) => {
+    const extract = targetExtract ?? recommendedPbfExtract;
+    const key = extract?.key ?? selectedPlace.countryCode;
+    const label = extract?.label ?? selectedPlace.countryCode ?? "Region";
+    if (!key) return;
+
+    // Guard accidental clicks on huge 10+ GB extracts (Europe 31 GB / Planet 78 GB) with a 2-click confirmation
+    if (
+      extract &&
+      extract.approx_mb >= 10_000 &&
+      confirmLargePbfKey !== extract.key
+    ) {
+      setConfirmLargePbfKey(extract.key);
+      const sizeStr = formatBytes(extract.approx_mb * 1024 * 1024);
+      reportStatus(
+        `${extract.label} latest .osm.pbf is ~${sizeStr}. Click "Confirm" to start, or pick a smaller sub-region on Geofabrik.de.`
+      );
+      return;
+    }
+
+    setConfirmLargePbfKey(null);
+    pbfDownloadAbortRef.current?.abort();
+    const controller = new AbortController();
+    pbfDownloadAbortRef.current = controller;
+    downloadingPbfKeyRef.current = key;
+    setDownloadingPbfKey(key);
     setBusy(true);
-    setBusyLabel(`Downloading ${selectedPlace.countryCode}...`);
-    downloadGeofabrikPbf(selectedPlace.countryCode)
+    setBusyLabel(`Fetching latest ${label} .osm.pbf...`);
+    downloadGeofabrikPbf(key, forceRefresh, controller.signal)
       .then((r) => {
+        if (pbfDownloadAbortRef.current !== controller) return;
         setPbfPath(r.path);
         setSourceKind("pbf");
         setOfflineDemo(false);
+        const freshness = r.cached
+          ? r.verified_online === false
+            ? "cached offline — freshness check unreachable"
+            : "already up to date"
+          : "downloaded latest";
+        const dateNote = r.last_modified ? ` · ${r.last_modified}` : "";
         reportStatus(
-          `Geofabrik ${selectedPlace.countryCode} ready (${(r.bytes / 1048576).toFixed(1)} MB)`
+          `${r.label} .osm.pbf ready (${formatBytes(r.bytes)}, ${freshness}${dateNote})`
         );
+        void refreshPbfCatalog();
       })
-      .catch((err) => reportStatus(`PBF download error: ${String(err)}`))
-      .finally(() => setBusy(false));
+      .catch((err) => {
+        if (pbfDownloadAbortRef.current === controller && !controller.signal.aborted) {
+          reportStatus(`PBF download error: ${String(err)}`);
+        }
+      })
+      .finally(() => {
+        if (pbfDownloadAbortRef.current === controller) {
+          pbfDownloadAbortRef.current = null;
+          downloadingPbfKeyRef.current = null;
+          setDownloadingPbfKey(null);
+          setBusy(false);
+          setProgress((prev) => (prev?.project_id === "pbf_download" ? null : prev));
+        }
+      });
+  };
+
+  const handleCancelGeofabrik = () => {
+    const activeKey = downloadingPbfKeyRef.current ?? downloadingPbfKey;
+    const activeCtrl = pbfDownloadAbortRef.current;
+    setBusyLabel("Cancelling .osm.pbf download...");
+    void cancelGeofabrikDownload(activeKey ?? undefined)
+      .catch(() => {})
+      .finally(() => {
+        if (activeCtrl && pbfDownloadAbortRef.current === activeCtrl) {
+          activeCtrl.abort();
+        }
+      });
+    reportStatus("Cancelling .osm.pbf download...");
   };
 
   const handleCopyLog = async () => {
@@ -1734,7 +1941,7 @@ export default function App() {
           </div>
           <div className="brand-title">
             <span className="brand-name">WorldForge</span>
-            <span className="brand-tag">v0.12.0</span>
+            <span className="brand-tag">v0.13.0</span>
           </div>
         </div>
 
@@ -2194,6 +2401,32 @@ export default function App() {
                   {plannedSectors} / {gridStats.totalSectors.toLocaleString()}
                 </span>
               </div>
+              <div
+                className="telemetry-metric"
+                title={`Estimated exported ${activeExporterLabel} mod archive size based on ${plannedSectors.toLocaleString()} sectors, ${formatScale(scale)} scale, and ${preset} detail`}
+              >
+                <span className="metric-label">Est. Mod ({activeExporterLabel})</span>
+                <span
+                  className={`metric-value ${outputSizeEstimate.storageTier === "heavy" || outputSizeEstimate.storageTier === "massive" ? "size-warn" : ""}`}
+                >
+                  {formatByteRange(
+                    outputSizeEstimate.exportMinBytes,
+                    outputSizeEstimate.exportMaxBytes
+                  )}
+                </span>
+              </div>
+              <div
+                className="telemetry-metric"
+                title="Estimated compiled project cache (elevation rasters + vector tiles) on disk"
+              >
+                <span className="metric-label">Est. Build Cache</span>
+                <span className="metric-value">
+                  {formatByteRange(
+                    outputSizeEstimate.irMinBytes,
+                    outputSizeEstimate.irMaxBytes
+                  )}
+                </span>
+              </div>
             </div>
 
             <div className="coverage-row">
@@ -2399,47 +2632,139 @@ export default function App() {
                 </div>
 
                 {sourceKind === "pbf" && (
-                  <div className="pbf-row">
-                    <input
-                      type="text"
-                      className="text-input mono"
-                      placeholder="C:\maps\region-latest.osm.pbf"
-                      value={pbfPath}
-                      onChange={(e) => setPbfPath(e.target.value)}
-                    />
-                    <button
-                      type="button"
-                      className="btn secondary compact"
-                      disabled={busy}
-                      onClick={() =>
-                        pickPbfFile().then((r) => {
-                          if (r.path) setPbfPath(r.path);
-                        })
-                      }
-                    >
-                      Browse
-                    </button>
-                  </div>
+                  <>
+                    <div className="pbf-row">
+                      <input
+                        type="text"
+                        className="text-input mono"
+                        placeholder="C:\maps\region-latest.osm.pbf"
+                        value={pbfPath}
+                        onChange={(e) => setPbfPath(e.target.value)}
+                      />
+                      <button
+                        type="button"
+                        className="btn secondary compact"
+                        disabled={busy}
+                        onClick={() =>
+                          pickPbfFile().then((r) => {
+                            if (r.path) setPbfPath(r.path);
+                          })
+                        }
+                      >
+                        Browse
+                      </button>
+                    </div>
+
+                    <div className="pbf-guide-card">
+                      <div className="pbf-guide-head">
+                        <span>What is a Local .osm.pbf?</span>
+                        {recommendedPbfExtract && (
+                          <span className="field-hint mono">
+                            {recommendedPbfExtract.local_bytes
+                              ? `Saved ${formatBytes(recommendedPbfExtract.local_bytes)}`
+                              : `~${formatBytes(recommendedPbfExtract.approx_mb * 1024 * 1024)}`}
+                          </span>
+                        )}
+                      </div>
+                      <p className="pbf-guide-text">
+                        A free daily OpenStreetMap file stored on your PC — unlocks fast unlimited{" "}
+                        {MAX_LIVE_OVERPASS_SECTORS + 1}–{MAX_SECTOR_BUDGET.toLocaleString()}-sector builds with zero Overpass caps. Clicking Download checks for today&apos;s latest snapshot automatically.
+                      </p>
+                      {recommendedPbfExtract && (
+                        <div className="pbf-guide-actions">
+                          {downloadingPbfKey === recommendedPbfExtract.key ? (
+                            <button
+                              type="button"
+                              className="btn danger compact"
+                              onClick={handleCancelGeofabrik}
+                            >
+                              <Stop size={13} weight="fill" />
+                              Cancel Download
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              className="btn primary compact btn-wrap"
+                              disabled={busy}
+                              onClick={() => handleDownloadGeofabrik(recommendedPbfExtract, false)}
+                            >
+                              <DownloadSimple size={14} weight="bold" />
+                              {confirmLargePbfKey === recommendedPbfExtract.key
+                                ? `Confirm ${recommendedPbfExtract.label} (~${formatBytes(recommendedPbfExtract.approx_mb * 1024 * 1024)})`
+                                : recommendedPbfExtract.local_path
+                                  ? `Update Latest ${recommendedPbfExtract.label}`
+                                  : `1-Click Latest ${recommendedPbfExtract.label} (~${formatBytes(recommendedPbfExtract.approx_mb * 1024 * 1024)})`}
+                            </button>
+                          )}
+                          {recommendedPbfExtract.local_path &&
+                            pbfPath !== recommendedPbfExtract.local_path && (
+                              <button
+                                type="button"
+                                className="btn secondary compact"
+                                disabled={busy}
+                                onClick={() => setPbfPath(recommendedPbfExtract.local_path!)}
+                              >
+                                Use Saved
+                              </button>
+                            )}
+                        </div>
+                      )}
+                      <div className="pbf-guide-links">
+                        <a
+                          href={recommendedPbfExtract?.browse_url ?? "https://download.geofabrik.de/"}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="pbf-ext-link"
+                        >
+                          Geofabrik.de Extracts <ArrowSquareOut size={12} />
+                        </a>
+                        <a
+                          href="https://planet.openstreetmap.org/"
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="pbf-ext-link"
+                        >
+                          Planet OSM (Full Earth) <ArrowSquareOut size={12} />
+                        </a>
+                      </div>
+                    </div>
+                  </>
                 )}
 
                 {missingPbfPath && (
                   <div className="banner warn">
                     <WarningCircle size={15} weight="fill" />
-                    <span>Choose a local .osm.pbf extract or switch to Live OSM before building.</span>
+                    <span>
+                      Click <strong>1-Click Latest</strong> above to download automatically, pick an existing file via Browse, or switch to Live OSM.
+                    </span>
                   </div>
                 )}
 
-                {canDownloadGeofabrik && sourceKind !== "demo" && (
-                  <button
-                    type="button"
-                    className="btn secondary"
-                    disabled={busy}
-                    onClick={handleDownloadGeofabrik}
-                  >
-                    <DownloadSimple size={14} />
-                    Fetch Geofabrik {selectedPlace.countryCode} Extract (.pbf)
-                  </button>
-                )}
+                {canDownloadGeofabrik &&
+                  sourceKind === "live" &&
+                  recommendedPbfExtract &&
+                  (downloadingPbfKey === recommendedPbfExtract.key ? (
+                    <button
+                      type="button"
+                      className="btn danger"
+                      onClick={handleCancelGeofabrik}
+                    >
+                      <Stop size={14} weight="fill" />
+                      Cancel Download
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn secondary btn-wrap"
+                      disabled={busy}
+                      onClick={() => handleDownloadGeofabrik(recommendedPbfExtract, false)}
+                    >
+                      <DownloadSimple size={14} />
+                      {confirmLargePbfKey === recommendedPbfExtract.key
+                        ? `Confirm ${recommendedPbfExtract.label} (~${formatBytes(recommendedPbfExtract.approx_mb * 1024 * 1024)})`
+                        : `Download Latest ${recommendedPbfExtract.label} (~${formatBytes(recommendedPbfExtract.approx_mb * 1024 * 1024)})`}
+                    </button>
+                  ))}
               </div>
 
               <div className="field-group">
@@ -2671,25 +2996,77 @@ export default function App() {
               )}
 
               {exceedsLiveOverpassCap && (
+                <div className="banner warn banner-stack">
+                  <div className="banner-top-row">
+                    <WarningCircle size={15} weight="fill" />
+                    <span>
+                      Live Overpass caps at {MAX_LIVE_OVERPASS_SECTORS} sectors per build. For{" "}
+                      {plannedSectors.toLocaleString()}-sector builds, download the latest free OpenStreetMap{" "}
+                      <code className="mono">.osm.pbf</code> extract once (always fetches today&apos;s newest snapshot):
+                    </span>
+                  </div>
+                  <div className="banner-actions-row">
+                    {recommendedPbfExtract &&
+                      (downloadingPbfKey === recommendedPbfExtract.key ? (
+                        <button
+                          type="button"
+                          className="banner-action"
+                          onClick={handleCancelGeofabrik}
+                        >
+                          Cancel Download
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          className="banner-action primary"
+                          disabled={busy}
+                          onClick={() => handleDownloadGeofabrik(recommendedPbfExtract, false)}
+                        >
+                          {confirmLargePbfKey === recommendedPbfExtract.key
+                            ? `Confirm ~${formatBytes(recommendedPbfExtract.approx_mb * 1024 * 1024)}`
+                            : `1-Click Latest ${recommendedPbfExtract.label} (~${formatBytes(recommendedPbfExtract.approx_mb * 1024 * 1024)})`}
+                        </button>
+                      ))}
+                    <button
+                      type="button"
+                      className="banner-action"
+                      onClick={() => handleSourceChange("pbf")}
+                    >
+                      Local PBF
+                    </button>
+                    <a
+                      href={recommendedPbfExtract?.browse_url ?? "https://download.geofabrik.de/"}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="banner-action"
+                    >
+                      Geofabrik.de ↗
+                    </a>
+                    <button
+                      type="button"
+                      className="banner-action"
+                      onClick={() => handleSourceChange("demo")}
+                    >
+                      Demo
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {(outputSizeEstimate.storageTier === "heavy" ||
+                outputSizeEstimate.storageTier === "massive") && (
                 <div className="banner warn">
                   <WarningCircle size={15} weight="fill" />
                   <span>
-                    Live Overpass caps at {MAX_LIVE_OVERPASS_SECTORS} sectors per build. Use a Local .osm.pbf extract or Demo Mode for {plannedSectors.toLocaleString()}-sector builds.
+                    Large estimated output:{" "}
+                    <strong>
+                      {formatByteRange(
+                        outputSizeEstimate.totalMinBytes,
+                        outputSizeEstimate.totalMaxBytes
+                      )}
+                    </strong>{" "}
+                    total disk ({activeExporterLabel} mod + cache). Ensure sufficient free space or choose a coarser scale / smaller budget.
                   </span>
-                  <button
-                    type="button"
-                    className="banner-action"
-                    onClick={() => handleSourceChange("pbf")}
-                  >
-                    Local PBF
-                  </button>
-                  <button
-                    type="button"
-                    className="banner-action"
-                    onClick={() => handleSourceChange("demo")}
-                  >
-                    Demo
-                  </button>
                 </div>
               )}
 

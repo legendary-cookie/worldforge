@@ -1420,4 +1420,62 @@ async fn v0120_boundary_polygon_tiling_macro_scales_and_overpass_cap() {
         rep.fallback_samples, 16,
         "Exhausted DEM allowance must report all fallback samples!"
     );
+
+    // 9. v0.13.0: PBF extract catalog exposes Planet Earth, continents, countries + clean cancel endpoint
+    let catalog: Vec<serde_json::Value> = client
+        .get(format!("http://{addr}/api/sources/geofabrik/catalog"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(catalog.len() >= 70, "Catalog must include >=70 extracts");
+    assert!(
+        catalog
+            .iter()
+            .any(|e| e["key"] == "EARTH" && e["scope"] == "planet")
+    );
+    assert!(
+        catalog
+            .iter()
+            .any(|e| e["key"] == "EUROPE" && e["scope"] == "continent")
+    );
+    assert!(
+        catalog
+            .iter()
+            .any(|e| e["key"] == "DE" && e["scope"] == "country")
+    );
+    let cancel_res = client
+        .post(format!("http://{addr}/api/sources/geofabrik/cancel"))
+        .json(&serde_json::json!({ "country_code": "DE" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cancel_res.status(), reqwest::StatusCode::OK);
+
+    // Invalid or empty country_code must return 400 Bad Request (never cancel all downloads!)
+    let bad_cancel = client
+        .post(format!("http://{addr}/api/sources/geofabrik/cancel"))
+        .json(&serde_json::json!({ "country_code": "INVALID_NO_SUCH" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_cancel.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let empty_cancel = client
+        .post(format!("http://{addr}/api/sources/geofabrik/cancel"))
+        .json(&serde_json::json!({ "country_code": "" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(empty_cancel.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let cancel_all_res = client
+        .post(format!("http://{addr}/api/sources/geofabrik/cancel"))
+        .json(&serde_json::json!({ "country_code": null }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cancel_all_res.status(), reqwest::StatusCode::OK);
 }

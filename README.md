@@ -6,6 +6,37 @@ Convert any real-world city, region, country, multi-country combo, continent, or
 
 ---
 
+## What's New in v0.13.0 ("Crisp Real Borders, 1-Click Live PBF & Storage Estimates Edition" — Natural Earth 50m + Live Exact OSM Country Borders, Clean Optional Sector Grid Toggle, 1-Click Always-Latest `.osm.pbf` Downloader & Live MB/GB/TB Output Size Telemetry)
+
+**Zero paid map DLCs required**: Every real-border build runs natively on base ETS2 `1.62.4.2s` (`base.scs` + `base_map.scs` + `base_share.scs` + `base_vehicle.scs` + `def.scs`) and all other supported games (`glTF/GLB`, `BeamNG.drive`, `Minecraft 1.21`, `Farming Simulator 22/25`).
+
+- **Crisp Real Geopolitical Borders (Upgraded `50m` Offline + Live Exact OpenStreetMap Country Hydration)**:
+  - Upgraded the bundled offline country dataset from coarse `110m` chords to **`242` Natural Earth `50m` country/territory boundaries** (`worldCountriesData.ts`, `1,613` polygons / `84,877` vertices, retaining full Arctic Canada `83.12°N`, Greenland `83.6°N`, Russia `81.85°N`, Svalbard `80.48°N`, Antarctica `-84.8°S`, and clean Metropolitan France / French Guiana separation).
+  - Enabled automatic **live OpenStreetMap administrative border hydration** (`GET /api/atlas/boundary`) for selected countries as well as regions and cities—hugging true coastlines, fjords, islands, and international borders (e.g., Flensburg, Kiel, Fehmarn, Sylt, Bremerhaven) via `refine_boundary_geojson` (`clip_*` overseas-territory filtering, extrema-preserving RDP simplification up to `4,000` vertices, and post-rounding degenerate-ring pruning).
+  - Raised backend boundary limits (`MAX_BOUNDARY_POLYS = 4,096`, `MAX_BOUNDARY_VERTS = 250,000`, `8 MiB` `DefaultBodyLimit` on `/api/atlas/plan-sectors` & `/api/projects/{id}/build`) and added a Jordan Curve Theorem center-first `rect_intersects` optimization (3× faster exterior cells) with exact-to-approximate fallback inside a `24M`-op cap so **all 242 bundled 50m countries × 4 scales pass at both `64` and `4,096` Full Coverage (`1,936/1,936` plans)** and full 50m Planet Earth (`977` exact land sectors at `1:250`) plans with `200 OK`.
+- **Clean Map Canvas by Default (Optional `Grid` Toolbar Toggle)**:
+  - Hid internal 4 km sector grid squares by default in `Borders` and `Draw Box` modes so geopolitical borders stay crisp and uncluttered, while adding an optional **`Grid`** button in the map toolbar (and automatically showing squares in `Sector` click mode).
+- **1-Click Always-Latest Local `.osm.pbf` Downloader & Plain-English Guidance (`wf-sources` + `wf-server` + `studio-ui`)**:
+  - Added a built-in **75+ extract catalog** (`GET /api/sources/geofabrik/catalog`) covering **Planet Earth**, all **7 continents**, and **65+ countries** using daily `-latest.osm.pbf` URLs from Geofabrik.de and Planet OSM.
+  - Added a **1-Click Latest** download button + direct **`Geofabrik.de Extracts ↗`** and **`Planet OSM (Full Earth) ↗`** links inside both the Overpass 64-sector warning banner and the Local PBF guide card (`What is a Local .osm.pbf?`), backed by native async HTTP streaming (`connect_timeout = 20s`, `read_timeout = 30s`, HTTPS redirect enforcement, `128 GiB` safety ceiling, ETag-first HTTP `HEAD` freshness checks so every click stays up to date, `SG`/`MY` canonical archive deduplication, global 2-download concurrency cap, drop-safe `.part` cleanup, live WebSocket progress bar, `>= 10 GB` 2-click confirmation, and instant Cancel).
+- **Live Estimated Output Size (`MB` / `GB` / `TB`)**:
+  - Upgraded `formatBytes` to `TB`/`PB` and added empirically calibrated `estimateWorldOutputSizes` displaying live **`Est. Mod (<game>)`** and **`Est. Build Cache`** ranges right in the Studio Inspector Telemetry Card (plus high-storage warnings for `>= 15 GB` builds) across ETS2/ATS (`.scs`), glTF (`.glb`), BeamNG (`.zip`), FS25 (`.zip`), and Minecraft (`.zip`, scaling quadratically with `1:1`–`1:8` block scale up to multi-`TB`).
+- **Determinism Fix (`exporter-scs`)**:
+  - Replaced `rd.Uid % 3` with a deterministic urban candidate counter in `CityGroundDecalBuilder.cs`, eliminating a latent manhole-placement test flake.
+
+### Verification Summary (v0.13.0)
+
+- **Automated Test Suites (`148/148` passed, `0` warnings)**:
+  - Rust workspace: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (**`78/78`** passed across `wf-ir`, `wf-sources`, `wf-compiler`, `wf-export-gltf`, `wf-exporters`, `wf-server`, `wf-desktop`, and `e2e_smoke`).
+  - C# SCS exporter: `dotnet test plugins/exporter-scs/tests` (**`52/52`** passed) + self-contained `win-x64` single-file release publish.
+  - Studio UI frontend: `pnpm --dir studio-ui test` (**`18/18`** passed, including all `242` countries × `4` scales × `{64, 4096}` = `1,936` plans + `50k`-vertex adversarial hole tests) + `tsc && vite build`.
+- **Live End-to-End, Security & Review Gates**:
+  - Live Playwright Studio UI QA (`0` HTTP `>=400`, `0` console errors, `0` page errors, `0` button overflow): visually verified **Germany** (`92/92` live OSM exact sectors hugging Flensburg/Kiel/Fehmarn with zero square clutter), **Local PBF 1-Click Guide Card**, **Storage Telemetry (`Est. Mod` + `Est. Build Cache`)**, and **Earth — Full Planet** (`977` exact land sectors, clean wrapping).
+  - Live ETS2 `1.62.4.2s` native `-edit` validation on live-OSM real-border **Liechtenstein**: **`editor_validated`**, `0` mod errors, `4/4` connected depots, `1,963` procedural buildings.
+  - Security & risk-gate review: `gitleaks` (`0` leaks across 42 commits & all source trees), `semgrep` (`0` findings across 245 rules), and 3-pass clean-context adversarial review (`gemini-helium-xhigh` Passes 1–3 → **`APPROVE`**, `0 P0`, `0 P1`).
+
+---
+
 ## What's New in v0.12.0 ("True Earth Boundaries & Planet-Scale Edition" — Real Geopolitical Borders, Click-on-Map Country Picker, Full Arctic & Antimeridian Coverage, Land-Only Polygon Sector Tiling, Macro Earth Scales up to 1:250 & Budgets up to 4,096 Sectors)
 
 **Zero paid map DLCs required**: Every real-border clipped country, region, city, continent, or Planet Earth export runs natively on base ETS2 `1.62.4.2s` (`base.scs` + `base_map.scs` + `base_share.scs` + `base_vehicle.scs` + `def.scs`) and all other supported games (`glTF/GLB`, `BeamNG.drive`, `Minecraft 1.21`, `Farming Simulator 22/25`).

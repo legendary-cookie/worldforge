@@ -2188,88 +2188,1075 @@ pub async fn fetch_osm_bbox_full(
     parse_overpass_json_full(&resp, proj)
 }
 
+#[derive(Debug, Clone, Copy, serde::Serialize)]
+pub struct PbfExtractSpec {
+    pub key: &'static str,
+    pub label: &'static str,
+    pub url: &'static str,
+    pub browse_url: &'static str,
+    pub approx_mb: u32,
+    pub scope: &'static str,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, Default)]
+pub struct PbfCacheMetadata {
+    pub url: String,
+    pub last_modified: Option<String>,
+    pub etag: Option<String>,
+    pub bytes: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct PbfDownloadResult {
+    pub path: std::path::PathBuf,
+    pub bytes: u64,
+    pub cached: bool,
+    pub verified_online: bool,
+    pub last_modified: Option<String>,
+    pub key: &'static str,
+    pub label: &'static str,
+}
+
+/// Hard safety ceiling on single `.osm.pbf` download size (128 GiB covers Planet ~78 GiB + growth
+/// while preventing runaway/infinite chunked responses from filling the disk).
+pub const MAX_PBF_DOWNLOAD_BYTES: u64 = 128 * 1024 * 1024 * 1024;
+
+pub const PBF_EXTRACT_CATALOG: &[PbfExtractSpec] = &[
+    // Planet & Continents (daily updated -latest.osm.pbf snapshots)
+    PbfExtractSpec {
+        key: "EARTH",
+        label: "Planet Earth",
+        url: "https://planet.openstreetmap.org/pbf/planet-latest.osm.pbf",
+        browse_url: "https://planet.openstreetmap.org/",
+        approx_mb: 78_000,
+        scope: "planet",
+    },
+    PbfExtractSpec {
+        key: "EUROPE",
+        label: "Europe",
+        url: "https://download.geofabrik.de/europe-latest.osm.pbf",
+        browse_url: "https://download.geofabrik.de/europe.html",
+        approx_mb: 31_000,
+        scope: "continent",
+    },
+    PbfExtractSpec {
+        key: "NORTH_AMERICA",
+        label: "North America",
+        url: "https://download.geofabrik.de/north-america-latest.osm.pbf",
+        browse_url: "https://download.geofabrik.de/north-america.html",
+        approx_mb: 15_500,
+        scope: "continent",
+    },
+    PbfExtractSpec {
+        key: "ASIA",
+        label: "Asia",
+        url: "https://download.geofabrik.de/asia-latest.osm.pbf",
+        browse_url: "https://download.geofabrik.de/asia.html",
+        approx_mb: 14_500,
+        scope: "continent",
+    },
+    PbfExtractSpec {
+        key: "AFRICA",
+        label: "Africa",
+        url: "https://download.geofabrik.de/africa-latest.osm.pbf",
+        browse_url: "https://download.geofabrik.de/africa.html",
+        approx_mb: 6_800,
+        scope: "continent",
+    },
+    PbfExtractSpec {
+        key: "SOUTH_AMERICA",
+        label: "South America",
+        url: "https://download.geofabrik.de/south-america-latest.osm.pbf",
+        browse_url: "https://download.geofabrik.de/south-america.html",
+        approx_mb: 3_900,
+        scope: "continent",
+    },
+    PbfExtractSpec {
+        key: "OCEANIA",
+        label: "Australia & Oceania",
+        url: "https://download.geofabrik.de/australia-oceania-latest.osm.pbf",
+        browse_url: "https://download.geofabrik.de/australia-oceania.html",
+        approx_mb: 1_400,
+        scope: "continent",
+    },
+    PbfExtractSpec {
+        key: "ANTARCTICA",
+        label: "Antarctica",
+        url: "https://download.geofabrik.de/antarctica-latest.osm.pbf",
+        browse_url: "https://download.geofabrik.de/antarctica.html",
+        approx_mb: 35,
+        scope: "continent",
+    },
+    // Europe Countries
+    PbfExtractSpec {
+        key: "LI",
+        label: "Liechtenstein",
+        url: "https://download.geofabrik.de/europe/liechtenstein-latest.osm.pbf",
+        browse_url: "https://download.geofabrik.de/europe/liechtenstein.html",
+        approx_mb: 3,
+        scope: "country",
+    },
+    PbfExtractSpec {
+        key: "MC",
+        label: "Monaco",
+        url: "https://download.geofabrik.de/europe/monaco-latest.osm.pbf",
+        browse_url: "https://download.geofabrik.de/europe/monaco.html",
+        approx_mb: 1,
+        scope: "country",
+    },
+    PbfExtractSpec {
+        key: "AD",
+        label: "Andorra",
+        url: "https://download.geofabrik.de/europe/andorra-latest.osm.pbf",
+        browse_url: "https://download.geofabrik.de/europe/andorra.html",
+        approx_mb: 3,
+        scope: "country",
+    },
+    PbfExtractSpec {
+        key: "MT",
+        label: "Malta",
+        url: "https://download.geofabrik.de/europe/malta-latest.osm.pbf",
+        browse_url: "https://download.geofabrik.de/europe/malta.html",
+        approx_mb: 10,
+        scope: "country",
+    },
+    PbfExtractSpec {
+        key: "LU",
+        label: "Luxembourg",
+        url: "https://download.geofabrik.de/europe/luxembourg-latest.osm.pbf",
+        browse_url: "https://download.geofabrik.de/europe/luxembourg.html",
+        approx_mb: 55,
+        scope: "country",
+    },
+    PbfExtractSpec {
+        key: "IS",
+        label: "Iceland",
+        url: "https://download.geofabrik.de/europe/iceland-latest.osm.pbf",
+        browse_url: "https://download.geofabrik.de/europe/iceland.html",
+        approx_mb: 65,
+        scope: "country",
+    },
+    PbfExtractSpec {
+        key: "CY",
+        label: "Cyprus",
+        url: "https://download.geofabrik.de/europe/cyprus-latest.osm.pbf",
+        browse_url: "https://download.geofabrik.de/europe/cyprus.html",
+        approx_mb: 50,
+        scope: "country",
+    },
+    PbfExtractSpec {
+        key: "CH",
+        label: "Switzerland",
+        url: "https://download.geofabrik.de/europe/switzerland-latest.osm.pbf",
+        browse_url: "https://download.geofabrik.de/europe/switzerland.html",
+        approx_mb: 480,
+        scope: "country",
+    },
+    PbfExtractSpec {
+        key: "AT",
+        label: "Austria",
+        url: "https://download.geofabrik.de/europe/austria-latest.osm.pbf",
+        browse_url: "https://download.geofabrik.de/europe/austria.html",
+        approx_mb: 780,
+        scope: "country",
+    },
+    PbfExtractSpec {
+        key: "NL",
+        label: "Netherlands",
+        url: "https://download.geofabrik.de/europe/netherlands-latest.osm.pbf",
+        browse_url: "https://download.geofabrik.de/europe/netherlands.html",
+        approx_mb: 1_550,
+        scope: "country",
+    },
+    PbfExtractSpec {
+        key: "BE",
+        label: "Belgium",
+        url: "https://download.geofabrik.de/europe/belgium-latest.osm.pbf",
+        browse_url: "https://download.geofabrik.de/europe/belgium.html",
+        approx_mb: 550,
+        scope: "country",
+    },
+    PbfExtractSpec {
+        key: "DE",
+        label: "Germany",
+        url: "https://download.geofabrik.de/europe/germany-latest.osm.pbf",
+        browse_url: "https://download.geofabrik.de/europe/germany.html",
+        approx_mb: 4_200,
+        scope: "country",
+    },
+    PbfExtractSpec {
+        key: "FR",
+        label: "France",
+        url: "https://download.geofabrik.de/europe/france-latest.osm.pbf",
+        browse_url: "https://download.geofabrik.de/europe/france.html",
+        approx_mb: 4_400,
+        scope: "country",
+    },
+    PbfExtractSpec {
+        key: "GB",
+        label: "Great Britain",
+        url: "https://download.geofabrik.de/europe/great-britain-latest.osm.pbf",
+        browse_url: "https://download.geofabrik.de/europe/great-britain.html",
+        approx_mb: 1_850,
+        scope: "country",
+    },
+    PbfExtractSpec {
+        key: "IE",
+        label: "Ireland & N. Ireland",
+        url: "https://download.geofabrik.de/europe/ireland-and-northern-ireland-latest.osm.pbf",
+        browse_url: "https://download.geofabrik.de/europe/ireland-and-northern-ireland.html",
+        approx_mb: 240,
+        scope: "country",
+    },
+    PbfExtractSpec {
+        key: "IT",
+        label: "Italy",
+        url: "https://download.geofabrik.de/europe/italy-latest.osm.pbf",
+        browse_url: "https://download.geofabrik.de/europe/italy.html",
+        approx_mb: 2_100,
+        scope: "country",
+    },
+    PbfExtractSpec {
+        key: "ES",
+        label: "Spain",
+        url: "https://download.geofabrik.de/europe/spain-latest.osm.pbf",
+        browse_url: "https://download.geofabrik.de/europe/spain.html",
+        approx_mb: 1_300,
+        scope: "country",
+    },
+    PbfExtractSpec {
+        key: "PT",
+        label: "Portugal",
+        url: "https://download.geofabrik.de/europe/portugal-latest.osm.pbf",
+        browse_url: "https://download.geofabrik.de/europe/portugal.html",
+        approx_mb: 260,
+        scope: "country",
+    },
+    PbfExtractSpec {
+        key: "NO",
+        label: "Norway",
+        url: "https://download.geofabrik.de/europe/norway-latest.osm.pbf",
+        browse_url: "https://download.geofabrik.de/europe/norway.html",
+        approx_mb: 1_150,
+        scope: "country",
+    },
+    PbfExtractSpec {
+        key: "SE",
+        label: "Sweden",
+        url: "https://download.geofabrik.de/europe/sweden-latest.osm.pbf",
+        browse_url: "https://download.geofabrik.de/europe/sweden.html",
+        approx_mb: 720,
+        scope: "country",
+    },
+    PbfExtractSpec {
+        key: "FI",
+        label: "Finland",
+        url: "https://download.geofabrik.de/europe/finland-latest.osm.pbf",
+        browse_url: "https://download.geofabrik.de/europe/finland.html",
+        approx_mb: 680,
+        scope: "country",
+    },
+    PbfExtractSpec {
+        key: "DK",
+        label: "Denmark",
+        url: "https://download.geofabrik.de/europe/denmark-latest.osm.pbf",
+        browse_url: "https://download.geofabrik.de/europe/denmark.html",
+        approx_mb: 440,
+        scope: "country",
+    },
+    PbfExtractSpec {
+        key: "PL",
+        label: "Poland",
+        url: "https://download.geofabrik.de/europe/poland-latest.osm.pbf",
+        browse_url: "https://download.geofabrik.de/europe/poland.html",
+        approx_mb: 1_900,
+        scope: "country",
+    },
+    PbfExtractSpec {
+        key: "CZ",
+        label: "Czech Republic",
+        url: "https://download.geofabrik.de/europe/czech-republic-latest.osm.pbf",
+        browse_url: "https://download.geofabrik.de/europe/czech-republic.html",
+        approx_mb: 750,
+        scope: "country",
+    },
+    PbfExtractSpec {
+        key: "SK",
+        label: "Slovakia",
+        url: "https://download.geofabrik.de/europe/slovakia-latest.osm.pbf",
+        browse_url: "https://download.geofabrik.de/europe/slovakia.html",
+        approx_mb: 250,
+        scope: "country",
+    },
+    PbfExtractSpec {
+        key: "HU",
+        label: "Hungary",
+        url: "https://download.geofabrik.de/europe/hungary-latest.osm.pbf",
+        browse_url: "https://download.geofabrik.de/europe/hungary.html",
+        approx_mb: 210,
+        scope: "country",
+    },
+    PbfExtractSpec {
+        key: "RO",
+        label: "Romania",
+        url: "https://download.geofabrik.de/europe/romania-latest.osm.pbf",
+        browse_url: "https://download.geofabrik.de/europe/romania.html",
+        approx_mb: 340,
+        scope: "country",
+    },
+    PbfExtractSpec {
+        key: "BG",
+        label: "Bulgaria",
+        url: "https://download.geofabrik.de/europe/bulgaria-latest.osm.pbf",
+        browse_url: "https://download.geofabrik.de/europe/bulgaria.html",
+        approx_mb: 130,
+        scope: "country",
+    },
+    PbfExtractSpec {
+        key: "GR",
+        label: "Greece",
+        url: "https://download.geofabrik.de/europe/greece-latest.osm.pbf",
+        browse_url: "https://download.geofabrik.de/europe/greece.html",
+        approx_mb: 220,
+        scope: "country",
+    },
+    PbfExtractSpec {
+        key: "HR",
+        label: "Croatia",
+        url: "https://download.geofabrik.de/europe/croatia-latest.osm.pbf",
+        browse_url: "https://download.geofabrik.de/europe/croatia.html",
+        approx_mb: 160,
+        scope: "country",
+    },
+    PbfExtractSpec {
+        key: "SI",
+        label: "Slovenia",
+        url: "https://download.geofabrik.de/europe/slovenia-latest.osm.pbf",
+        browse_url: "https://download.geofabrik.de/europe/slovenia.html",
+        approx_mb: 140,
+        scope: "country",
+    },
+    PbfExtractSpec {
+        key: "RS",
+        label: "Serbia",
+        url: "https://download.geofabrik.de/europe/serbia-latest.osm.pbf",
+        browse_url: "https://download.geofabrik.de/europe/serbia.html",
+        approx_mb: 110,
+        scope: "country",
+    },
+    PbfExtractSpec {
+        key: "UA",
+        label: "Ukraine",
+        url: "https://download.geofabrik.de/europe/ukraine-latest.osm.pbf",
+        browse_url: "https://download.geofabrik.de/europe/ukraine.html",
+        approx_mb: 650,
+        scope: "country",
+    },
+    PbfExtractSpec {
+        key: "TR",
+        label: "Turkey",
+        url: "https://download.geofabrik.de/europe/turkey-latest.osm.pbf",
+        browse_url: "https://download.geofabrik.de/europe/turkey.html",
+        approx_mb: 480,
+        scope: "country",
+    },
+    PbfExtractSpec {
+        key: "RU",
+        label: "Russia",
+        url: "https://download.geofabrik.de/russia-latest.osm.pbf",
+        browse_url: "https://download.geofabrik.de/russia.html",
+        approx_mb: 3_700,
+        scope: "country",
+    },
+    PbfExtractSpec {
+        key: "LT",
+        label: "Lithuania",
+        url: "https://download.geofabrik.de/europe/lithuania-latest.osm.pbf",
+        browse_url: "https://download.geofabrik.de/europe/lithuania.html",
+        approx_mb: 210,
+        scope: "country",
+    },
+    PbfExtractSpec {
+        key: "LV",
+        label: "Latvia",
+        url: "https://download.geofabrik.de/europe/latvia-latest.osm.pbf",
+        browse_url: "https://download.geofabrik.de/europe/latvia.html",
+        approx_mb: 150,
+        scope: "country",
+    },
+    PbfExtractSpec {
+        key: "EE",
+        label: "Estonia",
+        url: "https://download.geofabrik.de/europe/estonia-latest.osm.pbf",
+        browse_url: "https://download.geofabrik.de/europe/estonia.html",
+        approx_mb: 120,
+        scope: "country",
+    },
+    // Asia Countries
+    PbfExtractSpec {
+        key: "JP",
+        label: "Japan",
+        url: "https://download.geofabrik.de/asia/japan-latest.osm.pbf",
+        browse_url: "https://download.geofabrik.de/asia/japan.html",
+        approx_mb: 2_300,
+        scope: "country",
+    },
+    PbfExtractSpec {
+        key: "KR",
+        label: "South Korea",
+        url: "https://download.geofabrik.de/asia/south-korea-latest.osm.pbf",
+        browse_url: "https://download.geofabrik.de/asia/south-korea.html",
+        approx_mb: 350,
+        scope: "country",
+    },
+    PbfExtractSpec {
+        key: "KP",
+        label: "North Korea",
+        url: "https://download.geofabrik.de/asia/north-korea-latest.osm.pbf",
+        browse_url: "https://download.geofabrik.de/asia/north-korea.html",
+        approx_mb: 35,
+        scope: "country",
+    },
+    PbfExtractSpec {
+        key: "CN",
+        label: "China",
+        url: "https://download.geofabrik.de/asia/china-latest.osm.pbf",
+        browse_url: "https://download.geofabrik.de/asia/china.html",
+        approx_mb: 1_500,
+        scope: "country",
+    },
+    PbfExtractSpec {
+        key: "TW",
+        label: "Taiwan",
+        url: "https://download.geofabrik.de/asia/taiwan-latest.osm.pbf",
+        browse_url: "https://download.geofabrik.de/asia/taiwan.html",
+        approx_mb: 200,
+        scope: "country",
+    },
+    PbfExtractSpec {
+        key: "IN",
+        label: "India",
+        url: "https://download.geofabrik.de/asia/india-latest.osm.pbf",
+        browse_url: "https://download.geofabrik.de/asia/india.html",
+        approx_mb: 1_650,
+        scope: "country",
+    },
+    PbfExtractSpec {
+        key: "SG",
+        label: "Singapore & Malaysia",
+        url: "https://download.geofabrik.de/asia/malaysia-singapore-brunei-latest.osm.pbf",
+        browse_url: "https://download.geofabrik.de/asia/malaysia-singapore-brunei.html",
+        approx_mb: 310,
+        scope: "country",
+    },
+    PbfExtractSpec {
+        key: "MY",
+        label: "Malaysia & Singapore",
+        url: "https://download.geofabrik.de/asia/malaysia-singapore-brunei-latest.osm.pbf",
+        browse_url: "https://download.geofabrik.de/asia/malaysia-singapore-brunei.html",
+        approx_mb: 310,
+        scope: "country",
+    },
+    PbfExtractSpec {
+        key: "ID",
+        label: "Indonesia",
+        url: "https://download.geofabrik.de/asia/indonesia-latest.osm.pbf",
+        browse_url: "https://download.geofabrik.de/asia/indonesia.html",
+        approx_mb: 1_550,
+        scope: "country",
+    },
+    PbfExtractSpec {
+        key: "TH",
+        label: "Thailand",
+        url: "https://download.geofabrik.de/asia/thailand-latest.osm.pbf",
+        browse_url: "https://download.geofabrik.de/asia/thailand.html",
+        approx_mb: 290,
+        scope: "country",
+    },
+    PbfExtractSpec {
+        key: "VN",
+        label: "Vietnam",
+        url: "https://download.geofabrik.de/asia/vietnam-latest.osm.pbf",
+        browse_url: "https://download.geofabrik.de/asia/vietnam.html",
+        approx_mb: 220,
+        scope: "country",
+    },
+    PbfExtractSpec {
+        key: "PH",
+        label: "Philippines",
+        url: "https://download.geofabrik.de/asia/philippines-latest.osm.pbf",
+        browse_url: "https://download.geofabrik.de/asia/philippines.html",
+        approx_mb: 350,
+        scope: "country",
+    },
+    PbfExtractSpec {
+        key: "IL",
+        label: "Israel & Palestine",
+        url: "https://download.geofabrik.de/asia/israel-and-palestine-latest.osm.pbf",
+        browse_url: "https://download.geofabrik.de/asia/israel-and-palestine.html",
+        approx_mb: 130,
+        scope: "country",
+    },
+    PbfExtractSpec {
+        key: "KZ",
+        label: "Kazakhstan",
+        url: "https://download.geofabrik.de/asia/kazakhstan-latest.osm.pbf",
+        browse_url: "https://download.geofabrik.de/asia/kazakhstan.html",
+        approx_mb: 160,
+        scope: "country",
+    },
+    // North & South America
+    PbfExtractSpec {
+        key: "US",
+        label: "United States",
+        url: "https://download.geofabrik.de/north-america/us-latest.osm.pbf",
+        browse_url: "https://download.geofabrik.de/north-america/us.html",
+        approx_mb: 10_500,
+        scope: "country",
+    },
+    PbfExtractSpec {
+        key: "CA",
+        label: "Canada",
+        url: "https://download.geofabrik.de/north-america/canada-latest.osm.pbf",
+        browse_url: "https://download.geofabrik.de/north-america/canada.html",
+        approx_mb: 3_600,
+        scope: "country",
+    },
+    PbfExtractSpec {
+        key: "MX",
+        label: "Mexico",
+        url: "https://download.geofabrik.de/north-america/mexico-latest.osm.pbf",
+        browse_url: "https://download.geofabrik.de/north-america/mexico.html",
+        approx_mb: 620,
+        scope: "country",
+    },
+    PbfExtractSpec {
+        key: "GL",
+        label: "Greenland",
+        url: "https://download.geofabrik.de/north-america/greenland-latest.osm.pbf",
+        browse_url: "https://download.geofabrik.de/north-america/greenland.html",
+        approx_mb: 18,
+        scope: "country",
+    },
+    PbfExtractSpec {
+        key: "BR",
+        label: "Brazil",
+        url: "https://download.geofabrik.de/south-america/brazil-latest.osm.pbf",
+        browse_url: "https://download.geofabrik.de/south-america/brazil.html",
+        approx_mb: 1_900,
+        scope: "country",
+    },
+    PbfExtractSpec {
+        key: "AR",
+        label: "Argentina",
+        url: "https://download.geofabrik.de/south-america/argentina-latest.osm.pbf",
+        browse_url: "https://download.geofabrik.de/south-america/argentina.html",
+        approx_mb: 350,
+        scope: "country",
+    },
+    PbfExtractSpec {
+        key: "CL",
+        label: "Chile",
+        url: "https://download.geofabrik.de/south-america/chile-latest.osm.pbf",
+        browse_url: "https://download.geofabrik.de/south-america/chile.html",
+        approx_mb: 240,
+        scope: "country",
+    },
+    PbfExtractSpec {
+        key: "CO",
+        label: "Colombia",
+        url: "https://download.geofabrik.de/south-america/colombia-latest.osm.pbf",
+        browse_url: "https://download.geofabrik.de/south-america/colombia.html",
+        approx_mb: 320,
+        scope: "country",
+    },
+    PbfExtractSpec {
+        key: "PE",
+        label: "Peru",
+        url: "https://download.geofabrik.de/south-america/peru-latest.osm.pbf",
+        browse_url: "https://download.geofabrik.de/south-america/peru.html",
+        approx_mb: 250,
+        scope: "country",
+    },
+    // Oceania & Africa
+    PbfExtractSpec {
+        key: "AU",
+        label: "Australia",
+        url: "https://download.geofabrik.de/australia-oceania/australia-latest.osm.pbf",
+        browse_url: "https://download.geofabrik.de/australia-oceania/australia.html",
+        approx_mb: 1_050,
+        scope: "country",
+    },
+    PbfExtractSpec {
+        key: "NZ",
+        label: "New Zealand",
+        url: "https://download.geofabrik.de/australia-oceania/new-zealand-latest.osm.pbf",
+        browse_url: "https://download.geofabrik.de/australia-oceania/new-zealand.html",
+        approx_mb: 260,
+        scope: "country",
+    },
+    PbfExtractSpec {
+        key: "ZA",
+        label: "South Africa",
+        url: "https://download.geofabrik.de/africa/south-africa-latest.osm.pbf",
+        browse_url: "https://download.geofabrik.de/africa/south-africa.html",
+        approx_mb: 350,
+        scope: "country",
+    },
+    PbfExtractSpec {
+        key: "EG",
+        label: "Egypt",
+        url: "https://download.geofabrik.de/africa/egypt-latest.osm.pbf",
+        browse_url: "https://download.geofabrik.de/africa/egypt.html",
+        approx_mb: 160,
+        scope: "country",
+    },
+    PbfExtractSpec {
+        key: "MA",
+        label: "Morocco",
+        url: "https://download.geofabrik.de/africa/morocco-latest.osm.pbf",
+        browse_url: "https://download.geofabrik.de/africa/morocco.html",
+        approx_mb: 190,
+        scope: "country",
+    },
+    PbfExtractSpec {
+        key: "NG",
+        label: "Nigeria",
+        url: "https://download.geofabrik.de/africa/nigeria-latest.osm.pbf",
+        browse_url: "https://download.geofabrik.de/africa/nigeria.html",
+        approx_mb: 440,
+        scope: "country",
+    },
+    PbfExtractSpec {
+        key: "KE",
+        label: "Kenya",
+        url: "https://download.geofabrik.de/africa/kenya-latest.osm.pbf",
+        browse_url: "https://download.geofabrik.de/africa/kenya.html",
+        approx_mb: 240,
+        scope: "country",
+    },
+];
+
+pub fn pbf_extract_catalog() -> &'static [PbfExtractSpec] {
+    PBF_EXTRACT_CATALOG
+}
+
+pub fn geofabrik_spec_for_key(code: &str) -> Option<&'static PbfExtractSpec> {
+    let norm = code.trim().to_ascii_uppercase();
+    let canonical = match norm.as_str() {
+        "UK" => "GB",
+        "PLANET" | "WORLD" => "EARTH",
+        "AUSTRALIA_OCEANIA" => "OCEANIA",
+        other => other,
+    };
+    PBF_EXTRACT_CATALOG.iter().find(|s| s.key == canonical)
+}
+
 pub fn supported_geofabrik_countries() -> &'static [&'static str] {
     &[
-        "LI", "LU", "MT", "AD", "MC", "CH", "AT", "NL", "DE", "FR", "GB", "UK", "IT", "ES", "NO",
-        "SE", "PL", "KR", "KP", "JP", "US", "CA", "AU", "BR", "CN",
+        "EARTH",
+        "EUROPE",
+        "NORTH_AMERICA",
+        "ASIA",
+        "AFRICA",
+        "SOUTH_AMERICA",
+        "OCEANIA",
+        "ANTARCTICA",
+        "LI",
+        "MC",
+        "AD",
+        "MT",
+        "LU",
+        "IS",
+        "CY",
+        "CH",
+        "AT",
+        "NL",
+        "BE",
+        "DE",
+        "FR",
+        "GB",
+        "UK",
+        "IE",
+        "IT",
+        "ES",
+        "PT",
+        "NO",
+        "SE",
+        "FI",
+        "DK",
+        "PL",
+        "CZ",
+        "SK",
+        "HU",
+        "RO",
+        "BG",
+        "GR",
+        "HR",
+        "SI",
+        "RS",
+        "UA",
+        "TR",
+        "RU",
+        "LT",
+        "LV",
+        "EE",
+        "JP",
+        "KR",
+        "KP",
+        "CN",
+        "TW",
+        "IN",
+        "SG",
+        "MY",
+        "ID",
+        "TH",
+        "VN",
+        "PH",
+        "IL",
+        "KZ",
+        "US",
+        "CA",
+        "MX",
+        "GL",
+        "BR",
+        "AR",
+        "CL",
+        "CO",
+        "PE",
+        "AU",
+        "NZ",
+        "ZA",
+        "EG",
+        "MA",
+        "NG",
+        "KE",
     ]
 }
 
 pub fn geofabrik_url_for_country(code: &str) -> Option<&'static str> {
-    match code.trim().to_ascii_uppercase().as_str() {
-        "LI" => Some("https://download.geofabrik.de/europe/liechtenstein-latest.osm.pbf"),
-        "LU" => Some("https://download.geofabrik.de/europe/luxembourg-latest.osm.pbf"),
-        "MT" => Some("https://download.geofabrik.de/europe/malta-latest.osm.pbf"),
-        "AD" => Some("https://download.geofabrik.de/europe/andorra-latest.osm.pbf"),
-        "MC" => Some("https://download.geofabrik.de/europe/monaco-latest.osm.pbf"),
-        "CH" => Some("https://download.geofabrik.de/europe/switzerland-latest.osm.pbf"),
-        "AT" => Some("https://download.geofabrik.de/europe/austria-latest.osm.pbf"),
-        "NL" => Some("https://download.geofabrik.de/europe/netherlands-latest.osm.pbf"),
-        "DE" => Some("https://download.geofabrik.de/europe/germany-latest.osm.pbf"),
-        "FR" => Some("https://download.geofabrik.de/europe/france-latest.osm.pbf"),
-        "GB" | "UK" => Some("https://download.geofabrik.de/europe/great-britain-latest.osm.pbf"),
-        "IT" => Some("https://download.geofabrik.de/europe/italy-latest.osm.pbf"),
-        "ES" => Some("https://download.geofabrik.de/europe/spain-latest.osm.pbf"),
-        "NO" => Some("https://download.geofabrik.de/europe/norway-latest.osm.pbf"),
-        "SE" => Some("https://download.geofabrik.de/europe/sweden-latest.osm.pbf"),
-        "PL" => Some("https://download.geofabrik.de/europe/poland-latest.osm.pbf"),
-        "KR" => Some("https://download.geofabrik.de/asia/south-korea-latest.osm.pbf"),
-        "KP" => Some("https://download.geofabrik.de/asia/north-korea-latest.osm.pbf"),
-        "JP" => Some("https://download.geofabrik.de/asia/japan-latest.osm.pbf"),
-        "US" => Some("https://download.geofabrik.de/north-america/us-latest.osm.pbf"),
-        "CA" => Some("https://download.geofabrik.de/north-america/canada-latest.osm.pbf"),
-        "AU" => Some("https://download.geofabrik.de/australia-oceania/australia-latest.osm.pbf"),
-        "BR" => Some("https://download.geofabrik.de/south-america/brazil-latest.osm.pbf"),
-        "CN" => Some("https://download.geofabrik.de/asia/china-latest.osm.pbf"),
-        _ => None,
+    geofabrik_spec_for_key(code).map(|s| s.url)
+}
+
+/// Canonical cache & lock stem derived from the extract's upstream filename so keys sharing the
+/// exact same archive (e.g. `SG` and `MY` -> `malaysia-singapore-brunei`) share one cached file
+/// and one active-download lock.
+pub fn pbf_canonical_stem(spec: &PbfExtractSpec) -> String {
+    let from_url = spec
+        .url
+        .rsplit('/')
+        .next()
+        .and_then(|file| file.strip_suffix("-latest.osm.pbf"))
+        .map(|s| {
+            s.chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                .collect::<String>()
+                .to_ascii_lowercase()
+        })
+        .filter(|s| !s.is_empty());
+    from_url.unwrap_or_else(|| spec.key.to_ascii_lowercase())
+}
+
+pub fn pbf_cache_paths(
+    spec: &PbfExtractSpec,
+    dest_dir: &Path,
+) -> (std::path::PathBuf, std::path::PathBuf) {
+    let stem = pbf_canonical_stem(spec);
+    let pbf = dest_dir.join(format!("{stem}-latest.osm.pbf"));
+    let meta = dest_dir.join(format!("{stem}-latest.osm.pbf.meta.json"));
+    (pbf, meta)
+}
+
+fn cleanup_stale_pbf_temps(dest_dir: &Path, stem: &str) {
+    let part_prefix = format!("{stem}-latest.osm.pbf.part.");
+    let old_prefix = format!("{stem}-latest.osm.pbf.old.");
+    if let Ok(entries) = std::fs::read_dir(dest_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if name_str.starts_with(&part_prefix) || name_str.starts_with(&old_prefix) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
     }
+}
+
+pub fn read_pbf_cache_metadata(meta_path: &Path) -> Option<PbfCacheMetadata> {
+    let raw = std::fs::read_to_string(meta_path).ok()?;
+    serde_json::from_str(&raw).ok()
 }
 
 pub async fn download_geofabrik_pbf(
     country_code: &str,
     dest_dir: &Path,
 ) -> Result<(std::path::PathBuf, u64, bool)> {
-    let url = geofabrik_url_for_country(country_code)
-        .ok_or_else(|| anyhow::anyhow!("No Geofabrik extract mapped for {country_code}"))?;
-    std::fs::create_dir_all(dest_dir)?;
-    let out_path = dest_dir.join(format!(
-        "{}-latest.osm.pbf",
-        country_code.to_ascii_lowercase()
-    ));
-    if let Ok(meta) = std::fs::metadata(&out_path)
-        && meta.len() > 1024
-    {
-        return Ok((out_path, meta.len(), true));
+    let res = download_geofabrik_pbf_with_progress(country_code, dest_dir, false, None, |_, _| {})
+        .await?;
+    Ok((res.path, res.bytes, res.cached))
+}
+
+/// Downloads the current latest daily `-latest.osm.pbf` snapshot from Geofabrik / OSM Planet.
+/// Checks remote `Last-Modified` / `ETag` / `Content-Length` via HTTP `HEAD` before reusing any
+/// cached file so clicking always delivers the latest extract available on the server.
+pub async fn download_geofabrik_pbf_with_progress<F>(
+    country_code: &str,
+    dest_dir: &Path,
+    force_refresh: bool,
+    cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    on_progress: F,
+) -> Result<PbfDownloadResult>
+where
+    F: Fn(u64, Option<u64>) + Send + 'static,
+{
+    use std::sync::atomic::Ordering;
+    use tokio::io::AsyncWriteExt;
+
+    struct PartCleanupGuard {
+        path: std::path::PathBuf,
+        armed: bool,
     }
+    impl Drop for PartCleanupGuard {
+        fn drop(&mut self) {
+            if self.armed {
+                let _ = std::fs::remove_file(&self.path);
+            }
+        }
+    }
+
+    let spec = geofabrik_spec_for_key(country_code).ok_or_else(|| {
+        anyhow::anyhow!("No Geofabrik/OSM PBF extract mapped for '{country_code}'")
+    })?;
+    tokio::fs::create_dir_all(dest_dir).await?;
+    let (out_path, meta_path) = pbf_cache_paths(spec, dest_dir);
+
+    if cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
+        anyhow::bail!("Download cancelled by user");
+    }
+
+    let head_client = reqwest::Client::builder()
+        .user_agent("WorldForge/0.13.0 (+https://github.com/legendary-cookie/worldforge)")
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(12))
+        .build()?;
+
+    // Check live server headers so cached extracts automatically refresh when Geofabrik publishes a new daily build
+    let mut remote_last_modified: Option<String> = None;
+    let mut remote_etag: Option<String> = None;
+    let mut remote_len: Option<u64> = None;
+    let mut head_ok = false;
+    if let Ok(head_resp) = head_client.head(spec.url).send().await
+        && head_resp.status().is_success()
+        && head_resp.url().scheme() == "https"
+    {
+        head_ok = true;
+        remote_last_modified = head_resp
+            .headers()
+            .get(reqwest::header::LAST_MODIFIED)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        remote_etag = head_resp
+            .headers()
+            .get(reqwest::header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        remote_len = head_resp.content_length();
+    }
+
+    if !force_refresh
+        && let Ok(local_fs_meta) = tokio::fs::metadata(&out_path).await
+        && local_fs_meta.len() > 1024
+    {
+        let meta_path_clone = meta_path.clone();
+        let saved_meta =
+            tokio::task::spawn_blocking(move || read_pbf_cache_metadata(&meta_path_clone))
+                .await
+                .ok()
+                .flatten();
+        let matches_remote = if head_ok {
+            if let Some(ref sm) = saved_meta {
+                let len_ok = remote_len.is_none_or(|rl| rl == local_fs_meta.len());
+                // Prefer ETag when both sides expose one so a matching Last-Modified cannot mask a changed ETag
+                let validator_ok = match (&remote_etag, &sm.etag) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => match (&remote_last_modified, &sm.last_modified) {
+                        (Some(a), Some(b)) => a == b,
+                        _ => false,
+                    },
+                };
+                len_ok && validator_ok
+            } else {
+                false
+            }
+        } else {
+            // Offline fallback: keep existing cached extract cleanly (marked verified_online = false)
+            true
+        };
+        if matches_remote {
+            return Ok(PbfDownloadResult {
+                path: out_path,
+                bytes: local_fs_meta.len(),
+                cached: true,
+                verified_online: head_ok,
+                last_modified: remote_last_modified
+                    .or_else(|| saved_meta.and_then(|m| m.last_modified)),
+                key: spec.key,
+                label: spec.label,
+            });
+        }
+    }
+
+    let canonical_stem = pbf_canonical_stem(spec);
+    let dest_owned = dest_dir.to_path_buf();
+    let dest_clean = dest_owned.clone();
+    let stem_clean = canonical_stem.clone();
+    let _ = tokio::task::spawn_blocking(move || cleanup_stale_pbf_temps(&dest_clean, &stem_clean))
+        .await;
+
     let mut rand_bytes = [0u8; 8];
     let _ = getrandom::fill(&mut rand_bytes);
-    let part_path = dest_dir.join(format!(
-        "{}-latest.osm.pbf.part.{}",
-        country_code.to_ascii_lowercase(),
-        hex::encode(rand_bytes)
-    ));
-    let out_clone = out_path.clone();
-    let len = tokio::task::spawn_blocking(move || -> Result<u64> {
-        let client = reqwest::blocking::Client::builder()
-            .user_agent("WorldForge/0.9.0 (+https://github.com/legendary-cookie/worldforge)")
-            .timeout(std::time::Duration::from_secs(600))
-            .build()?;
-        let mut resp = client.get(url).send()?.error_for_status()?;
-        let mut writer = std::io::BufWriter::new(std::fs::File::create(&part_path)?);
-        let copy_res = std::io::copy(&mut resp, &mut writer);
-        drop(writer);
-        let bytes_copied = match copy_res {
-            Ok(n) => n,
-            Err(e) => {
-                let _ = std::fs::remove_file(&part_path);
-                return Err(e.into());
+    let suffix = hex::encode(rand_bytes);
+    let part_path = dest_owned.join(format!("{canonical_stem}-latest.osm.pbf.part.{suffix}"));
+    let mut part_guard = PartCleanupGuard {
+        path: part_path.clone(),
+        armed: true,
+    };
+
+    // Large extracts (Europe / Planet) can take hours on residential connections; use connect + per-read stall timeouts
+    let dl_client = reqwest::Client::builder()
+        .user_agent("WorldForge/0.13.0 (+https://github.com/legendary-cookie/worldforge)")
+        .connect_timeout(std::time::Duration::from_secs(20))
+        .read_timeout(std::time::Duration::from_secs(30))
+        .build()?;
+
+    let mut resp = tokio::select! {
+        _ = async {
+            while !cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+        }, if cancel.is_some() => {
+            anyhow::bail!("Download cancelled by user");
+        }
+        res = tokio::time::timeout(std::time::Duration::from_secs(30), dl_client.get(spec.url).send()) => {
+            res.map_err(|_| anyhow::anyhow!("Timed out waiting for .osm.pbf response headers"))??.error_for_status()?
+        }
+    };
+    if resp.url().scheme() != "https" {
+        anyhow::bail!(
+            "Refusing non-HTTPS redirect target while downloading .osm.pbf: {}",
+            resp.url()
+        );
+    }
+    let expected_len = resp.content_length().or(remote_len);
+    if let Some(exp) = expected_len
+        && exp > MAX_PBF_DOWNLOAD_BYTES
+    {
+        anyhow::bail!(
+            "Remote .osm.pbf size ({exp} bytes) exceeds safety limit ({MAX_PBF_DOWNLOAD_BYTES} bytes)"
+        );
+    }
+    let final_last_modified = resp
+        .headers()
+        .get(reqwest::header::LAST_MODIFIED)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string)
+        .or(remote_last_modified);
+    let final_etag = resp
+        .headers()
+        .get(reqwest::header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string)
+        .or(remote_etag);
+
+    on_progress(0, expected_len);
+    let file = tokio::fs::File::create(&part_path).await?;
+    let mut writer = tokio::io::BufWriter::with_capacity(256 * 1024, file);
+    let mut copied: u64 = 0;
+    let mut last_report_bytes: u64 = 0;
+    let mut last_report_at = std::time::Instant::now();
+
+    loop {
+        if cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
+            anyhow::bail!("Download cancelled by user");
+        }
+        let next_chunk = tokio::select! {
+            _ = async {
+                while !cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                }
+            }, if cancel.is_some() => {
+                anyhow::bail!("Download cancelled by user");
+            }
+            res = tokio::time::timeout(std::time::Duration::from_secs(30), resp.chunk()) => {
+                res.map_err(|_| anyhow::anyhow!("Timed out waiting for .osm.pbf data (30s stall)"))??
             }
         };
-        std::fs::rename(&part_path, &out_clone)?;
-        Ok(bytes_copied)
+        let Some(chunk) = next_chunk else {
+            break;
+        };
+        copied = copied.saturating_add(chunk.len() as u64);
+        if copied > MAX_PBF_DOWNLOAD_BYTES {
+            anyhow::bail!(
+                "Streamed .osm.pbf exceeded safety limit ({MAX_PBF_DOWNLOAD_BYTES} bytes)"
+            );
+        }
+        writer.write_all(&chunk).await?;
+        if copied.saturating_sub(last_report_bytes) >= 2 * 1024 * 1024
+            || last_report_at.elapsed() >= std::time::Duration::from_millis(450)
+        {
+            on_progress(copied, expected_len);
+            last_report_bytes = copied;
+            last_report_at = std::time::Instant::now();
+        }
+    }
+    writer.flush().await?;
+    drop(writer);
+
+    if copied < 1024 {
+        anyhow::bail!("Downloaded .osm.pbf was unexpectedly empty ({copied} bytes)");
+    }
+    if let Some(exp) = expected_len
+        && copied != exp
+    {
+        anyhow::bail!("Incomplete .osm.pbf download ({copied} of {exp} bytes); please retry");
+    }
+
+    // Atomic replace that works cleanly on Windows even when overwriting an older cached extract
+    let backup_path = dest_owned.join(format!("{canonical_stem}-latest.osm.pbf.old.{suffix}"));
+    let had_existing = tokio::fs::try_exists(&out_path).await.unwrap_or(false);
+    if had_existing {
+        tokio::fs::rename(&out_path, &backup_path).await?;
+    }
+    if let Err(e) = tokio::fs::rename(&part_path, &out_path).await {
+        if had_existing {
+            let _ = tokio::fs::rename(&backup_path, &out_path).await;
+        }
+        return Err(e.into());
+    }
+    part_guard.armed = false;
+    if had_existing {
+        let _ = tokio::fs::remove_file(&backup_path).await;
+    }
+
+    let meta_obj = PbfCacheMetadata {
+        url: spec.url.to_string(),
+        last_modified: final_last_modified.clone(),
+        etag: final_etag,
+        bytes: copied,
+    };
+    if let Ok(meta_json) = serde_json::to_vec_pretty(&meta_obj) {
+        let _ = tokio::fs::write(&meta_path, meta_json).await;
+    }
+    on_progress(copied, Some(copied));
+
+    Ok(PbfDownloadResult {
+        path: out_path,
+        bytes: copied,
+        cached: false,
+        verified_online: true,
+        last_modified: final_last_modified,
+        key: spec.key,
+        label: spec.label,
     })
-    .await??;
-    Ok((out_path, len, false))
 }
 
 #[cfg(test)]
@@ -2659,5 +3646,46 @@ mod tests {
             rel_err.to_lowercase().contains("relation ceiling"),
             "Expected explicit relation ceiling error before corrupt Blob 3, got: {rel_err}"
         );
+    }
+
+    #[test]
+    fn pbf_extract_catalog_covers_planet_continents_and_countries_with_valid_latest_urls() {
+        let cat = pbf_extract_catalog();
+        assert!(
+            cat.len() >= 70,
+            "Expected >=70 PBF extracts, got {}",
+            cat.len()
+        );
+        let mut keys = HashSet::new();
+        for spec in cat {
+            assert!(keys.insert(spec.key), "Duplicate catalog key {}", spec.key);
+            assert!(
+                spec.url.starts_with("https://") && spec.url.ends_with("-latest.osm.pbf"),
+                "Invalid -latest.osm.pbf URL for {}: {}",
+                spec.key,
+                spec.url
+            );
+            assert!(spec.browse_url.starts_with("https://"));
+            assert!(spec.approx_mb >= 1);
+            assert_eq!(geofabrik_spec_for_key(spec.key).unwrap().key, spec.key);
+        }
+        assert_eq!(geofabrik_spec_for_key("UK").unwrap().key, "GB");
+        assert_eq!(geofabrik_spec_for_key("planet").unwrap().key, "EARTH");
+        assert_eq!(geofabrik_spec_for_key("EUROPE").unwrap().scope, "continent");
+        let sg = geofabrik_spec_for_key("SG").unwrap();
+        let my = geofabrik_spec_for_key("MY").unwrap();
+        assert_eq!(sg.key, "SG");
+        assert_eq!(
+            pbf_canonical_stem(sg),
+            pbf_canonical_stem(my),
+            "SG and MY share the same regional archive and must deduplicate cache/lock stems"
+        );
+        assert_eq!(pbf_canonical_stem(sg), "malaysia-singapore-brunei");
+        for code in supported_geofabrik_countries() {
+            assert!(
+                geofabrik_url_for_country(code).is_some(),
+                "Supported code {code} missing URL"
+            );
+        }
     }
 }

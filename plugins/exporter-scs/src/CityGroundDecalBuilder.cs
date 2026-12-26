@@ -755,20 +755,22 @@ internal static class CityGroundDecalBuilder
 
         // 4c. Subtle cast-iron street manhole covers & roadside storm drains along urban carriageways
         var manholeCount = 0;
+        var urbanManholeCandidateIdx = 0;
         foreach (var rd in tileRoads)
         {
             if (manholeCount >= 180) break;
             var segLen = Vector2.Distance(
                 new Vector2(rd.Node.Position.X, rd.Node.Position.Z),
                 new Vector2(rd.ForwardNode.Position.X, rd.ForwardNode.Position.Z));
-            if (segLen < 24f || (rd.Uid % 3UL != 0)) continue;
+            if (segLen < 24f) continue;
             var (pos3, dir2, _) = ScsMapBuilder.EvaluateRoadSpline(rd, 0.5f);
             var pt2 = new Vector2(pos3.X, pos3.Z);
             if (!IsInsideTile(pt2) || IsWater(pt2) || !HasUrbanBuildingNear(pt2, 55f) || dir2.LengthSquared() < 1e-4f) continue;
+            if ((urbanManholeCandidateIdx++ % 3) != 0) continue;
             var dir = Vector2.Normalize(dir2);
             var perp = new Vector2(-dir.Y, dir.X);
             var rhw = ScsMapBuilder.GetRoadHalfWidthM(rd.RoadType.ToString());
-            var lat = ((rd.Uid % 2UL == 0) ? 1f : -1f) * Math.Clamp(rhw - 1.35f, 1.4f, 5.2f);
+            var lat = ((manholeCount % 2 == 0) ? 1f : -1f) * Math.Clamp(rhw - 1.35f, 1.4f, 5.2f);
             var mc = pt2 + perp * lat;
             var blk = GetBlock(mc, 10);
             var mp = blk.GetPiece("wf_gnd_manhole");

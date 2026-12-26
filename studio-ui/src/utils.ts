@@ -109,10 +109,188 @@ export function normalizeBbox(
 
 export function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  const units = [
+    { label: "B", factor: 1, decimals: 0 },
+    { label: "KB", factor: 1024, decimals: 1 },
+    { label: "MB", factor: 1024 ** 2, decimals: 1 },
+    { label: "GB", factor: 1024 ** 3, decimals: 2 },
+    { label: "TB", factor: 1024 ** 4, decimals: 2 },
+    { label: "PB", factor: 1024 ** 5, decimals: 2 },
+  ];
+  let idx = 0;
+  while (idx < units.length - 1 && bytes >= units[idx + 1].factor) {
+    idx++;
+  }
+  let val = bytes / units[idx].factor;
+  // Promote values like 1024*1024 - 1 that would otherwise round to "1024.0 KB"
+  while (idx < units.length - 1 && Number(val.toFixed(units[idx].decimals)) >= 1024) {
+    idx++;
+    val = bytes / units[idx].factor;
+  }
+  return idx === 0
+    ? `${Math.round(val)} B`
+    : `${val.toFixed(units[idx].decimals)} ${units[idx].label}`;
+}
+
+export function formatByteRange(minBytes: number, maxBytes: number): string {
+  const safeMin = Number.isFinite(minBytes) ? Math.max(0, minBytes) : 0;
+  const safeMax = Number.isFinite(maxBytes) ? Math.max(0, maxBytes) : 0;
+  const lo = Math.min(safeMin, safeMax);
+  const hi = Math.max(safeMin, safeMax);
+  if (hi <= 0) return "0 B";
+  if (hi < 1024) {
+    const a = Math.round(lo);
+    const b = Math.round(hi);
+    return a === b ? `~${b} B` : `~${a}–${b} B`;
+  }
+  const units = [
+    { label: "PB", factor: 1024 ** 5, decimals: 2 },
+    { label: "TB", factor: 1024 ** 4, decimals: 2 },
+    { label: "GB", factor: 1024 ** 3, decimals: 1 },
+    { label: "MB", factor: 1024 ** 2, decimals: 0 },
+    { label: "KB", factor: 1024, decimals: 0 },
+  ];
+  const hiUnit = units.find((u) => hi >= u.factor);
+  const loUnit = units.find((u) => lo >= u.factor);
+  if (hiUnit && loUnit && hiUnit.label === loUnit.label) {
+    const a = (lo / hiUnit.factor).toFixed(hiUnit.decimals);
+    const b = (hi / hiUnit.factor).toFixed(hiUnit.decimals);
+    return a === b ? `~${b} ${hiUnit.label}` : `~${a}–${b} ${hiUnit.label}`;
+  }
+  const loFmt = formatBytes(lo);
+  const hiFmt = formatBytes(hi);
+  return loFmt === hiFmt ? `~${hiFmt}` : `~${loFmt}–${hiFmt}`;
+}
+
+export interface OutputSizeEstimate {
+  irMinBytes: number;
+  irMaxBytes: number;
+  exportMinBytes: number;
+  exportMaxBytes: number;
+  totalMinBytes: number;
+  totalMaxBytes: number;
+  storageTier: "light" | "medium" | "heavy" | "massive";
+}
+
+/**
+ * Empirically calibrated file-size estimator for both compiled IR project cache and final
+ * exported mod archives across ETS2/ATS (.scs), glTF (.glb), BeamNG (.zip), Minecraft (.zip),
+ * and Farming Simulator (.zip). Formats cleanly across MB, GB, and TB scales.
+ */
+export function estimateWorldOutputSizes(params: {
+  plannedSectors: number;
+  scale: ScaleMode;
+  preset: "Fast" | "Balanced" | "Ultra";
+  offlineDemo: boolean;
+  pluginId: string;
+  perfTier?: string;
+  buildingBudget?: number;
+  minecraftScale?: number;
+}): OutputSizeEstimate {
+  const MB = 1024 * 1024;
+  const rawSectors = Number.isFinite(params.plannedSectors) ? Math.round(params.plannedSectors) : 0;
+  if (rawSectors <= 0) {
+    return {
+      irMinBytes: 0,
+      irMaxBytes: 0,
+      exportMinBytes: 0,
+      exportMaxBytes: 0,
+      totalMinBytes: 0,
+      totalMaxBytes: 0,
+      storageTier: "light",
+    };
+  }
+  const sectors = rawSectors;
+  const div = getScaleFactor(params.scale);
+
+  // 1. IR project cache on disk (rasters + Parquet vectors)
+  const rasterMb =
+    params.preset === "Ultra" ? 0.34 : params.preset === "Balanced" ? 0.19 : 0.09;
+  const presetMult =
+    params.preset === "Ultra" ? 1.35 : params.preset === "Balanced" ? 1.0 : 0.45;
+  const scaleDensity =
+    div <= 1 ? 1.0 : div <= 5 ? 0.72 : div <= 10 ? 0.52 : div <= 19 ? 0.38 : div <= 50 ? 0.25 : 0.16;
+
+  let irPerTileMinMb: number;
+  let irPerTileMaxMb: number;
+  if (params.offlineDemo) {
+    irPerTileMinMb = 0.02;
+    irPerTileMaxMb = 0.06;
+  } else {
+    irPerTileMinMb = rasterMb + 0.55 * scaleDensity * presetMult;
+    irPerTileMaxMb = rasterMb + 11.5 * scaleDensity * presetMult;
+  }
+  const irMinBytes = Math.round(sectors * irPerTileMinMb * MB);
+  const irMaxBytes = Math.round(sectors * irPerTileMaxMb * MB);
+
+  // 2. Final exported game mod size
+  let exportMinMb: number;
+  let exportMaxMb: number;
+  if (params.pluginId === "scs") {
+    const baseOverheadMb = params.offlineDemo ? 1.5 : 19.0;
+    const tierMult =
+      params.perfTier === "ultra-light"
+        ? 0.55
+        : params.perfTier === "high"
+          ? 1.4
+          : 1.0;
+    const safeBudget =
+      typeof params.buildingBudget === "number" && Number.isFinite(params.buildingBudget)
+        ? params.buildingBudget
+        : 1800;
+    const bldMult = Math.max(0.35, Math.min(2.6, safeBudget / 1800));
+    if (params.offlineDemo) {
+      exportMinMb = baseOverheadMb + sectors * 0.45;
+      exportMaxMb = baseOverheadMb + sectors * 1.4;
+    } else {
+      exportMinMb = baseOverheadMb + sectors * 2.2 * scaleDensity * tierMult * Math.sqrt(bldMult);
+      exportMaxMb = baseOverheadMb + sectors * 31.0 * scaleDensity * tierMult * bldMult;
+    }
+  } else if (params.pluginId === "minecraft") {
+    // Anvil .mca chunk size scales quadratically with inverse meters-per-block resolution
+    const safeMc =
+      typeof params.minecraftScale === "number" && Number.isFinite(params.minecraftScale)
+        ? params.minecraftScale
+        : 4;
+    const mScale = Math.max(1, safeMc);
+    const resMult = (4 / mScale) * (4 / mScale); // 1:4 -> 1x, 1:2 -> 4x, 1:1 -> 16x, 1:8 -> 0.25x
+    exportMinMb = sectors * 7.5 * resMult;
+    exportMaxMb = sectors * 22.0 * resMult;
+  } else if (params.pluginId === "beamng") {
+    exportMinMb = sectors * (params.offlineDemo ? 1.2 : 3.8 * presetMult);
+    exportMaxMb = sectors * (params.offlineDemo ? 3.5 : 17.5 * presetMult);
+  } else if (params.pluginId === "fs25") {
+    exportMinMb = sectors * (params.offlineDemo ? 1.8 : 5.5 * presetMult);
+    exportMaxMb = sectors * (params.offlineDemo ? 4.5 : 22.0 * presetMult);
+  } else {
+    // glTF / GLB
+    exportMinMb = sectors * (params.offlineDemo ? 0.5 : 2.0 * presetMult);
+    exportMaxMb = sectors * (params.offlineDemo ? 1.8 : 11.5 * presetMult);
+  }
+
+  const exportMinBytes = Math.round(exportMinMb * MB);
+  const exportMaxBytes = Math.round(exportMaxMb * MB);
+  const totalMinBytes = irMinBytes + exportMinBytes;
+  const totalMaxBytes = irMaxBytes + exportMaxBytes;
+  const GB = 1024 ** 3;
+  const storageTier =
+    totalMaxBytes >= 100 * GB
+      ? "massive"
+      : totalMaxBytes >= 15 * GB
+        ? "heavy"
+        : totalMaxBytes >= 1 * GB
+          ? "medium"
+          : "light";
+
+  return {
+    irMinBytes,
+    irMaxBytes,
+    exportMinBytes,
+    exportMaxBytes,
+    totalMinBytes,
+    totalMaxBytes,
+    storageTier,
+  };
 }
 
 /** Parses WebSocket job frames that may be either plain strings or structured JSON progress objects. */

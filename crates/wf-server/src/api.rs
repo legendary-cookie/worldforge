@@ -1,7 +1,7 @@
 use crate::plugin::{
     PluginEvent, PluginManifest, PluginRegistry, run_plugin_command, run_plugin_command_structured,
 };
-use axum::extract::{Path, Query, Request, State, ws::WebSocketUpgrade};
+use axum::extract::{DefaultBodyLimit, Path, Query, Request, State, ws::WebSocketUpgrade};
 use axum::http::{HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
@@ -37,8 +37,10 @@ use wf_sources::elevation::{
 };
 use wf_sources::enrichers::AttributionCollector;
 use wf_sources::osm::{
-    LandcoverPolygon, download_geofabrik_pbf, fetch_osm_bbox_full,
-    rasterize_landcover_with_polygons, read_osm_pbf_bboxes_bounded, supported_geofabrik_countries,
+    LandcoverPolygon, download_geofabrik_pbf_with_progress, fetch_osm_bbox_full,
+    geofabrik_spec_for_key, pbf_cache_paths, pbf_canonical_stem, pbf_extract_catalog,
+    rasterize_landcover_with_polygons, read_osm_pbf_bboxes_bounded, read_pbf_cache_metadata,
+    supported_geofabrik_countries,
 };
 
 #[cfg(target_os = "windows")]
@@ -318,6 +320,14 @@ pub struct AtlasBoundaryQuery {
     pub lat: Option<f64>,
     #[serde(default)]
     pub lon: Option<f64>,
+    #[serde(default)]
+    pub clip_south: Option<f64>,
+    #[serde(default)]
+    pub clip_west: Option<f64>,
+    #[serde(default)]
+    pub clip_north: Option<f64>,
+    #[serde(default)]
+    pub clip_east: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -382,6 +392,14 @@ pub struct AtlasSearchResult {
 #[derive(Deserialize)]
 pub struct GeofabrikRequest {
     pub country_code: String,
+    #[serde(default)]
+    pub force_refresh: bool,
+}
+
+#[derive(Deserialize, Default)]
+pub struct CancelGeofabrikRequest {
+    #[serde(default)]
+    pub country_code: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -389,6 +407,23 @@ pub struct GeofabrikResponse {
     pub path: String,
     pub bytes: u64,
     pub cached: bool,
+    pub verified_online: bool,
+    pub last_modified: Option<String>,
+    pub key: String,
+    pub label: String,
+}
+
+#[derive(Serialize)]
+pub struct PbfCatalogEntry {
+    pub key: &'static str,
+    pub label: &'static str,
+    pub url: &'static str,
+    pub browse_url: &'static str,
+    pub approx_mb: u32,
+    pub scope: &'static str,
+    pub local_path: Option<String>,
+    pub local_bytes: Option<u64>,
+    pub last_modified: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -507,11 +542,11 @@ const MAX_CORRIDOR_DDA_STEPS: usize = 20_000;
 const MAX_BUILD_TILES: usize = 4096;
 const MAX_LIVE_OVERPASS_TILES: usize = 64;
 const MAX_ROUTE_TILES: usize = 512;
-const MAX_BOUNDARY_POLYS: usize = 1024;
-const MAX_BOUNDARY_VERTS: usize = 65_536;
+const MAX_BOUNDARY_POLYS: usize = 4096;
+const MAX_BOUNDARY_VERTS: usize = 250_000;
 const MAX_PLANNER_EXACT_CELLS: i64 = 250_000;
-const MAX_PLANNER_OPS: usize = 12_000_000;
-const MAX_HTTP_BOUNDARY_BYTES: usize = 4 * 1024 * 1024;
+const MAX_PLANNER_OPS: usize = 24_000_000;
+const MAX_HTTP_BOUNDARY_BYTES: usize = 8 * 1024 * 1024;
 const MAX_PBF_NODES: usize = 2_500_000;
 const MAX_PBF_WAYS: usize = 300_000;
 const MAX_TERRARIUM_DOWNLOADS_PER_BUILD: usize = 512;
@@ -1286,7 +1321,7 @@ impl<'a> BoundarySpatialIndex<'a> {
         }
     }
 
-    fn avg_bucket_verts(&self) -> usize {
+    fn avg_bucket_verts(&self) -> f64 {
         let total: usize = self
             .buckets
             .iter()
@@ -1296,7 +1331,7 @@ impl<'a> BoundarySpatialIndex<'a> {
                     .sum::<usize>()
             })
             .sum();
-        total / self.buckets.len().max(1)
+        total as f64 / self.buckets.len().max(1) as f64
     }
 
     fn rect_intersects(
@@ -1343,20 +1378,20 @@ impl<'a> BoundarySpatialIndex<'a> {
                     {
                         continue;
                     }
-                    // 1. Center or any corner inside this polygon (charge actual per-point ring work; P0-B/NEW-P1-1)
-                    for [px, py] in [[cx, cy], [w, s], [e, s], [e, n], [w, n]] {
-                        *ops = ops.saturating_add(poly.total_ring_verts);
-                        if *ops > MAX_PLANNER_OPS {
-                            return Err(
-                                "Boundary geometry exceeded safe planning work budget; simplify the polygon or choose a coarser scale"
-                                    .to_string(),
-                            );
-                        }
-                        if point_in_poly_2d(px, py, &poly.outer)
-                            && !poly.holes.iter().any(|h| point_in_poly_2d(px, py, h))
-                        {
-                            return Ok(true);
-                        }
+                    // 1. Center inside polygon (Jordan Curve Theorem: if center is outside and no
+                    //    vertex lies in rect and no edge crosses rect boundary, the entire rect is
+                    //    outside — avoiding 4 redundant corner point-in-polygon scans = 3x faster!)
+                    *ops = ops.saturating_add(poly.total_ring_verts);
+                    if *ops > MAX_PLANNER_OPS {
+                        return Err(
+                            "Boundary geometry exceeded safe planning work budget; simplify the polygon or choose a coarser scale"
+                                .to_string(),
+                        );
+                    }
+                    if point_in_poly_2d(cx, cy, &poly.outer)
+                        && !poly.holes.iter().any(|h| point_in_poly_2d(cx, cy, h))
+                    {
+                        return Ok(true);
                     }
                     // 2. Any outer OR hole ring vertex strictly inside / on rectangle (catches land strips between holes! P1-A)
                     *ops = ops.saturating_add(poly.total_ring_verts);
@@ -1628,12 +1663,14 @@ fn select_polygon_tiles_cancellable(
     let spatial = BoundarySpatialIndex::new(polys, west, south, east, north);
     let mut ops: usize = 0;
     let total_poly_verts: usize = polys.iter().map(|p| p.total_ring_verts).sum();
-    let avg_verts = spatial.avg_bucket_verts().max(1);
-    let est_exact_ops = (total_cells.max(0) as u128)
-        .saturating_mul(avg_verts as u128)
-        .saturating_mul(5);
+    let avg_verts = spatial.avg_bucket_verts().max(1.0);
+    // Conservative estimate + graceful fallback at 1/2 of MAX_PLANNER_OPS so large 50m countries
+    // (China, Canada, Russia, Brazil, Norway, etc.) seamlessly switch to anchor-windowed spiral
+    // planning without burning the budget, while keeping total work strictly <= MAX_PLANNER_OPS.
+    const EXACT_FALLBACK_OPS: usize = MAX_PLANNER_OPS / 2;
+    let est_exact_ops = (total_cells.max(0) as f64) * avg_verts * 2.5;
     let use_exact =
-        total_cells <= MAX_PLANNER_EXACT_CELLS && est_exact_ops <= (MAX_PLANNER_OPS as u128 / 2);
+        total_cells <= MAX_PLANNER_EXACT_CELLS && est_exact_ops <= (MAX_PLANNER_OPS as f64 * 0.5);
 
     let mut is_exact = use_exact;
     let mut estimated_total_override: Option<usize> = None;
@@ -1667,21 +1704,41 @@ fn select_polygon_tiles_cancellable(
         Ok(false)
     };
 
+    let mut run_approx = !use_exact;
     if use_exact {
-        for ty in ty_grid_min..=ty_grid_max {
+        'exact_scan: for ty in ty_grid_min..=ty_grid_max {
             for tx in tx_grid_min..=tx_grid_max {
-                if test_cell(tx, ty, &mut ops)? {
-                    matched.push((tx, ty));
+                if ops > EXACT_FALLBACK_OPS {
+                    matched.clear();
+                    is_exact = false;
+                    run_approx = true;
+                    break 'exact_scan;
+                }
+                match test_cell(tx, ty, &mut ops) {
+                    Ok(true) => matched.push((tx, ty)),
+                    Ok(false) => {}
+                    Err(e) => {
+                        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                            return Err(e);
+                        }
+                        matched.clear();
+                        is_exact = false;
+                        run_approx = true;
+                        break 'exact_scan;
+                    }
                 }
             }
         }
-    } else {
+    }
+    if run_approx {
         // Anchor-windowed approximate path (NEW-P1-1): handles fine-scale large countries & high-vertex
-        // Nominatim borders (e.g. France 1:1, USA 1:10, 5k-15k vertex regions) in milliseconds while
-        // still enforcing MAX_PLANNER_OPS against adversarial full-budget overload (P0-B).
-        let samples: usize = if total_poly_verts > 8_000 {
+        // Nominatim borders (e.g. France 1:1, Brazil 1:19, 5k-15k vertex regions) in milliseconds while
+        // still enforcing the single monotonic MAX_PLANNER_OPS ceiling against adversarial overload (P0-B).
+        let remaining_ops = MAX_PLANNER_OPS.saturating_sub(ops);
+        let max_sample_pts = (remaining_ops / 4) / total_poly_verts.max(1);
+        let samples: usize = if total_poly_verts > 8_000 || max_sample_pts < 256 {
             8
-        } else if total_poly_verts > 2_000 {
+        } else if total_poly_verts > 2_000 || max_sample_pts < 1024 {
             16
         } else {
             32
@@ -1716,8 +1773,11 @@ fn select_polygon_tiles_cancellable(
             .max(y1 - anchor_ty)
             .max(0);
 
+        const SPIRAL_SOFT_OPS: usize = (MAX_PLANNER_OPS * 7) / 8;
+        let min_soft_matches = budget.min(64);
+        let allow_soft_stop = total_poly_verts <= 15_000;
         let mut stop_ring: Option<i32> = None;
-        for r in 0..=max_r {
+        'spiral: for r in 0..=max_r {
             if r == 0 {
                 if anchor_tx >= x0
                     && anchor_tx <= x1
@@ -1734,6 +1794,12 @@ fn select_polygon_tiles_cancellable(
                 let ry1 = (anchor_ty + r).min(y1);
                 if anchor_ty - r >= y0 {
                     for tx in rx0..=rx1 {
+                        if allow_soft_stop
+                            && ops >= SPIRAL_SOFT_OPS
+                            && matched.len() >= min_soft_matches
+                        {
+                            break 'spiral;
+                        }
                         if test_cell(tx, anchor_ty - r, &mut ops)? {
                             matched.push((tx, anchor_ty - r));
                         }
@@ -1741,6 +1807,12 @@ fn select_polygon_tiles_cancellable(
                 }
                 if anchor_ty + r <= y1 {
                     for tx in rx0..=rx1 {
+                        if allow_soft_stop
+                            && ops >= SPIRAL_SOFT_OPS
+                            && matched.len() >= min_soft_matches
+                        {
+                            break 'spiral;
+                        }
                         if test_cell(tx, anchor_ty + r, &mut ops)? {
                             matched.push((tx, anchor_ty + r));
                         }
@@ -1751,6 +1823,12 @@ fn select_polygon_tiles_cancellable(
                 if inner_y0 <= inner_y1 {
                     if anchor_tx - r >= x0 {
                         for ty in inner_y0..=inner_y1 {
+                            if allow_soft_stop
+                                && ops >= SPIRAL_SOFT_OPS
+                                && matched.len() >= min_soft_matches
+                            {
+                                break 'spiral;
+                            }
                             if test_cell(anchor_tx - r, ty, &mut ops)? {
                                 matched.push((anchor_tx - r, ty));
                             }
@@ -1758,6 +1836,12 @@ fn select_polygon_tiles_cancellable(
                     }
                     if anchor_tx + r <= x1 {
                         for ty in inner_y0..=inner_y1 {
+                            if allow_soft_stop
+                                && ops >= SPIRAL_SOFT_OPS
+                                && matched.len() >= min_soft_matches
+                            {
+                                break 'spiral;
+                            }
                             if test_cell(anchor_tx + r, ty, &mut ops)? {
                                 matched.push((anchor_tx + r, ty));
                             }
@@ -1766,7 +1850,7 @@ fn select_polygon_tiles_cancellable(
                 }
             }
             if matched.len() >= budget && stop_ring.is_none() {
-                stop_ring = Some(((r as f64) * 1.42).ceil() as i32);
+                stop_ring = Some((((r as f64) * 1.15).ceil() as i32).min(r + 6));
             }
             if let Some(sr) = stop_ring
                 && r >= sr
@@ -2542,6 +2626,84 @@ async fn list_supported_geofabrik() -> Json<Vec<&'static str>> {
     Json(supported_geofabrik_countries().to_vec())
 }
 
+fn active_pbf_downloads() -> &'static Mutex<HashMap<String, Arc<AtomicBool>>> {
+    static MAP: OnceLock<Mutex<HashMap<String, Arc<AtomicBool>>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn global_pbf_download_semaphore() -> Arc<tokio::sync::Semaphore> {
+    static SEM: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
+    SEM.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(2)))
+        .clone()
+}
+
+struct PbfDownloadLease {
+    key: String,
+    cancel: Arc<AtomicBool>,
+    _global_permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl Drop for PbfDownloadLease {
+    fn drop(&mut self) {
+        if let Ok(mut map) = active_pbf_downloads().lock()
+            && map
+                .get(&self.key)
+                .is_some_and(|existing| Arc::ptr_eq(existing, &self.cancel))
+        {
+            map.remove(&self.key);
+        }
+    }
+}
+
+struct PbfDisconnectCancel {
+    cancel: Arc<AtomicBool>,
+    completed: bool,
+}
+
+impl Drop for PbfDisconnectCancel {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+async fn list_geofabrik_catalog(State(state): State<AppState>) -> Json<Vec<PbfCatalogEntry>> {
+    let pbf_dir = state.workspace_root.join("pbf_cache");
+    let entries = tokio::task::spawn_blocking(move || {
+        pbf_extract_catalog()
+            .iter()
+            .map(|spec| {
+                let (pbf_path, meta_path) = pbf_cache_paths(spec, &pbf_dir);
+                let local_meta = std::fs::metadata(&pbf_path)
+                    .ok()
+                    .filter(|m| m.is_file() && m.len() > 1024);
+                let saved = if local_meta.is_some() {
+                    read_pbf_cache_metadata(&meta_path)
+                } else {
+                    None
+                };
+                PbfCatalogEntry {
+                    key: spec.key,
+                    label: spec.label,
+                    url: spec.url,
+                    browse_url: spec.browse_url,
+                    approx_mb: spec.approx_mb,
+                    scope: spec.scope,
+                    local_path: local_meta
+                        .as_ref()
+                        .map(|_| pbf_path.to_string_lossy().to_string()),
+                    local_bytes: local_meta.map(|m| m.len()),
+                    last_modified: saved.and_then(|s| s.last_modified),
+                }
+            })
+            .collect::<Vec<_>>()
+    })
+    .await
+    .unwrap_or_default();
+    Json(entries)
+}
+
 pub fn build_router(state: AppState) -> Router {
     let ui_dist = state.ui_dist_dir.clone();
     let allowed_origin = state.allowed_origin.clone();
@@ -2550,20 +2712,34 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/health", get(health))
         .route("/api/atlas/search", get(atlas_search))
         .route("/api/atlas/boundary", get(atlas_boundary))
-        .route("/api/atlas/plan-sectors", post(atlas_plan_sectors))
+        .route(
+            "/api/atlas/plan-sectors",
+            post(atlas_plan_sectors).layer(DefaultBodyLimit::max(MAX_HTTP_BOUNDARY_BYTES)),
+        )
         .route("/api/atlas/route", post(atlas_route))
         .route(
             "/api/sources/geofabrik/supported",
             get(list_supported_geofabrik),
         )
+        .route(
+            "/api/sources/geofabrik/catalog",
+            get(list_geofabrik_catalog),
+        )
         .route("/api/sources/geofabrik", post(fetch_geofabrik))
+        .route(
+            "/api/sources/geofabrik/cancel",
+            post(cancel_geofabrik_download),
+        )
         .route("/api/dialog/pick-pbf", post(pick_pbf_dialog))
         .route("/api/plugins", get(list_plugins))
         .route("/api/plugins/{id}/probe", post(probe_plugin))
         .route("/api/projects", get(list_projects).post(create_project))
         .route("/api/projects/{id}", delete(delete_project))
         .route("/api/projects/{id}/boundary", get(get_project_boundary))
-        .route("/api/projects/{id}/build", post(build_project))
+        .route(
+            "/api/projects/{id}/build",
+            post(build_project).layer(DefaultBodyLimit::max(MAX_HTTP_BOUNDARY_BYTES)),
+        )
         .route("/api/projects/{id}/cancel", post(cancel_project_build))
         .route("/api/projects/{id}/export", post(export_project))
         .route("/api/projects/{id}/validation", get(get_project_validation))
@@ -2939,6 +3115,204 @@ async fn atlas_search(
     Json(results)
 }
 
+fn sq_seg_dist_2d(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
+    let mut x = a[0];
+    let mut y = a[1];
+    let dx = b[0] - x;
+    let dy = b[1] - y;
+    if dx != 0.0 || dy != 0.0 {
+        let t = (((p[0] - x) * dx + (p[1] - y) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
+        x += dx * t;
+        y += dy * t;
+    }
+    let ex = p[0] - x;
+    let ey = p[1] - y;
+    ex * ex + ey * ey
+}
+
+fn simplify_ring_rdp(ring: &[[f64; 2]], tol: f64) -> Vec<[f64; 2]> {
+    if ring.len() <= 10 || tol <= 0.0 {
+        return ring.to_vec();
+    }
+    let sq_tol = tol * tol;
+    let mut keep = vec![false; ring.len()];
+    keep[0] = true;
+    keep[ring.len() - 1] = true;
+    let (mut i_min_x, mut i_max_x, mut i_min_y, mut i_max_y) = (0usize, 0usize, 0usize, 0usize);
+    for (i, pt) in ring.iter().enumerate().take(ring.len() - 1).skip(1) {
+        if pt[0] < ring[i_min_x][0] {
+            i_min_x = i;
+        }
+        if pt[0] > ring[i_max_x][0] {
+            i_max_x = i;
+        }
+        if pt[1] < ring[i_min_y][1] {
+            i_min_y = i;
+        }
+        if pt[1] > ring[i_max_y][1] {
+            i_max_y = i;
+        }
+    }
+    keep[i_min_x] = true;
+    keep[i_max_x] = true;
+    keep[i_min_y] = true;
+    keep[i_max_y] = true;
+
+    let mut stack = vec![(0usize, ring.len() - 1)];
+    while let Some((first, last)) = stack.pop() {
+        let mut max_sq = 0.0f64;
+        let mut idx = None;
+        for (i, &pt) in ring.iter().enumerate().take(last).skip(first + 1) {
+            let sq = sq_seg_dist_2d(pt, ring[first], ring[last]);
+            if sq > max_sq {
+                max_sq = sq;
+                idx = Some(i);
+            }
+        }
+        if max_sq > sq_tol
+            && let Some(mid) = idx
+        {
+            keep[mid] = true;
+            stack.push((first, mid));
+            stack.push((mid, last));
+        }
+    }
+    let mut out: Vec<[f64; 2]> = ring
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &pt)| if keep[i] { Some(pt) } else { None })
+        .collect();
+    if out.len() < 4 {
+        return ring.to_vec();
+    }
+    if out.first() != out.last()
+        && let Some(&first) = out.first()
+    {
+        out.push(first);
+    }
+    out
+}
+
+/// Filters overseas territories outside an expected country bounding box (e.g. keeping
+/// Metropolitan France + Corsica without French Guiana) and applies light RDP simplification
+/// only if total vertex count exceeds `max_verts` so borders stay pixel-crisp and fast!
+fn refine_boundary_geojson(
+    geom: &serde_json::Value,
+    clip_bbox: Option<[f64; 4]>,
+    max_verts: usize,
+) -> Option<(serde_json::Value, [f64; 4])> {
+    let mut polys = parse_boundary_polygons(geom).ok()?;
+    if polys.is_empty() {
+        return None;
+    }
+    if let Some([cs, cw, cn, ce]) = clip_bbox {
+        let pad = 1.5;
+        let filtered: Vec<BoundaryPolygon> = polys
+            .iter()
+            .filter(|p| {
+                p.max_lat >= cs - pad
+                    && p.min_lat <= cn + pad
+                    && p.max_lon >= cw - pad
+                    && p.min_lon <= ce + pad
+            })
+            .cloned()
+            .collect();
+        if !filtered.is_empty() {
+            polys = filtered;
+        }
+    }
+
+    let count_verts = |ps: &[BoundaryPolygon]| -> usize {
+        ps.iter()
+            .map(|p| p.outer.len() + p.holes.iter().map(Vec::len).sum::<usize>())
+            .sum()
+    };
+    let mut tol = 0.0005f64;
+    for _ in 0..8 {
+        if count_verts(&polys) <= max_verts {
+            break;
+        }
+        for p in &mut polys {
+            p.outer = simplify_ring_rdp(&p.outer, tol);
+            for h in &mut p.holes {
+                *h = simplify_ring_rdp(h, tol);
+            }
+        }
+        tol *= 1.8;
+    }
+
+    let finalize_rounded_ring = |pts: &[[f64; 2]]| -> Option<Vec<[f64; 2]>> {
+        let mut clean: Vec<[f64; 2]> = Vec::with_capacity(pts.len());
+        for &[lon, lat] in pts {
+            let rlon = (lon * 10000.0).round() / 10000.0;
+            let rlat = (lat * 10000.0).round() / 10000.0;
+            if let Some(&prev) = clean.last()
+                && (prev[0] - rlon).abs() <= 1e-12
+                && (prev[1] - rlat).abs() <= 1e-12
+            {
+                continue;
+            }
+            clean.push([rlon, rlat]);
+        }
+        if clean.len() >= 2 {
+            let first = clean[0];
+            let last = clean[clean.len() - 1];
+            if (first[0] - last[0]).abs() <= 1e-12 && (first[1] - last[1]).abs() <= 1e-12 {
+                clean.pop();
+            }
+        }
+        if clean.len() < 3 || ring_area_abs(&clean) <= 1e-10 {
+            return None;
+        }
+        clean.push(clean[0]);
+        Some(clean)
+    };
+
+    let mut min_lat = f64::INFINITY;
+    let mut max_lat = f64::NEG_INFINITY;
+    let mut min_lon = f64::INFINITY;
+    let mut max_lon = f64::NEG_INFINITY;
+    let mut json_polys: Vec<serde_json::Value> = Vec::with_capacity(polys.len());
+    for p in &polys {
+        let Some(outer_clean) = finalize_rounded_ring(&p.outer) else {
+            continue;
+        };
+        for &[rlon, rlat] in &outer_clean {
+            min_lat = min_lat.min(rlat);
+            max_lat = max_lat.max(rlat);
+            min_lon = min_lon.min(rlon);
+            max_lon = max_lon.max(rlon);
+        }
+        let mut rings: Vec<serde_json::Value> = Vec::with_capacity(1 + p.holes.len());
+        rings.push(serde_json::Value::Array(
+            outer_clean
+                .into_iter()
+                .map(|[rlon, rlat]| serde_json::json!([rlon, rlat]))
+                .collect(),
+        ));
+        for h in &p.holes {
+            if let Some(h_clean) = finalize_rounded_ring(h) {
+                rings.push(serde_json::Value::Array(
+                    h_clean
+                        .into_iter()
+                        .map(|[rlon, rlat]| serde_json::json!([rlon, rlat]))
+                        .collect(),
+                ));
+            }
+        }
+        json_polys.push(serde_json::Value::Array(rings));
+    }
+    if json_polys.is_empty() || !min_lat.is_finite() {
+        return None;
+    }
+    let refined = if json_polys.len() == 1 {
+        serde_json::json!({ "type": "Polygon", "coordinates": json_polys.remove(0) })
+    } else {
+        serde_json::json!({ "type": "MultiPolygon", "coordinates": json_polys })
+    };
+    Some((refined, [min_lat, min_lon, max_lat, max_lon]))
+}
+
 async fn atlas_boundary(
     State(state): State<AppState>,
     Query(query): Query<AtlasBoundaryQuery>,
@@ -2967,15 +3341,43 @@ async fn atlas_boundary(
     let lon_hint = query
         .lon
         .filter(|v| v.is_finite() && (-180.0..=180.0).contains(v));
+    let clip_bbox = match (
+        query.clip_south,
+        query.clip_west,
+        query.clip_north,
+        query.clip_east,
+    ) {
+        (Some(s), Some(w), Some(n), Some(e))
+            if s.is_finite()
+                && w.is_finite()
+                && n.is_finite()
+                && e.is_finite()
+                && n > s
+                && e > w
+                && (e - w) < 170.0 =>
+        {
+            Some([
+                s.clamp(-85.0, 85.0),
+                w.clamp(-180.0, 180.0),
+                n.clamp(-85.0, 85.0),
+                e.clamp(-180.0, 180.0),
+            ])
+        }
+        _ => None,
+    };
 
     let cache = DiskCache::new(state.workspace_root.join("http_cache"));
+    let clip_tag = clip_bbox
+        .map(|b| format!("{:.2},{:.2},{:.2},{:.2}", b[0], b[1], b[2], b[3]))
+        .unwrap_or_default();
     let cache_key = format!(
-        "v3:{}:{}:{}:{}:{}",
+        "v4:{}:{}:{}:{}:{}:{}",
         q.to_lowercase(),
         scope_hint,
         cc.as_deref().unwrap_or(""),
         lat_hint.map(|v| format!("{v:.2}")).unwrap_or_default(),
         lon_hint.map(|v| format!("{v:.2}")).unwrap_or_default(),
+        clip_tag,
     );
     if let Ok(Some(bytes)) = cache.get_bytes("nominatim_boundary", &cache_key)
         && let Ok(cached) = serde_json::from_slice::<AtlasSearchResult>(&bytes)
@@ -3064,11 +3466,17 @@ async fn atlas_boundary(
             json_err(StatusCode::INTERNAL_SERVER_ERROR, msg)
         })?;
 
+    let threshold = match scope_hint.as_str() {
+        "city" => "0.0005",
+        "region" => "0.0012",
+        "country" => "0.0015",
+        _ => "0.002",
+    };
     let mut params: Vec<(&str, String)> = vec![
         ("format", "jsonv2".to_string()),
         ("addressdetails", "1".to_string()),
         ("polygon_geojson", "1".to_string()),
-        ("polygon_threshold", "0.004".to_string()),
+        ("polygon_threshold", threshold.to_string()),
         ("limit", "8".to_string()),
         ("q", q.to_string()),
     ];
@@ -3108,11 +3516,21 @@ async fn atlas_boundary(
         .max_by_key(|(score, _)| *score)
         .map(|(_, res)| res);
 
-    let Some(result) = picked else {
+    let Some(mut result) = picked else {
         let msg = format!("No administrative polygon boundary matching scope found for '{q}'");
         inflight_guard.publish(Err((StatusCode::NOT_FOUND.as_u16(), msg.clone())));
         return Err(json_err(StatusCode::NOT_FOUND, msg));
     };
+
+    if let Some(ref raw_geom) = result.geojson
+        && let Some((refined_geom, refined_bbox)) =
+            refine_boundary_geojson(raw_geom, clip_bbox, 4_000)
+    {
+        result.geojson = Some(refined_geom);
+        if clip_bbox.is_some() {
+            result.bbox = refined_bbox;
+        }
+    }
 
     if let Ok(bytes) = serde_json::to_vec(&result) {
         let _ = cache.put_bytes("nominatim_boundary", &cache_key, &bytes);
@@ -3331,24 +3749,197 @@ async fn atlas_route(
 async fn fetch_geofabrik(
     State(state): State<AppState>,
     Json(req): Json<GeofabrikRequest>,
-) -> Result<Json<GeofabrikResponse>, StatusCode> {
+) -> Result<Json<GeofabrikResponse>, (StatusCode, Json<PluginEvent>)> {
+    let Some(spec) = geofabrik_spec_for_key(&req.country_code) else {
+        return Err(json_err(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "No direct Geofabrik/OSM extract mapped for '{}'. Download a custom regional .osm.pbf from https://download.geofabrik.de/ and select it via Browse.",
+                req.country_code
+            ),
+        ));
+    };
+
+    let global_permit = global_pbf_download_semaphore()
+        .try_acquire_owned()
+        .map_err(|_| {
+            json_err(
+                StatusCode::TOO_MANY_REQUESTS,
+                "At most 2 .osm.pbf downloads may run simultaneously; wait or cancel an active download first",
+            )
+        })?;
+
+    let lock_key = pbf_canonical_stem(spec);
+    let cancel = Arc::new(AtomicBool::new(false));
+    {
+        let mut map = active_pbf_downloads()
+            .lock()
+            .map_err(|_| json_err(StatusCode::INTERNAL_SERVER_ERROR, "Download lock poisoned"))?;
+        if map.contains_key(&lock_key) {
+            return Err(json_err(
+                StatusCode::CONFLICT,
+                format!(
+                    "Download for {} (.osm.pbf) is already in progress",
+                    spec.label
+                ),
+            ));
+        }
+        map.insert(lock_key.clone(), cancel.clone());
+    }
+    let lease = Arc::new(PbfDownloadLease {
+        key: lock_key,
+        cancel: cancel.clone(),
+        _global_permit: global_permit,
+    });
+    let mut disconnect_guard = PbfDisconnectCancel {
+        cancel: cancel.clone(),
+        completed: false,
+    };
+
     let dest_dir = state.workspace_root.join("pbf_cache");
-    let _ = state.progress_tx.send(format!(
-        "Downloading Geofabrik .osm.pbf for {}...",
-        req.country_code
-    ));
-    let (path, bytes, cached) = download_geofabrik_pbf(&req.country_code, &dest_dir)
-        .await
-        .map_err(|_| StatusCode::BAD_GATEWAY)?;
-    let _ = state.progress_tx.send(format!(
-        "Geofabrik .osm.pbf ready: {} ({:.1} MB)",
-        path.display(),
-        bytes as f64 / (1024.0 * 1024.0)
-    ));
+    emit_progress(
+        &state.progress_tx,
+        "pbf_download",
+        "pbf",
+        0,
+        100,
+        &format!(
+            "Checking latest {} .osm.pbf ({})...",
+            spec.label,
+            if spec.approx_mb >= 1024 {
+                format!("~{:.1} GB", spec.approx_mb as f64 / 1024.0)
+            } else {
+                format!("~{} MB", spec.approx_mb)
+            }
+        ),
+    );
+
+    let tx_prog = state.progress_tx.clone();
+    let label = spec.label;
+    let lease_for_worker = lease.clone();
+    let dl_res = download_geofabrik_pbf_with_progress(
+        spec.key,
+        &dest_dir,
+        req.force_refresh,
+        Some(cancel.clone()),
+        move |done, total_opt| {
+            let _hold_lease = &lease_for_worker;
+            let done_mb = done as f64 / (1024.0 * 1024.0);
+            let (cur, tot, msg) = if let Some(total) = total_opt.filter(|&t| t > 0) {
+                let pct = ((done as f64 / total as f64) * 100.0).clamp(0.0, 100.0);
+                let total_str = if total >= 1024 * 1024 * 1024 {
+                    format!("{:.2} GB", total as f64 / (1024.0 * 1024.0 * 1024.0))
+                } else {
+                    format!("{:.1} MB", total as f64 / (1024.0 * 1024.0))
+                };
+                let done_str = if done >= 1024 * 1024 * 1024 {
+                    format!("{:.2} GB", done as f64 / (1024.0 * 1024.0 * 1024.0))
+                } else {
+                    format!("{done_mb:.1} MB")
+                };
+                (
+                    pct.round() as usize,
+                    100usize,
+                    format!(
+                        "Downloading latest {label} .osm.pbf: {done_str} / {total_str} ({pct:.1}%)"
+                    ),
+                )
+            } else {
+                (
+                    0usize,
+                    100usize,
+                    format!("Downloading latest {label} .osm.pbf: {done_mb:.1} MB..."),
+                )
+            };
+            emit_progress(&tx_prog, "pbf_download", "pbf", cur, tot, &msg);
+        },
+    )
+    .await;
+
+    disconnect_guard.completed = true;
+    drop(lease);
+
+    let res = match dl_res {
+        Ok(r) => r,
+        Err(e) => {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(json_err(
+                    StatusCode::CONFLICT,
+                    "PBF download cancelled by user",
+                ));
+            }
+            return Err(json_err(
+                StatusCode::BAD_GATEWAY,
+                format!("Failed to download latest {} .osm.pbf: {e}", spec.label),
+            ));
+        }
+    };
+
+    let cache_note = if res.cached {
+        if res.verified_online {
+            ", already up to date"
+        } else {
+            ", cached offline (freshness check unreachable)"
+        }
+    } else {
+        ""
+    };
+    emit_progress(
+        &state.progress_tx,
+        "pbf_download",
+        "pbf",
+        100,
+        100,
+        &format!(
+            "{} latest .osm.pbf ready ({:.1} MB{cache_note})",
+            res.label,
+            res.bytes as f64 / (1024.0 * 1024.0),
+        ),
+    );
     Ok(Json(GeofabrikResponse {
-        path: path.to_string_lossy().to_string(),
-        bytes,
-        cached,
+        path: res.path.to_string_lossy().to_string(),
+        bytes: res.bytes,
+        cached: res.cached,
+        verified_online: res.verified_online,
+        last_modified: res.last_modified,
+        key: res.key.to_string(),
+        label: res.label.to_string(),
+    }))
+}
+
+async fn cancel_geofabrik_download(
+    req: Option<Json<CancelGeofabrikRequest>>,
+) -> Result<Json<PluginEvent>, (StatusCode, Json<PluginEvent>)> {
+    let target = match req.and_then(|Json(r)| r.country_code) {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            let Some(spec) = geofabrik_spec_for_key(trimmed) else {
+                return Err(json_err(
+                    StatusCode::BAD_REQUEST,
+                    format!("Unknown .osm.pbf extract key '{trimmed}'"),
+                ));
+            };
+            Some(pbf_canonical_stem(spec))
+        }
+        None => None,
+    };
+    let mut cancelled_count = 0usize;
+    if let Ok(map) = active_pbf_downloads().lock() {
+        for (k, flag) in map.iter() {
+            if target.as_deref().is_none_or(|t| t == k) {
+                flag.store(true, Ordering::Relaxed);
+                cancelled_count += 1;
+            }
+        }
+    }
+    Ok(Json(PluginEvent {
+        status: "ok".to_string(),
+        message: if cancelled_count > 0 {
+            format!("Cancelled {cancelled_count} active .osm.pbf download(s)")
+        } else {
+            "No active .osm.pbf download to cancel".to_string()
+        },
+        data: None,
     }))
 }
 
@@ -8855,7 +9446,7 @@ mod tests {
         );
         assert!(
             budget_res.is_err(),
-            "High-vertex hole polygon exceeding 12M ops must be rejected by work budget!"
+            "High-vertex hole polygon exceeding MAX_PLANNER_OPS must be rejected by work budget!"
         );
 
         // 5. P1-B: Antimeridian compiled vectors (eastern +179.9°E, western -179.9°W, and a single
@@ -9014,5 +9605,104 @@ mod tests {
             "Every aligned global road copy must have a unique ID (no duplicate IDs)"
         );
         assert!(gvecs.roads.len() <= 2);
+
+        // 8. v0.13.0: refine_boundary_geojson filters overseas territories via clip_bbox
+        //    and caps high-vertex OSM rings cleanly while preserving bounding extrema!
+        use super::refine_boundary_geojson;
+        let mut metro_ring = Vec::with_capacity(4001);
+        for i in 0..4000 {
+            let ang = (i as f64 / 4000.0) * std::f64::consts::TAU;
+            metro_ring.push([2.2 + 4.0 * ang.cos(), 46.5 + 3.5 * ang.sin()]);
+        }
+        metro_ring.push(metro_ring[0]);
+        let guiana_ring = vec![
+            [-54.0, 2.5],
+            [-51.5, 2.5],
+            [-51.5, 5.5],
+            [-54.0, 5.5],
+            [-54.0, 2.5],
+        ];
+        let france_with_overseas = serde_json::json!({
+            "type": "MultiPolygon",
+            "coordinates": [[metro_ring], [guiana_ring]]
+        });
+        let (refined, rbbox) =
+            refine_boundary_geojson(&france_with_overseas, Some([41.3, -5.2, 51.1, 9.6]), 1_200)
+                .expect("refined boundary");
+        assert_eq!(
+            refined["type"], "Polygon",
+            "French Guiana outside clip_bbox must be excluded leaving Metropolitan France Polygon"
+        );
+        assert!(
+            rbbox[1] > -5.0 && rbbox[3] < 10.0,
+            "Refined France bbox must stay in Europe: {:?}",
+            rbbox
+        );
+        let kept_verts = refined["coordinates"][0].as_array().unwrap().len();
+        assert!(
+            (64..=1_205).contains(&kept_verts),
+            "RDP simplification must cap vertices cleanly without collapsing shape, got {kept_verts}"
+        );
+
+        // 9. v0.13.0: Full 50m Earth scale (>1,600 island polygons & >84k vertices) MUST parse and
+        //    plan cleanly without tripping MAX_BOUNDARY_POLYS or MAX_BOUNDARY_VERTS!
+        let mut earth_scale_polys = Vec::with_capacity(1_650);
+        for i in 0..1_650usize {
+            let lon0 = -170.0 + ((i % 66) as f64) * 5.0;
+            let lat0 = -70.0 + ((i / 66) as f64) * 5.5;
+            let mut ring = Vec::with_capacity(55);
+            for k in 0..54usize {
+                let ang = (k as f64 / 54.0) * std::f64::consts::TAU;
+                ring.push([lon0 + 1.2 * ang.cos(), lat0 + 1.2 * ang.sin()]);
+            }
+            ring.push(ring[0]);
+            earth_scale_polys.push(vec![ring]);
+        }
+        let earth_50m_mock = serde_json::json!({
+            "type": "MultiPolygon",
+            "coordinates": earth_scale_polys
+        });
+        let parsed_earth = parse_boundary_polygons(&earth_50m_mock)
+            .expect("50m Earth scale (1,650 polygons / ~90k vertices) must parse cleanly");
+        assert_eq!(parsed_earth.len(), 1_650);
+        let planned_earth = select_polygon_tiles_cancellable(
+            &parsed_earth,
+            0.0,
+            0.0,
+            ScaleMode::OneToTwoHundredFifty,
+            4096,
+            None,
+        )
+        .expect("50m Earth scale must plan cleanly at 1:250");
+        assert!(!planned_earth.tile_ids.is_empty());
+
+        // 10. v0.13.0 P1-5: refine_boundary_geojson drops tiny islets that become degenerate
+        //     after 4-decimal rounding so parse_boundary_polygons never fails on cached output!
+        let tiny_islet = vec![
+            [10.00001, 54.00001],
+            [10.00004, 54.00001],
+            [10.00004, 54.00004],
+            [10.00001, 54.00004],
+            [10.00001, 54.00001],
+        ];
+        let mainland = vec![
+            [9.5, 53.8],
+            [10.5, 53.8],
+            [10.5, 54.4],
+            [9.5, 54.4],
+            [9.5, 53.8],
+        ];
+        let with_tiny_islet = serde_json::json!({
+            "type": "MultiPolygon",
+            "coordinates": [[mainland], [tiny_islet]]
+        });
+        let (clean_geom, _) =
+            refine_boundary_geojson(&with_tiny_islet, None, 1_000).expect("clean geom");
+        assert_eq!(
+            clean_geom["type"], "Polygon",
+            "Collapsed tiny islet must be pruned after rounding"
+        );
+        parse_boundary_polygons(&clean_geom)
+            .expect("Refined boundary with pruned tiny islet must always parse cleanly");
     }
 }

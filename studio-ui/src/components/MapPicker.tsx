@@ -1,6 +1,14 @@
 import { useEffect, useRef, useState } from "react";
 import maplibregl from "maplibre-gl";
-import { BoundingBox, Crosshair, GlobeHemisphereWest, MapPin, Minus, Plus } from "@phosphor-icons/react";
+import {
+  BoundingBox,
+  Crosshair,
+  GlobeHemisphereWest,
+  GridFour,
+  MapPin,
+  Minus,
+  Plus,
+} from "@phosphor-icons/react";
 import type { ScaleMode } from "../api";
 import { computeSectorGrid, scaleDivisor } from "../data/atlas";
 import {
@@ -319,7 +327,9 @@ export default function MapPicker({
     theme === "dark" ? "fiord" : "positron"
   );
   const [pickMode, setPickMode] = useState<MapPickMode>("borders");
+  const [showSectorGrid, setShowSectorGrid] = useState(false);
   const drawMode = pickMode === "box";
+  const gridVisible = showSectorGrid || pickMode === "sector";
   const userPickedBasemapRef = useRef(false);
   const dragStartRef = useRef<[number, number] | null>(null);
   const suppressNextClickRef = useRef(false);
@@ -336,6 +346,7 @@ export default function MapPicker({
     theme,
     pickMode,
     drawMode,
+    gridVisible,
     leftHudOpen,
     rightHudOpen,
     onMapClick,
@@ -354,12 +365,26 @@ export default function MapPicker({
     theme,
     pickMode,
     drawMode,
+    gridVisible,
     leftHudOpen,
     rightHudOpen,
     onMapClick,
     onSelectCountry,
     onDrawBbox,
   };
+
+  // Toggle optional sector grid visibility live without rebuilding the map style
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !loadedRef.current) return;
+    const vis = gridVisible ? "visible" : "none";
+    if (map.getLayer("wf-grid-fill")) {
+      map.setLayoutProperty("wf-grid-fill", "visibility", vis);
+    }
+    if (map.getLayer("wf-grid-line")) {
+      map.setLayoutProperty("wf-grid-line", "visibility", vis);
+    }
+  }, [gridVisible]);
 
   // Sync default basemap when switching app theme unless user explicitly chose one
   useEffect(() => {
@@ -453,6 +478,9 @@ export default function MapPicker({
         id: "wf-grid-fill",
         type: "fill",
         source: "wf-grid",
+        layout: {
+          visibility: latestPropsRef.current.gridVisible ? "visible" : "none",
+        },
         paint: {
           "fill-color": palette.accent,
           "fill-opacity": palette.gridFillOpacity,
@@ -462,6 +490,9 @@ export default function MapPicker({
         id: "wf-grid-line",
         type: "line",
         source: "wf-grid",
+        layout: {
+          visibility: latestPropsRef.current.gridVisible ? "visible" : "none",
+        },
         paint: {
           "line-color": palette.gridLine,
           "line-width": 1.0,
@@ -802,6 +833,16 @@ export default function MapPicker({
         >
           <BoundingBox size={14} weight={drawMode ? "fill" : "regular"} />
           Draw Box
+        </button>
+        <button
+          type="button"
+          aria-pressed={gridVisible}
+          className={`ctrl-btn ${gridVisible ? "active" : ""}`}
+          title="Show or hide internal 4 km build sector squares (hidden by default for cleaner borders)"
+          onClick={() => setShowSectorGrid((v) => !v)}
+        >
+          <GridFour size={14} weight={gridVisible ? "fill" : "regular"} />
+          Grid
         </button>
         <span className="ctrl-divider" aria-hidden="true" />
         <button
