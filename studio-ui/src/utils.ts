@@ -46,6 +46,12 @@ export function formatScale(s: ScaleMode): string {
       return "1:10";
     case "OneToNineteen":
       return "1:19";
+    case "OneToFifty":
+      return "1:50";
+    case "OneToOneHundred":
+      return "1:100";
+    case "OneToTwoHundredFifty":
+      return "1:250";
   }
 }
 
@@ -60,6 +66,12 @@ function getScaleFactor(scale: ScaleMode): number {
       return 10;
     case "OneToNineteen":
       return 19;
+    case "OneToFifty":
+      return 50;
+    case "OneToOneHundred":
+      return 100;
+    case "OneToTwoHundredFifty":
+      return 250;
   }
 }
 

@@ -32,6 +32,39 @@ mod tests {
 
         assert_eq!(tile_id_for_xy(0.0, 0.0, 4000.0), "t+0000+0000");
         assert_eq!(tile_id_for_xy(4500.0, -100.0, 4000.0), "t+0001-0001");
+
+        // P1-09: Variable-width 5-digit Earth-scale tile IDs parse cleanly alongside 4-digit IDs
+        use super::projection::{TileCoord, parse_tile_id};
+        for (tx, ty) in [
+            (0, 0),
+            (-1, 42),
+            (9999, 0),
+            (10000, 0),
+            (10018, -5),
+            (-10018, 12345),
+        ] {
+            let id = TileCoord { tx, ty }.to_id();
+            assert_eq!(
+                parse_tile_id(&id),
+                Some((tx, ty)),
+                "failed round-trip for {id}"
+            );
+        }
+        assert_eq!(parse_tile_id("t-0000+0000"), None);
+        assert_eq!(parse_tile_id("t+0000-0000"), None);
+        assert_eq!(parse_tile_id("t+00001+0000"), None); // P2-D: reject non-canonical overpadded alias
+        assert_eq!(parse_tile_id("../t+0000+0000"), None);
+        assert_eq!(parse_tile_id("t+123+0000"), None);
+
+        // P1-C: High-polar narrow polygon above 84°N projects & round-trips accurately without 84° clamp!
+        let polar = LocalProjector::new_for_span(84.2, 10.0, 0.1);
+        let (px, py) = polar.project(84.4, 10.1);
+        let (plat, plon) = polar.unproject(px, py);
+        assert!(
+            (plat - 84.4).abs() < 1e-4 && (plon - 10.1).abs() < 1e-4,
+            "Polar 84.4°N round-trip failed: ({plat}, {plon})"
+        );
+        assert!(polar.web_circumference_m().is_some());
     }
 
     #[test]

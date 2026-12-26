@@ -563,7 +563,7 @@ pub fn export_fs25_zip(ir_root: &Path, out_zip: &Path, mod_name: &str) -> Result
         r#"<?xml version="1.0" encoding="utf-8" standalone="no" ?>
 <modDesc descVersion="95">
     <author>WorldForge</author>
-    <version>0.11.0.0</version>
+    <version>0.12.0.0</version>
     <title>
         <en>WorldForge: {safe_name}</en>
     </title>

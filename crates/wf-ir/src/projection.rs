@@ -18,6 +18,52 @@ impl TileCoord {
     }
 }
 
+/// Variable-width strict tile identifier parser supporting both classic 4-digit (`t+0000+0000`)
+/// and 5–6-digit Earth-scale indices (`t+10000+0000`, `t+10018-0005`), while rejecting `-0000`,
+/// path traversal, non-ASCII digits, and out-of-range magnitudes (`> 999_999`).
+pub fn parse_tile_id(tile_id: &str) -> Option<(i32, i32)> {
+    let bytes = tile_id.as_bytes();
+    if bytes.len() < 11 || bytes.len() > 15 || bytes[0] != b't' {
+        return None;
+    }
+    if !matches!(bytes[1], b'+' | b'-') {
+        return None;
+    }
+    // Find second sign character after at least 4 ASCII digits (and at most 6)
+    let mut split_idx = None;
+    for (i, &b) in bytes.iter().enumerate().skip(2) {
+        if matches!(b, b'+' | b'-') {
+            split_idx = Some(i);
+            break;
+        }
+        if !b.is_ascii_digit() {
+            return None;
+        }
+    }
+    let sep = split_idx?;
+    let x_digits = sep - 2;
+    let y_digits = bytes.len().checked_sub(sep + 1)?;
+    if !(4..=6).contains(&x_digits) || !(4..=6).contains(&y_digits) {
+        return None;
+    }
+    if !bytes[(sep + 1)..].iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let tx = tile_id[1..sep].parse::<i32>().ok()?;
+    let ty = tile_id[sep..].parse::<i32>().ok()?;
+    if (tx == 0 && bytes[1] == b'-') || (ty == 0 && bytes[sep] == b'-') {
+        return None;
+    }
+    if tx.abs() > 999_999 || ty.abs() > 999_999 {
+        return None;
+    }
+    // Reject non-canonical overpadded aliases such as `t+00001+0000` (P2-D)
+    if (TileCoord { tx, ty }).to_id() != tile_id {
+        return None;
+    }
+    Some((tx, ty))
+}
+
 fn meridional_arc(phi: f64) -> f64 {
     let e2 = WGS84_E2;
     let e4 = e2 * e2;
@@ -79,13 +125,21 @@ impl LocalProjector {
     }
 
     /// Creates a projector automatically switching to local scale-matched Web Mercator
-    /// when `span_lon_deg > 12.0` so continental and global spans never diverge.
+    /// when `span_lon_deg > 12.0` OR `|origin_lat_deg| > 83.0` so continental, global, and
+    /// high-polar spans (`84°–85°N/S`) never diverge or clamp at 84° (P1-C).
     pub fn new_for_span(origin_lat_deg: f64, origin_lon_deg: f64, span_lon_deg: f64) -> Self {
-        if span_lon_deg.abs() > 12.0 {
+        if span_lon_deg.abs() > 12.0 || origin_lat_deg.abs() > 83.0 {
             let clamped_lat = origin_lat_deg.clamp(-MAX_MERCATOR_LAT_DEG, MAX_MERCATOR_LAT_DEG);
             let origin_lat_rad = clamped_lat * PI / 180.0;
             let origin_lon_rad = origin_lon_deg.clamp(-180.0, 180.0) * PI / 180.0;
             let (web_x0, web_y0) = web_mercator_xy(clamped_lat, origin_lon_deg);
+            // Global / hemispheric spans (> 90 deg lon) use true equatorial Web Mercator scale (1.0)
+            // so choosing an Antarctic/Arctic SW origin never collapses mid-latitude scale by cos(84°)!
+            let web_scale = if span_lon_deg.abs() > 90.0 {
+                1.0
+            } else {
+                origin_lat_rad.cos().max(0.1)
+            };
             Self {
                 origin_lat_rad,
                 origin_lon_rad,
@@ -93,10 +147,21 @@ impl LocalProjector {
                 m0: meridional_arc(origin_lat_rad),
                 web_x0,
                 web_y0,
-                web_scale: origin_lat_rad.cos().max(0.1),
+                web_scale,
             }
         } else {
             Self::new(origin_lat_deg, origin_lon_deg)
+        }
+    }
+
+    /// Returns the projected full-globe longitudinal wrap circumference in meters for
+    /// `WebMercatorLocal` projections so antimeridian-straddling tiles can align wrapped
+    /// western/eastern vectors into the exact requesting tile frame (P1-B).
+    pub fn web_circumference_m(&self) -> Option<f64> {
+        if self.kind == ProjectionKind::WebMercatorLocal {
+            Some(2.0 * PI * WGS84_A * self.web_scale)
+        } else {
+            None
         }
     }
 
@@ -109,7 +174,7 @@ impl LocalProjector {
             );
         }
 
-        let phi = lat_deg.clamp(-84.0, 84.0) * PI / 180.0;
+        let phi = lat_deg.clamp(-MAX_MERCATOR_LAT_DEG, MAX_MERCATOR_LAT_DEG) * PI / 180.0;
         let lam = lon_deg.clamp(-180.0, 180.0) * PI / 180.0;
         let sin_phi = phi.sin();
         let cos_phi = phi.cos();

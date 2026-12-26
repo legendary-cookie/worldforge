@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufReader, Read};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use tokio::sync::broadcast;
 use tower_http::cors::{AllowOrigin, CorsLayer};
@@ -25,7 +25,7 @@ use wf_exporters::{export_beamng_zip, export_fs25_zip, export_minecraft_zip_with
 use wf_ir::io::{
     read_manifest, read_tile_buildings_and_roads, read_tile_elevation, read_tile_roads,
 };
-use wf_ir::projection::{LocalProjector, TileCoord};
+use wf_ir::projection::{LocalProjector, TileCoord, parse_tile_id};
 use wf_ir::schema::{
     AttributionEntry, BuildingFeature, DataPreset, RoadFeature, ScaleMode, TileRasters,
     TileVectors, WorldManifest,
@@ -33,12 +33,12 @@ use wf_ir::schema::{
 use wf_sources::cache::DiskCache;
 use wf_sources::elevation::{
     CopernicusGlo30Provider, ElevationCascade, FlatZeroProvider, TerrariumHttpProvider,
-    sample_elevation_grid_with_projector_report,
+    sample_elevation_grid_with_projector_cancellable, select_terrarium_zoom,
 };
 use wf_sources::enrichers::AttributionCollector;
 use wf_sources::osm::{
     LandcoverPolygon, download_geofabrik_pbf, fetch_osm_bbox_full,
-    rasterize_landcover_with_polygons, read_osm_pbf_bbox_full, supported_geofabrik_countries,
+    rasterize_landcover_with_polygons, read_osm_pbf_bboxes_bounded, supported_geofabrik_countries,
 };
 
 #[cfg(target_os = "windows")]
@@ -193,6 +193,20 @@ pub struct ProjectSummary {
     pub route_waypoints: Option<Vec<[f64; 2]>>,
     #[serde(default)]
     pub max_tiles: Option<usize>,
+    #[serde(default)]
+    pub has_boundary: bool,
+    #[serde(default)]
+    pub boundary_missing: bool,
+    #[serde(default)]
+    pub clip_to_boundary: Option<bool>,
+    #[serde(default)]
+    pub offline_demo: Option<bool>,
+    #[serde(default)]
+    pub pbf_path: Option<String>,
+    #[serde(default)]
+    pub selection_bbox: Option<[f64; 4]>,
+    #[serde(default)]
+    pub selection_center: Option<[f64; 2]>,
 }
 
 pub fn generate_session_token() -> String {
@@ -263,6 +277,10 @@ pub struct BuildProjectRequest {
     pub spawn_label: Option<String>,
     #[serde(default)]
     pub route_waypoints: Option<Vec<[f64; 2]>>,
+    #[serde(default)]
+    pub boundary_geojson: Option<serde_json::Value>,
+    #[serde(default)]
+    pub clip_to_boundary: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -287,6 +305,41 @@ pub struct BuildProjectResponse {
 #[derive(Deserialize)]
 pub struct AtlasSearchQuery {
     pub q: String,
+}
+
+#[derive(Deserialize)]
+pub struct AtlasBoundaryQuery {
+    pub q: String,
+    #[serde(default)]
+    pub scope: Option<String>,
+    #[serde(default)]
+    pub country_code: Option<String>,
+    #[serde(default)]
+    pub lat: Option<f64>,
+    #[serde(default)]
+    pub lon: Option<f64>,
+}
+
+#[derive(Deserialize)]
+pub struct AtlasPlanSectorsRequest {
+    pub boundary_geojson: serde_json::Value,
+    pub anchor_lat: f64,
+    pub anchor_lon: f64,
+    pub scale: ScaleMode,
+    #[serde(default)]
+    pub max_tiles: Option<usize>,
+}
+
+#[derive(Serialize)]
+pub struct AtlasPlanSectorsResponse {
+    pub total_land_tiles: usize,
+    pub selected_tiles: usize,
+    pub is_exact: bool,
+    pub tile_ids: Vec<String>,
+    pub preview_rects: Vec<[f64; 4]>,
+    pub preview_sectors: Vec<Vec<[f64; 4]>>,
+    pub query_bbox: [f64; 4],
+    pub query_bboxes: Vec<[f64; 4]>,
 }
 
 #[derive(Deserialize)]
@@ -451,6 +504,1350 @@ fn haversine_km(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
 
 const MAX_ROUTE_WAYPOINTS: usize = 512;
 const MAX_CORRIDOR_DDA_STEPS: usize = 20_000;
+const MAX_BUILD_TILES: usize = 4096;
+const MAX_LIVE_OVERPASS_TILES: usize = 64;
+const MAX_ROUTE_TILES: usize = 512;
+const MAX_BOUNDARY_POLYS: usize = 1024;
+const MAX_BOUNDARY_VERTS: usize = 65_536;
+const MAX_PLANNER_EXACT_CELLS: i64 = 250_000;
+const MAX_PLANNER_OPS: usize = 12_000_000;
+const MAX_HTTP_BOUNDARY_BYTES: usize = 4 * 1024 * 1024;
+const MAX_PBF_NODES: usize = 2_500_000;
+const MAX_PBF_WAYS: usize = 300_000;
+const MAX_TERRARIUM_DOWNLOADS_PER_BUILD: usize = 512;
+
+type SingleflightOutcome = Result<Vec<u8>, (u16, String)>;
+type SingleflightWatch = tokio::sync::watch::Receiver<Option<SingleflightOutcome>>;
+
+static GLOBAL_BUILD_SEMAPHORE: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
+static PLANNER_SEMAPHORE: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
+static BOUNDARY_LOOKUP_SEMAPHORE: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
+static INFLIGHT_BOUNDARY_LOOKUPS: OnceLock<Mutex<HashMap<String, SingleflightWatch>>> =
+    OnceLock::new();
+
+/// Shared lease retaining BOTH per-project mutex and global build permit across EVERY blocking
+/// worker (planner, PBF, DEM, compile) so disconnected requests can never leak concurrency (P0-C).
+struct BuildSlotLease {
+    _project: ActiveBuildGuard,
+    _global: tokio::sync::OwnedSemaphorePermit,
+}
+
+fn global_build_semaphore() -> Arc<tokio::sync::Semaphore> {
+    GLOBAL_BUILD_SEMAPHORE
+        .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(2)))
+        .clone()
+}
+
+fn planner_semaphore() -> Arc<tokio::sync::Semaphore> {
+    PLANNER_SEMAPHORE
+        .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(4)))
+        .clone()
+}
+
+fn boundary_lookup_semaphore() -> Arc<tokio::sync::Semaphore> {
+    BOUNDARY_LOOKUP_SEMAPHORE
+        .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(4)))
+        .clone()
+}
+
+fn inflight_boundary_lookups() -> &'static Mutex<HashMap<String, SingleflightWatch>> {
+    INFLIGHT_BOUNDARY_LOOKUPS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+struct InflightLookupGuard {
+    key: String,
+    tx: tokio::sync::watch::Sender<Option<SingleflightOutcome>>,
+    published: bool,
+}
+
+impl InflightLookupGuard {
+    fn publish(&mut self, outcome: SingleflightOutcome) {
+        self.published = true;
+        let _ = self.tx.send(Some(outcome));
+    }
+}
+
+impl Drop for InflightLookupGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = inflight_boundary_lookups().lock() {
+            map.remove(&self.key);
+        }
+        if !self.published {
+            let _ = self.tx.send(Some(Err((
+                StatusCode::BAD_GATEWAY.as_u16(),
+                "Upstream lookup cancelled before completion".to_string(),
+            ))));
+        }
+    }
+}
+
+/// Shared area-prop classification used consistently by BOTH boundary clipping and tile clipping (P1-F).
+fn is_area_prop_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "park"
+            | "playground"
+            | "pitch"
+            | "plaza"
+            | "parking"
+            | "parking_lot"
+            | "campus"
+            | "beach"
+            | "cemetery"
+            | "forest"
+            | "meadow"
+            | "garden"
+            | "recreation_ground"
+            | "nature_reserve"
+            | "industrial"
+            | "commercial"
+            | "retail"
+            | "square"
+            | "wood"
+            | "sand"
+            | "grass"
+    )
+}
+
+/// Streams an HTTP response body with a strict byte ceiling BEFORE JSON deserialization (P1-10).
+async fn read_response_bytes_bounded(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(format!("Upstream returned HTTP {}", status.as_u16()));
+    }
+    if let Some(cl) = resp.content_length()
+        && cl as usize > max_bytes
+    {
+        return Err(format!(
+            "Upstream response ({cl} bytes) exceeds limit of {max_bytes} bytes"
+        ));
+    }
+    let mut out = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("Failed reading upstream body: {e}"))?
+    {
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!(
+                "Upstream response exceeded maximum size of {max_bytes} bytes"
+            ));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+#[derive(Debug, Clone)]
+struct BoundaryPolygon {
+    outer: Vec<[f64; 2]>, // [lon, lat], normalized open ring (>= 3 distinct vertices, non-zero area)
+    holes: Vec<Vec<[f64; 2]>>,
+    total_ring_verts: usize,
+    min_lon: f64,
+    min_lat: f64,
+    max_lon: f64,
+    max_lat: f64,
+}
+
+#[derive(Debug, Clone)]
+struct PolygonTilePlan {
+    tile_ids: Vec<String>,
+    total_land_tiles: usize,
+    is_exact: bool,
+    proj_sw_lat: f64,
+    proj_sw_lon: f64,
+    proj_span_lon: f64,
+    query_bbox: [f64; 4],
+    query_bboxes: Vec<[f64; 4]>,
+    preview_rects: Vec<[f64; 4]>,
+    preview_sectors: Vec<Vec<[f64; 4]>>,
+}
+
+fn ring_area_abs(ring: &[[f64; 2]]) -> f64 {
+    if ring.len() < 3 {
+        return 0.0;
+    }
+    let mut acc = 0.0f64;
+    let mut j = ring.len() - 1;
+    for i in 0..ring.len() {
+        acc += (ring[j][0] + ring[i][0]) * (ring[j][1] - ring[i][1]);
+        j = i;
+    }
+    (acc * 0.5).abs()
+}
+
+/// Parses and normalizes a GeoJSON `[lon, lat]` ring (P2-04):
+/// - Validates finite coordinates within `[-180, 180] × [-85.0512, 85.0512]`
+/// - Deduplicates consecutive coincident vertices and normalizes closing vertex
+/// - Rejects degenerate / zero-area rings (`< 3` distinct vertices or `area <= 1e-10`)
+fn parse_lon_lat_ring(
+    raw: &serde_json::Value,
+    vert_budget: &mut usize,
+) -> Result<Vec<[f64; 2]>, String> {
+    let arr = raw
+        .as_array()
+        .ok_or_else(|| "Boundary ring must be a JSON array".to_string())?;
+    if arr.len() < 3 {
+        return Err("Boundary ring must have at least 3 vertices".to_string());
+    }
+    if *vert_budget + arr.len() > MAX_BOUNDARY_VERTS {
+        return Err(format!(
+            "Boundary GeoJSON exceeds maximum of {MAX_BOUNDARY_VERTS} vertices"
+        ));
+    }
+    *vert_budget += arr.len();
+    let mut ring: Vec<[f64; 2]> = Vec::with_capacity(arr.len());
+    for pt in arr {
+        let pair = pt
+            .as_array()
+            .ok_or_else(|| "Boundary coordinate must be [lon, lat]".to_string())?;
+        if pair.len() < 2 {
+            return Err("Boundary coordinate must have at least 2 numbers".to_string());
+        }
+        let lon = pair[0]
+            .as_f64()
+            .ok_or_else(|| "Boundary longitude must be a number".to_string())?;
+        let lat = pair[1]
+            .as_f64()
+            .ok_or_else(|| "Boundary latitude must be a number".to_string())?;
+        if !lon.is_finite()
+            || !lat.is_finite()
+            || !(-180.0..=180.0).contains(&lon)
+            || !(-85.0512..=85.0512).contains(&lat)
+        {
+            return Err(format!(
+                "Boundary coordinate out of range: lon={lon}, lat={lat}"
+            ));
+        }
+        if let Some(&prev) = ring.last()
+            && (prev[0] - lon).abs() <= 1e-12
+            && (prev[1] - lat).abs() <= 1e-12
+        {
+            continue;
+        }
+        ring.push([lon, lat]);
+    }
+    if ring.len() >= 2 {
+        let first = ring[0];
+        let last = ring[ring.len() - 1];
+        if (first[0] - last[0]).abs() <= 1e-12 && (first[1] - last[1]).abs() <= 1e-12 {
+            ring.pop();
+        }
+    }
+    if ring.len() < 3 || ring_area_abs(&ring) <= 1e-10 {
+        return Err(
+            "Boundary ring is degenerate (requires at least 3 distinct non-collinear vertices)"
+                .to_string(),
+        );
+    }
+    Ok(ring)
+}
+
+fn push_polygon_coords(
+    coords: &serde_json::Value,
+    out: &mut Vec<BoundaryPolygon>,
+    vert_budget: &mut usize,
+) -> Result<(), String> {
+    if out.len() >= MAX_BOUNDARY_POLYS {
+        return Err(format!(
+            "Boundary GeoJSON exceeds maximum of {MAX_BOUNDARY_POLYS} polygons"
+        ));
+    }
+    let rings = coords
+        .as_array()
+        .ok_or_else(|| "Polygon coordinates must be an array of rings".to_string())?;
+    if rings.is_empty() {
+        return Err("Polygon must contain an outer ring".to_string());
+    }
+    let outer = parse_lon_lat_ring(&rings[0], vert_budget)?;
+    let mut min_lon = f64::INFINITY;
+    let mut max_lon = f64::NEG_INFINITY;
+    let mut min_lat = f64::INFINITY;
+    let mut max_lat = f64::NEG_INFINITY;
+    for &[lon, lat] in &outer {
+        min_lon = min_lon.min(lon);
+        max_lon = max_lon.max(lon);
+        min_lat = min_lat.min(lat);
+        max_lat = max_lat.max(lat);
+    }
+    let mut holes = Vec::with_capacity(rings.len().saturating_sub(1));
+    let mut total_ring_verts = outer.len();
+    for hole in rings.iter().skip(1) {
+        let h = parse_lon_lat_ring(hole, vert_budget)?;
+        total_ring_verts = total_ring_verts.saturating_add(h.len());
+        holes.push(h);
+    }
+    out.push(BoundaryPolygon {
+        outer,
+        holes,
+        total_ring_verts,
+        min_lon,
+        min_lat,
+        max_lon,
+        max_lat,
+    });
+    Ok(())
+}
+
+fn collect_boundary_geojson(
+    val: &serde_json::Value,
+    out: &mut Vec<BoundaryPolygon>,
+    vert_budget: &mut usize,
+    depth: u8,
+) -> Result<(), String> {
+    if depth > 4 {
+        return Err("Boundary GeoJSON nesting too deep".to_string());
+    }
+    let obj = val
+        .as_object()
+        .ok_or_else(|| "Boundary GeoJSON must be a JSON object".to_string())?;
+    let gtype = obj
+        .get("type")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "Boundary GeoJSON missing 'type'".to_string())?;
+    match gtype {
+        "Polygon" => {
+            let coords = obj
+                .get("coordinates")
+                .ok_or_else(|| "Polygon missing 'coordinates'".to_string())?;
+            push_polygon_coords(coords, out, vert_budget)?;
+        }
+        "MultiPolygon" => {
+            let polys = obj
+                .get("coordinates")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| "MultiPolygon missing 'coordinates' array".to_string())?;
+            for poly in polys {
+                push_polygon_coords(poly, out, vert_budget)?;
+            }
+        }
+        "Feature" => {
+            if let Some(geom) = obj.get("geometry")
+                && !geom.is_null()
+            {
+                collect_boundary_geojson(geom, out, vert_budget, depth + 1)?;
+            }
+        }
+        "FeatureCollection" => {
+            let feats = obj
+                .get("features")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| "FeatureCollection missing 'features' array".to_string())?;
+            for f in feats {
+                collect_boundary_geojson(f, out, vert_budget, depth + 1)?;
+            }
+        }
+        "GeometryCollection" => {
+            let geoms = obj
+                .get("geometries")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| "GeometryCollection missing 'geometries' array".to_string())?;
+            for g in geoms {
+                collect_boundary_geojson(g, out, vert_budget, depth + 1)?;
+            }
+        }
+        other => {
+            return Err(format!(
+                "Unsupported boundary GeoJSON geometry type '{other}' (expected Polygon or MultiPolygon)"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn parse_boundary_polygons(val: &serde_json::Value) -> Result<Vec<BoundaryPolygon>, String> {
+    let mut out = Vec::new();
+    let mut vert_budget = 0usize;
+    collect_boundary_geojson(val, &mut out, &mut vert_budget, 0)?;
+    if out.is_empty() {
+        return Err("Boundary GeoJSON contained no polygon geometries".to_string());
+    }
+    Ok(out)
+}
+
+fn point_in_boundary_polygons(lon: f64, lat: f64, polys: &[BoundaryPolygon]) -> bool {
+    for poly in polys {
+        if lon < poly.min_lon || lon > poly.max_lon || lat < poly.min_lat || lat > poly.max_lat {
+            continue;
+        }
+        if point_in_poly_2d(lon, lat, &poly.outer)
+            && !poly.holes.iter().any(|h| point_in_poly_2d(lon, lat, h))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn segments_intersect_2d(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> bool {
+    let orient = |p: [f64; 2], q: [f64; 2], r: [f64; 2]| -> f64 {
+        (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
+    };
+    let on_seg = |p: [f64; 2], q: [f64; 2], r: [f64; 2]| -> bool {
+        q[0] >= p[0].min(r[0]) - 1e-12
+            && q[0] <= p[0].max(r[0]) + 1e-12
+            && q[1] >= p[1].min(r[1]) - 1e-12
+            && q[1] <= p[1].max(r[1]) + 1e-12
+    };
+    let o1 = orient(a, b, c);
+    let o2 = orient(a, b, d);
+    let o3 = orient(c, d, a);
+    let o4 = orient(c, d, b);
+    if (o1 > 0.0) != (o2 > 0.0) && (o3 > 0.0) != (o4 > 0.0) {
+        return true;
+    }
+    (o1.abs() < 1e-12 && on_seg(a, c, b))
+        || (o2.abs() < 1e-12 && on_seg(a, d, b))
+        || (o3.abs() < 1e-12 && on_seg(c, a, d))
+        || (o4.abs() < 1e-12 && on_seg(c, b, d))
+}
+
+/// Parametric intersection `t` along segment `a -> b` against segment `c -> d`, returning `Some(t)` in `[0, 1]`.
+fn segment_intersection_t(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> Option<f64> {
+    let rx = b[0] - a[0];
+    let ry = b[1] - a[1];
+    let sx = d[0] - c[0];
+    let sy = d[1] - c[1];
+    let denom = rx * sy - ry * sx;
+    if denom.abs() < 1e-15 {
+        return None;
+    }
+    let qpx = c[0] - a[0];
+    let qpy = c[1] - a[1];
+    let t = (qpx * sy - qpy * sx) / denom;
+    let u = (qpx * ry - qpy * rx) / denom;
+    if (-1e-12..=1.0 + 1e-12).contains(&t) && (-1e-12..=1.0 + 1e-12).contains(&u) {
+        Some(t.clamp(0.0, 1.0))
+    } else {
+        None
+    }
+}
+
+fn point_in_boundary_polygons_counted(
+    lon: f64,
+    lat: f64,
+    polys: &[BoundaryPolygon],
+    ops: &mut usize,
+) -> Result<bool, String> {
+    for poly in polys {
+        *ops = ops.saturating_add(1);
+        if lon < poly.min_lon || lon > poly.max_lon || lat < poly.min_lat || lat > poly.max_lat {
+            continue;
+        }
+        *ops = ops.saturating_add(poly.total_ring_verts);
+        if *ops > MAX_PLANNER_OPS {
+            return Err(
+                "Boundary geometry exceeded safe planning work budget; simplify the polygon or choose a coarser scale"
+                    .to_string(),
+            );
+        }
+        if point_in_poly_2d(lon, lat, &poly.outer)
+            && !poly.holes.iter().any(|h| point_in_poly_2d(lon, lat, h))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Clips a non-wrapping geographic segment `a -> b` (`[lon, lat]`) to the union of boundary polygons (respecting holes!).
+fn clip_segment_nonwrapping_to_boundary(
+    a: [f64; 2],
+    b: [f64; 2],
+    polys: &[BoundaryPolygon],
+) -> Vec<(f64, f64)> {
+    let seg_min_x = a[0].min(b[0]);
+    let seg_max_x = a[0].max(b[0]);
+    let seg_min_y = a[1].min(b[1]);
+    let seg_max_y = a[1].max(b[1]);
+
+    let mut ts: Vec<f64> = vec![0.0, 1.0];
+    for poly in polys {
+        if poly.max_lon < seg_min_x
+            || poly.min_lon > seg_max_x
+            || poly.max_lat < seg_min_y
+            || poly.min_lat > seg_max_y
+        {
+            continue;
+        }
+        let rings = std::iter::once(&poly.outer).chain(poly.holes.iter());
+        for ring in rings {
+            let n = ring.len();
+            for i in 0..n {
+                let c = ring[i];
+                let d = ring[(i + 1) % n];
+                if c[0].max(d[0]) < seg_min_x
+                    || c[0].min(d[0]) > seg_max_x
+                    || c[1].max(d[1]) < seg_min_y
+                    || c[1].min(d[1]) > seg_max_y
+                {
+                    continue;
+                }
+                if let Some(t) = segment_intersection_t(a, b, c, d) {
+                    ts.push(t);
+                }
+            }
+        }
+    }
+    ts.sort_by(|x, y| x.total_cmp(y));
+    let mut dedup: Vec<f64> = Vec::with_capacity(ts.len());
+    for t in ts {
+        if dedup.last().is_none_or(|&prev| (t - prev) > 1e-9) {
+            dedup.push(t);
+        }
+    }
+    let mut kept: Vec<(f64, f64)> = Vec::new();
+    for win in dedup.windows(2) {
+        let t0 = win[0];
+        let t1 = win[1];
+        if t1 - t0 <= 1e-9 {
+            continue;
+        }
+        let tm = (t0 + t1) * 0.5;
+        let mlon = a[0] + (b[0] - a[0]) * tm;
+        let mlat = a[1] + (b[1] - a[1]) * tm;
+        if point_in_boundary_polygons(mlon, mlat, polys) {
+            if let Some(last) = kept.last_mut()
+                && (t0 - last.1).abs() <= 1e-7
+            {
+                last.1 = t1;
+            } else {
+                kept.push((t0, t1));
+            }
+        }
+    }
+    kept
+}
+
+/// Clips segment `a -> b` (`[lon, lat]`) to the union of boundary polygons (respecting holes AND
+/// splitting shortest-path ±180° antimeridian crossings cleanly instead of spanning 360°! P1-02/P1-04).
+fn clip_segment_to_boundary_polygons(
+    a: [f64; 2],
+    b: [f64; 2],
+    polys: &[BoundaryPolygon],
+) -> Vec<(f64, f64)> {
+    let raw_dlon = b[0] - a[0];
+    if raw_dlon.abs() > 180.0 {
+        // Shortest path crosses the ±180° dateline: unwrap b relative to a, split at ±180°, clip both halves!
+        let (b_unwrapped, cross_edge_a, cross_edge_b) = if raw_dlon < -180.0 {
+            (b[0] + 360.0, 180.0, -180.0)
+        } else {
+            (b[0] - 360.0, -180.0, 180.0)
+        };
+        let span = b_unwrapped - a[0];
+        if span.abs() > 1e-12 {
+            let t_split = ((cross_edge_a - a[0]) / span).clamp(0.0, 1.0);
+            let lat_split = a[1] + (b[1] - a[1]) * t_split;
+            let mut out: Vec<(f64, f64)> = Vec::new();
+            if t_split > 1e-9 {
+                for (u0, u1) in
+                    clip_segment_nonwrapping_to_boundary(a, [cross_edge_a, lat_split], polys)
+                {
+                    out.push((u0 * t_split, u1 * t_split));
+                }
+            }
+            if 1.0 - t_split > 1e-9 {
+                for (u0, u1) in
+                    clip_segment_nonwrapping_to_boundary([cross_edge_b, lat_split], b, polys)
+                {
+                    let g0 = t_split + u0 * (1.0 - t_split);
+                    let g1 = t_split + u1 * (1.0 - t_split);
+                    if let Some(last) = out.last_mut()
+                        && (g0 - last.1).abs() <= 1e-7
+                    {
+                        last.1 = g1;
+                    } else {
+                        out.push((g0, g1));
+                    }
+                }
+            }
+            return out;
+        }
+    }
+    clip_segment_nonwrapping_to_boundary(a, b, polys)
+}
+
+fn clip_polyline_xyz_to_boundary(
+    pts_xyz: &[[f64; 3]],
+    proj: &LocalProjector,
+    polys: &[BoundaryPolygon],
+) -> Vec<Vec<[f64; 3]>> {
+    if pts_xyz.len() < 2 {
+        return Vec::new();
+    }
+    let mut out: Vec<Vec<[f64; 3]>> = Vec::new();
+    let mut cur: Vec<[f64; 3]> = Vec::new();
+    for win in pts_xyz.windows(2) {
+        let (lat0, lon0) = proj.unproject(win[0][0], win[0][2]);
+        let (lat1, lon1) = proj.unproject(win[1][0], win[1][2]);
+        let segs = clip_segment_to_boundary_polygons([lon0, lat0], [lon1, lat1], polys);
+        if segs.is_empty() {
+            if cur.len() >= 2 {
+                out.push(std::mem::take(&mut cur));
+            } else {
+                cur.clear();
+            }
+            continue;
+        }
+        for (t0, t1) in segs {
+            let p0 = [
+                win[0][0] + (win[1][0] - win[0][0]) * t0,
+                win[0][1] + (win[1][1] - win[0][1]) * t0,
+                win[0][2] + (win[1][2] - win[0][2]) * t0,
+            ];
+            let p1 = [
+                win[0][0] + (win[1][0] - win[0][0]) * t1,
+                win[0][1] + (win[1][1] - win[0][1]) * t1,
+                win[0][2] + (win[1][2] - win[0][2]) * t1,
+            ];
+            if cur.is_empty() {
+                cur.push(p0);
+            } else {
+                let last = cur[cur.len() - 1];
+                if (last[0] - p0[0]).hypot(last[2] - p0[2]) > 1.0 {
+                    if cur.len() >= 2 {
+                        out.push(std::mem::take(&mut cur));
+                    } else {
+                        cur.clear();
+                    }
+                    cur.push(p0);
+                }
+            }
+            cur.push(p1);
+        }
+    }
+    if cur.len() >= 2 {
+        out.push(cur);
+    }
+    out
+}
+
+fn clip_polyline_xy_to_boundary(
+    pts_xy: &[[f64; 2]],
+    proj: &LocalProjector,
+    polys: &[BoundaryPolygon],
+) -> Vec<Vec<[f64; 2]>> {
+    if pts_xy.len() < 2 {
+        return Vec::new();
+    }
+    let mut out: Vec<Vec<[f64; 2]>> = Vec::new();
+    let mut cur: Vec<[f64; 2]> = Vec::new();
+    for win in pts_xy.windows(2) {
+        let (lat0, lon0) = proj.unproject(win[0][0], win[0][1]);
+        let (lat1, lon1) = proj.unproject(win[1][0], win[1][1]);
+        let segs = clip_segment_to_boundary_polygons([lon0, lat0], [lon1, lat1], polys);
+        if segs.is_empty() {
+            if cur.len() >= 2 {
+                out.push(std::mem::take(&mut cur));
+            } else {
+                cur.clear();
+            }
+            continue;
+        }
+        for (t0, t1) in segs {
+            let p0 = [
+                win[0][0] + (win[1][0] - win[0][0]) * t0,
+                win[0][1] + (win[1][1] - win[0][1]) * t0,
+            ];
+            let p1 = [
+                win[0][0] + (win[1][0] - win[0][0]) * t1,
+                win[0][1] + (win[1][1] - win[0][1]) * t1,
+            ];
+            if cur.is_empty() {
+                cur.push(p0);
+            } else {
+                let last = cur[cur.len() - 1];
+                if (last[0] - p0[0]).hypot(last[1] - p0[1]) > 1.0 {
+                    if cur.len() >= 2 {
+                        out.push(std::mem::take(&mut cur));
+                    } else {
+                        cur.clear();
+                    }
+                    cur.push(p0);
+                }
+            }
+            cur.push(p1);
+        }
+    }
+    if cur.len() >= 2 {
+        out.push(cur);
+    }
+    out
+}
+
+/// Hole-aware polygon-vs-boundary intersection test for lakes, parks, and landcover polygons (P1-04).
+fn polygon_intersects_boundary(
+    pts_xy: &[[f64; 2]],
+    proj: &LocalProjector,
+    polys: &[BoundaryPolygon],
+) -> bool {
+    if pts_xy.len() < 3 {
+        return false;
+    }
+    let mut ring_ll: Vec<[f64; 2]> = Vec::with_capacity(pts_xy.len());
+    let mut min_lon = f64::INFINITY;
+    let mut max_lon = f64::NEG_INFINITY;
+    let mut min_lat = f64::INFINITY;
+    let mut max_lat = f64::NEG_INFINITY;
+    let mut sum_lon = 0.0;
+    let mut sum_lat = 0.0;
+    for pt in pts_xy {
+        let (lat, lon) = proj.unproject(pt[0], pt[1]);
+        min_lon = min_lon.min(lon);
+        max_lon = max_lon.max(lon);
+        min_lat = min_lat.min(lat);
+        max_lat = max_lat.max(lat);
+        sum_lon += lon;
+        sum_lat += lat;
+        ring_ll.push([lon, lat]);
+    }
+    let n = ring_ll.len() as f64;
+    if point_in_boundary_polygons(sum_lon / n, sum_lat / n, polys) {
+        return true;
+    }
+    if ring_ll
+        .iter()
+        .any(|&[lon, lat]| point_in_boundary_polygons(lon, lat, polys))
+    {
+        return true;
+    }
+    // Check edge intersections that actually enter the valid boundary interior (respecting holes!)
+    for i in 0..ring_ll.len() {
+        let a = ring_ll[i];
+        let b = ring_ll[(i + 1) % ring_ll.len()];
+        if !clip_segment_to_boundary_polygons(a, b, polys).is_empty() {
+            return true;
+        }
+    }
+    // Check if the feature polygon completely contains a boundary polygon outer vertex
+    for poly in polys {
+        if poly.max_lon < min_lon
+            || poly.min_lon > max_lon
+            || poly.max_lat < min_lat
+            || poly.min_lat > max_lat
+        {
+            continue;
+        }
+        if let Some(&[blon, blat]) = poly.outer.first()
+            && point_in_poly_2d(blon, blat, &ring_ll)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// 2D spatial bucket index over boundary polygons to keep large grid scans O(land) instead of O(cells × polys) (P0-01).
+struct BoundarySpatialIndex<'a> {
+    polys: &'a [BoundaryPolygon],
+    min_lon: f64,
+    min_lat: f64,
+    inv_dx: f64,
+    inv_dy: f64,
+    grid_n: usize,
+    buckets: Vec<Vec<usize>>,
+}
+
+impl<'a> BoundarySpatialIndex<'a> {
+    fn new(polys: &'a [BoundaryPolygon], west: f64, south: f64, east: f64, north: f64) -> Self {
+        let grid_n = 64usize;
+        let dx = (east - west).abs().max(1e-6);
+        let dy = (north - south).abs().max(1e-6);
+        let inv_dx = grid_n as f64 / dx;
+        let inv_dy = grid_n as f64 / dy;
+        let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); grid_n * grid_n];
+        for (idx, poly) in polys.iter().enumerate() {
+            let bx0 = (((poly.min_lon - west) * inv_dx).floor() as isize)
+                .clamp(0, grid_n as isize - 1) as usize;
+            let bx1 = (((poly.max_lon - west) * inv_dx).floor() as isize)
+                .clamp(0, grid_n as isize - 1) as usize;
+            let by0 = (((poly.min_lat - south) * inv_dy).floor() as isize)
+                .clamp(0, grid_n as isize - 1) as usize;
+            let by1 = (((poly.max_lat - south) * inv_dy).floor() as isize)
+                .clamp(0, grid_n as isize - 1) as usize;
+            for by in by0..=by1 {
+                let row = by * grid_n;
+                for bx in bx0..=bx1 {
+                    buckets[row + bx].push(idx);
+                }
+            }
+        }
+        Self {
+            polys,
+            min_lon: west,
+            min_lat: south,
+            inv_dx,
+            inv_dy,
+            grid_n,
+            buckets,
+        }
+    }
+
+    fn avg_bucket_verts(&self) -> usize {
+        let total: usize = self
+            .buckets
+            .iter()
+            .map(|b| {
+                b.iter()
+                    .map(|&idx| self.polys[idx].total_ring_verts)
+                    .sum::<usize>()
+            })
+            .sum();
+        total / self.buckets.len().max(1)
+    }
+
+    fn rect_intersects(
+        &self,
+        rect: [f64; 4], // [w, s, e, n]
+        stamps: &mut [u32],
+        cur_stamp: u32,
+        ops: &mut usize,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<bool, String> {
+        let [w, s, e, n] = rect;
+        let bx0 = (((w - self.min_lon) * self.inv_dx).floor() as isize)
+            .clamp(0, self.grid_n as isize - 1) as usize;
+        let bx1 = (((e - self.min_lon) * self.inv_dx).floor() as isize)
+            .clamp(0, self.grid_n as isize - 1) as usize;
+        let by0 = (((s - self.min_lat) * self.inv_dy).floor() as isize)
+            .clamp(0, self.grid_n as isize - 1) as usize;
+        let by1 = (((n - self.min_lat) * self.inv_dy).floor() as isize)
+            .clamp(0, self.grid_n as isize - 1) as usize;
+
+        let cx = (w + e) * 0.5;
+        let cy = (s + n) * 0.5;
+        let rect_edges = [
+            ([w, s], [e, s]),
+            ([e, s], [e, n]),
+            ([e, n], [w, n]),
+            ([w, n], [w, s]),
+        ];
+
+        for by in by0..=by1 {
+            let row = by * self.grid_n;
+            for bx in bx0..=bx1 {
+                for &pidx in &self.buckets[row + bx] {
+                    if stamps[pidx] == cur_stamp {
+                        continue;
+                    }
+                    stamps[pidx] = cur_stamp;
+                    *ops = ops.saturating_add(1);
+                    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                        return Err("Build cancelled by user".to_string());
+                    }
+                    let poly = &self.polys[pidx];
+                    if poly.max_lon < w || poly.min_lon > e || poly.max_lat < s || poly.min_lat > n
+                    {
+                        continue;
+                    }
+                    // 1. Center or any corner inside this polygon (charge actual per-point ring work; P0-B/NEW-P1-1)
+                    for [px, py] in [[cx, cy], [w, s], [e, s], [e, n], [w, n]] {
+                        *ops = ops.saturating_add(poly.total_ring_verts);
+                        if *ops > MAX_PLANNER_OPS {
+                            return Err(
+                                "Boundary geometry exceeded safe planning work budget; simplify the polygon or choose a coarser scale"
+                                    .to_string(),
+                            );
+                        }
+                        if point_in_poly_2d(px, py, &poly.outer)
+                            && !poly.holes.iter().any(|h| point_in_poly_2d(px, py, h))
+                        {
+                            return Ok(true);
+                        }
+                    }
+                    // 2. Any outer OR hole ring vertex strictly inside / on rectangle (catches land strips between holes! P1-A)
+                    *ops = ops.saturating_add(poly.total_ring_verts);
+                    if *ops > MAX_PLANNER_OPS {
+                        return Err(
+                            "Boundary geometry exceeded safe planning work budget; simplify the polygon or choose a coarser scale"
+                                .to_string(),
+                        );
+                    }
+                    let all_rings = std::iter::once(&poly.outer).chain(poly.holes.iter());
+                    for ring in all_rings {
+                        if ring
+                            .iter()
+                            .any(|&[vx, vy]| vx >= w && vx <= e && vy >= s && vy <= n)
+                        {
+                            return Ok(true);
+                        }
+                    }
+                    // 3. Any outer OR hole ring edge crosses rectangle boundary (P1-A + hole ops accounting P0-B)
+                    let all_rings_edges = std::iter::once(&poly.outer).chain(poly.holes.iter());
+                    for ring in all_rings_edges {
+                        let len = ring.len();
+                        for i in 0..len {
+                            let p0 = ring[i];
+                            let p1 = ring[(i + 1) % len];
+                            if p0[0].max(p1[0]) < w
+                                || p0[0].min(p1[0]) > e
+                                || p0[1].max(p1[1]) < s
+                                || p0[1].min(p1[1]) > n
+                            {
+                                continue;
+                            }
+                            *ops = ops.saturating_add(4);
+                            if *ops > MAX_PLANNER_OPS {
+                                return Err(
+                                    "Boundary geometry exceeded safe planning work budget; simplify the polygon or choose a coarser scale"
+                                        .to_string(),
+                                );
+                            }
+                            for &(r0, r1) in &rect_edges {
+                                if segments_intersect_2d(p0, p1, r0, r1) {
+                                    return Ok(true);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
+}
+
+/// Computes the exact non-wrapping geographic bounding box(es) `[south, west, north, east]` for a
+/// projected tile `(tx, ty)` by unprojecting all 4 corners + edge midpoints (handling curved TM
+/// edges AND splitting antimeridian-straddling tiles into BOTH eastern & western fragments! P1-02/P1-03).
+fn cell_geo_intervals(proj: &LocalProjector, tx: i32, ty: i32, tile_span_m: f64) -> Vec<[f64; 4]> {
+    let x0 = f64::from(tx) * tile_span_m;
+    let y0 = f64::from(ty) * tile_span_m;
+    let x1 = x0 + tile_span_m;
+    let y1 = y0 + tile_span_m;
+    let xm = x0 + tile_span_m * 0.5;
+    let ym = y0 + tile_span_m * 0.5;
+    let samples = [
+        proj.unproject(x0, y0),
+        proj.unproject(x1, y0),
+        proj.unproject(x1, y1),
+        proj.unproject(x0, y1),
+        proj.unproject(xm, y0),
+        proj.unproject(xm, y1),
+        proj.unproject(x0, ym),
+        proj.unproject(x1, ym),
+    ];
+    let mut cell_s = f64::INFINITY;
+    let mut cell_n = f64::NEG_INFINITY;
+    let mut min_lon = f64::INFINITY;
+    let mut max_lon = f64::NEG_INFINITY;
+    for &(lat, lon) in &samples {
+        cell_s = cell_s.min(lat);
+        cell_n = cell_n.max(lat);
+        min_lon = min_lon.min(lon);
+        max_lon = max_lon.max(lon);
+    }
+    cell_s = cell_s.clamp(-85.0, 84.999);
+    cell_n = cell_n.clamp(cell_s + 1e-6, 85.0);
+
+    if (max_lon - min_lon) > 180.0 {
+        let mut east_w = f64::INFINITY;
+        let mut west_e = f64::NEG_INFINITY;
+        for &(_, lon) in &samples {
+            if lon >= 0.0 {
+                east_w = east_w.min(lon);
+            } else {
+                west_e = west_e.max(lon);
+            }
+        }
+        let mut out = Vec::with_capacity(2);
+        if east_w.is_finite() && east_w < 180.0 - 1e-6 {
+            out.push([cell_s, east_w.clamp(-180.0, 179.999), cell_n, 180.0]);
+        }
+        if west_e.is_finite() && west_e > -180.0 + 1e-6 {
+            out.push([cell_s, -180.0, cell_n, west_e.clamp(-179.999, 180.0)]);
+        }
+        if out.is_empty() {
+            out.push([cell_s, -180.0, cell_n, 180.0]);
+        }
+        out
+    } else {
+        let w = min_lon.clamp(-180.0, 179.999);
+        let e = max_lon.clamp(w + 1e-6, 180.0);
+        vec![[cell_s, w, cell_n, e]]
+    }
+}
+
+/// Aggregates a list of non-wrapping `[s, w, n, e]` tile intervals into 1 or 2 tight query boxes
+/// (splitting eastern & western antimeridian clusters when there is an open longitudinal gap > 30°).
+fn aggregate_query_bboxes(intervals: &[[f64; 4]]) -> ([f64; 4], Vec<[f64; 4]>) {
+    if intervals.is_empty() {
+        let fb = [-85.0, -180.0, 85.0, 180.0];
+        return (fb, vec![fb]);
+    }
+    let mut s = f64::INFINITY;
+    let mut w = f64::INFINITY;
+    let mut n = f64::NEG_INFINITY;
+    let mut e = f64::NEG_INFINITY;
+    let mut has_east_edge = false;
+    let mut has_west_edge = false;
+    let mut pos_s = f64::INFINITY;
+    let mut pos_w = f64::INFINITY;
+    let mut pos_n = f64::NEG_INFINITY;
+    let mut pos_e = f64::NEG_INFINITY;
+    let mut neg_s = f64::INFINITY;
+    let mut neg_w = f64::INFINITY;
+    let mut neg_n = f64::NEG_INFINITY;
+    let mut neg_e = f64::NEG_INFINITY;
+    for &[is, iw, in_, ie] in intervals {
+        s = s.min(is);
+        n = n.max(in_);
+        w = w.min(iw);
+        e = e.max(ie);
+        if ie >= 179.5 {
+            has_east_edge = true;
+        }
+        if iw <= -179.5 {
+            has_west_edge = true;
+        }
+        if iw >= 0.0 {
+            pos_s = pos_s.min(is);
+            pos_w = pos_w.min(iw);
+            pos_n = pos_n.max(in_);
+            pos_e = pos_e.max(ie);
+        } else if ie <= 0.0 {
+            neg_s = neg_s.min(is);
+            neg_w = neg_w.min(iw);
+            neg_n = neg_n.max(in_);
+            neg_e = neg_e.max(ie);
+        }
+    }
+    let full_bbox = [
+        s.clamp(-85.0, 84.999),
+        w.clamp(-180.0, 179.999),
+        n.clamp(s.clamp(-85.0, 84.999) + 1e-4, 85.0),
+        e.clamp(w.clamp(-180.0, 179.999) + 1e-4, 180.0),
+    ];
+    // If tiles touch both ±180° with a clear empty central longitude gap (e.g. Fiji/Chukotka/Bering),
+    // return two separate tight boxes instead of a single globe-wide [-180, 180] box!
+    if has_east_edge
+        && has_west_edge
+        && pos_w.is_finite()
+        && neg_e.is_finite()
+        && (pos_w - neg_e) > 30.0
+        && !intervals.iter().any(|&[_, iw, _, ie]| iw < 0.0 && ie > 0.0)
+    {
+        let east_box = [
+            pos_s.clamp(-85.0, 84.999),
+            pos_w.clamp(-180.0, 179.999),
+            pos_n.clamp(pos_s.clamp(-85.0, 84.999) + 1e-4, 85.0),
+            pos_e.clamp(pos_w.clamp(-180.0, 179.999) + 1e-4, 180.0),
+        ];
+        let west_box = [
+            neg_s.clamp(-85.0, 84.999),
+            neg_w.clamp(-180.0, 179.999),
+            neg_n.clamp(neg_s.clamp(-85.0, 84.999) + 1e-4, 85.0),
+            neg_e.clamp(neg_w.clamp(-180.0, 179.999) + 1e-4, 180.0),
+        ];
+        (full_bbox, vec![east_box, west_box])
+    } else {
+        (full_bbox, vec![full_bbox])
+    }
+}
+
+/// Selects ONLY the 4 km × 4 km tiles that actually intersect the real boundary polygon(s),
+/// with spatial indexing, all-vertex Transverse Mercator bounds, antimeridian dual intervals,
+/// work-budget enforcement, and cancellation checkpoints (P0-01, P1-01, P1-02, P1-03).
+fn select_polygon_tiles_cancellable(
+    polys: &[BoundaryPolygon],
+    anchor_lat: f64,
+    anchor_lon: f64,
+    scale: ScaleMode,
+    max_tiles: usize,
+    cancel: Option<&AtomicBool>,
+) -> Result<PolygonTilePlan, String> {
+    let tile_span_m = 4000.0 * scale.divisor();
+    let mut min_lat = f64::INFINITY;
+    let mut max_lat = f64::NEG_INFINITY;
+    let mut min_lon = f64::INFINITY;
+    let mut max_lon = f64::NEG_INFINITY;
+    for p in polys {
+        min_lat = min_lat.min(p.min_lat);
+        max_lat = max_lat.max(p.max_lat);
+        min_lon = min_lon.min(p.min_lon);
+        max_lon = max_lon.max(p.max_lon);
+    }
+    let south = min_lat.clamp(-85.0, 84.9);
+    let north = max_lat.clamp(south + 1e-4, 85.0);
+    let west = min_lon.clamp(-180.0, 179.9);
+    let east = max_lon.clamp(west + 1e-4, 180.0);
+    let span_lon = (east - west).abs();
+
+    let proj = LocalProjector::new_for_span(south, west, span_lon);
+
+    // Project ALL polygon outer vertices + bbox corners/midpoints so curved Transverse Mercator
+    // southern edges never escape the grid bounds (P1-03)!
+    let mut min_px = f64::INFINITY;
+    let mut max_px = f64::NEG_INFINITY;
+    let mut min_py = f64::INFINITY;
+    let mut max_py = f64::NEG_INFINITY;
+    let mid_lon = (west + east) * 0.5;
+    let mid_lat = (south + north) * 0.5;
+    for &(lat, lon) in &[
+        (south, west),
+        (south, east),
+        (north, west),
+        (north, east),
+        (south, mid_lon),
+        (north, mid_lon),
+        (mid_lat, west),
+        (mid_lat, east),
+    ] {
+        let (px, py) = proj.project(lat, lon);
+        min_px = min_px.min(px);
+        max_px = max_px.max(px);
+        min_py = min_py.min(py);
+        max_py = max_py.max(py);
+    }
+    for p in polys {
+        for &[lon, lat] in &p.outer {
+            let (px, py) = proj.project(lat, lon);
+            min_px = min_px.min(px);
+            max_px = max_px.max(px);
+            min_py = min_py.min(py);
+            max_py = max_py.max(py);
+        }
+    }
+    let tx_grid_min = (min_px / tile_span_m).floor() as i32;
+    let tx_grid_max = (((max_px / tile_span_m).ceil() as i32) - 1).max(tx_grid_min);
+    let ty_grid_min = (min_py / tile_span_m).floor() as i32;
+    let ty_grid_max = (((max_py / tile_span_m).ceil() as i32) - 1).max(ty_grid_min);
+
+    let total_cols = i64::from(tx_grid_max) - i64::from(tx_grid_min) + 1;
+    let total_rows = i64::from(ty_grid_max) - i64::from(ty_grid_min) + 1;
+    let total_cells = total_cols.saturating_mul(total_rows);
+
+    let (ax, ay) = proj.project(anchor_lat.clamp(south, north), anchor_lon.clamp(west, east));
+    let anchor_tx = ((ax / tile_span_m).floor() as i32).clamp(tx_grid_min, tx_grid_max);
+    let anchor_ty = ((ay / tile_span_m).floor() as i32).clamp(ty_grid_min, ty_grid_max);
+
+    let budget = max_tiles.clamp(1, MAX_BUILD_TILES);
+    let spatial = BoundarySpatialIndex::new(polys, west, south, east, north);
+    let mut ops: usize = 0;
+    let total_poly_verts: usize = polys.iter().map(|p| p.total_ring_verts).sum();
+    let avg_verts = spatial.avg_bucket_verts().max(1);
+    let est_exact_ops = (total_cells.max(0) as u128)
+        .saturating_mul(avg_verts as u128)
+        .saturating_mul(5);
+    let use_exact =
+        total_cells <= MAX_PLANNER_EXACT_CELLS && est_exact_ops <= (MAX_PLANNER_OPS as u128 / 2);
+
+    let mut is_exact = use_exact;
+    let mut estimated_total_override: Option<usize> = None;
+    let mut matched: Vec<(i32, i32)> = Vec::new();
+    let mut stamps: Vec<u32> = vec![0; polys.len()];
+    let mut cur_stamp: u32 = 0;
+    let mut cells_scanned: usize = 0;
+
+    let mut test_cell = |tx: i32, ty: i32, ops: &mut usize| -> Result<bool, String> {
+        cells_scanned += 1;
+        if cells_scanned.is_multiple_of(256) && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err("Build cancelled by user".to_string());
+        }
+        if *ops > MAX_PLANNER_OPS {
+            return Err(
+                "Boundary geometry exceeded safe planning work budget; simplify the polygon or choose a coarser scale"
+                    .to_string(),
+            );
+        }
+        let intervals = cell_geo_intervals(&proj, tx, ty, tile_span_m);
+        for &[cs, cw, cn, ce] in &intervals {
+            cur_stamp = cur_stamp.wrapping_add(1);
+            if cur_stamp == 0 {
+                stamps.fill(0);
+                cur_stamp = 1;
+            }
+            if spatial.rect_intersects([cw, cs, ce, cn], &mut stamps, cur_stamp, ops, cancel)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    };
+
+    if use_exact {
+        for ty in ty_grid_min..=ty_grid_max {
+            for tx in tx_grid_min..=tx_grid_max {
+                if test_cell(tx, ty, &mut ops)? {
+                    matched.push((tx, ty));
+                }
+            }
+        }
+    } else {
+        // Anchor-windowed approximate path (NEW-P1-1): handles fine-scale large countries & high-vertex
+        // Nominatim borders (e.g. France 1:1, USA 1:10, 5k-15k vertex regions) in milliseconds while
+        // still enforcing MAX_PLANNER_OPS against adversarial full-budget overload (P0-B).
+        let samples: usize = if total_poly_verts > 8_000 {
+            8
+        } else if total_poly_verts > 2_000 {
+            16
+        } else {
+            32
+        };
+        let mut hits = 0usize;
+        for sy in 0..samples {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Err("Build cancelled by user".to_string());
+            }
+            let fy = (sy as f64 + 0.5) / samples as f64;
+            let lat = south + (north - south) * fy;
+            for sx in 0..samples {
+                let fx = (sx as f64 + 0.5) / samples as f64;
+                let lon = west + (east - west) * fx;
+                if point_in_boundary_polygons_counted(lon, lat, polys, &mut ops)? {
+                    hits += 1;
+                }
+            }
+        }
+        let ratio = (hits as f64 / (samples * samples) as f64).clamp(0.03, 1.0);
+        estimated_total_override =
+            Some(((total_cells as f64 * ratio).round() as usize).max(budget));
+
+        let half = ((budget as f64).sqrt().ceil() as i32 * 3).clamp(16, 128);
+        let x0 = (anchor_tx - half).max(tx_grid_min);
+        let x1 = (anchor_tx + half).min(tx_grid_max);
+        let y0 = (anchor_ty - half).max(ty_grid_min);
+        let y1 = (anchor_ty + half).min(ty_grid_max);
+        let max_r = (anchor_tx - x0)
+            .max(x1 - anchor_tx)
+            .max(anchor_ty - y0)
+            .max(y1 - anchor_ty)
+            .max(0);
+
+        let mut stop_ring: Option<i32> = None;
+        for r in 0..=max_r {
+            if r == 0 {
+                if anchor_tx >= x0
+                    && anchor_tx <= x1
+                    && anchor_ty >= y0
+                    && anchor_ty <= y1
+                    && test_cell(anchor_tx, anchor_ty, &mut ops)?
+                {
+                    matched.push((anchor_tx, anchor_ty));
+                }
+            } else {
+                let rx0 = (anchor_tx - r).max(x0);
+                let rx1 = (anchor_tx + r).min(x1);
+                let ry0 = (anchor_ty - r).max(y0);
+                let ry1 = (anchor_ty + r).min(y1);
+                if anchor_ty - r >= y0 {
+                    for tx in rx0..=rx1 {
+                        if test_cell(tx, anchor_ty - r, &mut ops)? {
+                            matched.push((tx, anchor_ty - r));
+                        }
+                    }
+                }
+                if anchor_ty + r <= y1 {
+                    for tx in rx0..=rx1 {
+                        if test_cell(tx, anchor_ty + r, &mut ops)? {
+                            matched.push((tx, anchor_ty + r));
+                        }
+                    }
+                }
+                let inner_y0 = (anchor_ty - r + 1).max(ry0);
+                let inner_y1 = (anchor_ty + r - 1).min(ry1);
+                if inner_y0 <= inner_y1 {
+                    if anchor_tx - r >= x0 {
+                        for ty in inner_y0..=inner_y1 {
+                            if test_cell(anchor_tx - r, ty, &mut ops)? {
+                                matched.push((anchor_tx - r, ty));
+                            }
+                        }
+                    }
+                    if anchor_tx + r <= x1 {
+                        for ty in inner_y0..=inner_y1 {
+                            if test_cell(anchor_tx + r, ty, &mut ops)? {
+                                matched.push((anchor_tx + r, ty));
+                            }
+                        }
+                    }
+                }
+            }
+            if matched.len() >= budget && stop_ring.is_none() {
+                stop_ring = Some(((r as f64) * 1.42).ceil() as i32);
+            }
+            if let Some(sr) = stop_ring
+                && r >= sr
+            {
+                break;
+            }
+        }
+    }
+
+    if matched.is_empty() {
+        // An empty-match fallback snap must NEVER claim exact coverage (P1-C)!
+        is_exact = false;
+        let mut best_pt = (anchor_lat.clamp(south, north), anchor_lon.clamp(west, east));
+        let mut best_d2 = f64::INFINITY;
+        for p in polys {
+            for &[lon, lat] in &p.outer {
+                let d2 = (lat - anchor_lat).powi(2) + (lon - anchor_lon).powi(2);
+                if d2 < best_d2 {
+                    best_d2 = d2;
+                    best_pt = (lat, lon);
+                }
+            }
+        }
+        let (bx, by) = proj.project(best_pt.0.clamp(south, north), best_pt.1.clamp(west, east));
+        let snap_tx = ((bx / tile_span_m).floor() as i32).clamp(tx_grid_min, tx_grid_max);
+        let snap_ty = ((by / tile_span_m).floor() as i32).clamp(ty_grid_min, ty_grid_max);
+        matched.push((snap_tx, snap_ty));
+    }
+
+    let total_land_tiles = estimated_total_override
+        .unwrap_or(matched.len())
+        .max(matched.len());
+    if matched.len() > budget {
+        matched.sort_by_key(|&(tx, ty)| {
+            let dx = i64::from(tx - anchor_tx);
+            let dy = i64::from(ty - anchor_ty);
+            (dx * dx + dy * dy, ty, tx)
+        });
+        matched.truncate(budget);
+    }
+    matched.sort_by_key(|&(tx, ty)| (ty, tx));
+
+    let mut preview_rects: Vec<[f64; 4]> = Vec::with_capacity(matched.len());
+    let mut preview_sectors: Vec<Vec<[f64; 4]>> = Vec::with_capacity(matched.len());
+    for &(tx, ty) in &matched {
+        let ivs = cell_geo_intervals(&proj, tx, ty, tile_span_m);
+        for &iv in &ivs {
+            preview_rects.push(iv);
+        }
+        preview_sectors.push(ivs);
+    }
+    let (query_bbox, query_bboxes) = aggregate_query_bboxes(&preview_rects);
+
+    Ok(PolygonTilePlan {
+        tile_ids: matched
+            .into_iter()
+            .map(|(tx, ty)| TileCoord { tx, ty }.to_id())
+            .collect(),
+        total_land_tiles,
+        is_exact,
+        proj_sw_lat: south,
+        proj_sw_lon: west,
+        proj_span_lon: span_lon,
+        query_bbox,
+        query_bboxes,
+        preview_rects,
+        preview_sectors,
+    })
+}
+
+#[cfg(test)]
+fn select_polygon_tiles(
+    polys: &[BoundaryPolygon],
+    anchor_lat: f64,
+    anchor_lon: f64,
+    scale: ScaleMode,
+    max_tiles: usize,
+) -> PolygonTilePlan {
+    select_polygon_tiles_cancellable(polys, anchor_lat, anchor_lon, scale, max_tiles, None)
+        .expect("select_polygon_tiles test fixture should fit within work budget")
+}
 
 fn validate_route_waypoints(waypoints: &[[f64; 2]]) -> Result<(), String> {
     if waypoints.len() < 2 {
@@ -575,6 +1972,294 @@ fn traverse_grid_supercover_dda(
     true
 }
 
+/// Unwraps adjacent ±circumference jumps across the ±180° antimeridian and aligns
+/// projected Web Mercator vectors (from Overpass or local `.osm.pbf`) into the exact
+/// planned IR tile X ranges so eastern (+179.9°E), western (-179.9°W), and dateline-crossing
+/// features all survive in their intended IR tiles (P1-B).
+fn align_wrapped_vectors_to_tiles(
+    vectors: &mut TileVectors,
+    landcover: &mut Vec<wf_sources::osm::LandcoverPolygon>,
+    tile_ids: &[String],
+    tile_span_m: f64,
+    circ: f64,
+) {
+    let mut planned_tx: Vec<i32> = tile_ids
+        .iter()
+        .filter_map(|tid| parse_tile_id(tid).map(|(tx, _)| tx))
+        .collect();
+    if planned_tx.is_empty() || !circ.is_finite() || circ <= 0.0 {
+        return;
+    }
+    planned_tx.sort_unstable();
+    planned_tx.dedup();
+
+    let overlaps_planned = |min_x: f64, max_x: f64| -> bool {
+        let tx_lo = (min_x / tile_span_m).floor() as i32;
+        let tx_hi = (max_x / tile_span_m).floor() as i32;
+        let idx = planned_tx.partition_point(|&t| t < tx_lo);
+        idx < planned_tx.len() && planned_tx[idx] <= tx_hi
+    };
+
+    let matching_shifts = |min_x: f64, max_x: f64| -> Vec<f64> {
+        let mut shifts = Vec::with_capacity(3);
+        for shift in [0.0, circ, -circ] {
+            if overlaps_planned(min_x + shift, max_x + shift) {
+                shifts.push(shift);
+            }
+        }
+        shifts
+    };
+
+    let unwrap_3d = |pts: &mut [[f64; 3]]| {
+        for i in 1..pts.len() {
+            while pts[i][0] - pts[i - 1][0] > circ * 0.5 {
+                pts[i][0] -= circ;
+            }
+            while pts[i][0] - pts[i - 1][0] < -circ * 0.5 {
+                pts[i][0] += circ;
+            }
+        }
+    };
+
+    let unwrap_2d = |pts: &mut [[f64; 2]]| {
+        for i in 1..pts.len() {
+            while pts[i][0] - pts[i - 1][0] > circ * 0.5 {
+                pts[i][0] -= circ;
+            }
+            while pts[i][0] - pts[i - 1][0] < -circ * 0.5 {
+                pts[i][0] += circ;
+            }
+        }
+    };
+
+    let mut extra_roads = Vec::new();
+    for r in &mut vectors.roads {
+        if r.points_xyz.is_empty() {
+            continue;
+        }
+        unwrap_3d(&mut r.points_xyz);
+        let min_x = r
+            .points_xyz
+            .iter()
+            .map(|p| p[0])
+            .fold(f64::INFINITY, f64::min);
+        let max_x = r
+            .points_xyz
+            .iter()
+            .map(|p| p[0])
+            .fold(f64::NEG_INFINITY, f64::max);
+        let shifts = matching_shifts(min_x, max_x);
+        if let Some(&s0) = shifts.first() {
+            for (si, &s) in shifts.iter().enumerate().skip(1) {
+                let mut dup = r.clone();
+                dup.id = mix_fragment_id(r.id, 777, si as i32, 0);
+                for pt in &mut dup.points_xyz {
+                    pt[0] += s;
+                }
+                extra_roads.push(dup);
+            }
+            if s0 != 0.0 {
+                for pt in &mut r.points_xyz {
+                    pt[0] += s0;
+                }
+            }
+        }
+    }
+    vectors.roads.extend(extra_roads);
+
+    let mut extra_rails = Vec::new();
+    for rail in &mut vectors.rails {
+        if rail.points_xyz.is_empty() {
+            continue;
+        }
+        unwrap_3d(&mut rail.points_xyz);
+        let min_x = rail
+            .points_xyz
+            .iter()
+            .map(|p| p[0])
+            .fold(f64::INFINITY, f64::min);
+        let max_x = rail
+            .points_xyz
+            .iter()
+            .map(|p| p[0])
+            .fold(f64::NEG_INFINITY, f64::max);
+        let shifts = matching_shifts(min_x, max_x);
+        if let Some(&s0) = shifts.first() {
+            for (si, &s) in shifts.iter().enumerate().skip(1) {
+                let mut dup = rail.clone();
+                dup.id = mix_fragment_id(rail.id, 778, si as i32, 0);
+                for pt in &mut dup.points_xyz {
+                    pt[0] += s;
+                }
+                extra_rails.push(dup);
+            }
+            if s0 != 0.0 {
+                for pt in &mut rail.points_xyz {
+                    pt[0] += s0;
+                }
+            }
+        }
+    }
+    vectors.rails.extend(extra_rails);
+
+    let mut extra_buildings = Vec::new();
+    for b in &mut vectors.buildings {
+        if b.footprint_xy.is_empty() {
+            continue;
+        }
+        unwrap_2d(&mut b.footprint_xy);
+        let min_x = b
+            .footprint_xy
+            .iter()
+            .map(|p| p[0])
+            .fold(f64::INFINITY, f64::min);
+        let max_x = b
+            .footprint_xy
+            .iter()
+            .map(|p| p[0])
+            .fold(f64::NEG_INFINITY, f64::max);
+        let shifts = matching_shifts(min_x, max_x);
+        if let Some(&s0) = shifts.first() {
+            for (si, &s) in shifts.iter().enumerate().skip(1) {
+                let mut dup = b.clone();
+                dup.id = mix_fragment_id(b.id, 779, si as i32, 0);
+                for pt in &mut dup.footprint_xy {
+                    pt[0] += s;
+                }
+                extra_buildings.push(dup);
+            }
+            if s0 != 0.0 {
+                for pt in &mut b.footprint_xy {
+                    pt[0] += s0;
+                }
+            }
+        }
+    }
+    vectors.buildings.extend(extra_buildings);
+
+    let mut extra_water = Vec::new();
+    for w in &mut vectors.water {
+        if w.points_xy.is_empty() {
+            continue;
+        }
+        unwrap_2d(&mut w.points_xy);
+        let min_x = w
+            .points_xy
+            .iter()
+            .map(|p| p[0])
+            .fold(f64::INFINITY, f64::min);
+        let max_x = w
+            .points_xy
+            .iter()
+            .map(|p| p[0])
+            .fold(f64::NEG_INFINITY, f64::max);
+        let shifts = matching_shifts(min_x, max_x);
+        if let Some(&s0) = shifts.first() {
+            for (si, &s) in shifts.iter().enumerate().skip(1) {
+                let mut dup = w.clone();
+                dup.id = mix_fragment_id(w.id, 780, si as i32, 0);
+                for pt in &mut dup.points_xy {
+                    pt[0] += s;
+                }
+                extra_water.push(dup);
+            }
+            if s0 != 0.0 {
+                for pt in &mut w.points_xy {
+                    pt[0] += s0;
+                }
+            }
+        }
+    }
+    vectors.water.extend(extra_water);
+
+    let mut extra_props = Vec::new();
+    for p in &mut vectors.props {
+        if p.points_xy.len() >= 2 {
+            unwrap_2d(&mut p.points_xy);
+            let min_x = p
+                .points_xy
+                .iter()
+                .map(|pt| pt[0])
+                .fold(f64::INFINITY, f64::min);
+            let max_x = p
+                .points_xy
+                .iter()
+                .map(|pt| pt[0])
+                .fold(f64::NEG_INFINITY, f64::max);
+            let shifts = matching_shifts(min_x, max_x);
+            if let Some(&s0) = shifts.first() {
+                for (si, &s) in shifts.iter().enumerate().skip(1) {
+                    let mut dup = p.clone();
+                    dup.id = mix_fragment_id(p.id, 781, si as i32, 0);
+                    for pt in &mut dup.points_xy {
+                        pt[0] += s;
+                    }
+                    let n = dup.points_xy.len() as f64;
+                    dup.x = dup.points_xy.iter().map(|pt| pt[0]).sum::<f64>() / n;
+                    extra_props.push(dup);
+                }
+                if s0 != 0.0 {
+                    for pt in &mut p.points_xy {
+                        pt[0] += s0;
+                    }
+                }
+                let n = p.points_xy.len() as f64;
+                p.x = p.points_xy.iter().map(|pt| pt[0]).sum::<f64>() / n;
+            }
+        } else if let Some(&s0) = matching_shifts(p.x, p.x).first()
+            && s0 != 0.0
+        {
+            p.x += s0;
+            for pt in &mut p.points_xy {
+                pt[0] += s0;
+            }
+        }
+    }
+    vectors.props.extend(extra_props);
+
+    for ea in &mut vectors.economy_admin {
+        if let Some(&s0) = matching_shifts(ea.x, ea.x).first()
+            && s0 != 0.0
+        {
+            ea.x += s0;
+        }
+    }
+
+    let mut extra_lc = Vec::new();
+    for lp in landcover.iter_mut() {
+        if lp.points_xy.is_empty() {
+            continue;
+        }
+        unwrap_2d(&mut lp.points_xy);
+        let min_x = lp
+            .points_xy
+            .iter()
+            .map(|pt| pt[0])
+            .fold(f64::INFINITY, f64::min);
+        let max_x = lp
+            .points_xy
+            .iter()
+            .map(|pt| pt[0])
+            .fold(f64::NEG_INFINITY, f64::max);
+        let shifts = matching_shifts(min_x, max_x);
+        if let Some(&s0) = shifts.first() {
+            for &s in shifts.iter().skip(1) {
+                let mut dup = lp.clone();
+                for pt in &mut dup.points_xy {
+                    pt[0] += s;
+                }
+                extra_lc.push(dup);
+            }
+            if s0 != 0.0 {
+                for pt in &mut lp.points_xy {
+                    pt[0] += s0;
+                }
+            }
+        }
+    }
+    landcover.extend(extra_lc);
+}
+
 /// Computes the exact ordered list of `(tx, ty)` corridor tiles intersected by a driving route
 /// polyline `[lat, lon][]` via Supercover Grid DDA, plus the tight `[south, west, north, east]`
 /// envelope of ONLY the selected (`taken`) corridor tiles (preventing huge PBF OOM on budgeted slices!).
@@ -629,7 +2314,7 @@ fn select_corridor_tiles(
         ordered.push((0, 0));
     }
     let total_corridor = ordered.len();
-    let budget = max_tiles.clamp(1, 64);
+    let budget = max_tiles.clamp(1, MAX_ROUTE_TILES);
     let mut taken: Vec<(i32, i32)> = if ordered.len() <= budget {
         ordered
     } else {
@@ -864,6 +2549,8 @@ pub fn build_router(state: AppState) -> Router {
     let mut router = Router::new()
         .route("/api/health", get(health))
         .route("/api/atlas/search", get(atlas_search))
+        .route("/api/atlas/boundary", get(atlas_boundary))
+        .route("/api/atlas/plan-sectors", post(atlas_plan_sectors))
         .route("/api/atlas/route", post(atlas_route))
         .route(
             "/api/sources/geofabrik/supported",
@@ -875,6 +2562,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/plugins/{id}/probe", post(probe_plugin))
         .route("/api/projects", get(list_projects).post(create_project))
         .route("/api/projects/{id}", delete(delete_project))
+        .route("/api/projects/{id}/boundary", get(get_project_boundary))
         .route("/api/projects/{id}/build", post(build_project))
         .route("/api/projects/{id}/cancel", post(cancel_project_build))
         .route("/api/projects/{id}/export", post(export_project))
@@ -958,22 +2646,195 @@ async fn health() -> Json<HealthResponse> {
     Json(HealthResponse { status: "ok" })
 }
 
+fn parse_validated_boundary_geom(item: &serde_json::Value) -> Option<serde_json::Value> {
+    let geom = item.get("geojson")?;
+    let gtype = geom.get("type").and_then(|v| v.as_str())?;
+    if gtype != "Polygon" && gtype != "MultiPolygon" {
+        return None;
+    }
+    if parse_boundary_polygons(geom).is_err() {
+        return None;
+    }
+    Some(geom.clone())
+}
+
+/// Explicit administrative scope classifier so parks, buildings, shops, and industrial
+/// sites are NEVER misclassified as municipal city boundaries (P1-H).
+fn classify_nominatim_scope(addresstype: &str, class: &str) -> Option<&'static str> {
+    match addresstype {
+        "continent" => Some("continent"),
+        "country" => Some("country"),
+        "state" | "region" | "province" | "county" | "state_district" | "territory" => {
+            Some("region")
+        }
+        "city" | "town" | "village" | "municipality" | "borough" | "suburb" | "city_district"
+        | "quarter" | "hamlet" | "island" | "archipelago" => Some("city"),
+        "administrative" if class == "boundary" => Some("city"),
+        _ => None,
+    }
+}
+
+fn score_boundary_candidate(
+    item: &serde_json::Value,
+    scope_hint: &str,
+    cc_hint: Option<&str>,
+    lat_hint: Option<f64>,
+    lon_hint: Option<f64>,
+) -> Option<(i32, AtlasSearchResult)> {
+    let geom = parse_validated_boundary_geom(item)?;
+    let display_name = item.get("display_name")?.as_str()?.to_string();
+    let name = item
+        .get("name")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            display_name
+                .split(',')
+                .next()
+                .unwrap_or(&display_name)
+                .trim()
+                .to_string()
+        });
+    let bb = item.get("boundingbox")?.as_array()?;
+    if bb.len() != 4 {
+        return None;
+    }
+    let south: f64 = bb[0].as_str()?.parse().ok()?;
+    let north: f64 = bb[1].as_str()?.parse().ok()?;
+    let west: f64 = bb[2].as_str()?.parse().ok()?;
+    let east: f64 = bb[3].as_str()?.parse().ok()?;
+    let lat: f64 = item.get("lat")?.as_str()?.parse().ok()?;
+    let lon: f64 = item.get("lon")?.as_str()?.parse().ok()?;
+    let addresstype = item
+        .get("addresstype")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let class = item
+        .get("class")
+        .or_else(|| item.get("category"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    // Reject non-administrative features (parks, buildings, industrial sites, POIs) cleanly (P1-H)
+    let scope = classify_nominatim_scope(addresstype, class)?.to_string();
+    let country_code = item
+        .get("address")
+        .and_then(|a| a.get("country_code"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| !s.is_empty());
+
+    // Enforce scope consistency when a scope hint was explicitly requested (P1-07)
+    let mut score: i32 = 0;
+    if !scope_hint.is_empty() {
+        if scope == scope_hint {
+            score += 100;
+        } else if scope_hint == "city"
+            && scope == "region"
+            && (north - south).abs() < 1.5
+            && (east - west).abs() < 2.0
+        {
+            // City-states & municipal regions (e.g. Berlin, Hamburg, Tokyo Prefecture, London)
+            score += 65;
+        } else {
+            return None;
+        }
+    }
+    if let Some(expected_cc) = cc_hint
+        && let Some(ref cand_cc) = country_code
+    {
+        if cand_cc.eq_ignore_ascii_case(expected_cc) {
+            score += 40;
+        } else {
+            return None;
+        }
+    }
+    if let (Some(hlat), Some(hlon)) = (lat_hint, lon_hint)
+        && hlat.is_finite()
+        && hlon.is_finite()
+    {
+        let dist_km = haversine_km(hlat, hlon, lat, lon);
+        if scope_hint == "city" && dist_km > 250.0 {
+            return None;
+        }
+        if scope_hint == "region" && dist_km > 1500.0 {
+            return None;
+        }
+        score += (50.0 - (dist_km / 40.0).min(50.0)).round() as i32;
+    }
+    if let Some(imp) = item.get("importance").and_then(|v| v.as_f64()) {
+        score += (imp.clamp(0.0, 1.0) * 15.0).round() as i32;
+    }
+    Some((
+        score,
+        AtlasSearchResult {
+            name,
+            display_name,
+            scope,
+            country_code,
+            bbox: [south, west, north, east],
+            center: [lat, lon],
+            geojson: Some(geom),
+        },
+    ))
+}
+
 async fn atlas_search(
     State(state): State<AppState>,
     Query(query): Query<AtlasSearchQuery>,
 ) -> Json<Vec<AtlasSearchResult>> {
     let q = query.q.trim();
-    if q.len() < 2 {
+    if q.len() < 2 || q.len() > 120 {
         return Json(Vec::new());
     }
     let cache = DiskCache::new(state.workspace_root.join("http_cache"));
-    let cache_key = q.to_lowercase();
+    let cache_key = format!("v3:{}", q.to_lowercase());
     if let Ok(Some(bytes)) = cache.get_bytes("nominatim", &cache_key)
         && let Ok(cached) = serde_json::from_slice::<Vec<AtlasSearchResult>>(&bytes)
     {
         return Json(cached);
     }
 
+    // Watch-based singleflight coalescing: followers never miss wakeups or depend on cache disk writes (P2-C)
+    let inflight_key = format!("search:{cache_key}");
+    let leader_or_waiter = {
+        let mut map = match inflight_boundary_lookups().lock() {
+            Ok(m) => m,
+            Err(_) => return Json(Vec::new()),
+        };
+        if let Some(existing_rx) = map.get(&inflight_key) {
+            Err(existing_rx.clone())
+        } else {
+            let (tx, rx) = tokio::sync::watch::channel::<Option<SingleflightOutcome>>(None);
+            map.insert(inflight_key.clone(), rx);
+            Ok(tx)
+        }
+    };
+    let mut inflight_guard = match leader_or_waiter {
+        Err(mut rx) => {
+            let outcome = tokio::time::timeout(
+                std::time::Duration::from_secs(14),
+                rx.wait_for(|v| v.is_some()),
+            )
+            .await;
+            if let Ok(Ok(guard)) = outcome
+                && let Some(Ok(bytes)) = guard.as_ref()
+                && let Ok(parsed) = serde_json::from_slice::<Vec<AtlasSearchResult>>(bytes)
+            {
+                return Json(parsed);
+            }
+            return Json(Vec::new());
+        }
+        Ok(tx) => InflightLookupGuard {
+            key: inflight_key,
+            tx,
+            published: false,
+        },
+    };
+
+    let Ok(_sem_permit) = boundary_lookup_semaphore().acquire_owned().await else {
+        return Json(Vec::new());
+    };
     let Ok(client) = reqwest::Client::builder()
         .user_agent(concat!(
             "WorldForge/",
@@ -1002,7 +2863,10 @@ async fn atlas_search(
         return Json(Vec::new());
     };
 
-    let Ok(items) = resp.json::<Vec<serde_json::Value>>().await else {
+    let Ok(raw_bytes) = read_response_bytes_bounded(resp, MAX_HTTP_BOUNDARY_BYTES).await else {
+        return Json(Vec::new());
+    };
+    let Ok(items) = serde_json::from_slice::<Vec<serde_json::Value>>(&raw_bytes) else {
         return Json(Vec::new());
     };
 
@@ -1037,20 +2901,25 @@ async fn atlas_search(
                 .get("addresstype")
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            let scope = match addresstype {
-                "continent" => "continent",
-                "country" => "country",
-                "state" | "region" | "province" | "county" => "region",
-                _ => "city",
-            }
-            .to_string();
+            let class = item
+                .get("class")
+                .or_else(|| item.get("category"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let admin_scope = classify_nominatim_scope(addresstype, class);
+            let scope = admin_scope.unwrap_or("city").to_string();
             let country_code = item
                 .get("address")
                 .and_then(|a| a.get("country_code"))
                 .and_then(|v| v.as_str())
                 .map(|s| s.trim().to_ascii_uppercase())
                 .filter(|s| !s.is_empty());
-            let geojson = item.get("geojson").cloned();
+            // Forward Polygon/MultiPolygon GeoJSON ONLY for genuine administrative places (P1-07/P1-H)
+            let geojson = if admin_scope.is_some() {
+                parse_validated_boundary_geom(&item)
+            } else {
+                None
+            };
             Some(AtlasSearchResult {
                 name,
                 display_name,
@@ -1065,8 +2934,266 @@ async fn atlas_search(
 
     if let Ok(bytes) = serde_json::to_vec(&results) {
         let _ = cache.put_bytes("nominatim", &cache_key, &bytes);
+        inflight_guard.publish(Ok(bytes));
     }
     Json(results)
+}
+
+async fn atlas_boundary(
+    State(state): State<AppState>,
+    Query(query): Query<AtlasBoundaryQuery>,
+) -> Result<Json<AtlasSearchResult>, (StatusCode, Json<PluginEvent>)> {
+    let q = query.q.trim();
+    if q.len() < 2 || q.len() > 120 {
+        return Err(json_err(
+            StatusCode::BAD_REQUEST,
+            "Boundary query must be between 2 and 120 characters",
+        ));
+    }
+    let cc = query
+        .country_code
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| s.len() == 2 && s.bytes().all(|b| b.is_ascii_alphabetic()));
+    let scope_hint = query
+        .scope
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| matches!(s.as_str(), "continent" | "country" | "region" | "city"))
+        .unwrap_or_default();
+    let lat_hint = query
+        .lat
+        .filter(|v| v.is_finite() && (-85.0..=85.0).contains(v));
+    let lon_hint = query
+        .lon
+        .filter(|v| v.is_finite() && (-180.0..=180.0).contains(v));
+
+    let cache = DiskCache::new(state.workspace_root.join("http_cache"));
+    let cache_key = format!(
+        "v3:{}:{}:{}:{}:{}",
+        q.to_lowercase(),
+        scope_hint,
+        cc.as_deref().unwrap_or(""),
+        lat_hint.map(|v| format!("{v:.2}")).unwrap_or_default(),
+        lon_hint.map(|v| format!("{v:.2}")).unwrap_or_default(),
+    );
+    if let Ok(Some(bytes)) = cache.get_bytes("nominatim_boundary", &cache_key)
+        && let Ok(cached) = serde_json::from_slice::<AtlasSearchResult>(&bytes)
+    {
+        return Ok(Json(cached));
+    }
+
+    // Watch-based singleflight coalescing with exact status/error propagation (P2-C, P1-10)
+    let inflight_key = format!("boundary:{cache_key}");
+    let leader_or_waiter = {
+        let mut map = inflight_boundary_lookups()
+            .lock()
+            .map_err(|_| json_err(StatusCode::INTERNAL_SERVER_ERROR, "Lookup lock poisoned"))?;
+        if let Some(existing_rx) = map.get(&inflight_key) {
+            Err(existing_rx.clone())
+        } else {
+            let (tx, rx) = tokio::sync::watch::channel::<Option<SingleflightOutcome>>(None);
+            map.insert(inflight_key.clone(), rx);
+            Ok(tx)
+        }
+    };
+    let mut inflight_guard = match leader_or_waiter {
+        Err(mut rx) => {
+            let waited = tokio::time::timeout(
+                std::time::Duration::from_secs(14),
+                rx.wait_for(|v| v.is_some()),
+            )
+            .await;
+            return match waited {
+                Ok(Ok(guard)) => match guard.as_ref() {
+                    Some(Ok(bytes)) => {
+                        let parsed: AtlasSearchResult =
+                            serde_json::from_slice(bytes).map_err(|_| {
+                                json_err(
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    "Invalid coalesced boundary payload",
+                                )
+                            })?;
+                        Ok(Json(parsed))
+                    }
+                    Some(Err((code, msg))) => Err(json_err(
+                        StatusCode::from_u16(*code).unwrap_or(StatusCode::BAD_GATEWAY),
+                        msg.clone(),
+                    )),
+                    None => Err(json_err(
+                        StatusCode::BAD_GATEWAY,
+                        "Coalesced boundary lookup produced no outcome",
+                    )),
+                },
+                _ => Err(json_err(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "Coalesced boundary lookup timed out",
+                )),
+            };
+        }
+        Ok(tx) => InflightLookupGuard {
+            key: inflight_key,
+            tx,
+            published: false,
+        },
+    };
+
+    let _sem_permit = boundary_lookup_semaphore()
+        .acquire_owned()
+        .await
+        .map_err(|_| {
+            let msg = "Boundary lookup limiter closed".to_string();
+            inflight_guard.publish(Err((StatusCode::SERVICE_UNAVAILABLE.as_u16(), msg.clone())));
+            json_err(StatusCode::SERVICE_UNAVAILABLE, msg)
+        })?;
+
+    let client = reqwest::Client::builder()
+        .user_agent(concat!(
+            "WorldForge/",
+            env!("CARGO_PKG_VERSION"),
+            " (+https://github.com/legendary-cookie/worldforge)"
+        ))
+        .timeout(std::time::Duration::from_secs(12))
+        .build()
+        .map_err(|_| {
+            let msg = "HTTP client error".to_string();
+            inflight_guard.publish(Err((
+                StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
+                msg.clone(),
+            )));
+            json_err(StatusCode::INTERNAL_SERVER_ERROR, msg)
+        })?;
+
+    let mut params: Vec<(&str, String)> = vec![
+        ("format", "jsonv2".to_string()),
+        ("addressdetails", "1".to_string()),
+        ("polygon_geojson", "1".to_string()),
+        ("polygon_threshold", "0.004".to_string()),
+        ("limit", "8".to_string()),
+        ("q", q.to_string()),
+    ];
+    if let Some(ref code) = cc {
+        params.push(("countrycodes", code.clone()));
+    }
+
+    let resp = client
+        .get("https://nominatim.openstreetmap.org/search")
+        .query(&params)
+        .send()
+        .await
+        .map_err(|_| {
+            let msg = "Boundary lookup unavailable".to_string();
+            inflight_guard.publish(Err((StatusCode::BAD_GATEWAY.as_u16(), msg.clone())));
+            json_err(StatusCode::BAD_GATEWAY, msg)
+        })?;
+
+    let raw_bytes = read_response_bytes_bounded(resp, MAX_HTTP_BOUNDARY_BYTES)
+        .await
+        .map_err(|msg| {
+            inflight_guard.publish(Err((StatusCode::BAD_GATEWAY.as_u16(), msg.clone())));
+            json_err(StatusCode::BAD_GATEWAY, msg)
+        })?;
+
+    let items = serde_json::from_slice::<Vec<serde_json::Value>>(&raw_bytes).map_err(|_| {
+        let msg = "Invalid boundary response".to_string();
+        inflight_guard.publish(Err((StatusCode::BAD_GATEWAY.as_u16(), msg.clone())));
+        json_err(StatusCode::BAD_GATEWAY, msg)
+    })?;
+
+    let picked = items
+        .iter()
+        .filter_map(|item| {
+            score_boundary_candidate(item, &scope_hint, cc.as_deref(), lat_hint, lon_hint)
+        })
+        .max_by_key(|(score, _)| *score)
+        .map(|(_, res)| res);
+
+    let Some(result) = picked else {
+        let msg = format!("No administrative polygon boundary matching scope found for '{q}'");
+        inflight_guard.publish(Err((StatusCode::NOT_FOUND.as_u16(), msg.clone())));
+        return Err(json_err(StatusCode::NOT_FOUND, msg));
+    };
+
+    if let Ok(bytes) = serde_json::to_vec(&result) {
+        let _ = cache.put_bytes("nominatim_boundary", &cache_key, &bytes);
+        inflight_guard.publish(Ok(bytes));
+    }
+    Ok(Json(result))
+}
+
+/// Authoritative Rust sector planner endpoint so Studio UI matches backend exact counts,
+/// Transverse Mercator projection, and antimeridian splits 1:1 (P1-01, P1-02, P1-03, P2-F).
+async fn atlas_plan_sectors(
+    Json(req): Json<AtlasPlanSectorsRequest>,
+) -> Result<Json<AtlasPlanSectorsResponse>, (StatusCode, Json<PluginEvent>)> {
+    if !req.anchor_lat.is_finite()
+        || !req.anchor_lon.is_finite()
+        || !(-85.0512..=85.0512).contains(&req.anchor_lat)
+        || !(-180.0..=180.0).contains(&req.anchor_lon)
+    {
+        return Err(json_err(
+            StatusCode::BAD_REQUEST,
+            "Invalid anchor_lat / anchor_lon coordinates",
+        ));
+    }
+    let polys = parse_boundary_polygons(&req.boundary_geojson)
+        .map_err(|msg| json_err(StatusCode::BAD_REQUEST, msg))?;
+    let max_tiles = req
+        .max_tiles
+        .unwrap_or(MAX_BUILD_TILES)
+        .clamp(1, MAX_BUILD_TILES);
+    let anchor_lat = req.anchor_lat;
+    let anchor_lon = req.anchor_lon;
+    let scale = req.scale;
+
+    let plan = spawn_preview_blocking(
+        planner_semaphore(),
+        "Sector planner worker panicked",
+        move || {
+            select_polygon_tiles_cancellable(&polys, anchor_lat, anchor_lon, scale, max_tiles, None)
+                .map_err(|msg| json_err(StatusCode::UNPROCESSABLE_ENTITY, msg))
+        },
+    )
+    .await?;
+
+    Ok(Json(AtlasPlanSectorsResponse {
+        total_land_tiles: plan.total_land_tiles,
+        selected_tiles: plan.tile_ids.len(),
+        is_exact: plan.is_exact,
+        tile_ids: plan.tile_ids,
+        preview_rects: plan.preview_rects,
+        preview_sectors: plan.preview_sectors,
+        query_bbox: plan.query_bbox,
+        query_bboxes: plan.query_bboxes,
+    }))
+}
+
+async fn get_project_boundary(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<PluginEvent>)> {
+    if !is_safe_segment(&id) {
+        return Err(json_err(StatusCode::BAD_REQUEST, "Invalid project id"));
+    }
+    let proj_dir = state.workspace_root.join("projects").join(&id);
+    let boundary_path = proj_dir.join("boundary.geojson");
+    let meta = std::fs::symlink_metadata(&boundary_path).map_err(|_| {
+        json_err(
+            StatusCode::NOT_FOUND,
+            format!("No saved boundary geometry for project '{id}'"),
+        )
+    })?;
+    if !meta.is_file() || meta.len() > (16 * 1024 * 1024) {
+        return Err(json_err(
+            StatusCode::BAD_REQUEST,
+            "Invalid boundary sidecar file",
+        ));
+    }
+    let raw = std::fs::read_to_string(&boundary_path)
+        .map_err(|_| json_err(StatusCode::INTERNAL_SERVER_ERROR, "Failed to read boundary"))?;
+    let val: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|_| json_err(StatusCode::INTERNAL_SERVER_ERROR, "Corrupt boundary JSON"))?;
+    Ok(Json(val))
 }
 
 async fn atlas_route(
@@ -1088,7 +3215,7 @@ async fn atlas_route(
         ));
     }
 
-    let max_tiles = req.max_tiles.unwrap_or(8).clamp(1, 64);
+    let max_tiles = req.max_tiles.unwrap_or(8).clamp(1, MAX_ROUTE_TILES);
     let cache = DiskCache::new(state.workspace_root.join("http_cache"));
     let cache_key = format!(
         "v1:{:.4},{:.4}->{:.4},{:.4}",
@@ -1394,6 +3521,45 @@ async fn list_projects(State(state): State<AppState>) -> Json<Vec<ProjectSummary
             .as_ref()
             .and_then(|m| m.get("max_tiles").and_then(|v| v.as_u64()))
             .map(|n| n as usize);
+        let sidecar_exists = proj_dir.join("boundary.geojson").is_file();
+        let expected_has_boundary = meta
+            .as_ref()
+            .and_then(|m| m.get("has_boundary").and_then(|v| v.as_bool()))
+            .unwrap_or(false);
+        let has_boundary = expected_has_boundary || sidecar_exists;
+        let boundary_missing = expected_has_boundary && !sidecar_exists;
+        let clip_to_boundary = meta
+            .as_ref()
+            .and_then(|m| m.get("clip_to_boundary").and_then(|v| v.as_bool()));
+        let offline_demo = meta
+            .as_ref()
+            .and_then(|m| m.get("offline_demo").and_then(|v| v.as_bool()));
+        let pbf_path = meta
+            .as_ref()
+            .and_then(|m| m.get("pbf_path").and_then(|v| v.as_str()))
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string);
+        let selection_bbox = meta.as_ref().and_then(|m| {
+            let arr = m.get("selection_bbox")?.as_array()?;
+            if arr.len() == 4 {
+                Some([
+                    arr[0].as_f64()?,
+                    arr[1].as_f64()?,
+                    arr[2].as_f64()?,
+                    arr[3].as_f64()?,
+                ])
+            } else {
+                None
+            }
+        });
+        let selection_center = meta.as_ref().and_then(|m| {
+            let arr = m.get("selection_center")?.as_array()?;
+            if arr.len() == 2 {
+                Some([arr[0].as_f64()?, arr[1].as_f64()?])
+            } else {
+                None
+            }
+        });
         out.push(ProjectSummary {
             id,
             selection_name,
@@ -1413,6 +3579,13 @@ async fn list_projects(State(state): State<AppState>) -> Json<Vec<ProjectSummary
             spawn_label,
             route_waypoints,
             max_tiles: saved_max_tiles,
+            has_boundary,
+            boundary_missing,
+            clip_to_boundary,
+            offline_demo,
+            pbf_path,
+            selection_bbox,
+            selection_center,
         });
     }
     out.sort_by_key(|a| std::cmp::Reverse(a.updated_at_unix));
@@ -1585,6 +3758,28 @@ async fn build_project(
         key: lock_key,
     };
 
+    // Global build concurrency cap (2 active builds max) so heavy planet/boundary builds never starve CPU/RAM (P0-01)
+    let global_build_permit = global_build_semaphore()
+        .acquire_owned()
+        .await
+        .map_err(|_| {
+            json_err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Build concurrency limiter closed",
+            )
+        })?;
+
+    // Shared lease holds BOTH per-project lock AND global build semaphore permit across EVERY
+    // spawn_blocking worker (planner, PBF, DEM, compile) so disconnected clients cannot leak permits (P0-C)!
+    let build_lease = Arc::new(BuildSlotLease {
+        _project: build_guard,
+        _global: global_build_permit,
+    });
+
+    if cancel_flag.load(Ordering::Relaxed) {
+        return Err(json_err(StatusCode::CONFLICT, "Build cancelled by user"));
+    }
+
     emit_progress(
         &state.progress_tx,
         &id,
@@ -1594,6 +3789,30 @@ async fn build_project(
         &format!("Starting build for {id}"),
     );
 
+    // Validate home pin coordinates early before planning/fetching (P1-08)
+    let spawn_coords: Option<(f64, f64)> = match (req.spawn_lat, req.spawn_lon) {
+        (Some(slat), Some(slon)) => {
+            if !slat.is_finite()
+                || !slon.is_finite()
+                || !(-85.0..=85.0).contains(&slat)
+                || !(-180.0..=180.0).contains(&slon)
+            {
+                return Err(json_err(
+                    StatusCode::BAD_REQUEST,
+                    "Invalid home spawn coordinates (must be finite lat in [-85, 85], lon in [-180, 180])",
+                ));
+            }
+            Some((slat, slon))
+        }
+        (None, None) => None,
+        _ => {
+            return Err(json_err(
+                StatusCode::BAD_REQUEST,
+                "Both spawn_lat and spawn_lon must be provided together",
+            ));
+        }
+    };
+
     let ir_root = state
         .workspace_root
         .join("projects")
@@ -1601,7 +3820,25 @@ async fn build_project(
         .join("ir/v1");
     let tiles_root = ir_root.join("tiles");
 
-    let max_tiles = req.max_tiles.unwrap_or(4).clamp(1, 64);
+    let max_tiles = req.max_tiles.unwrap_or(4).clamp(1, MAX_BUILD_TILES);
+    let boundary_polys = match req.boundary_geojson.as_ref() {
+        Some(val) => Some(
+            parse_boundary_polygons(val).map_err(|msg| json_err(StatusCode::BAD_REQUEST, msg))?,
+        ),
+        None => None,
+    };
+    let clip_to_boundary = boundary_polys.is_some() && req.clip_to_boundary.unwrap_or(true);
+
+    // Early polygon-membership validation for Home Pin (rejects ocean gaps, outside neighbors & holes BEFORE fetching!)
+    if let (Some((slat, slon)), Some(polys)) = (spawn_coords, boundary_polys.as_deref())
+        && !point_in_boundary_polygons(slon, slat, polys)
+    {
+        return Err(json_err(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Pinned home spawn coordinates fall outside the selected boundary polygon (or inside a hole/ocean gap). Move the pin inside the boundary or clear it.",
+        ));
+    }
+
     let corridor_plan = match req.route_waypoints.as_deref() {
         Some(wps) => Some(
             select_corridor_tiles(wps, req.scale, max_tiles)
@@ -1610,9 +3847,55 @@ async fn build_project(
         None => None,
     };
     let is_corridor_build = corridor_plan.is_some();
+    let anchor_lat_plan = spawn_coords.map(|c| c.0).unwrap_or(req.origin_lat);
+    let anchor_lon_plan = spawn_coords.map(|c| c.1).unwrap_or(req.origin_lon);
+
+    // Run polygon tile planning on a blocking worker holding build_lease with cancellation + work budget (P0-01/P0-C)
+    let polygon_plan = if corridor_plan.is_none()
+        && let Some(polys_for_plan) = boundary_polys.clone()
+    {
+        let cancel_plan = cancel_flag.clone();
+        let scale_plan = req.scale;
+        let lease_plan = build_lease.clone();
+        let plan = tokio::task::spawn_blocking(move || {
+            let _lease = lease_plan;
+            select_polygon_tiles_cancellable(
+                &polys_for_plan,
+                anchor_lat_plan,
+                anchor_lon_plan,
+                scale_plan,
+                max_tiles,
+                Some(&cancel_plan),
+            )
+        })
+        .await
+        .map_err(|_| {
+            json_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Polygon planner panicked",
+            )
+        })?
+        .map_err(|msg| {
+            if cancel_flag.load(Ordering::Relaxed) {
+                json_err(StatusCode::CONFLICT, msg)
+            } else {
+                json_err(StatusCode::UNPROCESSABLE_ENTITY, msg)
+            }
+        })?;
+        Some(plan)
+    } else {
+        None
+    };
+
     let (tile_ids, total_estimated_tiles, corridor_bbox) =
         if let Some((c_ids, c_total, c_bbox)) = corridor_plan {
             (c_ids, c_total, Some(c_bbox))
+        } else if let Some(ref p_plan) = polygon_plan {
+            (
+                p_plan.tile_ids.clone(),
+                p_plan.total_land_tiles,
+                Some(p_plan.query_bbox),
+            )
         } else if let Some([south, west, north, east]) = req.bbox {
             let lat_mid = (south + north) * 0.5;
             let width_m = ((east - west).abs() * 111_320.0 * lat_mid.to_radians().cos().max(0.1))
@@ -1636,21 +3919,190 @@ async fn build_project(
             (vec!["t+0000+0000".to_string()], 1, None)
         };
 
+    // Guard public Overpass API against >64 sequential live tile downloads; Local PBF & Offline Demo
+    // scale cleanly all the way up to 4,096 sectors (including 100% full Planet Earth builds!).
+    let has_local_pbf = req
+        .pbf_path
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    if !req.offline_demo && !has_local_pbf && tile_ids.len() > MAX_LIVE_OVERPASS_TILES {
+        return Err(json_err(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "Live Overpass streaming supports up to {MAX_LIVE_OVERPASS_TILES} sectors per build (requested {} sectors). Select a Local .osm.pbf extract (Geofabrik/Planet) or Offline Demo Mode for full country, continental, or Planet Earth builds.",
+                tile_ids.len()
+            ),
+        ));
+    }
+
+    // Unified world projector & tile index bounds shared by BOTH live and offline_demo paths (P1-08, P1-09)
+    let tile_span_m = 4000.0 * req.scale.divisor();
+    let parsed_tile_coords: Vec<(i32, i32)> =
+        tile_ids.iter().filter_map(|t| parse_tile_id(t)).collect();
+    let max_tx = parsed_tile_coords
+        .iter()
+        .map(|&(tx, _)| tx)
+        .max()
+        .unwrap_or(0);
+    let max_ty = parsed_tile_coords
+        .iter()
+        .map(|&(_, ty)| ty)
+        .max()
+        .unwrap_or(0);
+    let min_tx = parsed_tile_coords
+        .iter()
+        .map(|&(tx, _)| tx)
+        .min()
+        .unwrap_or(0);
+    let min_ty = parsed_tile_coords
+        .iter()
+        .map(|&(_, ty)| ty)
+        .min()
+        .unwrap_or(0);
+    let side_cols = (max_tx - min_tx + 1).max(1);
+    let side_rows = (max_ty - min_ty + 1).max(1);
+
+    let total_span_lat = (f64::from(side_rows) * tile_span_m) / 111_320.0;
+    let total_span_lon = (f64::from(side_cols) * tile_span_m)
+        / (111_320.0 * anchor_lat_plan.to_radians().cos().max(0.1));
+
+    let (
+        south,
+        west,
+        north,
+        east,
+        proj,
+        query_bboxes,
+        built_proj_sw,
+        built_projection_span_lon,
+        built_bbox,
+    ) = if let Some(ref p_plan) = polygon_plan {
+        let proj = LocalProjector::new_for_span(
+            p_plan.proj_sw_lat,
+            p_plan.proj_sw_lon,
+            p_plan.proj_span_lon,
+        );
+        (
+            p_plan.query_bbox[0],
+            p_plan.query_bbox[1],
+            p_plan.query_bbox[2],
+            p_plan.query_bbox[3],
+            proj,
+            p_plan.query_bboxes.clone(),
+            Some((p_plan.proj_sw_lat, p_plan.proj_sw_lon)),
+            Some(p_plan.proj_span_lon),
+            Some(p_plan.query_bbox),
+        )
+    } else {
+        let (s_orig, w_orig) = if let Some([cs, cw, _, _]) = corridor_bbox {
+            (cs.clamp(-85.0, 85.0), cw.clamp(-180.0, 180.0))
+        } else if let Some([bs, bw, bn, be]) = req.bbox
+            && (bn - bs).abs() <= total_span_lat * 1.15
+            && (be - bw).abs() <= total_span_lon * 1.15
+        {
+            (bs.clamp(-85.0, 85.0), bw.clamp(-180.0, 180.0))
+        } else {
+            (
+                (anchor_lat_plan - total_span_lat * 0.5).clamp(-85.0, 85.0),
+                (anchor_lon_plan - total_span_lon * 0.5).clamp(-180.0, 180.0),
+            )
+        };
+        let span_lon_deg = corridor_bbox
+            .or(req.bbox)
+            .map(|[_, bw, _, be]| (be - bw).abs())
+            .unwrap_or(total_span_lon);
+        let proj = LocalProjector::new_for_span(s_orig, w_orig, span_lon_deg);
+        let (proj_north, proj_east) = proj.unproject(
+            f64::from(max_tx + 1) * tile_span_m,
+            f64::from(max_ty + 1) * tile_span_m,
+        );
+        let (n_orig, e_orig) = if let Some([_, _, cn, ce]) = corridor_bbox {
+            (
+                proj_north.max(cn).clamp(s_orig + 1e-4, 85.0),
+                proj_east.max(ce).clamp(w_orig + 1e-4, 180.0),
+            )
+        } else if let Some([_bs, _bw, bn, be]) = req.bbox {
+            (
+                proj_north.min(bn).clamp(s_orig + 1e-4, 85.0),
+                proj_east.min(be).clamp(w_orig + 1e-4, 180.0),
+            )
+        } else {
+            (
+                proj_north.clamp(s_orig + 1e-4, 85.0),
+                proj_east.clamp(w_orig + 1e-4, 180.0),
+            )
+        };
+        let bb = [s_orig, w_orig, n_orig, e_orig];
+        (
+            s_orig,
+            w_orig,
+            n_orig,
+            e_orig,
+            proj,
+            vec![bb],
+            Some((s_orig, w_orig)),
+            Some(span_lon_deg),
+            Some(bb),
+        )
+    };
+
+    // Resolve exact home-spawn tile + unscaled tile-local (lx, lz) BEFORE any OSM/PBF/DEM work (P1-08)
+    let tile_id_set: HashSet<&str> = tile_ids.iter().map(String::as_str).collect();
+    let resolved_home_spawn: Option<(String, f64, f64)> = if let Some((slat, slon)) = spawn_coords {
+        let (sx_w, sy_w) = proj.project(slat, slon);
+        let max_world_x = f64::from(max_tx + 1) * tile_span_m;
+        let max_world_y = f64::from(max_ty + 1) * tile_span_m;
+        let adj_x = if (sx_w - max_world_x).abs() < 1e-3 {
+            max_world_x - 1e-3
+        } else {
+            sx_w
+        };
+        let adj_y = if (sy_w - max_world_y).abs() < 1e-3 {
+            max_world_y - 1e-3
+        } else {
+            sy_w
+        };
+        let s_tx = (adj_x / tile_span_m).floor() as i32;
+        let s_ty = (adj_y / tile_span_m).floor() as i32;
+        let target_tid = TileCoord { tx: s_tx, ty: s_ty }.to_id();
+        if !tile_id_set.contains(target_tid.as_str()) {
+            return Err(json_err(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Pinned home spawn coordinates fall outside the generated tile area. Clear the pin or increase the sector budget.",
+            ));
+        }
+        let min_x = f64::from(s_tx) * tile_span_m;
+        let min_y = f64::from(s_ty) * tile_span_m;
+        let margin = (8.0 * req.scale.divisor()).min(tile_span_m * 0.25);
+        let lx = (adj_x - min_x).clamp(margin, tile_span_m - margin);
+        let lz = (tile_span_m - (adj_y - min_y)).clamp(margin, tile_span_m - margin);
+        Some((target_tid, lx, lz))
+    } else {
+        None
+    };
+
     let selection_name = req.selection_name.clone().unwrap_or_else(|| id.clone());
-    let dem_res: u32 = match req.preset {
-        DataPreset::Fast => 64,
-        DataPreset::Balanced => 96,
-        DataPreset::Ultra => 128,
+    let dem_res: u32 = if tile_ids.len() > 256 {
+        32
+    } else if tile_ids.len() > 64 {
+        48
+    } else {
+        match req.preset {
+            DataPreset::Fast => 64,
+            DataPreset::Balanced => 96,
+            DataPreset::Ultra => 128,
+        }
     };
 
     let mut used_live_osm = false;
     let mut used_live_terrarium = false;
     let mut used_live_copernicus = false;
     let mut used_osm_landcover = false;
+    let mut total_dem_samples: usize = 0;
+    let mut fallback_dem_samples: usize = 0;
+    let mut dem_budget_exhausted = false;
     let mut fallback_reason: Option<String> = None;
     let mut failed_tiles: Vec<String> = Vec::new();
-    let mut built_bbox: Option<[f64; 4]> = req.bbox;
-    let mut built_projection_span_lon: Option<f64> = None;
     let inputs: Vec<TileInput> = if req.offline_demo {
         emit_progress(
             &state.progress_tx,
@@ -1680,7 +4132,9 @@ async fn build_project(
                 for b in &mut vecs.buildings {
                     b.id += id_base;
                 }
-                if tile_idx == 0 && req.spawn_lat.is_some() && req.spawn_lon.is_some() {
+                if let Some((ref target_tid, lx, lz)) = resolved_home_spawn
+                    && target_tid == tid
+                {
                     let label = req
                         .spawn_label
                         .as_deref()
@@ -1689,12 +4143,20 @@ async fn build_project(
                         .chars()
                         .take(40)
                         .collect::<String>();
+                    let ly = sample_grid_elev(
+                        &base_rasters.elevation_m,
+                        base_rasters.width,
+                        base_rasters.height,
+                        tile_span_m,
+                        lx,
+                        lz,
+                    );
                     vecs.props.push(wf_ir::schema::PropFeature {
                         id: (5u64 << 60) | 1,
                         kind: "user_home_spawn".to_string(),
-                        x: 2000.0,
-                        y: 12.0,
-                        z: 2000.0,
+                        x: lx,
+                        y: ly,
+                        z: lz,
                         heading_rad: 0.0,
                         subkind: if label.is_empty() {
                             "My Home".to_string()
@@ -1713,11 +4175,8 @@ async fn build_project(
             })
             .collect()
     } else {
-        let terrarium_zoom = if req.preset == DataPreset::Ultra {
-            13
-        } else {
-            12
-        };
+        let terrarium_zoom =
+            select_terrarium_zoom(req.scale.divisor(), req.preset == DataPreset::Ultra);
         emit_progress(
             &state.progress_tx,
             &id,
@@ -1729,80 +4188,16 @@ async fn build_project(
             ),
         );
         let cache = DiskCache::new(state.workspace_root.join("http_cache"));
-        let tile_span_m = 4000.0 * req.scale.divisor();
-        let side_cols = tile_ids
-            .iter()
-            .filter_map(|t| t.get(1..6).and_then(|s| s.parse::<i32>().ok()))
-            .max()
-            .unwrap_or(0)
-            + 1;
-        let side_rows = tile_ids
-            .iter()
-            .filter_map(|t| t.get(6..11).and_then(|s| s.parse::<i32>().ok()))
-            .max()
-            .unwrap_or(0)
-            + 1;
-
-        let total_span_lat = (f64::from(side_rows) * tile_span_m) / 111_320.0;
-        let anchor_lat = req
-            .spawn_lat
-            .filter(|v| v.is_finite())
-            .unwrap_or(req.origin_lat);
-        let anchor_lon = req
-            .spawn_lon
-            .filter(|v| v.is_finite())
-            .unwrap_or(req.origin_lon);
-        let total_span_lon = (f64::from(side_cols) * tile_span_m)
-            / (111_320.0 * anchor_lat.to_radians().cos().max(0.1));
-        let (south, west) = if let Some([cs, cw, _, _]) = corridor_bbox {
-            (cs.clamp(-85.0, 85.0), cw.clamp(-180.0, 180.0))
-        } else if let Some([bs, bw, bn, be]) = req.bbox
-            && (bn - bs).abs() <= total_span_lat * 1.15
-            && (be - bw).abs() <= total_span_lon * 1.15
-        {
-            (bs.clamp(-85.0, 85.0), bw.clamp(-180.0, 180.0))
-        } else {
-            // Center the max_tiles slice on the pinned home coordinates (when provided) so
-            // a pin near the edge of a large city is always covered by the generated tiles!
-            (
-                (anchor_lat - total_span_lat * 0.5).clamp(-85.0, 85.0),
-                (anchor_lon - total_span_lon * 0.5).clamp(-180.0, 180.0),
-            )
-        };
-
-        let span_lon_deg = corridor_bbox
-            .or(req.bbox)
-            .map(|[_, bw, _, be]| (be - bw).abs())
-            .unwrap_or(total_span_lon);
-        built_projection_span_lon = Some(span_lon_deg);
-        let proj = LocalProjector::new_for_span(south, west, span_lon_deg);
-        let (proj_north, proj_east) = proj.unproject(
-            f64::from(side_cols) * tile_span_m,
-            f64::from(side_rows) * tile_span_m,
-        );
-        let (north, east) = if let Some([_, _, cn, ce]) = corridor_bbox {
-            (
-                proj_north.max(cn).clamp(south + 1e-4, 85.0),
-                proj_east.max(ce).clamp(west + 1e-4, 180.0),
-            )
-        } else if let Some([_bs, _bw, bn, be]) = req.bbox {
-            (
-                proj_north.min(bn).clamp(south + 1e-4, 85.0),
-                proj_east.min(be).clamp(west + 1e-4, 180.0),
-            )
-        } else {
-            (
-                proj_north.clamp(south + 1e-4, 85.0),
-                proj_east.clamp(west + 1e-4, 180.0),
-            )
-        };
-        built_bbox = Some([south, west, north, east]);
 
         let span_deg = (north - south).abs().max((east - west).abs());
-        let (mut raw_vectors, raw_landcover_polys): (TileVectors, Vec<LandcoverPolygon>) =
+        let (mut raw_vectors, mut raw_landcover_polys): (TileVectors, Vec<LandcoverPolygon>) =
             if let Some(pbf_str) = req.pbf_path.as_deref().filter(|s| !s.trim().is_empty()) {
                 let pbf_file = validate_pbf_path(pbf_str)?;
                 let proj_copy = proj;
+                let boxes_for_pbf = query_bboxes.clone();
+                let scale_div = req.scale.divisor();
+                let cancel_pbf = cancel_flag.clone();
+                let lease_pbf = build_lease.clone();
                 emit_progress(
                     &state.progress_tx,
                     &id,
@@ -1812,7 +4207,16 @@ async fn build_project(
                     &format!("Reading local .osm.pbf for {selection_name}..."),
                 );
                 match tokio::task::spawn_blocking(move || {
-                    read_osm_pbf_bbox_full(&pbf_file, &proj_copy, south, west, north, east)
+                    let _lease = lease_pbf;
+                    read_osm_pbf_bboxes_bounded(
+                        &pbf_file,
+                        &proj_copy,
+                        &boxes_for_pbf,
+                        scale_div,
+                        Some(&cancel_pbf),
+                        MAX_PBF_NODES,
+                        MAX_PBF_WAYS,
+                    )
                 })
                 .await
                 .map_err(|_| json_err(StatusCode::INTERNAL_SERVER_ERROR, "PBF worker panicked"))?
@@ -1831,13 +4235,19 @@ async fn build_project(
                         (ext.vectors, ext.landcover_polygons)
                     }
                     Err(e) => {
+                        if cancel_flag.load(Ordering::Relaxed) {
+                            return Err(json_err(StatusCode::CONFLICT, "Build cancelled by user"));
+                        }
                         return Err(json_err(
                             StatusCode::UNPROCESSABLE_ENTITY,
                             format!("Failed to read local .osm.pbf '{pbf_str}': {e}"),
                         ));
                     }
                 }
-            } else if span_deg > 0.35 || (is_corridor_build && tile_ids.len() > 1) {
+            } else if span_deg > 0.35
+                || query_bboxes.len() > 1
+                || (is_corridor_build && tile_ids.len() > 1)
+            {
                 let mut merged = TileVectors::default();
                 let mut merged_lc: Vec<LandcoverPolygon> = Vec::new();
                 let mut seen_roads: HashSet<u64> = HashSet::new();
@@ -1846,6 +4256,8 @@ async fn build_project(
                 let mut seen_water: HashSet<u64> = HashSet::new();
                 let mut seen_props: HashSet<u64> = HashSet::new();
                 let mut seen_admin: HashSet<u64> = HashSet::new();
+                let mut seen_lc: HashSet<(u8, usize, i64, i64, i64, i64)> = HashSet::new();
+                let world_circ_m = proj.web_circumference_m();
                 let total_osm_tiles = tile_ids.len().max(1);
                 for (idx, tid) in tile_ids.iter().enumerate() {
                     if cancel_flag.load(Ordering::Relaxed) {
@@ -1854,23 +4266,16 @@ async fn build_project(
                     if idx > 0 {
                         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
                     }
-                    let tx = tid
-                        .get(1..6)
-                        .and_then(|s| s.parse::<i32>().ok())
-                        .unwrap_or(0);
-                    let ty = tid
-                        .get(6..11)
-                        .and_then(|s| s.parse::<i32>().ok())
-                        .unwrap_or(0);
-                    let min_x = f64::from(tx) * tile_span_m;
-                    let min_y = f64::from(ty) * tile_span_m;
-                    let (ts, tw) = proj.unproject(min_x, min_y);
-                    let (tn_raw, te_raw) = proj.unproject(min_x + tile_span_m, min_y + tile_span_m);
-                    let ts = ts.clamp(-85.0, 85.0);
-                    let tw = tw.clamp(-180.0, 180.0);
-                    let tn = tn_raw.min(north).clamp(-85.0, 85.0);
-                    let te = te_raw.min(east).clamp(-180.0, 180.0);
-                    if tn <= ts || te <= tw {
+                    let Some((tx, ty)) = parse_tile_id(tid) else {
+                        failed_tiles.push(tid.clone());
+                        continue;
+                    };
+                    let tile_min_x = f64::from(tx) * tile_span_m;
+                    let tile_mid_x = tile_min_x + tile_span_m * 0.5;
+                    // Query BOTH eastern & western fragments when a sector straddles ±180° (P1-02)
+                    let intervals = cell_geo_intervals(&proj, tx, ty, tile_span_m);
+                    if intervals.is_empty() {
+                        failed_tiles.push(tid.clone());
                         continue;
                     }
                     emit_progress(
@@ -1881,56 +4286,133 @@ async fn build_project(
                         total_osm_tiles,
                         &format!("Fetching OSM tile {tid} for {selection_name}..."),
                     );
-                    match fetch_osm_bbox_full(ts, tw, tn, te, &cache, &proj).await {
-                        Ok(ext) => {
-                            used_live_osm = true;
-                            for r in ext.vectors.roads {
-                                if seen_roads.insert(r.id) {
-                                    merged.roads.push(r);
-                                }
-                            }
-                            for b in ext.vectors.buildings {
-                                if seen_buildings.insert(b.id) {
-                                    merged.buildings.push(b);
-                                }
-                            }
-                            for rail in ext.vectors.rails {
-                                if seen_rails.insert(rail.id) {
-                                    merged.rails.push(rail);
-                                }
-                            }
-                            for w in ext.vectors.water {
-                                if seen_water.insert(w.id) {
-                                    merged.water.push(w);
-                                }
-                            }
-                            for p in ext.vectors.props {
-                                if seen_props.insert(p.id) {
-                                    merged.props.push(p);
-                                }
-                            }
-                            for ea in ext.vectors.economy_admin {
-                                if seen_admin.insert(ea.id) {
-                                    merged.economy_admin.push(ea);
-                                }
-                            }
-                            merged_lc.extend(ext.landcover_polygons);
+                    let mut tile_failed = false;
+                    for (frag_i, &[ts, tw, tn, te]) in intervals.iter().enumerate() {
+                        if frag_i > 0 {
+                            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
                         }
-                        Err(e) => {
-                            let msg = format!("Overpass tile {tid} failed: {e}");
-                            emit_progress(
-                                &state.progress_tx,
-                                &id,
-                                "osm",
-                                idx + 1,
-                                total_osm_tiles,
-                                &msg,
-                            );
-                            failed_tiles.push(tid.clone());
-                            if fallback_reason.is_none() {
-                                fallback_reason = Some(msg);
+                        if tn <= ts || te <= tw {
+                            tile_failed = true;
+                            continue;
+                        }
+                        // Compute longitudinal wrap offset so antimeridian-fetched western/eastern features
+                        // align into the requesting tile's projected X frame (P1-B)!
+                        let wrap_shift_x = if let Some(circ) = world_circ_m {
+                            let (fx, _) = proj.project((ts + tn) * 0.5, (tw + te) * 0.5);
+                            let delta = tile_mid_x - fx;
+                            if delta > circ * 0.5 {
+                                circ
+                            } else if delta < -circ * 0.5 {
+                                -circ
+                            } else {
+                                0.0
+                            }
+                        } else {
+                            0.0
+                        };
+                        match fetch_osm_bbox_full(ts, tw, tn, te, &cache, &proj).await {
+                            Ok(ext) => {
+                                used_live_osm = true;
+                                for mut r in ext.vectors.roads {
+                                    if seen_roads.insert(r.id) {
+                                        if wrap_shift_x != 0.0 {
+                                            for pt in &mut r.points_xyz {
+                                                pt[0] += wrap_shift_x;
+                                            }
+                                        }
+                                        merged.roads.push(r);
+                                    }
+                                }
+                                for mut b in ext.vectors.buildings {
+                                    if seen_buildings.insert(b.id) {
+                                        if wrap_shift_x != 0.0 {
+                                            for pt in &mut b.footprint_xy {
+                                                pt[0] += wrap_shift_x;
+                                            }
+                                        }
+                                        merged.buildings.push(b);
+                                    }
+                                }
+                                for mut rail in ext.vectors.rails {
+                                    if seen_rails.insert(rail.id) {
+                                        if wrap_shift_x != 0.0 {
+                                            for pt in &mut rail.points_xyz {
+                                                pt[0] += wrap_shift_x;
+                                            }
+                                        }
+                                        merged.rails.push(rail);
+                                    }
+                                }
+                                for mut w in ext.vectors.water {
+                                    if seen_water.insert(w.id) {
+                                        if wrap_shift_x != 0.0 {
+                                            for pt in &mut w.points_xy {
+                                                pt[0] += wrap_shift_x;
+                                            }
+                                        }
+                                        merged.water.push(w);
+                                    }
+                                }
+                                for mut p in ext.vectors.props {
+                                    if seen_props.insert(p.id) {
+                                        if wrap_shift_x != 0.0 {
+                                            p.x += wrap_shift_x;
+                                            for pt in &mut p.points_xy {
+                                                pt[0] += wrap_shift_x;
+                                            }
+                                        }
+                                        merged.props.push(p);
+                                    }
+                                }
+                                for mut ea in ext.vectors.economy_admin {
+                                    if seen_admin.insert(ea.id) {
+                                        ea.x += wrap_shift_x;
+                                        merged.economy_admin.push(ea);
+                                    }
+                                }
+                                // Deduplicate landcover polygons across overlapping tile queries (P2-E)
+                                for mut lp in ext.landcover_polygons {
+                                    if wrap_shift_x != 0.0 {
+                                        for pt in &mut lp.points_xy {
+                                            pt[0] += wrap_shift_x;
+                                        }
+                                    }
+                                    if let (Some(first), Some(last)) =
+                                        (lp.points_xy.first(), lp.points_xy.last())
+                                    {
+                                        let key = (
+                                            lp.code,
+                                            lp.points_xy.len(),
+                                            first[0].round() as i64,
+                                            first[1].round() as i64,
+                                            last[0].round() as i64,
+                                            last[1].round() as i64,
+                                        );
+                                        if seen_lc.insert(key) {
+                                            merged_lc.push(lp);
+                                        }
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                tile_failed = true;
+                                let msg = format!("Overpass tile {tid} failed: {e}");
+                                emit_progress(
+                                    &state.progress_tx,
+                                    &id,
+                                    "osm",
+                                    idx + 1,
+                                    total_osm_tiles,
+                                    &msg,
+                                );
+                                if fallback_reason.is_none() {
+                                    fallback_reason = Some(msg);
+                                }
                             }
                         }
+                    }
+                    if tile_failed {
+                        failed_tiles.push(tid.clone());
                     }
                 }
                 if used_live_osm {
@@ -1962,6 +4444,117 @@ async fn build_project(
             };
         used_osm_landcover = !raw_landcover_polys.is_empty();
 
+        // Unwrap ±180° crossings & align Overpass + PBF vectors into planned IR tile X ranges (P1-B)
+        if let Some(circ) = proj.web_circumference_m() {
+            align_wrapped_vectors_to_tiles(
+                &mut raw_vectors,
+                &mut raw_landcover_polys,
+                &tile_ids,
+                tile_span_m,
+                circ,
+            );
+        }
+
+        // True polygon-aware boundary clipping (respects holes, trims border tails, preserves crossing roads! P1-04)
+        if clip_to_boundary && let Some(ref polys) = boundary_polys {
+            raw_vectors.buildings.retain(|b| {
+                if b.footprint_xy.is_empty() {
+                    return false;
+                }
+                let n = b.footprint_xy.len() as f64;
+                let cx = b.footprint_xy.iter().map(|p| p[0]).sum::<f64>() / n;
+                let cy = b.footprint_xy.iter().map(|p| p[1]).sum::<f64>() / n;
+                let (lat, lon) = proj.unproject(cx, cy);
+                point_in_boundary_polygons(lon, lat, polys)
+            });
+
+            let mut clipped_roads = Vec::with_capacity(raw_vectors.roads.len());
+            for road in raw_vectors.roads.drain(..) {
+                let chains = clip_polyline_xyz_to_boundary(&road.points_xyz, &proj, polys);
+                for (fi, pts) in chains.into_iter().enumerate() {
+                    let mut r = road.clone();
+                    if fi > 0 {
+                        r.id = mix_fragment_id(r.id, 0, 0, fi as u64);
+                    }
+                    r.points_xyz = pts;
+                    clipped_roads.push(r);
+                }
+            }
+            raw_vectors.roads = clipped_roads;
+
+            let mut clipped_rails = Vec::with_capacity(raw_vectors.rails.len());
+            for rail in raw_vectors.rails.drain(..) {
+                let chains = clip_polyline_xyz_to_boundary(&rail.points_xyz, &proj, polys);
+                for (fi, pts) in chains.into_iter().enumerate() {
+                    let mut r = rail.clone();
+                    if fi > 0 {
+                        r.id = mix_fragment_id(r.id, 0, 0, fi as u64);
+                    }
+                    r.points_xyz = pts;
+                    clipped_rails.push(r);
+                }
+            }
+            raw_vectors.rails = clipped_rails;
+
+            let mut clipped_water = Vec::with_capacity(raw_vectors.water.len());
+            for w in raw_vectors.water.drain(..) {
+                if w.is_polygon {
+                    if polygon_intersects_boundary(&w.points_xy, &proj, polys) {
+                        clipped_water.push(w);
+                    }
+                } else {
+                    let chains = clip_polyline_xy_to_boundary(&w.points_xy, &proj, polys);
+                    for (fi, pts) in chains.into_iter().enumerate() {
+                        let mut wf = w.clone();
+                        if fi > 0 {
+                            wf.id = mix_fragment_id(wf.id, 0, 0, fi as u64);
+                        }
+                        wf.points_xy = pts;
+                        clipped_water.push(wf);
+                    }
+                }
+            }
+            raw_vectors.water = clipped_water;
+
+            let mut clipped_props = Vec::with_capacity(raw_vectors.props.len());
+            for p in raw_vectors.props.drain(..) {
+                if p.kind == "user_home_spawn" {
+                    clipped_props.push(p);
+                } else if p.points_xy.len() >= 3 && is_area_prop_kind(&p.kind) {
+                    if polygon_intersects_boundary(&p.points_xy, &proj, polys) {
+                        clipped_props.push(p);
+                    }
+                } else if p.points_xy.len() >= 2 {
+                    let chains = clip_polyline_xy_to_boundary(&p.points_xy, &proj, polys);
+                    for (fi, pts) in chains.into_iter().enumerate() {
+                        let mut pf = p.clone();
+                        if fi > 0 {
+                            pf.id = mix_fragment_id(pf.id, 0, 0, fi as u64);
+                        }
+                        let n = pts.len() as f64;
+                        pf.x = pts.iter().map(|pt| pt[0]).sum::<f64>() / n;
+                        pf.z = pts.iter().map(|pt| pt[1]).sum::<f64>() / n;
+                        pf.points_xy = pts;
+                        clipped_props.push(pf);
+                    }
+                } else {
+                    let (lat, lon) = proj.unproject(p.x, p.z);
+                    if point_in_boundary_polygons(lon, lat, polys) {
+                        clipped_props.push(p);
+                    }
+                }
+            }
+            raw_vectors.props = clipped_props;
+
+            raw_vectors.economy_admin.retain(|ea| {
+                let (lat, lon) = proj.unproject(ea.x, ea.y);
+                point_in_boundary_polygons(lon, lat, polys)
+            });
+
+            raw_landcover_polys
+                .retain(|lp| polygon_intersects_boundary(&lp.points_xy, &proj, polys));
+        }
+
         if req.preset == DataPreset::Fast {
             raw_vectors.roads.retain(|r| {
                 matches!(
@@ -1979,7 +4572,10 @@ async fn build_project(
         }
 
         let mut tile_dems: Vec<(String, i32, i32, Vec<f32>)> = Vec::with_capacity(tile_ids.len());
-        let enable_copernicus = req.preset == DataPreset::Ultra;
+        // Restrict high-res Copernicus GLO-30 GeoTIFF fetches to detailed regional/city builds (P0-02)
+        let enable_copernicus =
+            req.preset == DataPreset::Ultra && req.scale.divisor() < 19.0 && tile_ids.len() <= 16;
+        let terrarium_downloads = Arc::new(AtomicUsize::new(0));
         let total_dem_tiles = tile_ids.len().max(1);
         for (idx, tid) in tile_ids.iter().enumerate() {
             if cancel_flag.load(Ordering::Relaxed) {
@@ -1991,30 +4587,35 @@ async fn build_project(
                 "dem",
                 idx + 1,
                 total_dem_tiles,
-                &format!("Sampling elevation tile {tid} ({dem_res}×{dem_res})..."),
+                &format!(
+                    "Sampling elevation tile {tid} ({dem_res}×{dem_res}, z{terrarium_zoom})..."
+                ),
             );
-            let tx = tid
-                .get(1..6)
-                .and_then(|s| s.parse::<i32>().ok())
-                .unwrap_or(0);
-            let ty = tid
-                .get(6..11)
-                .and_then(|s| s.parse::<i32>().ok())
-                .unwrap_or(0);
+            let (tx, ty) = parse_tile_id(tid).unwrap_or((0, 0));
             let min_x = f64::from(tx) * tile_span_m;
             let min_y = f64::from(ty) * tile_span_m;
             let proj_copy = proj;
             let cache_clone = cache.clone();
-            let report = tokio::task::spawn_blocking(move || {
+            let dl_counter = terrarium_downloads.clone();
+            let cancel_dem = cancel_flag.clone();
+            let lease_dem = build_lease.clone();
+            let report_opt = tokio::task::spawn_blocking(move || {
+                let _lease = lease_dem;
                 let cascade = ElevationCascade::new(vec![
                     Box::new(CopernicusGlo30Provider::new(
                         cache_clone.clone(),
                         enable_copernicus,
                     )),
-                    Box::new(TerrariumHttpProvider::new(cache_clone, terrarium_zoom)),
+                    Box::new(TerrariumHttpProvider::with_limits(
+                        cache_clone,
+                        terrarium_zoom,
+                        dl_counter,
+                        MAX_TERRARIUM_DOWNLOADS_PER_BUILD,
+                        Some(cancel_dem.clone()),
+                    )),
                     Box::new(FlatZeroProvider),
                 ]);
-                sample_elevation_grid_with_projector_report(
+                sample_elevation_grid_with_projector_cancellable(
                     &cascade,
                     &proj_copy,
                     min_x,
@@ -2022,18 +4623,26 @@ async fn build_project(
                     dem_res,
                     dem_res,
                     tile_span_m,
+                    Some(&cancel_dem),
                 )
             })
             .await
             .map_err(|_| json_err(StatusCode::INTERNAL_SERVER_ERROR, "DEM worker panicked"))?;
+            let Some(report) = report_opt else {
+                return Err(json_err(StatusCode::CONFLICT, "Build cancelled by user"));
+            };
             if report.used_terrarium {
                 used_live_terrarium = true;
             }
             if report.used_copernicus {
                 used_live_copernicus = true;
             }
+            total_dem_samples = total_dem_samples.saturating_add(report.total_samples);
+            fallback_dem_samples = fallback_dem_samples.saturating_add(report.fallback_samples);
             tile_dems.push((tid.clone(), tx, ty, report.elevations));
         }
+        dem_budget_exhausted =
+            terrarium_downloads.load(Ordering::Relaxed) >= MAX_TERRARIUM_DOWNLOADS_PER_BUILD;
 
         let min_elev = tile_dems
             .iter()
@@ -2170,10 +4779,7 @@ async fn build_project(
             };
 
             for prop in &raw_vectors.props {
-                let is_area_prop = matches!(
-                    prop.kind.as_str(),
-                    "park" | "playground" | "pitch" | "plaza" | "parking" | "parking_lot"
-                ) && prop.points_xy.len() >= 3;
+                let is_area_prop = is_area_prop_kind(&prop.kind) && prop.points_xy.len() >= 3;
                 let is_line_prop = matches!(
                     prop.kind.as_str(),
                     "walkway"
@@ -2301,57 +4907,36 @@ async fn build_project(
                 }
             }
 
-            // Inject exact user-pinned "Spawn Outside My Home" anchor into the containing tile!
-            // Handle exact outer northern/eastern boundary pins cleanly without out-of-range index drops.
+            // Inject exact user-pinned "Spawn Outside My Home" anchor into its pre-validated tile (P1-08)
             if !home_spawn_injected
-                && let (Some(slat), Some(slon)) = (req.spawn_lat, req.spawn_lon)
-                && slat.is_finite()
-                && slon.is_finite()
+                && let Some((ref target_tid, lx, lz)) = resolved_home_spawn
+                && target_tid == &tid
             {
-                let (sx_w, sy_w) = proj.project(slat, slon);
-                let max_world_x = f64::from(side_cols) * tile_span_m;
-                let max_world_y = f64::from(side_rows) * tile_span_m;
-                let adj_x = if (sx_w - max_world_x).abs() < 1e-3 {
-                    max_world_x - 1e-3
-                } else {
-                    sx_w
-                };
-                let adj_y = if (sy_w - max_world_y).abs() < 1e-3 {
-                    max_world_y - 1e-3
-                } else {
-                    sy_w
-                };
-                let s_tx = (adj_x / tile_span_m).floor() as i32;
-                let s_ty = (adj_y / tile_span_m).floor() as i32;
-                if s_tx == tx && s_ty == ty {
-                    let lx = (adj_x - min_x).clamp(8.0, tile_span_m - 8.0);
-                    let lz = (tile_span_m - (adj_y - min_y)).clamp(8.0, tile_span_m - 8.0);
-                    let ly = sample_grid_elev(&elev, dem_res, dem_res, tile_span_m, lx, lz);
-                    let label = req
-                        .spawn_label
-                        .as_deref()
-                        .unwrap_or("My Home")
-                        .trim()
-                        .chars()
-                        .take(40)
-                        .collect::<String>();
-                    tv.props.push(wf_ir::schema::PropFeature {
-                        id: (5u64 << 60) | 1,
-                        kind: "user_home_spawn".to_string(),
-                        x: lx,
-                        y: ly,
-                        z: lz,
-                        heading_rad: 0.0,
-                        subkind: if label.is_empty() {
-                            "My Home".to_string()
-                        } else {
-                            label
-                        },
-                        points_xy: Vec::new(),
-                        z_layer: 0,
-                    });
-                    home_spawn_injected = true;
-                }
+                let ly = sample_grid_elev(&elev, dem_res, dem_res, tile_span_m, lx, lz);
+                let label = req
+                    .spawn_label
+                    .as_deref()
+                    .unwrap_or("My Home")
+                    .trim()
+                    .chars()
+                    .take(40)
+                    .collect::<String>();
+                tv.props.push(wf_ir::schema::PropFeature {
+                    id: (5u64 << 60) | 1,
+                    kind: "user_home_spawn".to_string(),
+                    x: lx,
+                    y: ly,
+                    z: lz,
+                    heading_rad: 0.0,
+                    subkind: if label.is_empty() {
+                        "My Home".to_string()
+                    } else {
+                        label
+                    },
+                    points_xy: Vec::new(),
+                    z_layer: 0,
+                });
+                home_spawn_injected = true;
             }
 
             for ea in &raw_vectors.economy_admin {
@@ -2579,28 +5164,53 @@ async fn build_project(
     )
     .entries();
     let has_non_commercial = attribution.iter().any(|a| a.non_commercial);
-    let partial_coverage_warning = if !failed_tiles.is_empty() {
-        Some(format!(
-            "Partial OSM coverage: {} of {} tile(s) failed to download ({}).",
-            failed_tiles.len(),
-            tile_ids.len(),
-            failed_tiles.join(", ")
-        ))
-    } else if !req.offline_demo && !used_live_dem {
+    let dem_warning = if !req.offline_demo && !used_live_dem {
         Some(
             "Terrarium elevation service was unreachable; terrain fell back to flat zero elevation."
                 .to_string(),
         )
+    } else if !req.offline_demo && fallback_dem_samples > 0 && total_dem_samples > 0 {
+        let pct = (fallback_dem_samples as f64 * 100.0) / (total_dem_samples as f64);
+        let cause = if dem_budget_exhausted {
+            format!(
+                "per-build DEM download allowance ({MAX_TERRARIUM_DOWNLOADS_PER_BUILD} tiles) was reached"
+            )
+        } else {
+            "some elevation tiles were unavailable".to_string()
+        };
+        Some(format!(
+            "Partial DEM fallback: {fallback_dem_samples}/{total_dem_samples} samples ({pct:.1}%) fell back to flat zero elevation because {cause}."
+        ))
     } else {
         None
+    };
+    let partial_coverage_warning = match (!failed_tiles.is_empty(), dem_warning) {
+        (true, Some(dw)) => Some(format!(
+            "Partial OSM coverage: {} of {} tile(s) failed to download ({}). {dw}",
+            failed_tiles.len(),
+            tile_ids.len(),
+            failed_tiles.join(", ")
+        )),
+        (true, None) => Some(format!(
+            "Partial OSM coverage: {} of {} tile(s) failed to download ({}).",
+            failed_tiles.len(),
+            tile_ids.len(),
+            failed_tiles.join(", ")
+        )),
+        (false, Some(dw)) => Some(dw),
+        (false, None) => None,
     };
 
     let manifest = WorldManifest {
         schema_version: "1.0.0".to_string(),
         origin_lat: req.origin_lat,
         origin_lon: req.origin_lon,
-        origin_sw_lat: built_bbox.map(|b| b[0]),
-        origin_sw_lon: built_bbox.map(|b| b[1]),
+        origin_sw_lat: built_proj_sw
+            .map(|p| p.0)
+            .or_else(|| built_bbox.map(|b| b[0])),
+        origin_sw_lon: built_proj_sw
+            .map(|p| p.1)
+            .or_else(|| built_bbox.map(|b| b[1])),
         projection_span_lon_deg: built_projection_span_lon,
         scale: req.scale,
         preset: req.preset,
@@ -2634,9 +5244,21 @@ async fn build_project(
     let spawn_label_meta = req.spawn_label.clone();
     let route_waypoints_meta = req.route_waypoints.clone();
     let max_tiles_meta = max_tiles;
+    let boundary_geojson_meta = req.boundary_geojson.clone();
+    let clip_to_boundary_meta = clip_to_boundary;
+    let offline_demo_meta = req.offline_demo;
+    let selection_bbox_meta = req.bbox;
+    let selection_center_meta = [req.origin_lat, req.origin_lon];
+    let pbf_path_meta = req
+        .pbf_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let lease_compile = build_lease;
     let compile_summary = tokio::task::spawn_blocking(move || {
-        // Hold build_guard inside the blocking worker so client disconnect cannot release lock early
-        let _guard = build_guard;
+        // Retain shared BuildSlotLease inside the final blocking worker so client disconnect cannot release locks early (P0-C)
+        let _lease = lease_compile;
         let summary = compile_tiles_parallel_cancellable(
             &ir_root_compile,
             &manifest_compile,
@@ -2646,13 +5268,27 @@ async fn build_project(
         if cancel_for_compile.load(Ordering::Relaxed) {
             anyhow::bail!("Build cancelled by user");
         }
-        // Persist lightweight project metadata sidecar for GET /api/projects (including home pin & route corridor!)
-        let _ = std::fs::write(
+        let boundary_sidecar = proj_dir_meta.join("boundary.geojson");
+        let has_boundary = if let Some(ref bj) = boundary_geojson_meta {
+            let raw_b = serde_json::to_string(bj)?;
+            std::fs::write(&boundary_sidecar, raw_b)
+                .map_err(|e| anyhow::anyhow!("Failed to persist boundary.geojson: {e}"))?;
+            true
+        } else {
+            if boundary_sidecar.exists() {
+                let _ = std::fs::remove_file(&boundary_sidecar);
+            }
+            false
+        };
+        // Persist project metadata sidecar and propagate write failures (P1-G)
+        std::fs::write(
             proj_dir_meta.join("project.json"),
             serde_json::json!({
                 "id": id_meta,
                 "selection_name": selection_name_meta,
                 "bbox": built_bbox,
+                "selection_bbox": selection_bbox_meta,
+                "selection_center": selection_center_meta,
                 "road_count": summary.total_roads,
                 "building_count": summary.total_buildings,
                 "spawn_lat": spawn_lat_meta,
@@ -2660,9 +5296,14 @@ async fn build_project(
                 "spawn_label": spawn_label_meta,
                 "route_waypoints": route_waypoints_meta,
                 "max_tiles": max_tiles_meta,
+                "has_boundary": has_boundary,
+                "clip_to_boundary": clip_to_boundary_meta,
+                "offline_demo": offline_demo_meta,
+                "pbf_path": pbf_path_meta,
             })
             .to_string(),
-        );
+        )
+        .map_err(|e| anyhow::anyhow!("Failed to persist project.json metadata: {e}"))?;
         // Prune stale tiles only AFTER compilation succeeds cleanly
         if tiles_root_prune.exists()
             && let Ok(entries) = std::fs::read_dir(&tiles_root_prune)
@@ -4097,22 +6738,7 @@ where
 }
 
 fn parse_tile_id_strict(tile_id: &str) -> Option<(i32, i32)> {
-    let bytes = tile_id.as_bytes();
-    if bytes.len() != 11 || bytes[0] != b't' {
-        return None;
-    }
-    if !matches!(bytes[1], b'+' | b'-') || !matches!(bytes[6], b'+' | b'-') {
-        return None;
-    }
-    if !bytes[2..6].iter().all(u8::is_ascii_digit) || !bytes[7..11].iter().all(u8::is_ascii_digit) {
-        return None;
-    }
-    let tx = tile_id[1..6].parse::<i32>().ok()?;
-    let ty = tile_id[6..11].parse::<i32>().ok()?;
-    if (tx == 0 && bytes[1] == b'-') || (ty == 0 && bytes[6] == b'-') {
-        return None;
-    }
-    Some((tx, ty))
+    parse_tile_id(tile_id)
 }
 
 fn resolve_contained_tile_dir(
@@ -4954,7 +7580,7 @@ async fn create_ets2_profile(
             );
             let marker_json = serde_json::json!({
                 "managed_by": "WorldForge",
-                "version": "0.11.0",
+                "version": "0.12.0",
                 "project_id": id_clone,
                 "game": game,
                 "profile_name": profile_name,
@@ -5467,7 +8093,7 @@ async fn preview_world_glb(
         std::fs::create_dir_all(&preview_dir)?;
         let manifest = read_manifest(&ir_root)?;
         let mut h = Sha256::new();
-        h.update(b"world-glb-v0.11.0");
+        h.update(b"world-glb-v0.12.0");
         for tid in &manifest.tiles {
             h.update(tid.as_bytes());
             if let Ok(th) =
@@ -5884,5 +8510,509 @@ mod tests {
         assert_eq!(active.load(Ordering::SeqCst), 0);
         assert_eq!(max_active.load(Ordering::SeqCst), 4);
         assert_eq!(sem.available_permits(), 4);
+    }
+
+    #[test]
+    fn polygon_tile_selection_excludes_ocean_and_supports_arctic_and_full_earth() {
+        use super::{parse_boundary_polygons, point_in_boundary_polygons, select_polygon_tiles};
+        use wf_ir::schema::ScaleMode;
+
+        // 1. L-shaped country (excludes empty NE quadrant completely!)
+        let l_shape = serde_json::json!({
+            "type": "Polygon",
+            "coordinates": [[
+                [10.0, 50.0], [12.0, 50.0], [12.0, 51.0],
+                [11.0, 51.0], [11.0, 52.0], [10.0, 52.0], [10.0, 50.0]
+            ]]
+        });
+        let polys = parse_boundary_polygons(&l_shape).unwrap();
+        assert!(point_in_boundary_polygons(10.5, 51.5, &polys));
+        assert!(!point_in_boundary_polygons(11.6, 51.6, &polys));
+        let plan = select_polygon_tiles(&polys, 50.5, 10.5, ScaleMode::OneToTen, 256);
+        assert!(plan.total_land_tiles >= 6 && plan.total_land_tiles < 30);
+        assert_eq!(plan.tile_ids.len(), plan.total_land_tiles);
+
+        // 2. High-Arctic Greenland (83.6°N) & Arctic Canada (83.2°N) must NOT be clipped at 72°N!
+        let arctic = serde_json::json!({
+            "type": "MultiPolygon",
+            "coordinates": [
+                [[[-73.0, 60.0], [-12.0, 60.0], [-12.0, 83.6], [-73.0, 83.6], [-73.0, 60.0]]],
+                [[[-95.0, 72.0], [-65.0, 72.0], [-65.0, 83.2], [-95.0, 83.2], [-95.0, 72.0]]]
+            ]
+        });
+        let arctic_polys = parse_boundary_polygons(&arctic).unwrap();
+        let arctic_plan =
+            select_polygon_tiles(&arctic_polys, 78.0, -45.0, ScaleMode::OneToFifty, 4096);
+        assert!(
+            arctic_plan.query_bbox[2] > 82.0,
+            "Arctic north bound must exceed 82°N, got {}",
+            arctic_plan.query_bbox[2]
+        );
+        assert!(arctic_plan.tile_ids.len() == arctic_plan.total_land_tiles);
+
+        // 3. Full Planet Earth (multi-continent MultiPolygon across all hemispheres) fits 100% at 1:250!
+        let earth = serde_json::json!({
+            "type": "MultiPolygon",
+            "coordinates": [
+                [[[-140.0, 15.0], [-52.0, 15.0], [-52.0, 83.2], [-140.0, 83.2], [-140.0, 15.0]]],
+                [[[-81.0, -55.0], [-35.0, -55.0], [-35.0, 12.0], [-81.0, 12.0], [-81.0, -55.0]]],
+                [[[-10.0, 35.0], [180.0, 35.0], [180.0, 81.3], [-10.0, 81.3], [-10.0, 35.0]]],
+                [[[-17.0, -35.0], [51.0, -35.0], [51.0, 37.0], [-17.0, 37.0], [-17.0, -35.0]]],
+                [[[113.0, -44.0], [154.0, -44.0], [154.0, -10.0], [113.0, -10.0], [113.0, -44.0]]]
+            ]
+        });
+        let earth_polys = parse_boundary_polygons(&earth).unwrap();
+        let earth_plan = select_polygon_tiles(
+            &earth_polys,
+            20.0,
+            10.0,
+            ScaleMode::OneToTwoHundredFifty,
+            4096,
+        );
+        assert_eq!(earth_plan.tile_ids.len(), earth_plan.total_land_tiles);
+        assert!(
+            earth_plan.total_land_tiles < 900,
+            "Full Earth at 1:250 should cover 100% of continents well under 900 land tiles, got {}",
+            earth_plan.total_land_tiles
+        );
+
+        // 4. Malformed / out-of-range / degenerate GeoJSON is cleanly rejected (P2-04)
+        assert!(
+            parse_boundary_polygons(&serde_json::json!({"type": "Point", "coordinates": [0, 0]}))
+                .is_err()
+        );
+        assert!(parse_boundary_polygons(&serde_json::json!({"type": "Polygon", "coordinates": [[[200.0, 0.0], [0.0, 0.0], [0.0, 1.0], [200.0, 0.0]]]})).is_err());
+        // Collinear zero-area ring must be rejected
+        assert!(parse_boundary_polygons(&serde_json::json!({"type": "Polygon", "coordinates": [[[10.0, 50.0], [11.0, 50.0], [12.0, 50.0], [10.0, 50.0]]]})).is_err());
+        // Duplicate-vertex degenerate ring with only 2 distinct vertices must be rejected
+        assert!(parse_boundary_polygons(&serde_json::json!({"type": "Polygon", "coordinates": [[[10.0, 50.0], [10.0, 50.0], [11.0, 51.0], [10.0, 50.0]]]})).is_err());
+    }
+
+    #[test]
+    fn v0120_pass1_fixes_clipping_holes_antimeridian_5digit_tiles_and_scope_scoring() {
+        use super::{
+            aggregate_query_bboxes, cell_geo_intervals, clip_polyline_xyz_to_boundary,
+            parse_boundary_polygons, parse_tile_id_strict, polygon_intersects_boundary,
+            score_boundary_candidate, select_polygon_tiles_cancellable,
+        };
+        use std::sync::atomic::AtomicBool;
+        use wf_ir::projection::LocalProjector;
+        use wf_ir::schema::ScaleMode;
+
+        // 1. Five-digit tile indices (P1-09) & canonical anti-aliasing (P2-D)
+        assert_eq!(parse_tile_id_strict("t+9999+0000"), Some((9999, 0)));
+        assert_eq!(parse_tile_id_strict("t+09999+0000"), None);
+        assert_eq!(parse_tile_id_strict("t+10000+0000"), Some((10000, 0)));
+        assert_eq!(parse_tile_id_strict("t+10018-0005"), Some((10018, -5)));
+        assert_eq!(parse_tile_id_strict("t-00000+0000"), None);
+
+        // 2. True boundary clipping: crossing road with BOTH endpoints outside is KEPT & trimmed,
+        //    and a road traversing a polygon hole is SPLIT with the hole interior removed (P1-04)!
+        let donut = serde_json::json!({
+            "type": "Polygon",
+            "coordinates": [
+                [[10.0, 50.0], [12.0, 50.0], [12.0, 52.0], [10.0, 52.0], [10.0, 50.0]],
+                [[10.6, 50.6], [11.4, 50.6], [11.4, 51.4], [10.6, 51.4], [10.6, 50.6]]
+            ]
+        });
+        let donut_polys = parse_boundary_polygons(&donut).unwrap();
+        let proj = LocalProjector::new_for_span(49.5, 9.0, 4.0);
+        let (x_w, y_mid) = proj.project(51.0, 9.5); // outside west
+        let (x_e, _) = proj.project(51.0, 12.5); // outside east
+        let crossing = vec![[x_w, 0.0, y_mid], [x_e, 0.0, y_mid]];
+        let clipped = clip_polyline_xyz_to_boundary(&crossing, &proj, &donut_polys);
+        assert_eq!(
+            clipped.len(),
+            2,
+            "Road crossing outer square + central hole must split into 2 interior segments (west & east of hole), got {}",
+            clipped.len()
+        );
+        for seg in &clipped {
+            let (lat0, lon0) = proj.unproject(seg[0][0], seg[0][2]);
+            let (lat1, lon1) = proj.unproject(seg[1][0], seg[1][2]);
+            assert!((lat0 - 51.0).abs() < 0.05 && (lat1 - 51.0).abs() < 0.05);
+            assert!(
+                lon0 >= 9.99 && lon1 <= 12.01,
+                "clipped road endpoints must stay inside outer border"
+            );
+            assert!(
+                !(lon0 > 10.61 && lon1 < 11.39),
+                "hole interior must be excluded"
+            );
+        }
+
+        // Lake completely inside the hole must NOT intersect boundary; lake crossing outer border MUST!
+        let lake_in_hole = [
+            proj.project(50.8, 10.8),
+            proj.project(50.8, 11.2),
+            proj.project(51.2, 11.2),
+            proj.project(51.2, 10.8),
+        ]
+        .map(|(x, y)| [x, y]);
+        assert!(!polygon_intersects_boundary(
+            &lake_in_hole,
+            &proj,
+            &donut_polys
+        ));
+        let lake_on_border = [
+            proj.project(50.1, 9.8),
+            proj.project(50.1, 10.2),
+            proj.project(50.3, 10.2),
+            proj.project(50.3, 9.8),
+        ]
+        .map(|(x, y)| [x, y]);
+        assert!(polygon_intersects_boundary(
+            &lake_on_border,
+            &proj,
+            &donut_polys
+        ));
+
+        // 3. Antimeridian dual-interval splitting + non-wrapping query boxes (P1-02)
+        let am_proj = LocalProjector::new_for_span(-20.0, 178.0, 40.0);
+        let ivs = cell_geo_intervals(&am_proj, 1, 0, 200_000.0);
+        assert!(
+            !ivs.is_empty(),
+            "antimeridian tile must yield valid geo interval(s)"
+        );
+        let (_, split_boxes) =
+            aggregate_query_bboxes(&[[64.0, 176.0, 68.0, 180.0], [64.0, -180.0, 68.0, -172.0]]);
+        assert_eq!(
+            split_boxes.len(),
+            2,
+            "Sparse antimeridian selection (Chukotka/Bering) must preserve 2 separate tight query boxes!"
+        );
+
+        // 4. Planner cancellation stops immediately (P0-01)
+        let cancelled = AtomicBool::new(true);
+        let res = select_polygon_tiles_cancellable(
+            &donut_polys,
+            51.0,
+            11.0,
+            ScaleMode::OneToOne,
+            16,
+            Some(&cancelled),
+        );
+        assert!(res.is_err(), "cancelled planner must return error cleanly");
+
+        // 5. Scope + country + proximity candidate scoring rejects wrong scope (P1-07)
+        let poly_geom = serde_json::json!({
+            "type": "Polygon",
+            "coordinates": [[[13.1, 52.3], [13.7, 52.3], [13.7, 52.7], [13.1, 52.7], [13.1, 52.3]]]
+        });
+        let country_item = serde_json::json!({
+            "name": "Georgia",
+            "display_name": "Georgia",
+            "addresstype": "country",
+            "lat": "42.0",
+            "lon": "43.5",
+            "boundingbox": ["41.0", "43.5", "40.0", "46.7"],
+            "address": { "country_code": "ge" },
+            "geojson": poly_geom
+        });
+        let state_item = serde_json::json!({
+            "name": "Georgia",
+            "display_name": "Georgia, United States",
+            "addresstype": "state",
+            "lat": "32.6",
+            "lon": "-83.4",
+            "boundingbox": ["30.3", "35.0", "-85.6", "-80.8"],
+            "address": { "country_code": "us" },
+            "geojson": poly_geom
+        });
+        assert!(
+            score_boundary_candidate(&country_item, "region", Some("us"), Some(32.6), Some(-83.4))
+                .is_none(),
+            "Asking for US state Georgia must reject country Georgia!"
+        );
+        assert!(
+            score_boundary_candidate(&state_item, "region", Some("us"), Some(32.6), Some(-83.4))
+                .is_some(),
+            "Asking for US state Georgia must accept state Georgia!"
+        );
+
+        // 6. P1-H: Non-administrative features (parks, buildings, industrial sites) must NEVER pass as city boundaries!
+        let park_item = serde_json::json!({
+            "name": "Central Park",
+            "display_name": "Central Park, New York",
+            "addresstype": "park",
+            "class": "leisure",
+            "lat": "40.78",
+            "lon": "-73.96",
+            "boundingbox": ["40.76", "40.80", "-73.98", "-73.94"],
+            "address": { "country_code": "us" },
+            "geojson": poly_geom
+        });
+        assert!(
+            score_boundary_candidate(&park_item, "city", Some("us"), Some(40.78), Some(-73.96))
+                .is_none(),
+            "A leisure park must NEVER be accepted as a city administrative boundary!"
+        );
+    }
+
+    #[test]
+    fn v0120_pass2_fixes_two_holes_strip_polar_84n_dateline_clip_and_hole_ops_budget() {
+        use super::{
+            clip_segment_to_boundary_polygons, parse_boundary_polygons,
+            select_polygon_tiles_cancellable,
+        };
+        use wf_ir::schema::ScaleMode;
+
+        // 1. P1-A: Square 0..0.12° with TWO interior rectangular holes separated by a narrow land strip
+        //    In the 4x4 grid (16 cells), 2 cells in col 2 (t+0002+0001, t+0002+0002) lie 100% inside Hole 2,
+        //    while 2 cells in col 1 (t+0001+0001, t+0001+0002) have all corners/center in holes yet intersect
+        //    the 0.058..0.062 land strip -> MUST retain exactly 14 sectors (never omit the strip!).
+        let two_holes = serde_json::json!({
+            "type": "Polygon",
+            "coordinates": [
+                [[0.0, 0.0], [0.12, 0.0], [0.12, 0.12], [0.0, 0.12], [0.0, 0.0]],
+                [[0.005, 0.005], [0.058, 0.005], [0.058, 0.115], [0.005, 0.115], [0.005, 0.005]],
+                [[0.062, 0.005], [0.115, 0.005], [0.115, 0.115], [0.062, 0.115], [0.062, 0.005]]
+            ]
+        });
+        let th_polys = parse_boundary_polygons(&two_holes).unwrap();
+        let th_plan =
+            select_polygon_tiles_cancellable(&th_polys, 0.06, 0.06, ScaleMode::OneToOne, 64, None)
+                .unwrap();
+        assert!(th_plan.is_exact);
+        assert_eq!(
+            th_plan.tile_ids.len(),
+            14,
+            "Expected 14 land-intersecting sectors (retaining 2 strip cells, excluding 2 pure-hole cells), got {:?}",
+            th_plan.tile_ids
+        );
+        assert!(
+            th_plan.tile_ids.iter().any(|t| t == "t+0001+0001")
+                && th_plan.tile_ids.iter().any(|t| t == "t+0001+0002"),
+            "Both narrow-strip sectors between the two holes MUST be retained!"
+        );
+        assert!(
+            !th_plan.tile_ids.iter().any(|t| t == "t+0002+0001")
+                && !th_plan.tile_ids.iter().any(|t| t == "t+0002+0002"),
+            "Pure-hole interior sectors MUST be excluded!"
+        );
+
+        // 2. P1-C: Narrow polar polygon above 84°N (84.2..84.4°N, 10.0..10.1°E) MUST intersect genuinely!
+        let polar_poly = serde_json::json!({
+            "type": "Polygon",
+            "coordinates": [[
+                [10.0, 84.2], [10.1, 84.2], [10.1, 84.4], [10.0, 84.4], [10.0, 84.2]
+            ]]
+        });
+        let p_polys = parse_boundary_polygons(&polar_poly).unwrap();
+        let p_plan =
+            select_polygon_tiles_cancellable(&p_polys, 84.3, 10.05, ScaleMode::OneToOne, 64, None)
+                .unwrap();
+        assert!(p_plan.is_exact);
+        assert!(
+            p_plan
+                .preview_rects
+                .iter()
+                .all(|r| r[2] >= 84.19 && r[0] <= 84.41),
+            "Every exact polar sector must overlap [84.2, 84.4], got {:?}",
+            p_plan.preview_rects
+        );
+
+        // 3. P1-B: Antimeridian-crossing segment 179.9°E -> -179.9°W splits cleanly at ±180° without traversing 0°!
+        let fiji_pair = serde_json::json!({
+            "type": "MultiPolygon",
+            "coordinates": [
+                [[[179.5, -17.0], [180.0, -17.0], [180.0, -16.0], [179.5, -16.0], [179.5, -17.0]]],
+                [[[-180.0, -17.0], [-179.5, -17.0], [-179.5, -16.0], [-180.0, -16.0], [-180.0, -17.0]]]
+            ]
+        });
+        let fiji_polys = parse_boundary_polygons(&fiji_pair).unwrap();
+        let segs = clip_segment_to_boundary_polygons([179.9, -16.5], [-179.9, -16.5], &fiji_polys);
+        assert!(
+            !segs.is_empty()
+                && (segs[0].0 - 0.0).abs() < 1e-6
+                && (segs.last().unwrap().1 - 1.0).abs() < 1e-6,
+            "Dateline-crossing segment inside antimeridian MultiPolygon must survive intact across ±180°, got {:?}",
+            segs
+        );
+
+        // 4. P0-B: Polygon with high-vertex holes is accounted against MAX_PLANNER_OPS work budget!
+        let mut hole_ring = Vec::with_capacity(4001);
+        for i in 0..4000 {
+            let ang = (i as f64 / 4000.0) * std::f64::consts::TAU;
+            hole_ring.push([5.0 + 2.0 * ang.cos(), 5.0 + 2.0 * ang.sin()]);
+        }
+        hole_ring.push(hole_ring[0]);
+        let heavy_hole_poly = serde_json::json!({
+            "type": "Polygon",
+            "coordinates": [
+                [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0], [0.0, 0.0]],
+                hole_ring
+            ]
+        });
+        let heavy_polys = parse_boundary_polygons(&heavy_hole_poly).unwrap();
+        let budget_res = select_polygon_tiles_cancellable(
+            &heavy_polys,
+            5.0,
+            5.0,
+            ScaleMode::OneToOne,
+            4096,
+            None,
+        );
+        assert!(
+            budget_res.is_err(),
+            "High-vertex hole polygon exceeding 12M ops must be rejected by work budget!"
+        );
+
+        // 5. P1-B: Antimeridian compiled vectors (eastern +179.9°E, western -179.9°W, and a single
+        //    dateline-crossing road) ALL align into the intended planned IR tile X frame without dropping!
+        use super::align_wrapped_vectors_to_tiles;
+        use wf_ir::projection::LocalProjector;
+        use wf_ir::schema::{RoadFeature, TileVectors};
+        let am_proj = LocalProjector::new_for_span(-17.0, 178.0, 40.0);
+        let circ = am_proj.web_circumference_m().unwrap();
+        let tile_span_m = 4000.0 * ScaleMode::OneToOneHundred.divisor(); // 400 km
+        // Tile t+0000+0000 covers [0, 400km] which spans 178°E across ±180° into ~-178.3°W!
+        let (x_east, y_mid) = am_proj.project(-16.5, 179.9);
+        let (x_west_raw, _) = am_proj.project(-16.5, -179.9);
+        assert!(
+            x_west_raw < -circ * 0.5,
+            "Raw western -179.9°W projection starts wrapped near -circ: {x_west_raw}"
+        );
+        let mut vecs = TileVectors {
+            roads: vec![
+                RoadFeature {
+                    id: 1,
+                    class: "primary".into(),
+                    lanes: 2,
+                    width_m: 7.0,
+                    surface: "asphalt".into(),
+                    speed_kph: 80,
+                    z_layer: 0,
+                    oneway: false,
+                    name: String::new(),
+                    route_ref: String::new(),
+                    bridge_structure: String::new(),
+                    points_xyz: vec![[x_east, 0.0, y_mid], [x_east + 5000.0, 0.0, y_mid]],
+                },
+                RoadFeature {
+                    id: 2,
+                    class: "primary".into(),
+                    lanes: 2,
+                    width_m: 7.0,
+                    surface: "asphalt".into(),
+                    speed_kph: 80,
+                    z_layer: 0,
+                    oneway: false,
+                    name: String::new(),
+                    route_ref: String::new(),
+                    bridge_structure: String::new(),
+                    points_xyz: vec![[x_west_raw, 0.0, y_mid], [x_west_raw + 5000.0, 0.0, y_mid]],
+                },
+                RoadFeature {
+                    id: 3,
+                    class: "motorway".into(),
+                    lanes: 2,
+                    width_m: 10.0,
+                    surface: "asphalt".into(),
+                    speed_kph: 100,
+                    z_layer: 0,
+                    oneway: false,
+                    name: String::new(),
+                    route_ref: String::new(),
+                    bridge_structure: String::new(),
+                    points_xyz: vec![[x_east, 0.0, y_mid], [x_west_raw, 0.0, y_mid]],
+                },
+            ],
+            ..TileVectors::default()
+        };
+        let mut lc = Vec::new();
+        align_wrapped_vectors_to_tiles(
+            &mut vecs,
+            &mut lc,
+            &["t+0000+0000".to_string()],
+            tile_span_m,
+            circ,
+        );
+        for road in &vecs.roads {
+            for pt in &road.points_xyz {
+                assert!(
+                    pt[0] >= 0.0 && pt[0] <= tile_span_m,
+                    "Aligned antimeridian road {} vertex x={} must lie inside t+0000+0000 [0, {}]",
+                    road.id,
+                    pt[0],
+                    tile_span_m
+                );
+            }
+        }
+        let cross = vecs.roads.iter().find(|r| r.id == 3).unwrap();
+        let dx = (cross.points_xyz[1][0] - cross.points_xyz[0][0]).abs();
+        assert!(
+            dx < 40_000.0,
+            "Dateline-crossing road must stay continuous (~21 km), not stretch 40,000 km: dx={dx}"
+        );
+
+        // 6. NEW-P1-1: High-vertex real Nominatim country/region polygons (5k & 15k verts) at fine scales
+        //    (1:1 and 1:10 with max_tiles=16) MUST succeed cleanly via anchor-windowed spiral planning
+        //    rather than aborting with HTTP 422!
+        for (verts, scale) in [
+            (5_000usize, ScaleMode::OneToOne),
+            (5_000usize, ScaleMode::OneToFive),
+            (15_000usize, ScaleMode::OneToTen),
+        ] {
+            let mut de_ring = Vec::with_capacity(verts + 1);
+            for i in 0..verts {
+                let ang = (i as f64 / verts as f64) * std::f64::consts::TAU;
+                de_ring.push([10.4 + 4.0 * ang.cos(), 51.1 + 3.5 * ang.sin()]);
+            }
+            de_ring.push(de_ring[0]);
+            let nom_poly = serde_json::json!({
+                "type": "Polygon",
+                "coordinates": [de_ring]
+            });
+            let nom_polys = parse_boundary_polygons(&nom_poly).unwrap();
+            let nom_plan = select_polygon_tiles_cancellable(
+                &nom_polys, 51.1, 10.4, scale, 16, None,
+            )
+            .unwrap_or_else(|e| {
+                panic!("Realistic {verts}-vertex region at {scale:?} (budget 16) must NOT 422: {e}")
+            });
+            assert_eq!(nom_plan.tile_ids.len(), 16);
+            assert!(
+                !nom_plan.is_exact,
+                "Large fine-scale {verts}-vertex region must route to approximate anchor-windowed mode"
+            );
+        }
+
+        // 7. NEW-P2-1: Global grid alignment produces distinct fragment IDs on dual-edge wrap without double-duplicating
+        let earth_proj = LocalProjector::new_for_span(-84.8, -180.0, 360.0);
+        let earth_circ = earth_proj.web_circumference_m().unwrap();
+        let earth_span = 4000.0 * ScaleMode::OneToTwoHundredFifty.divisor(); // 1000 km
+        let last_tx = (earth_circ / earth_span).floor() as i32; // wraps past +circ into west edge
+        let mut gvecs = TileVectors {
+            roads: vec![RoadFeature {
+                id: 500,
+                class: "primary".into(),
+                lanes: 2,
+                width_m: 7.0,
+                surface: "asphalt".into(),
+                speed_kph: 80,
+                z_layer: 0,
+                oneway: false,
+                name: String::new(),
+                route_ref: String::new(),
+                bridge_structure: String::new(),
+                points_xyz: vec![[10_000.0, 0.0, 100_000.0], [20_000.0, 0.0, 100_000.0]],
+            }],
+            ..TileVectors::default()
+        };
+        let mut glc = Vec::new();
+        let tiles_global = vec![
+            "t+0000+0000".to_string(),
+            wf_ir::projection::TileCoord { tx: last_tx, ty: 0 }.to_id(),
+        ];
+        align_wrapped_vectors_to_tiles(&mut gvecs, &mut glc, &tiles_global, earth_span, earth_circ);
+        // Should exist in t+0000+0000 and (if last_tx overlaps +circ+10km) at most once with a distinct ID
+        let unique_ids: std::collections::HashSet<u64> = gvecs.roads.iter().map(|r| r.id).collect();
+        assert_eq!(
+            unique_ids.len(),
+            gvecs.roads.len(),
+            "Every aligned global road copy must have a unique ID (no duplicate IDs)"
+        );
+        assert!(gvecs.roads.len() <= 2);
     }
 }

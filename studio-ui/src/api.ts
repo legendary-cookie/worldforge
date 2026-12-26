@@ -1,4 +1,11 @@
-export type ScaleMode = "OneToOne" | "OneToFive" | "OneToTen" | "OneToNineteen";
+export type ScaleMode =
+  | "OneToOne"
+  | "OneToFive"
+  | "OneToTen"
+  | "OneToNineteen"
+  | "OneToFifty"
+  | "OneToOneHundred"
+  | "OneToTwoHundredFifty";
 export type DataPreset = "Fast" | "Balanced" | "Ultra";
 
 export interface PluginManifest {
@@ -98,6 +105,33 @@ export interface ProjectSummary {
   spawn_label?: string | null;
   route_waypoints?: [number, number][] | null;
   max_tiles?: number | null;
+  has_boundary?: boolean;
+  boundary_missing?: boolean;
+  clip_to_boundary?: boolean | null;
+  offline_demo?: boolean | null;
+  pbf_path?: string | null;
+  selection_bbox?: [number, number, number, number] | null;
+  selection_center?: [number, number] | null;
+}
+
+export interface AtlasPlanSectorsResponse {
+  total_land_tiles: number;
+  selected_tiles: number;
+  is_exact: boolean;
+  tile_ids: string[];
+  preview_rects: [number, number, number, number][];
+  preview_sectors?: [number, number, number, number][][];
+  query_bbox: [number, number, number, number];
+  query_bboxes: [number, number, number, number][];
+}
+
+export type PlanSectorsResult =
+  | { ok: true; plan: AtlasPlanSectorsResponse }
+  | { ok: false; status: number; error: string };
+
+export interface BoundaryFetchOutcome {
+  status: number;
+  result: AtlasSearchResult | null;
 }
 
 export interface ProgressFrame {
@@ -160,6 +194,62 @@ export async function searchAtlas(
 ): Promise<AtlasSearchResult[]> {
   const res = await fetch(`/api/atlas/search?q=${encodeURIComponent(query)}`, { signal });
   if (!res.ok) return [];
+  return res.json();
+}
+
+export async function fetchAtlasBoundary(
+  query: string,
+  scope?: string,
+  countryCode?: string,
+  signal?: AbortSignal,
+  lat?: number,
+  lon?: number
+): Promise<BoundaryFetchOutcome> {
+  const params = new URLSearchParams({ q: query });
+  if (scope) params.set("scope", scope);
+  if (countryCode) params.set("country_code", countryCode);
+  if (typeof lat === "number" && Number.isFinite(lat)) params.set("lat", lat.toFixed(4));
+  if (typeof lon === "number" && Number.isFinite(lon)) params.set("lon", lon.toFixed(4));
+  const res = await fetch(`/api/atlas/boundary?${params.toString()}`, { signal });
+  if (!res.ok) return { status: res.status, result: null };
+  return { status: res.status, result: await res.json() };
+}
+
+export async function planAtlasSectors(
+  payload: {
+    boundary_geojson: unknown;
+    anchor_lat: number;
+    anchor_lon: number;
+    scale: ScaleMode;
+    max_tiles?: number;
+  },
+  signal?: AbortSignal
+): Promise<PlanSectorsResult> {
+  const res = await fetch("/api/atlas/plan-sectors", {
+    method: "POST",
+    headers: authHeaders({ "Content-Type": "application/json" }),
+    body: JSON.stringify(payload),
+    signal,
+  });
+  if (!res.ok) {
+    return {
+      ok: false,
+      status: res.status,
+      error: await readApiError(res, "Sector planning failed"),
+    };
+  }
+  return { ok: true, plan: await res.json() };
+}
+
+export async function getProjectBoundary(
+  projectId: string,
+  signal?: AbortSignal
+): Promise<unknown | null> {
+  const res = await fetch(
+    `/api/projects/${encodeURIComponent(projectId)}/boundary`,
+    { signal }
+  );
+  if (!res.ok) return null;
   return res.json();
 }
 
@@ -227,6 +317,8 @@ export async function buildProject(
     spawn_lon?: number;
     spawn_label?: string;
     route_waypoints?: [number, number][];
+    boundary_geojson?: unknown;
+    clip_to_boundary?: boolean;
   }
 ): Promise<BuildProjectResponse> {
   const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/build`, {

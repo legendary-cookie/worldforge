@@ -6,6 +6,9 @@ pub enum ScaleMode {
     OneToFive,
     OneToTen,
     OneToNineteen,
+    OneToFifty,
+    OneToOneHundred,
+    OneToTwoHundredFifty,
 }
 
 impl ScaleMode {
@@ -15,17 +18,23 @@ impl ScaleMode {
             Self::OneToFive => 5.0,
             Self::OneToTen => 10.0,
             Self::OneToNineteen => 19.0,
+            Self::OneToFifty => 50.0,
+            Self::OneToOneHundred => 100.0,
+            Self::OneToTwoHundredFifty => 250.0,
         }
     }
 
     /// Vertical compression divisor paired with horizontal scale so compressed
-    /// mountain regions retain realistic Alpine relief without >100% cliff walls.
+    /// mountain and global regions retain realistic relief without >100% cliff walls.
     pub fn vertical_divisor(self) -> f64 {
         match self {
             Self::OneToOne => 1.0,
             Self::OneToFive => 4.0,
             Self::OneToTen => 8.0,
             Self::OneToNineteen => 15.0,
+            Self::OneToFifty => 35.0,
+            Self::OneToOneHundred => 65.0,
+            Self::OneToTwoHundredFifty => 120.0,
         }
     }
 }

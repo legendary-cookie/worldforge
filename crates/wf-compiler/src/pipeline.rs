@@ -44,7 +44,7 @@ fn hash_str(h: &mut Sha256, s: &str) {
 
 fn compute_tile_input_hash(manifest: &WorldManifest, input: &TileInput) -> String {
     let mut hasher = Sha256::new();
-    hash_str(&mut hasher, "wf-compiler-v0.11.0");
+    hash_str(&mut hasher, "wf-compiler-v0.12.0");
     hash_str(&mut hasher, &manifest.schema_version);
     hash_str(&mut hasher, &format!("{:?}", manifest.scale));
     hash_str(&mut hasher, &format!("{:?}", manifest.preset));
@@ -183,12 +183,7 @@ fn compute_tile_input_hash(manifest: &WorldManifest, input: &TileInput) -> Strin
 }
 
 fn parse_tile_coords(tile_id: &str) -> Option<(i32, i32)> {
-    if tile_id.len() >= 11 && tile_id.starts_with('t') {
-        let tx = tile_id[1..6].parse::<i32>().ok()?;
-        let ty = tile_id[6..11].parse::<i32>().ok()?;
-        return Some((tx, ty));
-    }
-    None
+    wf_ir::projection::parse_tile_id(tile_id)
 }
 
 fn check_cancelled(cancel: Option<&AtomicBool>, batch_stage: &Path) -> Result<()> {
@@ -315,6 +310,9 @@ pub fn compile_tiles_parallel_cancellable(
             wf_ir::schema::ScaleMode::OneToFive => 4.0,
             wf_ir::schema::ScaleMode::OneToTen => 8.0,
             wf_ir::schema::ScaleMode::OneToNineteen => 14.0,
+            wf_ir::schema::ScaleMode::OneToFifty => 24.0,
+            wf_ir::schema::ScaleMode::OneToOneHundred => 36.0,
+            wf_ir::schema::ScaleMode::OneToTwoHundredFifty => 52.0,
         };
         simplify_roads_rdp(&mut input.vectors.roads, rdp_eps);
         smooth_and_clamp_roads(&mut input.vectors.roads, 0.08);

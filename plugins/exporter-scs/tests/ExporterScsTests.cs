@@ -3122,6 +3122,46 @@ public class ExporterScsTests(ITestOutputHelper output)
         }
     }
 
+    [Fact]
+    public void ParseTileOffset_SupportsFiveDigitEarthScaleIndicesAndRejectsMalformedOrOverpaddedIds()
+    {
+        Assert.True(ScsMapBuilder.TryParseTileOffset("t+0000+0000", out var x0, out var y0));
+        Assert.Equal((0, 0), (x0, y0));
+        Assert.True(ScsMapBuilder.TryParseTileOffset("t+9999+0000", out var x1, out var y1));
+        Assert.Equal((9999, 0), (x1, y1));
+        Assert.True(ScsMapBuilder.TryParseTileOffset("t+10000+0000", out var x2, out var y2));
+        Assert.Equal((10000, 0), (x2, y2));
+        Assert.True(ScsMapBuilder.TryParseTileOffset("t+10018-0005", out var x3, out var y3));
+        Assert.Equal((10018, -5), (x3, y3));
+        Assert.True(ScsMapBuilder.TryParseTileOffset("t-10018+12345", out var x4, out var y4));
+        Assert.Equal((-10018, 12345), (x4, y4));
+        // Reject negative zero, traversal, and non-canonical overpadded aliases (P2-D)
+        Assert.False(ScsMapBuilder.TryParseTileOffset("t-0000+0000", out _, out _));
+        Assert.False(ScsMapBuilder.TryParseTileOffset("t+0000-0000", out _, out _));
+        Assert.False(ScsMapBuilder.TryParseTileOffset("t+00001+0000", out _, out _));
+        Assert.False(ScsMapBuilder.TryParseTileOffset("../t+0001+0002", out _, out _));
+    }
+
+    [Fact]
+    public void ApproxLatLonFromWorld_MatchesRustWebMercatorForContinentalAndGlobalWorlds()
+    {
+        // Global Planet Earth Web Mercator origin (-84.8, -180.0), span=360° (webScale = 1.0)
+        // Project Berlin (52.52°N, 13.405°E) using Rust LocalProjector::new_for_span exact formula:
+        const double wgs84A = 6_378_137.0;
+        double WebX(double lon) => wgs84A * (lon * Math.PI / 180.0);
+        double WebY(double lat) => wgs84A * Math.Log(Math.Tan(Math.PI / 4.0 + (lat * Math.PI / 180.0) * 0.5));
+        double swLat = -84.8, swLon = -180.0, scaleDiv = 250.0;
+        double eastM = WebX(13.405) - WebX(swLon);
+        double northM = WebY(52.52) - WebY(swLat);
+        double worldX = eastM / scaleDiv;
+        double worldZ = 4000.0 - northM / scaleDiv;
+
+        var (lat, lon) = ScsMapBuilder.ApproxLatLonFromWorld(swLat, swLon, worldX, worldZ, scaleDiv, 360.0);
+        Assert.InRange(Math.Abs(lat - 52.52), 0.0, 0.01);
+        Assert.InRange(Math.Abs(lon - 13.405), 0.0, 0.01);
+        Assert.Equal("germany", ScsMapBuilder.ResolveEts2Country(lat, lon));
+    }
+
     private static (bool HitAny, int MatchCount) CountReachableMatchingRoads(
         TruckLib.ScsMap.Prefab startPrefab,
         Predicate<TruckLib.ScsMap.Road> isMatch)

@@ -1,6 +1,6 @@
 use crate::cache::DiskCache;
 use anyhow::Result;
-use osmpbf::{Element, ElementReader, RelMemberType};
+use osmpbf::{BlobDecode, BlobReader, Element, RelMemberType};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -1460,7 +1460,49 @@ pub fn read_osm_pbf_bbox_full(
     north: f64,
     east: f64,
 ) -> Result<OsmExtract> {
-    let reader = ElementReader::from_path(path)?;
+    read_osm_pbf_bboxes_bounded(
+        path,
+        proj,
+        &[[south, west, north, east]],
+        1.0,
+        None,
+        2_500_000,
+        300_000,
+    )
+}
+
+/// Multi-bbox, scale-aware, memory-bounded, cancellable PBF reader (P0-02 & P1-02):
+/// - Accepts multiple `[south, west, north, east]` boxes (e.g. dual antimeridian intervals!)
+/// - Filters minor roads & non-landmark buildings DURING streaming on macro scales (`>= 50x`)
+/// - Enforces explicit `max_nodes` / `max_ways` ceilings and periodic `cancel` checkpoints so
+///   planet/continental `.osm.pbf` files can never OOM or hang the server!
+pub fn read_osm_pbf_bboxes_bounded(
+    path: &Path,
+    proj: &LocalProjector,
+    bboxes: &[[f64; 4]],
+    scale_divisor: f64,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    max_nodes: usize,
+    max_ways: usize,
+) -> Result<OsmExtract> {
+    use std::sync::atomic::Ordering;
+    let padded_boxes: Vec<[f64; 4]> = bboxes
+        .iter()
+        .map(|&[s, w, n, e]| [s - 0.02, w - 0.02, n + 0.02, e + 0.02])
+        .collect();
+    let in_any_bbox = |lat: f64, lon: f64| -> bool {
+        padded_boxes
+            .iter()
+            .any(|&[s, w, n, e]| lat >= s && lat <= n && lon >= w && lon <= e)
+    };
+    let macro_scale = scale_divisor >= 19.0;
+    let continental_scale = scale_divisor >= 50.0;
+    let max_relations = (max_ways / 4).max(4096);
+    let max_coords = max_ways.saturating_mul(24);
+
+    // Use BlobReader instead of ElementReader::for_each so cancellation or ceiling hits stop
+    // disk/decompression traversal IMMEDIATELY on the current blob (P0-C, P1-E)!
+    let reader = BlobReader::from_path(path)?;
     let mut nodes: HashMap<i64, (f64, f64)> = HashMap::new();
     let mut economy_admin = Vec::new();
     let mut props = Vec::new();
@@ -1469,138 +1511,246 @@ pub fn read_osm_pbf_bbox_full(
     let mut raw_ways: Vec<RawWay> = Vec::new();
     let mut raw_relations: Vec<(u64, Vec<u64>, HashMap<String, String>)> = Vec::new();
     let mut rel_way_refs: HashSet<u64> = HashSet::new();
-    let s_pad = south - 0.02;
-    let n_pad = north + 0.02;
-    let w_pad = west - 0.02;
-    let e_pad = east + 0.02;
-    reader.for_each(|el| match el {
-        Element::Node(n) => {
-            if n.lat() < s_pad || n.lat() > n_pad || n.lon() < w_pad || n.lon() > e_pad {
-                return;
-            }
-            let (x, y) = proj.project(n.lat(), n.lon());
-            nodes.insert(n.id(), (x, y));
-            record_pbf_node_features(
-                n.id() as u64,
-                x,
-                y,
-                n.tags(),
-                &mut economy_admin,
-                &mut props,
-            );
+    let mut total_way_coords = 0usize;
+    let mut seen_elements = 0usize;
+    let mut aborted_reason: Option<&'static str> = None;
+
+    'blobs: for blob_res in reader {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            aborted_reason = Some("cancelled");
+            break 'blobs;
         }
-        Element::DenseNode(n) => {
-            if n.lat() < s_pad || n.lat() > n_pad || n.lon() < w_pad || n.lon() > e_pad {
-                return;
+        let blob = blob_res?;
+        let block = match blob.decode()? {
+            BlobDecode::OsmData(block) => block,
+            BlobDecode::OsmHeader(_) | BlobDecode::Unknown(_) => continue,
+        };
+        for el in block.elements() {
+            seen_elements += 1;
+            if seen_elements.is_multiple_of(8192)
+                && cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+            {
+                aborted_reason = Some("cancelled");
+                break 'blobs;
             }
-            let (x, y) = proj.project(n.lat(), n.lon());
-            nodes.insert(n.id(), (x, y));
-            record_pbf_node_features(
-                n.id() as u64,
-                x,
-                y,
-                n.tags(),
-                &mut economy_admin,
-                &mut props,
-            );
-        }
-        Element::Way(w) => {
-            // Filter by bbox node membership BEFORE allocating any tag HashMap
-            // to prevent OOM on country-sized .osm.pbf extracts (Germany, France, Japan).
-            if !w.refs().any(|nid| nodes.contains_key(&nid)) {
-                return;
-            }
-            let pts_xy: Vec<[f64; 2]> = w
-                .refs()
-                .filter_map(|nid| nodes.get(&nid).map(|&(x, y)| [x, y]))
-                .collect();
-            if pts_xy.len() < 2 {
-                return;
-            }
-            let wid = w.id() as u64;
-            let (keep_for_rel, admit_way) = classify_pbf_way_tags(w.tags());
-            if keep_for_rel {
-                ways_by_id.insert(wid, pts_xy.clone());
-            }
-            if admit_way {
-                let tags: HashMap<String, String> = w
-                    .tags()
-                    .map(|(k, v)| (k.to_string(), v.to_string()))
-                    .collect();
-                raw_ways.push((wid, pts_xy, tags));
-            }
-        }
-        Element::Relation(rel) => {
-            let mut is_water = false;
-            let mut is_building = false;
-            let mut is_landcover = false;
-            let mut is_area_prop = false;
-            for (k, v) in rel.tags() {
-                if (k == "natural" && v == "water") || k == "waterway" {
-                    is_water = true;
-                } else if k == "building"
-                    || (k == "building:part" && !matches!(v, "" | "no" | "false"))
-                {
-                    is_building = true;
-                } else if (k == "leisure"
-                    && matches!(
-                        v,
-                        "park"
-                            | "garden"
-                            | "playground"
-                            | "pitch"
-                            | "recreation_ground"
-                            | "nature_reserve"
-                    ))
-                    || (k == "amenity"
-                        && matches!(v, "parking" | "university" | "college" | "school"))
-                    || (k == "landuse"
-                        && matches!(
-                            v,
-                            "industrial"
-                                | "commercial"
-                                | "retail"
-                                | "railway"
-                                | "meadow"
-                                | "grass"
-                                | "village_green"
-                                | "forest"
-                                | "cemetery"
-                        ))
-                    || (k == "natural" && matches!(v, "beach" | "sand" | "wood"))
-                    || (k == "place" && v == "square")
-                {
-                    is_area_prop = true;
+            match el {
+                Element::Node(n) => {
+                    if !in_any_bbox(n.lat(), n.lon()) {
+                        continue;
+                    }
+                    if nodes.len() >= max_nodes {
+                        aborted_reason = Some("node_limit");
+                        break 'blobs;
+                    }
+                    let (x, y) = proj.project(n.lat(), n.lon());
+                    nodes.insert(n.id(), (x, y));
+                    if props.len() < max_ways {
+                        record_pbf_node_features(
+                            n.id() as u64,
+                            x,
+                            y,
+                            n.tags(),
+                            &mut economy_admin,
+                            &mut props,
+                        );
+                    }
                 }
-                if landcover_code_from_tag(k, v).is_some() {
-                    is_landcover = true;
+                Element::DenseNode(n) => {
+                    if !in_any_bbox(n.lat(), n.lon()) {
+                        continue;
+                    }
+                    if nodes.len() >= max_nodes {
+                        aborted_reason = Some("node_limit");
+                        break 'blobs;
+                    }
+                    let (x, y) = proj.project(n.lat(), n.lon());
+                    nodes.insert(n.id(), (x, y));
+                    if props.len() < max_ways {
+                        record_pbf_node_features(
+                            n.id() as u64,
+                            x,
+                            y,
+                            n.tags(),
+                            &mut economy_admin,
+                            &mut props,
+                        );
+                    }
+                }
+                Element::Way(w) => {
+                    // Filter by bbox node membership BEFORE allocating any tag HashMap
+                    if !w.refs().any(|nid| nodes.contains_key(&nid)) {
+                        continue;
+                    }
+                    // On macro/continental scales, prune minor roads & non-landmark buildings DURING PBF pass!
+                    if macro_scale {
+                        let mut keep_macro = false;
+                        for (k, v) in w.tags() {
+                            if k == "highway"
+                                && matches!(
+                                    v,
+                                    "motorway"
+                                        | "motorway_link"
+                                        | "trunk"
+                                        | "trunk_link"
+                                        | "primary"
+                                        | "primary_link"
+                                )
+                            {
+                                keep_macro = true;
+                                break;
+                            }
+                            if (k == "natural" && v == "water")
+                                || k == "railway"
+                                || k == "landuse"
+                                || (!continental_scale && k == "building")
+                                || (continental_scale
+                                    && matches!(k, "tourism" | "historic" | "aeroway" | "man_made"))
+                            {
+                                keep_macro = true;
+                                break;
+                            }
+                        }
+                        if !keep_macro {
+                            continue;
+                        }
+                    }
+                    let pts_xy: Vec<[f64; 2]> = w
+                        .refs()
+                        .filter_map(|nid| nodes.get(&nid).map(|&(x, y)| [x, y]))
+                        .collect();
+                    if pts_xy.len() < 2 {
+                        continue;
+                    }
+                    let wid = w.id() as u64;
+                    let (keep_for_rel, admit_way) = classify_pbf_way_tags(w.tags());
+                    if keep_for_rel {
+                        if ways_by_id.len() >= max_ways {
+                            aborted_reason = Some("way_limit");
+                            break 'blobs;
+                        }
+                        total_way_coords = total_way_coords.saturating_add(pts_xy.len());
+                        if total_way_coords > max_coords {
+                            aborted_reason = Some("coord_limit");
+                            break 'blobs;
+                        }
+                        ways_by_id.insert(wid, pts_xy.clone());
+                    }
+                    if admit_way {
+                        if raw_ways.len() >= max_ways {
+                            aborted_reason = Some("way_limit");
+                            break 'blobs;
+                        }
+                        total_way_coords = total_way_coords.saturating_add(pts_xy.len());
+                        if total_way_coords > max_coords {
+                            aborted_reason = Some("coord_limit");
+                            break 'blobs;
+                        }
+                        let tags: HashMap<String, String> = w
+                            .tags()
+                            .map(|(k, v)| (k.to_string(), v.to_string()))
+                            .collect();
+                        raw_ways.push((wid, pts_xy, tags));
+                    }
+                }
+                Element::Relation(rel) => {
+                    let mut is_water = false;
+                    let mut is_building = false;
+                    let mut is_landcover = false;
+                    let mut is_area_prop = false;
+                    for (k, v) in rel.tags() {
+                        if (k == "natural" && v == "water") || k == "waterway" {
+                            is_water = true;
+                        } else if !continental_scale
+                            && (k == "building"
+                                || (k == "building:part" && !matches!(v, "" | "no" | "false")))
+                        {
+                            is_building = true;
+                        } else if !continental_scale
+                            && ((k == "leisure"
+                                && matches!(
+                                    v,
+                                    "park"
+                                        | "garden"
+                                        | "playground"
+                                        | "pitch"
+                                        | "recreation_ground"
+                                        | "nature_reserve"
+                                ))
+                                || (k == "amenity"
+                                    && matches!(
+                                        v,
+                                        "parking" | "university" | "college" | "school"
+                                    ))
+                                || (k == "landuse"
+                                    && matches!(
+                                        v,
+                                        "industrial"
+                                            | "commercial"
+                                            | "retail"
+                                            | "railway"
+                                            | "meadow"
+                                            | "grass"
+                                            | "village_green"
+                                            | "forest"
+                                            | "cemetery"
+                                    ))
+                                || (k == "natural" && matches!(v, "beach" | "sand" | "wood"))
+                                || (k == "place" && v == "square"))
+                        {
+                            is_area_prop = true;
+                        }
+                        if landcover_code_from_tag(k, v).is_some() {
+                            is_landcover = true;
+                        }
+                    }
+                    if !is_water && !is_building && !is_landcover && !is_area_prop {
+                        continue;
+                    }
+                    let outer_ids: Vec<u64> = rel
+                        .members()
+                        .filter(|m| {
+                            m.member_type == RelMemberType::Way
+                                && matches!(m.role().unwrap_or(""), "outer" | "")
+                                && ways_by_id.contains_key(&(m.member_id as u64))
+                        })
+                        .map(|m| m.member_id as u64)
+                        .collect();
+                    if outer_ids.is_empty() {
+                        continue;
+                    }
+                    if raw_relations.len() >= max_relations {
+                        aborted_reason = Some("relation_limit");
+                        break 'blobs;
+                    }
+                    for &wid in &outer_ids {
+                        rel_way_refs.insert(wid);
+                    }
+                    let tags: HashMap<String, String> = rel
+                        .tags()
+                        .map(|(k, v)| (k.to_string(), v.to_string()))
+                        .collect();
+                    raw_relations.push((rel.id() as u64, outer_ids, tags));
                 }
             }
-            if !is_water && !is_building && !is_landcover && !is_area_prop {
-                return;
-            }
-            let outer_ids: Vec<u64> = rel
-                .members()
-                .filter(|m| {
-                    m.member_type == RelMemberType::Way
-                        && matches!(m.role().unwrap_or(""), "outer" | "")
-                        && ways_by_id.contains_key(&(m.member_id as u64))
-                })
-                .map(|m| m.member_id as u64)
-                .collect();
-            if outer_ids.is_empty() {
-                return;
-            }
-            for &wid in &outer_ids {
-                rel_way_refs.insert(wid);
-            }
-            let tags: HashMap<String, String> = rel
-                .tags()
-                .map(|(k, v)| (k.to_string(), v.to_string()))
-                .collect();
-            raw_relations.push((rel.id() as u64, outer_ids, tags));
         }
-    })?;
+    }
+
+    match aborted_reason {
+        Some("cancelled") => anyhow::bail!("Build cancelled by user during PBF read"),
+        Some("node_limit") => anyhow::bail!(
+            "Local .osm.pbf region exceeds safe in-memory node ceiling ({max_nodes} nodes). Use a smaller region/country extract, a coarser scale, or a pre-filtered arterial .osm.pbf."
+        ),
+        Some("way_limit") => anyhow::bail!(
+            "Local .osm.pbf region exceeds safe in-memory way ceiling ({max_ways} ways). Use a smaller region/country extract, a coarser scale, or a pre-filtered arterial .osm.pbf."
+        ),
+        Some("coord_limit") => anyhow::bail!(
+            "Local .osm.pbf region exceeds safe in-memory geometry vertex ceiling ({max_coords} vertices). Use a smaller region/country extract, a coarser scale, or a pre-filtered arterial .osm.pbf."
+        ),
+        Some("relation_limit") => anyhow::bail!(
+            "Local .osm.pbf region exceeds safe in-memory multipolygon relation ceiling ({max_relations} relations). Use a smaller region/country extract or a coarser scale."
+        ),
+        _ => {}
+    }
 
     // Release unneeded ways before assembling vectors
     ways_by_id.retain(|wid, _| rel_way_refs.contains(wid));
@@ -1996,7 +2146,7 @@ pub async fn fetch_osm_bbox_full(
         )
     };
     let client = reqwest::Client::builder()
-        .user_agent("WorldForge/0.11.0 (+https://github.com/legendary-cookie/worldforge)")
+        .user_agent("WorldForge/0.12.0 (+https://github.com/legendary-cookie/worldforge)")
         .timeout(std::time::Duration::from_secs(30))
         .build()?;
     let endpoints = [
@@ -2250,5 +2400,264 @@ mod tests {
             .find(|p| p.kind == "shop_sign")
             .expect("shop_sign extracted");
         assert_eq!(shop.subkind, "Blue Bottle Cafe|cafe");
+    }
+
+    fn push_varint(out: &mut Vec<u8>, mut v: u64) {
+        while v >= 0x80 {
+            out.push(((v as u8) & 0x7f) | 0x80);
+            v >>= 7;
+        }
+        out.push(v as u8);
+    }
+
+    fn zigzag(v: i64) -> u64 {
+        ((v << 1) ^ (v >> 63)) as u64
+    }
+
+    fn push_len_field(out: &mut Vec<u8>, field_num: u32, bytes: &[u8]) {
+        push_varint(out, ((field_num as u64) << 3) | 2);
+        push_varint(out, bytes.len() as u64);
+        out.extend_from_slice(bytes);
+    }
+
+    fn push_varint_field(out: &mut Vec<u8>, field_num: u32, v: u64) {
+        push_varint(out, (field_num as u64) << 3);
+        push_varint(out, v);
+    }
+
+    /// Writes a single valid uncompressed `OSMData` PBF blob frame with nodes and highway ways.
+    fn build_synthetic_pbf_blob(nodes: &[(i64, f64, f64)], ways: &[(u64, &[i64])]) -> Vec<u8> {
+        let mut st = Vec::new();
+        for s in ["", "highway", "primary"] {
+            push_len_field(&mut st, 1, s.as_bytes());
+        }
+        let mut pg_nodes = Vec::new();
+        for &(id, lat, lon) in nodes {
+            let mut n = Vec::new();
+            push_varint_field(&mut n, 1, zigzag(id));
+            push_varint_field(&mut n, 8, zigzag((lat * 1e7).round() as i64));
+            push_varint_field(&mut n, 9, zigzag((lon * 1e7).round() as i64));
+            push_len_field(&mut pg_nodes, 1, &n);
+        }
+        let mut pg_ways = Vec::new();
+        for &(wid, refs) in ways {
+            let mut w = Vec::new();
+            push_varint_field(&mut w, 1, wid);
+            let mut keys = Vec::new();
+            push_varint(&mut keys, 1); // "highway"
+            push_len_field(&mut w, 2, &keys);
+            let mut vals = Vec::new();
+            push_varint(&mut vals, 2); // "primary"
+            push_len_field(&mut w, 3, &vals);
+            let mut packed_refs = Vec::new();
+            let mut prev = 0i64;
+            for &nid in refs {
+                push_varint(&mut packed_refs, zigzag(nid - prev));
+                prev = nid;
+            }
+            push_len_field(&mut w, 8, &packed_refs);
+            push_len_field(&mut pg_ways, 3, &w);
+        }
+        let mut pblock = Vec::new();
+        push_len_field(&mut pblock, 1, &st);
+        if !pg_nodes.is_empty() {
+            push_len_field(&mut pblock, 2, &pg_nodes);
+        }
+        if !pg_ways.is_empty() {
+            push_len_field(&mut pblock, 2, &pg_ways);
+        }
+        let mut blob = Vec::new();
+        push_len_field(&mut blob, 1, &pblock);
+        push_varint_field(&mut blob, 2, pblock.len() as u64);
+
+        let mut header = Vec::new();
+        push_len_field(&mut header, 1, b"OSMData");
+        push_varint_field(&mut header, 3, blob.len() as u64);
+
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&(header.len() as u32).to_be_bytes());
+        frame.extend_from_slice(&header);
+        frame.extend_from_slice(&blob);
+        frame
+    }
+
+    #[test]
+    fn pbf_bounded_reader_interrupts_immediately_on_cancel_and_errors_on_way_and_coord_ceilings() {
+        use std::sync::atomic::AtomicBool;
+
+        let dir = tempfile::tempdir().unwrap();
+        let proj = LocalProjector::new(52.52, 13.40);
+        let bbox = [[52.50, 13.38, 52.54, 13.42]];
+
+        // 1. P0-C: Cancellation MUST stop BEFORE reading a corrupt trailing second blob!
+        let pbf_cancel_path = dir.path().join("cancel_stop.osm.pbf");
+        let mut bytes =
+            build_synthetic_pbf_blob(&[(1, 52.52, 13.40), (2, 52.521, 13.401)], &[(10, &[1, 2])]);
+        // Append deliberate corrupt header size (100 MB) that BlobReader would reject if traversed!
+        bytes.extend_from_slice(&0x0600_0000u32.to_be_bytes());
+        bytes.extend_from_slice(&[0xff; 16]);
+        std::fs::write(&pbf_cancel_path, &bytes).unwrap();
+
+        let cancelled = AtomicBool::new(true);
+        let res = read_osm_pbf_bboxes_bounded(
+            &pbf_cancel_path,
+            &proj,
+            &bbox,
+            1.0,
+            Some(&cancelled),
+            1000,
+            1000,
+        );
+        let err_msg = res
+            .expect_err("cancelled PBF read must return Err")
+            .to_string();
+        assert!(
+            err_msg.to_lowercase().contains("cancelled"),
+            "Cancellation must abort before hitting corrupt blob 2, got: {err_msg}"
+        );
+
+        // 2. P1-E: Exceeding way_limit returns explicit error (never silently truncates!)
+        let pbf_ways_path = dir.path().join("way_limit.osm.pbf");
+        let ways_bytes = build_synthetic_pbf_blob(
+            &[(1, 52.52, 13.40), (2, 52.521, 13.401), (3, 52.522, 13.402)],
+            &[(10, &[1, 2]), (11, &[2, 3]), (12, &[1, 3])],
+        );
+        std::fs::write(&pbf_ways_path, &ways_bytes).unwrap();
+
+        // Sanity: plenty of room parses all 3 ways cleanly
+        let ok_ext =
+            read_osm_pbf_bboxes_bounded(&pbf_ways_path, &proj, &bbox, 1.0, None, 100, 10).unwrap();
+        assert_eq!(ok_ext.vectors.roads.len(), 3);
+
+        // Ceiling of 2 ways must return explicit way-limit error instead of silently dropping way #3!
+        let limit_err =
+            read_osm_pbf_bboxes_bounded(&pbf_ways_path, &proj, &bbox, 1.0, None, 100, 2)
+                .expect_err("exceeding max_ways must return explicit Err")
+                .to_string();
+        assert!(
+            limit_err.to_lowercase().contains("way ceiling"),
+            "Expected explicit way ceiling error, got: {limit_err}"
+        );
+
+        // Mid-stream ceiling hit inside Blob 1 MUST break out before touching corrupt Blob 2 (P0-C)!
+        let pbf_mid_stop = dir.path().join("mid_stream_stop.osm.pbf");
+        let mut mid_bytes = ways_bytes;
+        mid_bytes.extend_from_slice(&0x0600_0000u32.to_be_bytes());
+        mid_bytes.extend_from_slice(&[0xff; 16]);
+        std::fs::write(&pbf_mid_stop, &mid_bytes).unwrap();
+        let mid_err = read_osm_pbf_bboxes_bounded(&pbf_mid_stop, &proj, &bbox, 1.0, None, 100, 2)
+            .expect_err("mid-stream way ceiling must return explicit Err")
+            .to_string();
+        assert!(
+            mid_err.to_lowercase().contains("way ceiling"),
+            "Mid-stream ceiling must abort on Blob 1 before corrupt Blob 2, got: {mid_err}"
+        );
+
+        // 3. P1-E: Exceeding aggregate coordinate ceiling (max_ways * 24) returns explicit error!
+        let pbf_coord_path = dir.path().join("coord_limit.osm.pbf");
+        let many_nodes: Vec<(i64, f64, f64)> = (1..=60)
+            .map(|i| (i, 52.52 + (i as f64) * 1e-5, 13.40 + (i as f64) * 1e-5))
+            .collect();
+        let node_ids: Vec<i64> = (1..=60).collect();
+        let coord_bytes = build_synthetic_pbf_blob(&many_nodes, &[(99, &node_ids)]);
+        std::fs::write(&pbf_coord_path, &coord_bytes).unwrap();
+        let coord_err =
+            read_osm_pbf_bboxes_bounded(&pbf_coord_path, &proj, &bbox, 1.0, None, 1000, 2)
+                .expect_err("exceeding max_coords (48) must return explicit Err")
+                .to_string();
+        assert!(
+            coord_err.to_lowercase().contains("vertex ceiling"),
+            "Expected explicit vertex ceiling error, got: {coord_err}"
+        );
+
+        // 4. NEW-P2-2: Exceeding relation ceiling (4,096 multipolygon relations) returns explicit Err
+        //    and aborts mid-stream before touching a corrupt trailing Blob 2!
+        let pbf_rel_path = dir.path().join("rel_limit.osm.pbf");
+        let mut st = Vec::new();
+        for s in ["", "natural", "water", "type", "multipolygon", "outer"] {
+            push_len_field(&mut st, 1, s.as_bytes());
+        }
+        let mut pg_rels = Vec::new();
+        for rid in 1..=4105u64 {
+            let mut r = Vec::new();
+            push_varint_field(&mut r, 1, rid); // id
+            let mut keys = Vec::new();
+            push_varint(&mut keys, 1); // "natural"
+            push_varint(&mut keys, 3); // "type"
+            push_len_field(&mut r, 2, &keys);
+            let mut vals = Vec::new();
+            push_varint(&mut vals, 2); // "water"
+            push_varint(&mut vals, 4); // "multipolygon"
+            push_len_field(&mut r, 3, &vals);
+            let mut roles = Vec::new();
+            push_varint(&mut roles, 5); // "outer"
+            push_len_field(&mut r, 8, &roles);
+            let mut memids = Vec::new();
+            push_varint(&mut memids, zigzag(10)); // way 10
+            push_len_field(&mut r, 9, &memids);
+            let mut types = Vec::new();
+            push_varint(&mut types, 1); // WAY
+            push_len_field(&mut r, 10, &types);
+            push_len_field(&mut pg_rels, 4, &r);
+        }
+        let mut pblock = Vec::new();
+        push_len_field(&mut pblock, 1, &st);
+        push_len_field(&mut pblock, 2, &pg_rels);
+        let mut blob = Vec::new();
+        push_len_field(&mut blob, 1, &pblock);
+        push_varint_field(&mut blob, 2, pblock.len() as u64);
+        let mut header = Vec::new();
+        push_len_field(&mut header, 1, b"OSMData");
+        push_varint_field(&mut header, 3, blob.len() as u64);
+        let mut rel_bytes = {
+            let mut st1 = Vec::new();
+            push_len_field(&mut st1, 1, b"");
+            let mut pg_n = Vec::new();
+            for &(id, lat, lon) in &[(1i64, 52.52f64, 13.40f64), (2i64, 52.521f64, 13.401f64)] {
+                let mut n = Vec::new();
+                push_varint_field(&mut n, 1, zigzag(id));
+                push_varint_field(&mut n, 8, zigzag((lat * 1e7).round() as i64));
+                push_varint_field(&mut n, 9, zigzag((lon * 1e7).round() as i64));
+                push_len_field(&mut pg_n, 1, &n);
+            }
+            let mut pg_w = Vec::new();
+            let mut w = Vec::new();
+            push_varint_field(&mut w, 1, 10);
+            let mut packed_refs = Vec::new();
+            push_varint(&mut packed_refs, zigzag(1));
+            push_varint(&mut packed_refs, zigzag(1)); // delta 2 - 1 = 1
+            push_len_field(&mut w, 8, &packed_refs);
+            push_len_field(&mut pg_w, 3, &w);
+            let mut pb = Vec::new();
+            push_len_field(&mut pb, 1, &st1);
+            push_len_field(&mut pb, 2, &pg_n);
+            push_len_field(&mut pb, 2, &pg_w);
+            let mut bl = Vec::new();
+            push_len_field(&mut bl, 1, &pb);
+            push_varint_field(&mut bl, 2, pb.len() as u64);
+            let mut hd = Vec::new();
+            push_len_field(&mut hd, 1, b"OSMData");
+            push_varint_field(&mut hd, 3, bl.len() as u64);
+            let mut f = Vec::new();
+            f.extend_from_slice(&(hd.len() as u32).to_be_bytes());
+            f.extend_from_slice(&hd);
+            f.extend_from_slice(&bl);
+            f
+        };
+        rel_bytes.extend_from_slice(&(header.len() as u32).to_be_bytes());
+        rel_bytes.extend_from_slice(&header);
+        rel_bytes.extend_from_slice(&blob);
+        // Append corrupt Blob 3 to verify mid-stream relation ceiling stops immediately!
+        rel_bytes.extend_from_slice(&0x0600_0000u32.to_be_bytes());
+        rel_bytes.extend_from_slice(&[0xff; 16]);
+        std::fs::write(&pbf_rel_path, &rel_bytes).unwrap();
+        let rel_err =
+            read_osm_pbf_bboxes_bounded(&pbf_rel_path, &proj, &bbox, 1.0, None, 1000, 100)
+                .expect_err("exceeding relation ceiling must return explicit Err")
+                .to_string();
+        assert!(
+            rel_err.to_lowercase().contains("relation ceiling"),
+            "Expected explicit relation ceiling error before corrupt Blob 3, got: {rel_err}"
+        );
     }
 }

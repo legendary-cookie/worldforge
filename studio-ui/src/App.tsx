@@ -32,6 +32,7 @@ import {
   X,
 } from "@phosphor-icons/react";
 import {
+  AtlasPlanSectorsResponse,
   AttributionEntry,
   DataPreset,
   PluginEvent,
@@ -47,7 +48,9 @@ import {
   downloadGeofabrikPbf,
   exportHaulpackManifest,
   exportProject,
+  fetchAtlasBoundary,
   getJobWsUrl,
+  getProjectBoundary,
   getProjectValidation,
   getSessionToken,
   getSupportedGeofabrikCountries,
@@ -58,6 +61,7 @@ import {
   openExportFolder,
   pickPbfFile,
   planAtlasRoute,
+  planAtlasSectors,
   probePlugin,
   searchAtlas,
   validateEts2EditorOneShot,
@@ -71,6 +75,18 @@ import {
   mergePlaceBboxes,
   scaleDivisor,
 } from "./data/atlas";
+import {
+  MAX_LIVE_OVERPASS_SECTORS,
+  MAX_SECTOR_BUDGET,
+  type PolygonSectorFeature,
+  boundaryFingerprint,
+  computePolygonSectorPlan,
+  getCountryBoundary,
+  getCountryBoundaryById,
+  parseBoundaryPolygons,
+  pointInParsedPolygons,
+  recommendFullCoverageScale,
+} from "./data/worldBoundaries";
 import MapPicker from "./components/MapPicker";
 import {
   defaultBuildingBudgetForTier,
@@ -103,6 +119,9 @@ const SCALE_OPTIONS: { id: ScaleMode; ratio: string; tag: string }[] = [
   { id: "OneToFive", ratio: "1:5", tag: "Region" },
   { id: "OneToTen", ratio: "1:10", tag: "Country" },
   { id: "OneToNineteen", ratio: "1:19", tag: "ETS2" },
+  { id: "OneToFifty", ratio: "1:50", tag: "Cont." },
+  { id: "OneToOneHundred", ratio: "1:100", tag: "Hemi" },
+  { id: "OneToTwoHundredFifty", ratio: "1:250", tag: "Earth" },
 ];
 
 const PRESET_OPTIONS: { id: DataPreset; label: string; spec: string }[] = [
@@ -112,7 +131,7 @@ const PRESET_OPTIONS: { id: DataPreset; label: string; spec: string }[] = [
 ];
 
 const MINECRAFT_SCALES = [1, 2, 4, 8] as const;
-const SECTOR_BUDGETS = [1, 4, 9, 16, 36, 64] as const;
+const SECTOR_BUDGETS = [1, 4, 9, 16, 36, 64, 256] as const;
 const BUILDING_BUDGET_PRESETS = [
   { value: 600, label: "600" },
   { value: 1800, label: "1.8k" },
@@ -164,11 +183,16 @@ function makeBuildKey(
   offlineDemo: boolean,
   effectivePbfPath: string,
   homePin: { lat: number; lon: number; label: string } | null,
-  routePoints: [number, number][] | null = null
+  routePoints: [number, number][] | null = null,
+  hasBoundary = false,
+  clipToBoundary = true,
+  boundaryFp = "none",
+  anchor: [number, number] | null = null
 ): string {
   return JSON.stringify([
     projectId,
     bbox,
+    anchor ? [Number(anchor[0].toFixed(4)), Number(anchor[1].toFixed(4))] : null,
     scale,
     preset,
     maxTiles,
@@ -180,6 +204,7 @@ function makeBuildKey(
           routePoints.map(([a, b]) => `${a.toFixed(5)},${b.toFixed(5)}`).join(";")
         )
       : null,
+    hasBoundary ? (clipToBoundary ? `clip:${boundaryFp}` : `noclip:${boundaryFp}`) : "box",
   ]);
 }
 
@@ -216,6 +241,9 @@ export default function App() {
   const [selectedPlaces, setSelectedPlaces] = useState<AtlasPlace[]>([
     ATLAS_PLACES.find((p) => p.id === "zurich") ?? ATLAS_PLACES[0],
   ]);
+  const [dynamicBoundaries, setDynamicBoundaries] = useState<Record<string, unknown>>({});
+  const [clipToBoundary, setClipToBoundary] = useState(true);
+  const [fullCoverageMode, setFullCoverageMode] = useState(false);
 
   const [savedProjects, setSavedProjects] = useState<ProjectSummary[]>([]);
   const [loadingProjects, setLoadingProjects] = useState(false);
@@ -224,32 +252,41 @@ export default function App() {
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
 
+  const hydratedSelectedPlaces = useMemo(
+    () =>
+      selectedPlaces.map((p) =>
+        p.geojson || !dynamicBoundaries[p.id] ? p : { ...p, geojson: dynamicBoundaries[p.id] }
+      ),
+    [selectedPlaces, dynamicBoundaries]
+  );
+
   const mergedSelection = useMemo(
-    () => mergePlaceBboxes(selectedPlaces),
-    [selectedPlaces]
+    () => mergePlaceBboxes(hydratedSelectedPlaces),
+    [hydratedSelectedPlaces]
   );
   const selectedPlace = useMemo<AtlasPlace>(
     () => ({
-      id: selectedPlaces.map((p) => p.id).join("_") || "zurich",
+      id: hydratedSelectedPlaces.map((p) => p.id).join("_") || "zurich",
       name: mergedSelection.name,
       scope:
-        selectedPlaces.length > 1
+        hydratedSelectedPlaces.length > 1
           ? "region"
-          : (selectedPlaces[0]?.scope ?? "city"),
+          : (hydratedSelectedPlaces[0]?.scope ?? "city"),
       countryCode:
         mergedSelection.countryCodes.length === 1
           ? mergedSelection.countryCodes[0]
           : undefined,
-      areaKm2: selectedPlaces.reduce((acc, p) => acc + p.areaKm2, 0),
+      areaKm2: hydratedSelectedPlaces.reduce((acc, p) => acc + p.areaKm2, 0),
       recommendedScale:
-        selectedPlaces.length > 1
+        hydratedSelectedPlaces.length > 1
           ? "OneToTen"
-          : (selectedPlaces[0]?.recommendedScale ?? "OneToOne"),
+          : (hydratedSelectedPlaces[0]?.recommendedScale ?? "OneToOne"),
       bbox: mergedSelection.bbox,
       center: mergedSelection.center,
-      geojson: selectedPlaces.length === 1 ? selectedPlaces[0]?.geojson : undefined,
+      // Always use mergedSelection.geojson so unresolved places in mixed multi-selections are preserved via fallback rectangles (P1-05)
+      geojson: mergedSelection.geojson,
     }),
-    [selectedPlaces, mergedSelection]
+    [hydratedSelectedPlaces, mergedSelection]
   );
 
   const [scale, setScale] = useState<ScaleMode>(selectedPlace.recommendedScale);
@@ -314,7 +351,7 @@ export default function App() {
   const [statusLine, setStatusLine] = useState("WorldForge Studio ready.");
   const [logOpen, setLogOpen] = useState(false);
   const [activityLog, setActivityLog] = useState<LogEntry[]>([
-    { ts: formatNow(), message: "WorldForge Studio v0.11.0 ready." },
+    { ts: formatNow(), message: "WorldForge Studio v0.12.0 ready." },
   ]);
 
   const reportStatus = useCallback((message: string) => {
@@ -369,6 +406,87 @@ export default function App() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
 
+  // Per-ID non-aborting boundary hydration (P2-02/P2-B) with lat/lon proximity hints (P1-07)
+  const boundaryInflightRef = useRef<Map<string, AbortController>>(new Map());
+  const boundaryAttemptedRef = useRef<Set<string>>(new Set());
+  const projectBoundaryAbortRef = useRef<AbortController | null>(null);
+  const [serverSectorPlan, setServerSectorPlan] = useState<{
+    key: string;
+    plan: AtlasPlanSectorsResponse;
+  } | null>(null);
+  const [serverPlanError, setServerPlanError] = useState<{
+    key: string;
+    message: string;
+  } | null>(null);
+
+  useEffect(() => {
+    const activeIds = new Set(selectedPlaces.map((p) => p.id));
+    // Abort only requests for deselected places; NEVER abort sibling requests when one completes!
+    for (const [pid, ctrl] of boundaryInflightRef.current.entries()) {
+      if (!activeIds.has(pid)) {
+        ctrl.abort();
+        boundaryInflightRef.current.delete(pid);
+      }
+    }
+    const missing = selectedPlaces.filter(
+      (p) =>
+        !p.geojson &&
+        !dynamicBoundaries[p.id] &&
+        !boundaryInflightRef.current.has(p.id) &&
+        !boundaryAttemptedRef.current.has(p.id) &&
+        !p.id.startsWith("custom_") &&
+        !p.id.startsWith("box_") &&
+        !p.id.startsWith("route_") &&
+        !p.id.startsWith("home_") &&
+        !p.id.startsWith("saved_") &&
+        (p.scope === "region" || p.scope === "city" || p.scope === "country")
+    );
+    for (const p of missing) {
+      const controller = new AbortController();
+      boundaryInflightRef.current.set(p.id, controller);
+      const query = p.parent ? `${p.name}, ${p.parent}` : p.name;
+      fetchAtlasBoundary(
+        query,
+        p.scope,
+        p.countryCode,
+        controller.signal,
+        p.center[0],
+        p.center[1]
+      )
+        .then((outcome) => {
+          // Only delete our own controller (never clobber a newer replacement controller! P2-B)
+          if (boundaryInflightRef.current.get(p.id) === controller) {
+            boundaryInflightRef.current.delete(p.id);
+          }
+          if (controller.signal.aborted) return;
+          if (outcome.result?.geojson) {
+            setDynamicBoundaries((prev) =>
+              prev[p.id] ? prev : { ...prev, [p.id]: outcome.result!.geojson }
+            );
+          } else if (outcome.status === 404) {
+            // Only suppress retries on definitive 404 (allow retry after transient 5xx/network failures! P2-B)
+            boundaryAttemptedRef.current.add(p.id);
+          }
+        })
+        .catch(() => {
+          if (boundaryInflightRef.current.get(p.id) === controller) {
+            boundaryInflightRef.current.delete(p.id);
+          }
+        });
+    }
+  }, [selectedPlaces, dynamicBoundaries]);
+
+  useEffect(() => {
+    const inflight = boundaryInflightRef.current;
+    return () => {
+      for (const ctrl of inflight.values()) {
+        ctrl.abort();
+      }
+      inflight.clear();
+      projectBoundaryAbortRef.current?.abort();
+    };
+  }, []);
+
   const effectivePbfPath = sourceKind === "pbf" ? pbfPath.trim() : "";
   const missingPbfPath = sourceKind === "pbf" && effectivePbfPath.length === 0;
 
@@ -376,10 +494,188 @@ export default function App() {
     () => openedProjectId ?? slugify(selectedPlace.name, selectedPlace.bbox),
     [openedProjectId, selectedPlace.name, selectedPlace.bbox]
   );
-  const gridStats = useMemo(
+  const sectorAnchor = useMemo<[number, number]>(
+    () => (homePin ? [homePin.lat, homePin.lon] : selectedPlace.center),
+    [homePin, selectedPlace.center]
+  );
+  const activeBoundaryFp = useMemo(
+    () => boundaryFingerprint(selectedPlace.geojson),
+    [selectedPlace.geojson]
+  );
+  const rawSectorPlan = useMemo(
+    () =>
+      computePolygonSectorPlan(
+        selectedPlace.geojson,
+        selectedPlace.bbox,
+        scale,
+        fullCoverageMode ? MAX_SECTOR_BUDGET : maxTiles,
+        sectorAnchor,
+        true
+      ),
+    [selectedPlace.geojson, selectedPlace.bbox, scale, fullCoverageMode, maxTiles, sectorAnchor]
+  );
+
+  // Sync authoritative Rust sector plan so UI & backend agree 100% on counts, exactness, and ±180° preview (P1-01, P1-03)
+  const serverPlanBudget = fullCoverageMode ? MAX_SECTOR_BUDGET : maxTiles;
+  const serverPlanKey = useMemo(
+    () =>
+      selectedPlace.geojson
+        ? `${activeBoundaryFp}|${scale}|${serverPlanBudget}|${sectorAnchor[0].toFixed(4)}|${sectorAnchor[1].toFixed(4)}`
+        : "",
+    [selectedPlace.geojson, activeBoundaryFp, scale, serverPlanBudget, sectorAnchor]
+  );
+
+  useEffect(() => {
+    if (!selectedPlace.geojson || !serverPlanKey) {
+      setServerSectorPlan(null);
+      setServerPlanError(null);
+      return;
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      planAtlasSectors(
+        {
+          boundary_geojson: selectedPlace.geojson,
+          anchor_lat: sectorAnchor[0],
+          anchor_lon: sectorAnchor[1],
+          scale,
+          max_tiles: serverPlanBudget,
+        },
+        controller.signal
+      )
+        .then((res) => {
+          if (controller.signal.aborted) return;
+          if (res.ok) {
+            setServerPlanError(null);
+            setServerSectorPlan({ key: serverPlanKey, plan: res.plan });
+          } else if (res.status === 400 || res.status === 422) {
+            // Surface authoritative server rejection (e.g. work budget exceeded) instead of hiding behind optimistic local plan! (P1-D)
+            setServerSectorPlan(null);
+            setServerPlanError({ key: serverPlanKey, message: res.error });
+          }
+        })
+        .catch(() => {
+          // Offline or aborted; keep exact local TM planner
+        });
+    }, 100);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [selectedPlace.geojson, serverPlanKey, sectorAnchor, scale, serverPlanBudget]);
+
+  const activeServerPlan =
+    serverSectorPlan && serverSectorPlan.key === serverPlanKey
+      ? serverSectorPlan.plan
+      : null;
+  const activeServerPlanError =
+    serverPlanError && serverPlanError.key === serverPlanKey
+      ? serverPlanError.message
+      : null;
+
+  const totalPlanSectors = activeServerPlan
+    ? activeServerPlan.total_land_tiles
+    : rawSectorPlan.totalSectors;
+  const isPlanExact =
+    !activeServerPlanError &&
+    !rawSectorPlan.budgetExceeded &&
+    (activeServerPlan ? activeServerPlan.is_exact : rawSectorPlan.isExact);
+
+  const effectiveMaxTiles = fullCoverageMode
+    ? Math.max(1, Math.min(MAX_SECTOR_BUDGET, totalPlanSectors))
+    : Math.max(1, Math.min(MAX_SECTOR_BUDGET, maxTiles));
+  const rectDims = useMemo(
     () => computeSectorGrid(selectedPlace.bbox, scale),
     [selectedPlace.bbox, scale]
   );
+  // Sample by grouped sector (not flattened rect) so antimeridian-crossing sectors NEVER drop one fragment (P2-F)!
+  const serverPreviewFeatures = useMemo<PolygonSectorFeature[] | null>(() => {
+    if (!activeServerPlan) return null;
+    const grouped = activeServerPlan.preview_sectors;
+    const out: PolygonSectorFeature[] = [];
+    if (grouped && grouped.length > 0) {
+      const stride = grouped.length > 1500 ? Math.ceil(grouped.length / 1500) : 1;
+      for (let i = 0; i < grouped.length; i += stride) {
+        for (const [rs, rw, rn, re] of grouped[i]) {
+          out.push({
+            type: "Feature",
+            properties: {},
+            geometry: {
+              type: "Polygon",
+              coordinates: [
+                [
+                  [rw, rs],
+                  [re, rs],
+                  [re, rn],
+                  [rw, rn],
+                  [rw, rs],
+                ],
+              ],
+            },
+          });
+        }
+      }
+      return out;
+    }
+    const rects = activeServerPlan.preview_rects;
+    const stride = rects.length > 1500 ? Math.ceil(rects.length / 1500) : 1;
+    for (let i = 0; i < rects.length; i += stride) {
+      const [rs, rw, rn, re] = rects[i];
+      out.push({
+        type: "Feature",
+        properties: {},
+        geometry: {
+          type: "Polygon",
+          coordinates: [
+            [
+              [rw, rs],
+              [re, rs],
+              [re, rn],
+              [rw, rn],
+              [rw, rs],
+            ],
+          ],
+        },
+      });
+    }
+    return out;
+  }, [activeServerPlan]);
+
+  const gridStats = useMemo(
+    () => ({
+      widthKm: rectDims.widthKm,
+      heightKm: rectDims.heightKm,
+      totalSectors: totalPlanSectors,
+      plannedSectors: activeServerPlan
+        ? Math.min(activeServerPlan.selected_tiles, effectiveMaxTiles)
+        : Math.min(rawSectorPlan.plannedSectors, effectiveMaxTiles),
+      isPolygonFiltered: rawSectorPlan.isPolygonFiltered,
+      isExact: isPlanExact,
+      coveredKmW: rawSectorPlan.coveredKmW,
+      coveredKmH: rawSectorPlan.coveredKmH,
+      features: serverPreviewFeatures ?? rawSectorPlan.features,
+    }),
+    [
+      rectDims,
+      totalPlanSectors,
+      activeServerPlan,
+      effectiveMaxTiles,
+      rawSectorPlan,
+      isPlanExact,
+      serverPreviewFeatures,
+    ]
+  );
+  const fullScaleRecommendation = useMemo(
+    () =>
+      recommendFullCoverageScale(
+        selectedPlace.geojson,
+        selectedPlace.bbox,
+        sectorAnchor,
+        MAX_SECTOR_BUDGET
+      ),
+    [selectedPlace.geojson, selectedPlace.bbox, sectorAnchor]
+  );
+  const hasRealBoundary = Boolean(selectedPlace.geojson);
   const desiredBuildKey = useMemo(
     () =>
       makeBuildKey(
@@ -387,22 +683,30 @@ export default function App() {
         selectedPlace.bbox,
         scale,
         preset,
-        maxTiles,
+        effectiveMaxTiles,
         offlineDemo,
         effectivePbfPath,
         homePin,
-        activeRoute?.points ?? null
+        activeRoute?.points ?? null,
+        hasRealBoundary,
+        clipToBoundary,
+        activeBoundaryFp,
+        selectedPlace.center
       ),
     [
       projectId,
       selectedPlace.bbox,
+      selectedPlace.center,
       scale,
       preset,
-      maxTiles,
+      effectiveMaxTiles,
       offlineDemo,
       effectivePbfPath,
       homePin,
       activeRoute,
+      hasRealBoundary,
+      clipToBoundary,
+      activeBoundaryFp,
     ]
   );
   const hasFreshBuild = lastBuildKey !== null && lastBuildKey === desiredBuildKey;
@@ -411,9 +715,13 @@ export default function App() {
   currentScsExportKeyRef.current = currentScsExportKey;
   const selectedPlaceBboxRef = useRef(selectedPlace.bbox);
   selectedPlaceBboxRef.current = selectedPlace.bbox;
+  const selectedPlaceGeojsonRef = useRef<unknown>(selectedPlace.geojson);
+  selectedPlaceGeojsonRef.current = selectedPlace.geojson;
   const hasExportedCurrentGame =
     hasFreshBuild && lastExportedScsKey === currentScsExportKey;
-  const plannedSectors = Math.min(gridStats.totalSectors, maxTiles);
+  const plannedSectors = gridStats.plannedSectors;
+  const exceedsLiveOverpassCap =
+    !offlineDemo && sourceKind === "live" && plannedSectors > MAX_LIVE_OVERPASS_SECTORS;
   const buildingRetention = useMemo(
     () =>
       estimateBuildingRetention(
@@ -526,9 +834,9 @@ export default function App() {
               areaKm2: 0,
               recommendedScale:
                 item.scope === "continent"
-                  ? "OneToNineteen"
+                  ? "OneToOneHundred"
                   : item.scope === "country"
-                    ? "OneToTen"
+                    ? "OneToNineteen"
                     : item.scope === "region"
                       ? "OneToFive"
                       : "OneToOne",
@@ -591,6 +899,7 @@ export default function App() {
     preserveHomePin = false,
     preserveRoute = false
   ) => {
+    projectBoundaryAbortRef.current?.abort();
     if (!preserveHomePin) {
       cancelPendingHomeSearch();
       setHomePin(null);
@@ -618,6 +927,7 @@ export default function App() {
   };
 
   const togglePlace = (place: AtlasPlace) => {
+    projectBoundaryAbortRef.current?.abort();
     cancelPendingHomeSearch();
     cancelPendingRoutePlan();
     setHomePin(null);
@@ -651,8 +961,12 @@ export default function App() {
     setScsValidation(null);
     setLastExportedScsKey(null);
     const [south, west, north, east] = selectedPlaceBboxRef.current;
+    const activeGeom = selectedPlaceGeojsonRef.current;
+    const parsedPolys = activeGeom ? parseBoundaryPolygons(activeGeom) : [];
     const insideCurrent =
-      lat >= south && lat <= north && lon >= west && lon <= east;
+      parsedPolys.length > 0
+        ? pointInParsedPolygons(lon, lat, parsedPolys)
+        : lat >= south && lat <= north && lon >= west && lon <= east;
     if (!insideCurrent) {
       const bbox = scaleAwareClickBbox(lat, lon, "OneToOne");
       const custom: AtlasPlace = {
@@ -713,6 +1027,81 @@ export default function App() {
         homeSearchAbortRef.current = null;
         setHomeSearching(false);
       }
+    }
+  };
+
+  const handleSelectCountry = (
+    boundaryId: string,
+    iso: string,
+    name: string,
+    lat: number,
+    lon: number
+  ) => {
+    const upperId = boundaryId.toUpperCase();
+    const upperIso = iso.toUpperCase();
+    // Only reuse built-in ATLAS_PLACES preset when boundaryId matches primary ISO (never collapse CY_N_CYPRUS -> CY! P2-01)
+    if (upperId === upperIso) {
+      const existing = ATLAS_PLACES.find(
+        (p) => p.scope === "country" && p.countryCode?.toUpperCase() === upperIso
+      );
+      if (existing) {
+        selectPlace(existing);
+        return;
+      }
+    }
+    const boundary = getCountryBoundaryById(upperId) ?? getCountryBoundary(upperIso);
+    if (!boundary) {
+      handleMapClick(lat, lon);
+      return;
+    }
+    const [s, w, n, e] = boundary.bbox;
+    const heightKm = Math.abs(n - s) * 111.32;
+    const widthKm =
+      Math.abs(e - w) * 111.32 * Math.max(Math.cos((((s + n) * 0.5) * Math.PI) / 180), 0.15);
+    const approxArea = Math.max(10, Math.round(widthKm * heightKm * 0.55));
+    const recScale: ScaleMode =
+      approxArea > 1_500_000
+        ? "OneToFifty"
+        : approxArea > 180_000
+          ? "OneToNineteen"
+          : approxArea > 35_000
+            ? "OneToTen"
+            : approxArea > 2_000
+              ? "OneToFive"
+              : "OneToOne";
+    const place: AtlasPlace = {
+      id: `country_${boundary.boundaryId.toLowerCase()}`,
+      name: boundary.name || name,
+      parent: boundary.cont,
+      scope: "country",
+      countryCode: upperIso,
+      areaKm2: approxArea,
+      recommendedScale: recScale,
+      bbox: boundary.bbox,
+      center: [(s + n) * 0.5, (w + e) * 0.5],
+      geojson: boundary.geom,
+    };
+    selectPlace(place);
+  };
+
+  const handleAutoFitScale = () => {
+    setScale(fullScaleRecommendation.scale);
+    setFullCoverageMode(true);
+    setMaxTiles(fullScaleRecommendation.sectors);
+    reportStatus(
+      `Auto-fitted to finest 100% scale: ${formatScale(fullScaleRecommendation.scale)} (${fullScaleRecommendation.sectors.toLocaleString()} exact land sectors).`
+    );
+  };
+
+  const handleCoverFullSelection = () => {
+    if (gridStats.isExact && gridStats.totalSectors <= MAX_SECTOR_BUDGET) {
+      setFullCoverageMode(true);
+      setMaxTiles(gridStats.totalSectors);
+      reportStatus(
+        `Full 100% coverage enabled (${gridStats.totalSectors.toLocaleString()} exact land sectors at ${formatScale(scale)}).`
+      );
+    } else {
+      handleAutoFitScale();
     }
   };
 
@@ -807,7 +1196,7 @@ export default function App() {
           to_lat: toPt.lat,
           to_lon: toPt.lon,
           scale,
-          max_tiles: maxTiles,
+          max_tiles: effectiveMaxTiles,
         },
         controller.signal
       );
@@ -857,11 +1246,13 @@ export default function App() {
   const handleOpenProject = (proj: ProjectSummary) => {
     cancelPendingHomeSearch();
     cancelPendingRoutePlan();
+    projectBoundaryAbortRef.current?.abort();
     const fallbackBbox = scaleAwareClickBbox(proj.origin_lat, proj.origin_lon, proj.scale);
-    const bbox = proj.bbox ?? fallbackBbox;
-    const center: [number, number] = [(bbox[0] + bbox[2]) * 0.5, (bbox[1] + bbox[3]) * 0.5];
+    const bbox = proj.selection_bbox ?? proj.bbox ?? fallbackBbox;
+    const center: [number, number] =
+      proj.selection_center ?? [(bbox[0] + bbox[2]) * 0.5, (bbox[1] + bbox[3]) * 0.5];
     const restoredPlace: AtlasPlace = {
-      id: proj.id,
+      id: `saved_${proj.id}`,
       name: proj.selection_name,
       scope: "region",
       areaKm2: 0,
@@ -899,16 +1290,34 @@ export default function App() {
       typeof proj.max_tiles === "number" && proj.max_tiles >= 1
         ? proj.max_tiles
         : Math.max(maxTiles, proj.tiles.length || 1);
+    const restoredOfflineDemo = Boolean(proj.offline_demo);
+    const restoredPbfPath = proj.pbf_path?.trim() ?? "";
+    const restoredSourceKind: DataSourceKind = restoredOfflineDemo
+      ? "demo"
+      : restoredPbfPath
+        ? "pbf"
+        : "live";
+    const restoredClip = proj.clip_to_boundary ?? true;
+    const expectsBoundary = Boolean(proj.has_boundary);
+    const boundaryMissing = Boolean(proj.boundary_missing);
+    const hasCompleteMetadata =
+      !boundaryMissing &&
+      proj.selection_bbox != null &&
+      proj.selection_center != null &&
+      typeof proj.offline_demo === "boolean";
+
     setOpenedProjectId(proj.id);
     setSelectedPlaces([restoredPlace]);
     setHomePin(restoredPin);
     setActiveRoute(restoredRoute);
     setScale(proj.scale);
     setPreset(proj.preset);
+    setFullCoverageMode(false);
     setMaxTiles(nextMaxTiles);
-    setOfflineDemo(false);
-    setSourceKind("live");
-    setPbfPath("");
+    setClipToBoundary(restoredClip);
+    setOfflineDemo(restoredOfflineDemo);
+    setSourceKind(restoredSourceKind);
+    setPbfPath(restoredPbfPath);
     setBuiltProjectId(proj.id);
     setBuiltTiles(proj.tiles);
     setBuiltBuildingCount(proj.building_count ?? 0);
@@ -918,19 +1327,63 @@ export default function App() {
     setSaveReloadConfirmed(false);
     setActiveTile(proj.tiles.length > 1 ? ALL_SECTORS_TILE_ID : (proj.tiles[0] ?? "t+0000+0000"));
     setGlbVersion(Date.now());
-    setLastBuildKey(
-      makeBuildKey(
-        proj.id,
-        bbox,
-        proj.scale,
-        proj.preset,
-        nextMaxTiles,
-        false,
-        "",
-        restoredPin,
-        restoredRoutePoints
-      )
-    );
+
+    // Never mark a reopened project fresh unless its full geometry, anchor & source state are restored (P1-06/P1-G)!
+    if (boundaryMissing) {
+      setLastBuildKey(null);
+      reportStatus(
+        `Opened "${proj.selection_name}" (saved boundary file missing — rebuild before exporting).`
+      );
+    } else if (expectsBoundary) {
+      setLastBuildKey(null);
+      const ctrl = new AbortController();
+      projectBoundaryAbortRef.current = ctrl;
+      void getProjectBoundary(proj.id, ctrl.signal).then((geom) => {
+        if (ctrl.signal.aborted || !geom) return;
+        const restoredWithGeom: AtlasPlace = { ...restoredPlace, geojson: geom };
+        setSelectedPlaces([restoredWithGeom]);
+        if (hasCompleteMetadata) {
+          setLastBuildKey(
+            makeBuildKey(
+              proj.id,
+              bbox,
+              proj.scale,
+              proj.preset,
+              nextMaxTiles,
+              restoredOfflineDemo,
+              restoredSourceKind === "pbf" ? restoredPbfPath : "",
+              restoredPin,
+              restoredRoutePoints,
+              true,
+              restoredClip,
+              boundaryFingerprint(geom),
+              center
+            )
+          );
+        }
+      });
+    } else if (hasCompleteMetadata) {
+      setLastBuildKey(
+        makeBuildKey(
+          proj.id,
+          bbox,
+          proj.scale,
+          proj.preset,
+          nextMaxTiles,
+          restoredOfflineDemo,
+          restoredSourceKind === "pbf" ? restoredPbfPath : "",
+          restoredPin,
+          restoredRoutePoints,
+          false,
+          false,
+          "none",
+          center
+        )
+      );
+    } else {
+      setLastBuildKey(null);
+    }
+
     setViewMode("3d");
     setInspectorTab("export");
     reportStatus(`Opened saved project "${proj.selection_name}" (${proj.tiles.length} sector(s))`);
@@ -999,12 +1452,14 @@ export default function App() {
         selection_name: selectedPlace.name,
         selection_scope: selectedPlace.scope,
         bbox: selectedPlace.bbox,
-        max_tiles: maxTiles,
+        max_tiles: effectiveMaxTiles,
         pbf_path: effectivePbfPath || undefined,
         spawn_lat: homePin?.lat,
         spawn_lon: homePin?.lon,
         spawn_label: homePin?.label,
         route_waypoints: activeRoute?.points,
+        boundary_geojson: selectedPlace.geojson,
+        clip_to_boundary: hasRealBoundary ? clipToBoundary : false,
       });
       setBuiltProjectId(res.project_id);
       setBuiltTiles(res.tiles);
@@ -1279,7 +1734,7 @@ export default function App() {
           </div>
           <div className="brand-title">
             <span className="brand-name">WorldForge</span>
-            <span className="brand-tag">v0.11.0</span>
+            <span className="brand-tag">v0.12.0</span>
           </div>
         </div>
 
@@ -1354,13 +1809,15 @@ export default function App() {
             bbox={selectedPlace.bbox}
             center={selectedPlace.center}
             scale={scale}
-            maxTiles={maxTiles}
+            maxTiles={effectiveMaxTiles}
             geojson={selectedPlace.geojson}
+            sectorFeatures={gridStats.features}
             routePoints={activeRoute?.points ?? null}
             theme={theme}
             leftHudOpen={leftHudOpen}
             rightHudOpen={rightHudOpen}
             onMapClick={handleMapClick}
+            onSelectCountry={handleSelectCountry}
             onDrawBbox={handleDrawBbox}
           />
         ) : (
@@ -1803,6 +2260,15 @@ export default function App() {
                       <span className="scale-option-tag">{opt.tag}</span>
                     </button>
                   ))}
+                  <button
+                    type="button"
+                    className={`scale-option ${fullCoverageMode && gridStats.isExact && scale === fullScaleRecommendation.scale ? "active" : ""}`}
+                    title={`Auto-pick finest exact scale for 100% full coverage (${formatScale(fullScaleRecommendation.scale)} · ${fullScaleRecommendation.sectors.toLocaleString()} land sectors)`}
+                    onClick={handleAutoFitScale}
+                  >
+                    <span className="scale-option-ratio">100%</span>
+                    <span className="scale-option-tag">Auto Fit</span>
+                  </button>
                 </div>
               </div>
 
@@ -1831,7 +2297,11 @@ export default function App() {
                 <div className="field-head">
                   <span>Sector Budget</span>
                   <span className="field-hint">
-                    {maxTiles === 1 ? "4 × 4 km" : `up to ${maxTiles} sectors`}
+                    {fullCoverageMode
+                      ? `Full (${effectiveMaxTiles.toLocaleString()} land)`
+                      : effectiveMaxTiles === 1
+                        ? `${4 * scaleDivisor(scale)} × ${4 * scaleDivisor(scale)} km`
+                        : `up to ${effectiveMaxTiles.toLocaleString()} sectors`}
                   </span>
                 </div>
                 <div className="sector-grid">
@@ -1839,15 +2309,63 @@ export default function App() {
                     <button
                       key={n}
                       type="button"
-                      aria-pressed={maxTiles === n}
-                      className={`sector-btn ${maxTiles === n ? "active" : ""}`}
-                      onClick={() => setMaxTiles(n)}
+                      aria-pressed={!fullCoverageMode && maxTiles === n}
+                      className={`sector-btn ${!fullCoverageMode && maxTiles === n ? "active" : ""}`}
+                      onClick={() => {
+                        setFullCoverageMode(false);
+                        setMaxTiles(n);
+                      }}
                     >
                       {n}
                     </button>
                   ))}
+                  <button
+                    type="button"
+                    aria-pressed={fullCoverageMode}
+                    className={`sector-btn ${fullCoverageMode ? "active" : ""}`}
+                    title={`Cover up to 100% of ${selectedPlace.name} (max ${MAX_SECTOR_BUDGET.toLocaleString()} land sectors)`}
+                    onClick={handleCoverFullSelection}
+                  >
+                    Full
+                  </button>
+                </div>
+                <div className="sector-custom-row">
+                  <input
+                    type="number"
+                    min={1}
+                    max={MAX_SECTOR_BUDGET}
+                    className="text-input mono"
+                    aria-label="Custom sector budget"
+                    value={effectiveMaxTiles}
+                    onChange={(e) => {
+                      const v = Number(e.target.value);
+                      if (Number.isFinite(v) && v >= 1) {
+                        setFullCoverageMode(false);
+                        setMaxTiles(Math.min(MAX_SECTOR_BUDGET, Math.round(v)));
+                      }
+                    }}
+                  />
+                  <span className="field-hint">
+                    1–{MAX_SECTOR_BUDGET.toLocaleString()} (max)
+                  </span>
                 </div>
               </div>
+
+              {hasRealBoundary && (
+                <div className="boundary-clip-row">
+                  <label>
+                    <input
+                      type="checkbox"
+                      checked={clipToBoundary}
+                      onChange={(e) => setClipToBoundary(e.target.checked)}
+                    />
+                    <span>Clip to real geopolitical border</span>
+                  </label>
+                  <span className="field-hint">
+                    {gridStats.isPolygonFiltered ? "Land-only grid" : "Polygon"}
+                  </span>
+                </div>
+              )}
 
               <div className="field-group">
                 <div className="field-head">
@@ -2082,17 +2600,96 @@ export default function App() {
                 )}
               </div>
 
-              {gridStats.totalSectors > maxTiles && (
+              {activeServerPlanError ? (
+                <div className="banner warn">
+                  <WarningCircle size={15} weight="fill" />
+                  <span>{activeServerPlanError}</span>
+                  <button
+                    type="button"
+                    className="banner-action"
+                    onClick={handleAutoFitScale}
+                  >
+                    Auto Fit
+                  </button>
+                </div>
+              ) : !gridStats.isExact ? (
                 <div className="banner warn">
                   <WarningCircle size={15} weight="fill" />
                   <span>
-                    Regional sample: {plannedSectors} of{" "}
-                    {gridStats.totalSectors.toLocaleString()} sectors (
+                    Estimate: ~{gridStats.totalSectors.toLocaleString()} land sectors at{" "}
+                    {formatScale(scale)} (grid too large for exact scan). Click Auto Fit for exact 100% coverage at{" "}
+                    {formatScale(fullScaleRecommendation.scale)} (
+                    {fullScaleRecommendation.sectors.toLocaleString()} exact land sectors).
+                  </span>
+                  <button
+                    type="button"
+                    className="banner-action"
+                    onClick={handleAutoFitScale}
+                  >
+                    Auto Fit
+                  </button>
+                </div>
+              ) : gridStats.totalSectors > effectiveMaxTiles ? (
+                <div className="banner warn">
+                  <WarningCircle size={15} weight="fill" />
+                  <span>
+                    Sample: {plannedSectors.toLocaleString()} of{" "}
+                    {gridStats.totalSectors.toLocaleString()}{" "}
+                    {gridStats.isPolygonFiltered ? "land " : ""}sectors (
                     {coveragePct >= 1
                       ? `${coveragePct.toFixed(1)}%`
-                      : `${coveragePct.toFixed(3)}%`}
-                    ). Increase budget for wider coverage.
+                      : `${coveragePct.toFixed(2)}%`}
+                    {" · "}~{Math.round(gridStats.coveredKmW).toLocaleString()} ×{" "}
+                    {Math.round(gridStats.coveredKmH).toLocaleString()} km).{" "}
+                    {gridStats.totalSectors <= MAX_SECTOR_BUDGET
+                      ? "Click Cover 100% to build the entire selection."
+                      : `Switch to ${formatScale(fullScaleRecommendation.scale)} (${fullScaleRecommendation.sectors.toLocaleString()} exact land sectors) for 100% coverage.`}
                   </span>
+                  <button
+                    type="button"
+                    className="banner-action"
+                    onClick={handleCoverFullSelection}
+                  >
+                    Cover 100%
+                  </button>
+                </div>
+              ) : (
+                <div className="banner ok">
+                  <CheckCircle size={15} weight="fill" />
+                  <span>
+                    Full 100% coverage · {plannedSectors.toLocaleString()}{" "}
+                    {gridStats.isPolygonFiltered
+                      ? offlineDemo
+                        ? "land-intersecting sectors (synthetic demo tiles — unclipped)"
+                        : clipToBoundary
+                          ? "land-intersecting sectors (boundary-clipped vectors)"
+                          : "land-intersecting sectors (unclipped tile context)"
+                      : `sector${plannedSectors === 1 ? "" : "s"}`}
+                    .
+                  </span>
+                </div>
+              )}
+
+              {exceedsLiveOverpassCap && (
+                <div className="banner warn">
+                  <WarningCircle size={15} weight="fill" />
+                  <span>
+                    Live Overpass caps at {MAX_LIVE_OVERPASS_SECTORS} sectors per build. Use a Local .osm.pbf extract or Demo Mode for {plannedSectors.toLocaleString()}-sector builds.
+                  </span>
+                  <button
+                    type="button"
+                    className="banner-action"
+                    onClick={() => handleSourceChange("pbf")}
+                  >
+                    Local PBF
+                  </button>
+                  <button
+                    type="button"
+                    className="banner-action"
+                    onClick={() => handleSourceChange("demo")}
+                  >
+                    Demo
+                  </button>
                 </div>
               )}
 

@@ -128,12 +128,7 @@ fn compute_smooth_normals(positions: &[[f32; 3]], indices: &[u32]) -> Vec<[f32; 
 }
 
 fn parse_tile_xy(tile_id: &str) -> (i32, i32) {
-    if tile_id.len() >= 11 && tile_id.starts_with('t') {
-        let tx = tile_id[1..6].parse::<i32>().unwrap_or(0);
-        let ty = tile_id[6..11].parse::<i32>().unwrap_or(0);
-        return (tx, ty);
-    }
-    (0, 0)
+    wf_ir::projection::parse_tile_id(tile_id).unwrap_or((0, 0))
 }
 
 fn align4(bin: &mut Vec<u8>) {

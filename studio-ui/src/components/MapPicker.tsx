@@ -1,11 +1,16 @@
 import { useEffect, useRef, useState } from "react";
 import maplibregl from "maplibre-gl";
-import { BoundingBox, Crosshair, Minus, Plus } from "@phosphor-icons/react";
+import { BoundingBox, Crosshair, GlobeHemisphereWest, MapPin, Minus, Plus } from "@phosphor-icons/react";
 import type { ScaleMode } from "../api";
 import { computeSectorGrid, scaleDivisor } from "../data/atlas";
+import {
+  findCountryAtPoint,
+  type PolygonSectorFeature,
+} from "../data/worldBoundaries";
 import { computeGridSlice, normalizeBbox } from "../utils";
 
 export type BasemapStyleId = "satellite" | "fiord" | "dark" | "positron" | "liberty";
+type MapPickMode = "borders" | "sector" | "box";
 
 interface MapPickerProps {
   bbox: [number, number, number, number];
@@ -13,11 +18,19 @@ interface MapPickerProps {
   scale: ScaleMode;
   maxTiles: number;
   geojson?: unknown;
+  sectorFeatures?: PolygonSectorFeature[];
   routePoints?: [number, number][] | null;
   theme: "dark" | "light";
   leftHudOpen: boolean;
   rightHudOpen: boolean;
   onMapClick: (lat: number, lon: number) => void;
+  onSelectCountry?: (
+    boundaryId: string,
+    iso: string,
+    name: string,
+    lat: number,
+    lon: number
+  ) => void;
   onDrawBbox: (bbox: [number, number, number, number]) => void;
 }
 
@@ -121,14 +134,21 @@ function makeBoundaryGeoJson(
 }
 
 /**
- * Matches backend's centered budget-capped sector grid (`compute_grid_slice`)
- * so the 2D overlay shows the exact sectors that will be built.
+ * Matches backend's polygon-filtered land-only sector grid (`select_polygon_tiles`) when a real
+ * GeoJSON boundary is active, or falls back to centered rectangular `compute_grid_slice` for custom boxes.
  */
 function makeSectorGridGeoJson(
   bbox: [number, number, number, number],
   scale: ScaleMode,
-  maxTiles: number
+  maxTiles: number,
+  sectorFeatures?: PolygonSectorFeature[]
 ) {
+  if (sectorFeatures && sectorFeatures.length > 0) {
+    return {
+      type: "FeatureCollection" as const,
+      features: sectorFeatures,
+    };
+  }
   const [south, west, north, east] = bbox;
   const div = scaleDivisor(scale);
   const { cols, rows } = computeSectorGrid(bbox, scale);
@@ -222,17 +242,71 @@ function getOverlayColors(styleId: BasemapStyleId) {
   };
 }
 
+function fitSelectionBounds(
+  map: maplibregl.Map,
+  bbox: [number, number, number, number],
+  center: [number, number],
+  padding: { top: number; bottom: number; left: number; right: number },
+  duration: number
+) {
+  const [rawS, rawW, rawN, rawE] = bbox;
+  const spanLon = rawE - rawW;
+  // Full Planet Earth: frame -58°S..+83.8°N so Arctic Canada, Greenland, Russia, and all continents sit fully visible!
+  if (spanLon > 350 && rawS < -60 && rawN > 75) {
+    map.fitBounds(
+      [
+        [-179.5, -58.0],
+        [179.5, 83.8],
+      ],
+      {
+        padding: {
+          top: Math.min(padding.top, 64),
+          bottom: Math.min(padding.bottom, 28),
+          left: padding.left,
+          right: padding.right,
+        },
+        duration,
+      }
+    );
+    return;
+  }
+  // Antimeridian-spanning Russia: frame centered over Eurasia [19°E .. 191.5°E] instead of splitting across map edges
+  if (spanLon > 350 && rawS > 30 && center[1] > 40) {
+    map.fitBounds(
+      [
+        [19.0, Math.max(-84.5, rawS)],
+        [191.5, Math.min(84.5, rawN)],
+      ],
+      { padding, duration }
+    );
+    return;
+  }
+  const south = Math.max(-84.5, Math.min(84.5, rawS));
+  const north = Math.max(south + 0.0005, Math.min(84.5, rawN));
+  const west = Math.max(-180, Math.min(180, rawW));
+  const east = Math.max(-180, Math.min(180, rawE));
+  map.fitBounds(
+    [
+      [west, south],
+      [east, north],
+    ],
+    { padding, duration }
+  );
+}
+
 export default function MapPicker({
   bbox,
   center,
   scale,
   maxTiles,
   geojson,
+  sectorFeatures,
   routePoints,
   theme,
   leftHudOpen,
   rightHudOpen,
   onMapClick,
+  onSelectCountry,
   onDrawBbox,
 }: MapPickerProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -244,37 +318,46 @@ export default function MapPicker({
   const [basemap, setBasemap] = useState<BasemapStyleId>(
     theme === "dark" ? "fiord" : "positron"
   );
-  const [drawMode, setDrawMode] = useState(false);
+  const [pickMode, setPickMode] = useState<MapPickMode>("borders");
+  const drawMode = pickMode === "box";
   const userPickedBasemapRef = useRef(false);
   const dragStartRef = useRef<[number, number] | null>(null);
   const suppressNextClickRef = useRef(false);
 
   const latestPropsRef = useRef({
     bbox,
+    center,
     scale,
     maxTiles,
     geojson,
+    sectorFeatures,
     routePoints,
     basemap,
     theme,
+    pickMode,
     drawMode,
     leftHudOpen,
     rightHudOpen,
     onMapClick,
+    onSelectCountry,
     onDrawBbox,
   });
   latestPropsRef.current = {
     bbox,
+    center,
     scale,
     maxTiles,
     geojson,
+    sectorFeatures,
     routePoints,
     basemap,
     theme,
+    pickMode,
     drawMode,
     leftHudOpen,
     rightHudOpen,
     onMapClick,
+    onSelectCountry,
     onDrawBbox,
   };
 
@@ -359,7 +442,12 @@ export default function MapPicker({
     if (!map.getSource("wf-grid")) {
       map.addSource("wf-grid", {
         type: "geojson",
-        data: makeSectorGridGeoJson(b, s, mt) as never,
+        data: makeSectorGridGeoJson(
+          b,
+          s,
+          mt,
+          latestPropsRef.current.sectorFeatures
+        ) as never,
       });
       map.addLayer({
         id: "wf-grid-fill",
@@ -504,13 +592,12 @@ export default function MapPicker({
       installOverlays(map);
       if (!hasFittedInitialRef.current) {
         hasFittedInitialRef.current = true;
-        const [south, west, north, east] = latestPropsRef.current.bbox;
-        map.fitBounds(
-          [
-            [west, south],
-            [east, north],
-          ],
-          { padding: computePadding(), duration: 0 }
+        fitSelectionBounds(
+          map,
+          latestPropsRef.current.bbox,
+          latestPropsRef.current.center,
+          computePadding(),
+          0
         );
       }
     });
@@ -539,9 +626,13 @@ export default function MapPicker({
         const latDir = lat >= 0 ? "N" : "S";
         const lonDir = lon >= 0 ? "E" : "W";
         const sectorKm = 4 * scaleDivisor(latestPropsRef.current.scale);
-        const hint = latestPropsRef.current.drawMode
-          ? "Drag to draw custom bounding box"
-          : `Click map to pick ${sectorKm}×${sectorKm} km`;
+        const mode = latestPropsRef.current.pickMode;
+        const hint =
+          mode === "box"
+            ? "Drag to draw custom bounding box"
+            : mode === "borders"
+              ? "Click any country to select real border"
+              : `Click map to pick ${sectorKm}×${sectorKm} km sector`;
         el.textContent = `${Math.abs(lat).toFixed(4)}°${latDir}  ·  ${Math.abs(lon).toFixed(4)}°${lonDir}  ·  ${hint}`;
       }
       if (latestPropsRef.current.drawMode && dragStartRef.current) {
@@ -560,7 +651,7 @@ export default function MapPicker({
         const [south, west, north, east] = normalizeBbox(start, endPoint);
         if (Math.abs(north - south) > 0.0005 && Math.abs(east - west) > 0.0005) {
           suppressNextClickRef.current = true;
-          setDrawMode(false);
+          setPickMode("borders");
           latestPropsRef.current.onDrawBbox([
             Number(south.toFixed(5)),
             Number(west.toFixed(5)),
@@ -589,10 +680,25 @@ export default function MapPicker({
         return;
       }
       if (latestPropsRef.current.drawMode) return;
-      latestPropsRef.current.onMapClick(
-        Number(e.lngLat.lat.toFixed(5)),
-        Number(e.lngLat.lng.toFixed(5))
-      );
+      const lat = Number(e.lngLat.lat.toFixed(5));
+      const lon = Number(e.lngLat.lng.toFixed(5));
+      if (
+        latestPropsRef.current.pickMode === "borders" &&
+        latestPropsRef.current.onSelectCountry
+      ) {
+        const hit = findCountryAtPoint(lat, lon);
+        if (hit && hit.iso) {
+          latestPropsRef.current.onSelectCountry(
+            hit.boundaryId,
+            hit.iso,
+            hit.name,
+            lat,
+            lon
+          );
+          return;
+        }
+      }
+      latestPropsRef.current.onMapClick(lat, lon);
     });
 
     mapRef.current = map;
@@ -631,34 +737,20 @@ export default function MapPicker({
     }
     const gSrc = map.getSource("wf-grid") as maplibregl.GeoJSONSource | undefined;
     if (gSrc) {
-      gSrc.setData(makeSectorGridGeoJson(bbox, scale, maxTiles) as never);
+      gSrc.setData(makeSectorGridGeoJson(bbox, scale, maxTiles, sectorFeatures) as never);
     }
     const rSrc = map.getSource("wf-route") as maplibregl.GeoJSONSource | undefined;
     if (rSrc) {
       rSrc.setData(makeRouteGeoJson(routePoints) as never);
     }
 
-    const [south, west, north, east] = bbox;
-    map.fitBounds(
-      [
-        [west, south],
-        [east, north],
-      ],
-      { padding: computePadding(), duration: 600 }
-    );
-  }, [bbox, scale, maxTiles, geojson, routePoints]);
+    fitSelectionBounds(map, bbox, center, computePadding(), 600);
+  }, [bbox, center, scale, maxTiles, geojson, sectorFeatures, routePoints]);
 
   const handleFitSelection = () => {
     const map = mapRef.current;
     if (!map) return;
-    const [south, west, north, east] = bbox;
-    map.fitBounds(
-      [
-        [west, south],
-        [east, north],
-      ],
-      { padding: computePadding(), duration: 450 }
-    );
+    fitSelectionBounds(map, bbox, center, computePadding(), 450);
   };
 
   const sectorKm = 4 * scaleDivisor(scale);
@@ -683,10 +775,30 @@ export default function MapPicker({
         <span className="ctrl-divider" aria-hidden="true" />
         <button
           type="button"
+          aria-pressed={pickMode === "borders"}
+          className={`ctrl-btn ${pickMode === "borders" ? "active" : ""}`}
+          title="Click any country on the map to select its real geopolitical border"
+          onClick={() => setPickMode("borders")}
+        >
+          <GlobeHemisphereWest size={14} weight={pickMode === "borders" ? "fill" : "regular"} />
+          Borders
+        </button>
+        <button
+          type="button"
+          aria-pressed={pickMode === "sector"}
+          className={`ctrl-btn ${pickMode === "sector" ? "active" : ""}`}
+          title="Click anywhere on the map to select a single scaled sector"
+          onClick={() => setPickMode("sector")}
+        >
+          <MapPin size={14} weight={pickMode === "sector" ? "fill" : "regular"} />
+          Sector
+        </button>
+        <button
+          type="button"
           aria-pressed={drawMode}
           className={`ctrl-btn ${drawMode ? "active" : ""}`}
           title="Drag on the map to draw a custom bounding box"
-          onClick={() => setDrawMode((d) => !d)}
+          onClick={() => setPickMode((m) => (m === "box" ? "borders" : "box"))}
         >
           <BoundingBox size={14} weight={drawMode ? "fill" : "regular"} />
           Draw Box
@@ -726,9 +838,11 @@ export default function MapPicker({
 
       <div ref={coordsPillRef} className="map-coords-pill">
         {`${Math.abs(center[0]).toFixed(4)}°${center[0] >= 0 ? "N" : "S"}  ·  ${Math.abs(center[1]).toFixed(4)}°${center[1] >= 0 ? "E" : "W"}  ·  ${
-          drawMode
+          pickMode === "box"
             ? "Drag to draw custom bounding box"
-            : `Click map to pick ${sectorKm}×${sectorKm} km`
+            : pickMode === "borders"
+              ? "Click any country to select real border"
+              : `Click map to pick ${sectorKm}×${sectorKm} km sector`
         }`}
       </div>
     </div>

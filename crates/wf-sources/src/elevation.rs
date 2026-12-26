@@ -2,7 +2,10 @@ use crate::cache::DiskCache;
 use std::collections::{HashMap, HashSet};
 use std::f64::consts::PI;
 use std::io::Cursor;
-use std::sync::Mutex;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+};
 use tiff::decoder::{Decoder as TiffDecoder, DecodingResult};
 
 pub fn decode_terrarium_rgb(r: u8, g: u8, b: u8) -> f32 {
@@ -57,18 +60,53 @@ fn sample_tile_bilinear(buf: &[u8], w: u32, h: u32, bpp: usize, u_frac: f64, v_f
     top + (bot - top) * ty
 }
 
+/// Selects an appropriate Terrarium slippy-tile zoom matching the target DEM sample spacing
+/// so macro continental / full-Earth builds never fetch thousands of z12 tiles per sector (P0-02).
+pub fn select_terrarium_zoom(scale_divisor: f64, ultra_preset: bool) -> u32 {
+    if scale_divisor >= 200.0 {
+        4 // ~9.7 km/px -> entire Planet Earth fits in <= 256 tiles!
+    } else if scale_divisor >= 90.0 {
+        5 // ~4.8 km/px
+    } else if scale_divisor >= 40.0 {
+        6 // ~2.4 km/px
+    } else if scale_divisor >= 18.0 {
+        8 // ~600 m/px
+    } else if scale_divisor >= 9.0 {
+        9 // ~300 m/px
+    } else if scale_divisor >= 4.0 {
+        10 // ~150 m/px
+    } else if ultra_preset {
+        13
+    } else {
+        12
+    }
+}
+
 pub struct TerrariumHttpProvider {
     cache: DiskCache,
     zoom: u32,
     client: reqwest::blocking::Client,
     decoded_cache: DecodedTileCache,
     failed_tiles: Mutex<HashSet<(u32, u32)>>,
+    downloads_used: Arc<AtomicUsize>,
+    max_downloads: usize,
+    cancel_flag: Option<Arc<AtomicBool>>,
 }
 
 impl TerrariumHttpProvider {
     pub fn new(cache: DiskCache, zoom: u32) -> Self {
+        Self::with_limits(cache, zoom, Arc::new(AtomicUsize::new(0)), 512, None)
+    }
+
+    pub fn with_limits(
+        cache: DiskCache,
+        zoom: u32,
+        downloads_used: Arc<AtomicUsize>,
+        max_downloads: usize,
+        cancel_flag: Option<Arc<AtomicBool>>,
+    ) -> Self {
         let client = reqwest::blocking::Client::builder()
-            .user_agent("WorldForge/0.4.0 (+https://github.com/worldforge)")
+            .user_agent("WorldForge/0.12.0 (+https://github.com/legendary-cookie/worldforge)")
             .connect_timeout(std::time::Duration::from_secs(10))
             .timeout(std::time::Duration::from_secs(15))
             .build()
@@ -79,10 +117,20 @@ impl TerrariumHttpProvider {
             client,
             decoded_cache: Mutex::new(HashMap::new()),
             failed_tiles: Mutex::new(HashSet::new()),
+            downloads_used,
+            max_downloads,
+            cancel_flag,
         }
     }
 
     fn fetch_tile_png(&self, x: u32, y: u32) -> Option<Vec<u8>> {
+        if self
+            .cancel_flag
+            .as_ref()
+            .is_some_and(|c| c.load(Ordering::Relaxed))
+        {
+            return None;
+        }
         if let Ok(failed) = self.failed_tiles.lock()
             && failed.contains(&(x, y))
         {
@@ -91,6 +139,11 @@ impl TerrariumHttpProvider {
         let key = format!("{}/{}/{}", self.zoom, x, y);
         if let Ok(Some(bytes)) = self.cache.get_bytes("terrarium", &key) {
             return Some(bytes);
+        }
+        // Hard per-build network download budget (prevents unbounded Terrarium traffic on huge spans)
+        let prev = self.downloads_used.fetch_add(1, Ordering::Relaxed);
+        if prev >= self.max_downloads {
+            return None;
         }
         let url = format!(
             "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{}/{}/{}.png",
@@ -371,11 +424,13 @@ pub fn sample_elevation_grid_tracked(
     sample_elevation_grid_with_projector(cascade, &proj, 0.0, 0.0, width, height, tile_size_m)
 }
 
-/// Report detailing elevations sampled and which live DEM providers supplied data.
+/// Report detailing elevations sampled, live providers used, and flat-zero fallback samples (P1-I).
 pub struct ElevationSampleReport {
     pub elevations: Vec<f32>,
     pub used_terrarium: bool,
     pub used_copernicus: bool,
+    pub fallback_samples: usize,
+    pub total_samples: usize,
 }
 
 /// Samples a `width × height` elevation grid using a shared world `LocalProjector` over
@@ -414,12 +469,47 @@ pub fn sample_elevation_grid_with_projector_report(
     height: u32,
     tile_size_m: f64,
 ) -> ElevationSampleReport {
-    let mut out = Vec::with_capacity((width * height) as usize);
+    sample_elevation_grid_with_projector_cancellable(
+        cascade,
+        proj,
+        min_x,
+        min_y,
+        width,
+        height,
+        tile_size_m,
+        None,
+    )
+    .unwrap_or(ElevationSampleReport {
+        elevations: vec![0.0; (width * height) as usize],
+        used_terrarium: false,
+        used_copernicus: false,
+        fallback_samples: (width * height) as usize,
+        total_samples: (width * height) as usize,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn sample_elevation_grid_with_projector_cancellable(
+    cascade: &ElevationCascade,
+    proj: &wf_ir::projection::LocalProjector,
+    min_x: f64,
+    min_y: f64,
+    width: u32,
+    height: u32,
+    tile_size_m: f64,
+    cancel: Option<&AtomicBool>,
+) -> Option<ElevationSampleReport> {
+    let total_samples = (width * height) as usize;
+    let mut out = Vec::with_capacity(total_samples);
     let mut used_terrarium = false;
     let mut used_copernicus = false;
+    let mut fallback_samples = 0usize;
     let denom_x = f64::from((width.saturating_sub(1)).max(1));
     let denom_y = f64::from((height.saturating_sub(1)).max(1));
     for py in 0..height {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return None;
+        }
         let dy = min_y + (f64::from(py) / denom_y) * tile_size_m;
         for px in 0..width {
             let dx = min_x + (f64::from(px) / denom_x) * tile_size_m;
@@ -427,15 +517,17 @@ pub fn sample_elevation_grid_with_projector_report(
             let (val, provider) = cascade.sample_with_provider(lat, lon);
             match provider {
                 "Copernicus-DEM-GLO-30" => used_copernicus = true,
-                "FlatZeroFallback" => {}
+                "FlatZeroFallback" => fallback_samples += 1,
                 _ => used_terrarium = true,
             }
             out.push(val);
         }
     }
-    ElevationSampleReport {
+    Some(ElevationSampleReport {
         elevations: out,
         used_terrarium,
         used_copernicus,
-    }
+        fallback_samples,
+        total_samples,
+    })
 }

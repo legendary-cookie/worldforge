@@ -6,6 +6,35 @@ Convert any real-world city, region, country, multi-country combo, continent, or
 
 ---
 
+## What's New in v0.12.0 ("True Earth Boundaries & Planet-Scale Edition" — Real Geopolitical Borders, Click-on-Map Country Picker, Full Arctic & Antimeridian Coverage, Land-Only Polygon Sector Tiling, Macro Earth Scales up to 1:250 & Budgets up to 4,096 Sectors)
+
+**Zero paid map DLCs required**: Every real-border clipped country, region, city, continent, or Planet Earth export runs natively on base ETS2 `1.62.4.2s` (`base.scs` + `base_map.scs` + `base_share.scs` + `base_vehicle.scs` + `def.scs`) and all other supported games (`glTF/GLB`, `BeamNG.drive`, `Minecraft 1.21`, `Farming Simulator 22/25`).
+
+- **Real Country, Continent, Region & City Boundary Polygons (Replacing Rectangular Boxes)**:
+  - Bundled **212 Natural Earth sovereign/territory borders** (`worldCountriesData.ts` + `worldBoundaries.ts`) covering every country, microstate (Liechtenstein, Monaco, San Marino, Andorra, Vatican, Singapore, Malta, Luxembourg), and all 7 continents + **Earth — Full Planet**, with instant **Click-on-Map `Borders` picker** (`Borders | Sector | Draw Box`), hover tooltips, and `+` multi-country / multi-region union selections.
+  - Added live, cached, singleflight-protected (`tokio::sync::watch`) **OSM Nominatim boundary hydration** (`GET /api/atlas/boundary`, `GET /api/atlas/search`) with strict administrative scope scoring (`classify_nominatim_scope`, rejecting non-administrative parks/buildings/shops from city boundaries) so cities, states, and provinces snap to their true municipal/regional borders.
+  - **Land-Only Polygon Sector Tiling & True Polygon Vector Clipping (`api.rs` + `worldBoundaries.ts`)**: Generates ONLY land-intersecting sectors inside the selected geopolitical border (respecting polygon holes and narrow land strips between holes) via shared 64×64 spatial indexing, per-point work-budgeted exact/spiral anchor-windowed planning (`POST /api/atlas/plan-sectors`), and true hole-aware polyline/polygon boundary clipping (trimming roads, rails, rivers, buildings, landcover, and unified area props cleanly at international/municipal borders without spilling into neighboring countries).
+- **Full Arctic, Polar & Antimeridian Earth Coverage (Zero 72°N Cutoffs)**:
+  - Fixed high-latitude cutoffs across **Northern Canada (`83.23°N`)**, **Greenland (`83.65°N`)**, **Northern Russia (`81.25°N` including Franz Josef Land, Novaya Zemlya, Severnaya Zemlya, New Siberian Islands & Wrangel Island)**, **Svalbard (`80.66°N`)**, and **Antarctica (`-84.8°S`)**, plus full **±180° antimeridian continuity** (Chukotka, Fiji, Bering Strait) using automatic `WebMercatorLocal` projection switching (`|span_lon| > 12° || |origin_lat| > 83°`, scale `1.0` for global spans, `85.051°` clamp), dual-interval antimeridian tile queries, continuous `align_wrapped_vectors_to_tiles` unwrapping across both Overpass and `.osm.pbf`, dateline-splitting segment clipping, and matching inverse Web Mercator region resolution in `plugins/exporter-scs` (`ScsMapBuilder.ApproxLatLonFromWorld`).
+- **Planet-Scale Macro Modes (`1:50`, `1:100`, `1:250`) & 4,096-Sector Budgets (100% Earth Coverage)**:
+  - Added macro scales (**`1:50 Cont.`**, **`1:100 Hemi`**, **`1:250 Earth`**), `Full (100%)` and custom sector budgets up to **`4,096` sectors**, and **`100% Auto Fit`** so users can build **100% of Germany (`87/87` at `1:19`)**, **Germany + France (`264/264` at `1:19`)**, **Russia (`680/680` at `1:100`)**, **Berlin (`82/82` at `1:1`)**, or **100% of Planet Earth (`912/912` land sectors at `1:250`)** in a single project.
+  - Replaced the legacy misleading amber `"Increase budget for wider coverage"` banner with clear, actionable coverage telemetry, one-click auto-fit scale/budget recommendations, explicit server-rejection banners, and accurate unclipped labels for synthetic demo builds.
+- **Planet-Scale Resource & Correctness Hardening (`wf-sources`, `wf-exporters`, `wf-ir`, `wf-server`, `exporter-scs`)**:
+  - Interruptible `osmpbf::BlobReader` streaming with explicit node/way/vertex/relation ceilings and immediate mid-stream cancellation; `Arc<BuildSlotLease>` held across every blocking build worker; checked pre-allocation dense raster bounds (`MAX_STITCHED_RASTER_SAMPLES = 16,777,216`) in stitched multi-game exporters; canonical variable-width 5–6-digit tile IDs (`parse_tile_id` + C# `TryParseTileOffset` rejecting overpadded/malformed IDs); partial DEM allowance fallback warnings; persisted selection extents/anchors with `boundary_missing` sidecar detection on reopen.
+
+### Verification Summary (v0.12.0)
+
+- **Automated Test Suites (`145/145` passed, `0` warnings)**:
+  - Rust workspace: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (**`77/77`** passed across `wf-ir`, `wf-sources`, `wf-compiler`, `wf-export-gltf`, `wf-exporters`, `wf-server`, `wf-desktop`, and `e2e_smoke`).
+  - C# SCS exporter: `dotnet test plugins/exporter-scs/tests` (**`52/52`** passed) + self-contained `win-x64` single-file release publish.
+  - Studio UI frontend: `pnpm --dir studio-ui test` (**`16/16`** passed) + `tsc && vite build`.
+- **Live End-to-End & Security Verification**:
+  - Live Playwright Studio UI QA (`0` console errors, `0` page errors): visually verified **Germany (`87/87`)**, **Germany + France (`264/264`)**, **Earth — Full Planet (`912/912` exact land sectors with full Arctic Canada, Greenland, Russia & Antarctica)**, **Russia (`680/680`)**, and **Berlin (`82/82` live OSM border)**.
+  - Live ETS2 `1.62.4.2s` native `-edit` validation on real-border clipped **Liechtenstein** (`0.12.0-wf.2cce5afea5d8`): **`editor_validated`**, `0` mod errors, `0` lane/look/corner mismatches, `164/164` (`100%`) unified roads, `2/2` connected depots (`has_playable_delivery_route: true`), grounded `0.15m` spawn.
+  - Security & independent cross-family risk gate: `gitleaks` (`0` leaks across git history and all 6 source trees) and 4-pass cross-family review (`Codex gpt-6.3-astra` Passes 1–2 + `Claude Opus 5.5` Passes 3–4 → **`APPROVE`**, `0 P0`, `0 P1`).
+
+---
+
 ## What's New in v0.11.0 ("Living Metropolis & Iconic World Edition" — Full-Block Urban Paving & Quay Seawalls, Procedural 3D Suspension/Arch Bridges, True 3D Domes & Rooftop LED Billboards, Overhead Highway Gantries & Localized Depot Welcome Signs, One-Click ETS2 Career Profile Setup, Studio 3D Time-of-Day/OSM Inspector/Flythrough & Multi-Game Parity)
 
 **Zero paid map DLCs required**: Every full-block granite city pavement, dark-slate curb, boulevard median planter, OSM landuse ground surface, amber bus bay, vertical granite ashlar waterfront quay seawall, twin-pylon suspension bridge, tied-arch bridge, true 3D dome/onion/vault/skillion roof, glowing rooftop LED billboard, 3D overhead motorway gantry, and localized depot district welcome sign runs natively on base ETS2 `1.62.4.2s` (`base.scs` + `base_map.scs` + `base_share.scs` + `base_vehicle.scs` + `def.scs`).

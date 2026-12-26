@@ -105,7 +105,7 @@ public sealed record GraphReachabilityReport(
 
 public static class ScsMapBuilder
 {
-    public const string ExporterVersion = "0.11.0";
+    public const string ExporterVersion = "0.12.0";
 
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
 
@@ -280,6 +280,9 @@ public static class ScsMapBuilder
                 "OneToFive" => 5,
                 "OneToTen" => 10,
                 "OneToNineteen" => 19,
+                "OneToFifty" => 50,
+                "OneToOneHundred" => 100,
+                "OneToTwoHundredFifty" => 250,
                 _ => 1,
             },
             CityScale = 1,
@@ -308,6 +311,7 @@ public static class ScsMapBuilder
 
         var originSwLat = ir.Manifest.OriginSwLat ?? ir.Manifest.OriginLat;
         var originSwLon = ir.Manifest.OriginSwLon ?? ir.Manifest.OriginLon;
+        var projectionSpanLonDeg = ir.Manifest.ProjectionSpanLonDeg;
 
         var isLhdRegion = !assets.IsAts && IsLeftHandDrivingRegion(ir.Manifest.OriginLat, ir.Manifest.OriginLon);
         var resolvedGeoRegion = assets.IsAts
@@ -373,7 +377,8 @@ public static class ScsMapBuilder
         foreach (var tile in ir.Tiles)
         {
             sourceBuildingCount += tile.Buildings.Count;
-            var (tx, ty) = ParseTileOffset(tile.TileId);
+            if (!TryParseTileOffset(tile.TileId, out var tx, out var ty))
+                throw new InvalidDataException($"Malformed or non-canonical tile identifier in IR manifest: '{tile.TileId}'");
             var offX = tx * 4000f;
             var offZ = -ty * 4000f;
 
@@ -702,7 +707,7 @@ public static class ScsMapBuilder
                                                 var rMid = (rs.Node.Position + rs.ForwardNode.Position) * 0.5f;
                                                 var rUrban = IsUrbanRoadSegment(road.RoadClass, tile.Landcover, rMid.X - offX, rMid.Z - offZ, new Vector2(rMid.X, rMid.Z), tileCityCenters2D, urbanCityRadius, bldUrbanGrid);
                                                 ConfigureRoadSegment(rs, road.RoadClass, road.ZLayer > 0, defaultRoadEmbankmentMat, forestVeg, guardrailTok, bridgeRailTok, tileRoadSegs, assets.IsAts, assets, rUrban, isTunnel: road.ZLayer < 0);
-                                                AssignRoadCountries(rs, rs.Node.Position, rs.ForwardNode.Position, originSwLat, originSwLon, scaleDiv, assets, defaultCountryId);
+                                                AssignRoadCountries(rs, rs.Node.Position, rs.ForwardNode.Position, originSwLat, originSwLon, scaleDiv, assets, defaultCountryId, projectionSpanLonDeg);
                                                 createdOsmRoads.Add(rs);
                                                 osmRoadUids.Add(rs.Uid);
                                                 osmRoadMeta[rs.Uid] = new OsmRoadMeta(road.RoadClass, road.ZLayer > 0, tile, offX, offZ, isMajor, tileRoadSegs, rUrban, road.ZLayer < 0, road.BridgeStructure);
@@ -805,7 +810,7 @@ public static class ScsMapBuilder
                     var mid = (startPos + endPos) * 0.5f;
                     var isUrbanSeg = IsUrbanRoadSegment(road.RoadClass, tile.Landcover, mid.X - offX, mid.Z - offZ, new Vector2(mid.X, mid.Z), tileCityCenters2D, urbanCityRadius, bldUrbanGrid);
                     ConfigureRoadSegment(seg, road.RoadClass, road.ZLayer > 0, defaultRoadEmbankmentMat, forestVeg, guardrailTok, bridgeRailTok, tileRoadSegs, assets.IsAts, assets, isUrbanSeg, isTunnel: road.ZLayer < 0);
-                    AssignRoadCountries(seg, seg.Node.Position, seg.ForwardNode.Position, originSwLat, originSwLon, scaleDiv, assets, defaultCountryId);
+                    AssignRoadCountries(seg, seg.Node.Position, seg.ForwardNode.Position, originSwLat, originSwLon, scaleDiv, assets, defaultCountryId, projectionSpanLonDeg);
                     createdOsmRoads.Add(seg);
                     osmRoadUids.Add(seg.Uid);
                     osmRoadMeta[seg.Uid] = new OsmRoadMeta(road.RoadClass, road.ZLayer > 0, tile, offX, offZ, isMajor, tileRoadSegs, isUrbanSeg, road.ZLayer < 0, road.BridgeStructure);
@@ -875,7 +880,7 @@ public static class ScsMapBuilder
             map, createdOsmRoads, osmRoadUids, osmRoadMeta,
             ir.Tiles.Count > 1 ? 18.0f : 12.0f,
             assets, defaultRoadEmbankmentMat, forestVeg, guardrailTok, bridgeRailTok,
-            originSwLat, originSwLon, scaleDiv, defaultCountryId);
+            originSwLat, originSwLon, scaleDiv, defaultCountryId, projectionSpanLonDeg);
 
         var avgX = ptTotal > 0 ? (float)(sumX / ptTotal) : 1000f;
         var avgY = ptTotal > 0 ? (float)(sumY / ptTotal) : 0f;
@@ -889,7 +894,8 @@ public static class ScsMapBuilder
         if (citiesToPlace.Count == 0)
         {
             var fallbackTile = ir.Tiles.FirstOrDefault() ?? new TileVectorsDto("t+0000+0000", [], [], []);
-            var (ftx, fty) = ParseTileOffset(fallbackTile.TileId);
+            if (!TryParseTileOffset(fallbackTile.TileId, out var ftx, out var fty))
+                throw new InvalidDataException($"Malformed or non-canonical tile identifier: '{fallbackTile.TileId}'");
             var fallbackOffX = ftx * 4000f;
             var fallbackOffZ = -fty * 4000f;
             var cityX = avgX;
@@ -1145,7 +1151,7 @@ public static class ScsMapBuilder
         // Splice physical bidirectional border checkpoint prefabs (blkw_2x004 / de_2x00a) into connected roads
         // crossing international OR intercontinental borders BEFORE signs and conformal terrain!
         var borderCheckpointCount = PlacePhysicalBorderCheckpoints(
-            graph, assets, originSwLat, originSwLon, scaleDiv, defaultCountryId, starterComponent);
+            graph, assets, originSwLat, originSwLon, scaleDiv, defaultCountryId, starterComponent, projectionSpanLonDeg);
         if (borderCheckpointCount > 0)
         {
             roadCount = map.MapItems.Values.OfType<Road>().Count();
@@ -1155,7 +1161,7 @@ public static class ScsMapBuilder
         // Place roadside EU/US/global border welcome + speed-limit signs and urban/rural speed signs
         // ONLY along surviving connected roads so zero orphan signs ever exist!
         var (placedSignCount, borderCrossingCount) = PlaceBordersAndTrafficSigns(
-            map, osmRoadMeta, assets, originSwLat, originSwLon, scaleDiv, bounds, isLhdRegion);
+            map, osmRoadMeta, assets, originSwLat, originSwLon, scaleDiv, bounds, isLhdRegion, projectionSpanLonDeg);
 
         // Collect FINAL surviving 3D road segments and Hermite-sampled 2D road chords AFTER bridging, checkpoints & pruning so
         // BezierPatch terrain and RoadSpatialIndex follow actual curved road splines with bounded chord error (<= ~0.12m)!
@@ -1822,7 +1828,7 @@ public static class ScsMapBuilder
         foreach (var city in citiesToPlace)
         {
             var safeName = SanitizeSiiString(city.DisplayName);
-            var (clat, clon) = ApproxLatLonFromWorld(originSwLat, originSwLon, city.X, city.Z, scaleDiv);
+            var (clat, clon) = ApproxLatLonFromWorld(originSwLat, originSwLon, city.X, city.Z, scaleDiv, projectionSpanLonDeg);
             var rawRegion = assets.IsAts ? ResolveAtsState(clat, clon) : ResolveEts2Country(clat, clon);
             var cityRegion = ResolveValidRegion(rawRegion, defaultRegion, assets.CountryIds);
 
@@ -4973,12 +4979,13 @@ public static class ScsMapBuilder
         double originSwLon,
         double scaleDiv,
         AssetCatalogInfo assets,
-        byte defaultCountryId)
+        byte defaultCountryId,
+        double? projectionSpanLonDeg = null)
     {
         if (assets.CountryIds is null || assets.CountryIds.Count == 0) return;
 
-        var (lat0, lon0) = ApproxLatLonFromWorld(originSwLat, originSwLon, startPos.X, startPos.Z, scaleDiv);
-        var (lat1, lon1) = ApproxLatLonFromWorld(originSwLat, originSwLon, endPos.X, endPos.Z, scaleDiv);
+        var (lat0, lon0) = ApproxLatLonFromWorld(originSwLat, originSwLon, startPos.X, startPos.Z, scaleDiv, projectionSpanLonDeg);
+        var (lat1, lon1) = ApproxLatLonFromWorld(originSwLat, originSwLon, endPos.X, endPos.Z, scaleDiv, projectionSpanLonDeg);
         var c0 = assets.IsAts ? ResolveAtsState(lat0, lon0) : ResolveEts2Country(lat0, lon0);
         var c1 = assets.IsAts ? ResolveAtsState(lat1, lon1) : ResolveEts2Country(lat1, lon1);
 
@@ -5014,7 +5021,8 @@ public static class ScsMapBuilder
         double originSwLat,
         double originSwLon,
         double scaleDiv,
-        byte defaultCountryId)
+        byte defaultCountryId,
+        double? projectionSpanLonDeg = null)
     {
         var merged = 0;
         var maxDistSq = maxDist * maxDist;
@@ -5149,7 +5157,7 @@ public static class ScsMapBuilder
                     assets,
                     meta?.IsUrban ?? false,
                     isTunnel: meta?.IsTunnel ?? false);
-                AssignRoadCountries(curNew, curNew.Node.Position, curNew.ForwardNode.Position, originSwLat, originSwLon, scaleDiv, assets, defaultCountryId);
+                AssignRoadCountries(curNew, curNew.Node.Position, curNew.ForwardNode.Position, originSwLat, originSwLon, scaleDiv, assets, defaultCountryId, projectionSpanLonDeg);
                 roads.Add(curNew);
                 osmRoadUids.Add(curNew.Uid);
                 if (meta is not null) osmRoadMeta[curNew.Uid] = meta;
@@ -8988,8 +8996,10 @@ public static class ScsMapBuilder
     }
 
     /// <summary>
-    /// Converts WorldForge SCS world `(worldX, worldZ)` back to approximate `(lat, lon)` using
-    /// the real SW corner of tile `t+0000+0000`. Because `Z = 0` is the NORTH edge of tile
+    /// Converts WorldForge SCS world `(worldX, worldZ)` back to `(lat, lon)` matching Rust
+    /// `LocalProjector::new_for_span` (inverse local Web Mercator for continental/global/polar
+    /// spans where `|projectionSpanLonDeg| > 12` or `|originSwLat| > 83`, local metric tangent
+    /// plane for compact city/regional maps). Because `Z = 0` is the NORTH edge of tile
     /// `t+0000+0000` and `Z = 4000` is the SOUTH edge, `northM = (4000.0 - worldZ) * scaleDiv`.
     /// </summary>
     public static (double Lat, double Lon) ApproxLatLonFromWorld(
@@ -8997,10 +9007,32 @@ public static class ScsMapBuilder
         double originSwLon,
         double worldX,
         double worldZ,
-        double scaleDiv)
+        double scaleDiv,
+        double? projectionSpanLonDeg = null)
     {
         var eastM = worldX * scaleDiv;
         var northM = (4000.0 - worldZ) * scaleDiv;
+        var spanLon = projectionSpanLonDeg ?? 0.0;
+        if (Math.Abs(spanLon) > 12.0 || Math.Abs(originSwLat) > 83.0)
+        {
+            const double wgs84A = 6_378_137.0;
+            const double maxMercatorLat = 85.051_128;
+            var clampedLat = Math.Clamp(originSwLat, -maxMercatorLat, maxMercatorLat);
+            var clampedLon = Math.Clamp(originSwLon, -180.0, 180.0);
+            var originLatRad = clampedLat * Math.PI / 180.0;
+            var webX0 = wgs84A * (clampedLon * Math.PI / 180.0);
+            var webY0 = wgs84A * Math.Log(Math.Tan(Math.PI / 4.0 + originLatRad * 0.5));
+            var webScale = Math.Abs(spanLon) > 90.0
+                ? 1.0
+                : Math.Max(Math.Cos(originLatRad), 0.1);
+            var wx = webX0 + eastM / webScale;
+            var wy = webY0 + northM / webScale;
+            var lonRaw = (wx / wgs84A) * (180.0 / Math.PI);
+            var lonWrapped = (((lonRaw + 180.0) % 360.0) + 360.0) % 360.0 - 180.0;
+            var latRad = 2.0 * Math.Atan(Math.Exp(wy / wgs84A)) - Math.PI * 0.5;
+            var latClamped = Math.Clamp(latRad * 180.0 / Math.PI, -maxMercatorLat, maxMercatorLat);
+            return (latClamped, lonWrapped);
+        }
         var lat = originSwLat + northM / 111_320.0;
         var lon = originSwLon + eastM / (111_320.0 * Math.Max(0.1, Math.Cos(originSwLat * Math.PI / 180.0)));
         return (lat, lon);
@@ -9471,7 +9503,8 @@ public static class ScsMapBuilder
         double originSwLon,
         double scaleDiv,
         byte defaultCountryId,
-        HashSet<ulong> starterComponent)
+        HashSet<ulong> starterComponent,
+        double? projectionSpanLonDeg = null)
     {
         if (assets.IsAts) return 0;
         if (assets.PrefabBorder1Lane is null && assets.PrefabBorder2Lane is null) return 0;
@@ -9483,8 +9516,8 @@ public static class ScsMapBuilder
             if (starterComponent.Count > 0 && !starterComponent.Contains(rd.Uid)) continue;
             var a = rd.Node.Position;
             var b = rd.ForwardNode.Position;
-            var (lat0, lon0) = ApproxLatLonFromWorld(originSwLat, originSwLon, a.X, a.Z, scaleDiv);
-            var (lat1, lon1) = ApproxLatLonFromWorld(originSwLat, originSwLon, b.X, b.Z, scaleDiv);
+            var (lat0, lon0) = ApproxLatLonFromWorld(originSwLat, originSwLon, a.X, a.Z, scaleDiv, projectionSpanLonDeg);
+            var (lat1, lon1) = ApproxLatLonFromWorld(originSwLat, originSwLon, b.X, b.Z, scaleDiv, projectionSpanLonDeg);
             var t0 = ResolveBorderTerritory(lat0, lon0);
             var t1 = ResolveBorderTerritory(lat1, lon1);
             if (t0 == "unknown" || t1 == "unknown" || string.Equals(t0, t1, StringComparison.OrdinalIgnoreCase))
@@ -9563,7 +9596,7 @@ public static class ScsMapBuilder
                 // (never splice a border checkpoint onto a nearby parallel single-country road!)
                 string ResolveChainTerritory(Vector3 pt)
                 {
-                    var (lt, ln) = ApproxLatLonFromWorld(originSwLat, originSwLon, pt.X, pt.Z, scaleDiv);
+                    var (lt, ln) = ApproxLatLonFromWorld(originSwLat, originSwLon, pt.X, pt.Z, scaleDiv, projectionSpanLonDeg);
                     var terr = ResolveBorderTerritory(lt, ln);
                     if (terr == "unknown") terr = ResolveEts2Country(lt, ln);
                     return terr;
@@ -9616,7 +9649,8 @@ public static class ScsMapBuilder
                 assets,
                 defaultCountryId,
                 starterComponent,
-                out var placedMid))
+                out var placedMid,
+                projectionSpanLonDeg: projectionSpanLonDeg))
             {
                 placedLocations.Add(placedMid);
                 placedCheckpoints++;
@@ -9640,7 +9674,8 @@ public static class ScsMapBuilder
         byte defaultCountryId,
         HashSet<ulong> starterComponent,
         out Vector2 placedMid2D,
-        Action? onAfterDeleteHookForTest = null)
+        Action? onAfterDeleteHookForTest = null,
+        double? projectionSpanLonDeg = null)
     {
         placedMid2D = Vector2.Zero;
         if (chainRoads.Count == 0 || chkPpd.Nodes.Count < 2) return false;
@@ -9678,7 +9713,7 @@ public static class ScsMapBuilder
         byte ResolveNodeCountry(Vector3 pt)
         {
             if (assets.CountryIds is null || assets.CountryIds.Count == 0) return defaultCountryId;
-            var (lt, ln) = ApproxLatLonFromWorld(originSwLat, originSwLon, pt.X, pt.Z, scaleDiv);
+            var (lt, ln) = ApproxLatLonFromWorld(originSwLat, originSwLon, pt.X, pt.Z, scaleDiv, projectionSpanLonDeg);
             var c = ResolveEts2Country(lt, ln);
             if (c != "unknown" && assets.CountryIds.TryGetValue(c, out var cid) && cid != 0) return cid;
             return defaultCountryId;
@@ -9711,7 +9746,7 @@ public static class ScsMapBuilder
             // Connect origStart -> chkPf.Nodes[0] (origin node, must attach Road.ForwardNode!)
             inRd = Road.Add(graph.Map, startPos, chkPf.Nodes[0].Position, origLook, 12f, 12f);
             ConfigureRoadSegment(inRd, origClass, false, graph.GrassMat, null, graph.GuardrailTok, null, 0, assets.IsAts, assets, isUrban);
-            AssignRoadCountries(inRd, inRd.Node.Position, inRd.ForwardNode.Position, originSwLat, originSwLon, scaleDiv, assets, cStart);
+            AssignRoadCountries(inRd, inRd.Node.Position, inRd.ForwardNode.Position, originSwLat, originSwLon, scaleDiv, assets, cStart, projectionSpanLonDeg);
             if (prevItem is not null && origStart.ForwardItem is null)
                 inRd.Node.Merge(origStart);
             chkPf.Attach(0, inRd.ForwardNode);
@@ -9719,7 +9754,7 @@ public static class ScsMapBuilder
             // Connect chkPf.Nodes[1] -> origEnd (non-origin node, use AppendRoad!)
             outRd = chkPf.AppendRoad(1, endPos, origLook, 12f, 12f);
             ConfigureRoadSegment(outRd, origClass, false, graph.GrassMat, null, graph.GuardrailTok, null, 1, assets.IsAts, assets, isUrban);
-            AssignRoadCountries(outRd, outRd.Node.Position, outRd.ForwardNode.Position, originSwLat, originSwLon, scaleDiv, assets, cEnd);
+            AssignRoadCountries(outRd, outRd.Node.Position, outRd.ForwardNode.Position, originSwLat, originSwLon, scaleDiv, assets, cEnd, projectionSpanLonDeg);
             if (nextItem is not null && origEnd.BackwardItem is null)
                 outRd.ForwardNode.Merge(origEnd);
 
@@ -9768,7 +9803,7 @@ public static class ScsMapBuilder
                     ? Road.Add(graph.Map, snap.Start, snap.End, snap.RoadType, 12f, 12f)
                     : prevRestored.Append(snap.End);
                 ConfigureRoadSegment(restored, rClass, false, graph.GrassMat, null, graph.GuardrailTok, null, i, assets.IsAts, assets, rUrban);
-                AssignRoadCountries(restored, restored.Node.Position, restored.ForwardNode.Position, originSwLat, originSwLon, scaleDiv, assets, defaultCountryId);
+                AssignRoadCountries(restored, restored.Node.Position, restored.ForwardNode.Position, originSwLat, originSwLon, scaleDiv, assets, defaultCountryId, projectionSpanLonDeg);
                 if (i == 0 && prevItem is not null && origStart.ForwardItem is null)
                 {
                     try { restored.Node.Merge(origStart); } catch { }
@@ -10019,7 +10054,8 @@ public static class ScsMapBuilder
         double originSwLon,
         double scaleDiv,
         BoundsTracker bounds,
-        bool isLeftHandTraffic = false)
+        bool isLeftHandTraffic = false,
+        double? projectionSpanLonDeg = null)
     {
         var placedSignCount = 0;
         var borderCrossingCount = 0;
@@ -10064,8 +10100,8 @@ public static class ScsMapBuilder
                 var segLen = delta2D.Length();
                 if (segLen < 8f) continue;
 
-                var (lat0, lon0) = ApproxLatLonFromWorld(originSwLat, originSwLon, a.X, a.Z, scaleDiv);
-                var (lat1, lon1) = ApproxLatLonFromWorld(originSwLat, originSwLon, b.X, b.Z, scaleDiv);
+                var (lat0, lon0) = ApproxLatLonFromWorld(originSwLat, originSwLon, a.X, a.Z, scaleDiv, projectionSpanLonDeg);
+                var (lat1, lon1) = ApproxLatLonFromWorld(originSwLat, originSwLon, b.X, b.Z, scaleDiv, projectionSpanLonDeg);
                 var c0 = ResolveBorderTerritory(lat0, lon0);
                 var c1 = ResolveBorderTerritory(lat1, lon1);
                 if (c0 == "unknown" || c1 == "unknown" || string.Equals(c0, c1, StringComparison.OrdinalIgnoreCase))
@@ -10137,8 +10173,8 @@ public static class ScsMapBuilder
                 var mid2 = new Vector2(mid.X, mid.Z);
                 if (placedBorderSpots.Any(p => Vector2.DistanceSquared(p, mid2) < 40f * 40f)) continue;
 
-                var (lat0, lon0) = ApproxLatLonFromWorld(originSwLat, originSwLon, a.X, a.Z, scaleDiv);
-                var (lat1, lon1) = ApproxLatLonFromWorld(originSwLat, originSwLon, b.X, b.Z, scaleDiv);
+                var (lat0, lon0) = ApproxLatLonFromWorld(originSwLat, originSwLon, a.X, a.Z, scaleDiv, projectionSpanLonDeg);
+                var (lat1, lon1) = ApproxLatLonFromWorld(originSwLat, originSwLon, b.X, b.Z, scaleDiv, projectionSpanLonDeg);
                 var c0 = ResolveBorderTerritory(lat0, lon0);
                 var c1 = ResolveBorderTerritory(lat1, lon1);
                 var dir = delta2D / span;
@@ -10795,16 +10831,57 @@ public static class ScsMapBuilder
         return (chosen, chosenVar, chosenLook);
     }
 
-    private static (int tx, int ty) ParseTileOffset(string tileId)
+    /// <summary>
+    /// Strictly validates and parses canonical 4–6 digit WorldForge tile IDs (`t+0000+0000`,
+    /// `t+10018-0005`), rejecting malformed IDs, negative zero (`t-0000+0000`), and overpadded
+    /// non-canonical aliases (`t+00001+0000`) instead of silently defaulting to `(0, 0)` (P2-D).
+    /// </summary>
+    internal static bool TryParseTileOffset(string tileId, out int tx, out int ty)
     {
-        if (tileId.Length >= 11 && tileId[0] == 't')
+        tx = 0;
+        ty = 0;
+        if (string.IsNullOrEmpty(tileId) || tileId.Length < 11 || tileId.Length > 15 || tileId[0] != 't')
+            return false;
+        if (tileId[1] != '+' && tileId[1] != '-')
+            return false;
+        int sep = -1;
+        for (int i = 2; i < tileId.Length; i++)
         {
-            if (int.TryParse(tileId.AsSpan(1, 5), out var tx) &&
-                int.TryParse(tileId.AsSpan(6, 5), out var ty))
+            char c = tileId[i];
+            if (c == '+' || c == '-')
             {
-                return (tx, ty);
+                sep = i;
+                break;
             }
+            if (c < '0' || c > '9')
+                return false;
         }
-        return (0, 0);
+        if (sep < 0)
+            return false;
+        int xDigits = sep - 2;
+        int yDigits = tileId.Length - (sep + 1);
+        if (xDigits < 4 || xDigits > 6 || yDigits < 4 || yDigits > 6)
+            return false;
+        for (int i = sep + 1; i < tileId.Length; i++)
+        {
+            if (tileId[i] < '0' || tileId[i] > '9')
+                return false;
+        }
+        if (int.TryParse(tileId.AsSpan(1, sep - 1), System.Globalization.NumberStyles.AllowLeadingSign, System.Globalization.CultureInfo.InvariantCulture, out var parsedX) &&
+            int.TryParse(tileId.AsSpan(sep), System.Globalization.NumberStyles.AllowLeadingSign, System.Globalization.CultureInfo.InvariantCulture, out var parsedY))
+        {
+            if ((parsedX == 0 && tileId[1] == '-') || (parsedY == 0 && tileId[sep] == '-'))
+                return false;
+            if (Math.Abs(parsedX) > 999_999 || Math.Abs(parsedY) > 999_999)
+                return false;
+            // Reject non-canonical overpadded aliases like `t+00001+0000`
+            string canonical = string.Format(System.Globalization.CultureInfo.InvariantCulture, "t{0:+0000;-0000}{1:+0000;-0000}", parsedX, parsedY);
+            if (!string.Equals(canonical, tileId, StringComparison.Ordinal))
+                return false;
+            tx = parsedX;
+            ty = parsedY;
+            return true;
+        }
+        return false;
     }
 }

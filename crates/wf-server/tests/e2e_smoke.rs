@@ -1150,3 +1150,274 @@ async fn v0110_inspect_point_route_3d_and_standalone_ets2_profile() {
     );
     assert_eq!(std::fs::read(&installed_conc_mod).unwrap(), conc_zip);
 }
+
+#[tokio::test]
+async fn v0120_boundary_polygon_tiling_macro_scales_and_overpass_cap() {
+    let dir = tempdir().unwrap();
+    let ws_root = dir.path().to_path_buf();
+    let ui_dir = dir.path().join("ui");
+    std::fs::create_dir_all(&ui_dir).unwrap();
+    std::fs::write(
+        ui_dir.join("index.html"),
+        "<html><head></head><body>ok</body></html>",
+    )
+    .unwrap();
+
+    let (progress_tx, _) = broadcast::channel(8);
+    let state = AppState {
+        workspace_root: ws_root.clone(),
+        ui_dist_dir: ui_dir,
+        registry: Arc::new(PluginRegistry::discover(&ws_root.join("plugins")).unwrap()),
+        progress_tx,
+        auth_token: None,
+        allowed_origin: None,
+        ui_error_html: None,
+        active_builds: Default::default(),
+        documents_dir_override: None,
+    };
+    let app = build_router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let _srv = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = reqwest::Client::new();
+
+    // 1. Malformed boundary_geojson must return 400 Bad Request
+    let bad_resp = client
+        .post(format!("http://{addr}/api/projects/bad_geom/build"))
+        .json(&serde_json::json!({
+            "origin_lat": 51.0,
+            "origin_lon": 10.0,
+            "scale": "OneToFifty",
+            "preset": "Fast",
+            "offline_demo": true,
+            "max_tiles": 16,
+            "boundary_geojson": { "type": "Point", "coordinates": [10.0, 51.0] }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // 2. Live Overpass (> 64 sectors without pbf_path or offline_demo) must return 400 with actionable hint
+    let earth_poly = serde_json::json!({
+        "type": "MultiPolygon",
+        "coordinates": [
+            [[[-140.0, 15.0], [-52.0, 15.0], [-52.0, 83.2], [-140.0, 83.2], [-140.0, 15.0]]],
+            [[[-10.0, 35.0], [180.0, 35.0], [180.0, 81.3], [-10.0, 81.3], [-10.0, 35.0]]],
+            [[[113.0, -44.0], [154.0, -44.0], [154.0, -10.0], [113.0, -10.0], [113.0, -44.0]]]
+        ]
+    });
+    let live_over_resp = client
+        .post(format!("http://{addr}/api/projects/earth_live_cap/build"))
+        .json(&serde_json::json!({
+            "origin_lat": 20.0,
+            "origin_lon": 10.0,
+            "scale": "OneToTwoHundredFifty",
+            "preset": "Fast",
+            "offline_demo": false,
+            "max_tiles": 512,
+            "boundary_geojson": earth_poly,
+            "clip_to_boundary": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(live_over_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // 3. Offline Demo build with Full 100% multi-continent coverage (> 64 sectors, reaching Arctic > 81°N!) succeeds end-to-end!
+    let earth_demo_resp = client
+        .post(format!("http://{addr}/api/projects/earth_macro/build"))
+        .json(&serde_json::json!({
+            "origin_lat": 20.0,
+            "origin_lon": 10.0,
+            "scale": "OneToTwoHundredFifty",
+            "preset": "Fast",
+            "offline_demo": true,
+            "max_tiles": 2048,
+            "selection_name": "Earth — Full Planet",
+            "boundary_geojson": earth_poly,
+            "clip_to_boundary": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(earth_demo_resp.status(), reqwest::StatusCode::OK);
+    let body: serde_json::Value = earth_demo_resp.json().await.unwrap();
+    let tiles = body["tiles"].as_array().unwrap();
+    let total_est = body["total_estimated_tiles"].as_u64().unwrap() as usize;
+    assert!(
+        tiles.len() > 64 && tiles.len() == total_est,
+        "Full macro Earth build must cover 100% of land tiles beyond old 64 cap (got {} / {})",
+        tiles.len(),
+        total_est
+    );
+    assert!(
+        body["built_bbox"].as_array().unwrap()[2].as_f64().unwrap() > 81.0,
+        "Full macro Earth build must preserve Arctic Canada/Russia > 81°N"
+    );
+
+    // 4. Saved project sidecar persists boundary.geojson & clip/source config (P1-06)
+    let projects: Vec<serde_json::Value> = client
+        .get(format!("http://{addr}/api/projects"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let earth_proj = projects
+        .iter()
+        .find(|p| p["id"] == "earth_macro")
+        .expect("earth_macro project must be listed");
+    assert_eq!(earth_proj["has_boundary"], true);
+    assert_eq!(earth_proj["clip_to_boundary"], true);
+    assert_eq!(earth_proj["offline_demo"], true);
+    let saved_boundary_resp = client
+        .get(format!("http://{addr}/api/projects/earth_macro/boundary"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(saved_boundary_resp.status(), reqwest::StatusCode::OK);
+    let saved_boundary: serde_json::Value = saved_boundary_resp.json().await.unwrap();
+    assert_eq!(saved_boundary["type"], "MultiPolygon");
+
+    // 5. POST /api/atlas/plan-sectors returns authoritative exact plan (P1-01, P1-03)
+    let plan_resp: serde_json::Value = client
+        .post(format!("http://{addr}/api/atlas/plan-sectors"))
+        .json(&serde_json::json!({
+            "boundary_geojson": earth_poly,
+            "anchor_lat": 20.0,
+            "anchor_lon": 10.0,
+            "scale": "OneToTwoHundredFifty",
+            "max_tiles": 2048
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(plan_resp["is_exact"], true);
+    assert_eq!(plan_resp["selected_tiles"], tiles.len());
+    assert_eq!(plan_resp["total_land_tiles"], total_est);
+    assert!(!plan_resp["preview_rects"].as_array().unwrap().is_empty());
+
+    // 6. Home pin inside polygon hole MUST be rejected early with 422 (P1-08),
+    //    while home pin inside polygon works across ALL 7 scales including 1:250 demo without double-scaling!
+    let donut_poly = serde_json::json!({
+        "type": "Polygon",
+        "coordinates": [
+            [[10.0, 48.0], [16.0, 48.0], [16.0, 54.0], [10.0, 54.0], [10.0, 48.0]],
+            [[12.0, 50.0], [14.0, 50.0], [14.0, 52.0], [12.0, 52.0], [12.0, 50.0]]
+        ]
+    });
+    let hole_pin_resp = client
+        .post(format!("http://{addr}/api/projects/hole_pin_err/build"))
+        .json(&serde_json::json!({
+            "origin_lat": 51.0,
+            "origin_lon": 13.0,
+            "spawn_lat": 51.0,
+            "spawn_lon": 13.0,
+            "scale": "OneToTen",
+            "preset": "Fast",
+            "offline_demo": true,
+            "max_tiles": 64,
+            "boundary_geojson": donut_poly,
+            "clip_to_boundary": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        hole_pin_resp.status(),
+        reqwest::StatusCode::UNPROCESSABLE_ENTITY,
+        "Home pin inside polygon hole must be rejected early"
+    );
+
+    // Test home pin placement on 1:250 macro scale demo (verifying single scale division into 0..4000m!)
+    let macro_pin_resp: serde_json::Value = client
+        .post(format!("http://{addr}/api/projects/pin_250/build"))
+        .json(&serde_json::json!({
+            "origin_lat": 51.0,
+            "origin_lon": 13.0,
+            "spawn_lat": 53.5,
+            "spawn_lon": 15.5,
+            "spawn_label": "Macro Home",
+            "scale": "OneToTwoHundredFifty",
+            "preset": "Fast",
+            "offline_demo": true,
+            "max_tiles": 16,
+            "boundary_geojson": donut_poly,
+            "clip_to_boundary": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let pin_tiles = macro_pin_resp["tiles"].as_array().unwrap();
+    let mut found_spawn = None;
+    for tid_val in pin_tiles {
+        let tid = tid_val.as_str().unwrap();
+        let vecs =
+            wf_ir::io::read_tile_vectors(&ws_root.join("projects/pin_250/ir/v1/tiles").join(tid))
+                .unwrap();
+        for p in vecs.props {
+            if p.kind == "user_home_spawn" {
+                found_spawn = Some((tid.to_string(), p.x, p.z));
+            }
+        }
+    }
+    let (_, sx, sz) = found_spawn.expect("user_home_spawn must be injected in 1:250 demo build");
+    assert!(
+        sx > 100.0 && sx < 3995.0 && sz > 100.0 && sz < 3995.0,
+        "1:250 demo home pin must be accurately scaled once inside tile (not shrunk to 8m!), got ({sx}, {sz})"
+    );
+
+    // 7. P1-G: Deleting boundary.geojson sidecar from a boundary project MUST flag boundary_missing=true
+    //    in GET /api/projects so reopening can NEVER certify stale geometry as fresh!
+    std::fs::remove_file(ws_root.join("projects/earth_macro/boundary.geojson")).unwrap();
+    let projects_after_del: Vec<serde_json::Value> = client
+        .get(format!("http://{addr}/api/projects"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let earth_after = projects_after_del
+        .iter()
+        .find(|p| p["id"] == "earth_macro")
+        .unwrap();
+    assert_eq!(earth_after["has_boundary"], true);
+    assert_eq!(
+        earth_after["boundary_missing"], true,
+        "Missing boundary sidecar must be explicitly reported"
+    );
+
+    // 8. P1-I: DEM allowance exhaustion tracks fallback_samples cleanly
+    let dem_cache = wf_sources::cache::DiskCache::new(ws_root.join("dem_test_cache"));
+    let rep = tokio::task::spawn_blocking(move || {
+        let zero_limit = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(10));
+        let cascade = wf_sources::elevation::ElevationCascade::new(vec![
+            Box::new(wf_sources::elevation::TerrariumHttpProvider::with_limits(
+                dem_cache, 4, zero_limit, 10, // already at limit!
+                None,
+            )),
+            Box::new(wf_sources::elevation::FlatZeroProvider),
+        ]);
+        let proj_dem = wf_ir::projection::LocalProjector::new(47.0, 8.0);
+        wf_sources::elevation::sample_elevation_grid_with_projector_cancellable(
+            &cascade, &proj_dem, 0.0, 0.0, 4, 4, 4000.0, None,
+        )
+        .unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(rep.total_samples, 16);
+    assert_eq!(
+        rep.fallback_samples, 16,
+        "Exhausted DEM allowance must report all fallback samples!"
+    );
+}

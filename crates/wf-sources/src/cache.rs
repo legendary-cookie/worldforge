@@ -39,6 +39,54 @@ impl DiskCache {
         let tmp_path = path.with_extension(format!("bin.{}.{nonce}.tmp", std::process::id()));
         fs::write(&tmp_path, bytes)?;
         fs::rename(&tmp_path, &path)?;
+        // Enforce bounded disk quotas for external geocoder/boundary caches (P1-10)
+        if matches!(namespace, "nominatim" | "nominatim_boundary" | "osrm") {
+            let _ = self.evict_namespace_if_over_quota(namespace, 2_000, 64 * 1024 * 1024);
+        }
+        Ok(())
+    }
+
+    pub fn evict_namespace_if_over_quota(
+        &self,
+        namespace: &str,
+        max_files: usize,
+        max_total_bytes: u64,
+    ) -> Result<()> {
+        let dir = self.root.join(namespace);
+        if !dir.is_dir() {
+            return Ok(());
+        }
+        let mut entries: Vec<(PathBuf, u64, std::time::SystemTime)> = Vec::new();
+        let mut total_bytes = 0u64;
+        for entry in fs::read_dir(&dir)? {
+            let Ok(entry) = entry else { continue };
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("bin") {
+                continue;
+            }
+            if let Ok(meta) = entry.metadata()
+                && meta.is_file()
+            {
+                let len = meta.len();
+                let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+                total_bytes = total_bytes.saturating_add(len);
+                entries.push((path, len, mtime));
+            }
+        }
+        if entries.len() <= max_files && total_bytes <= max_total_bytes {
+            return Ok(());
+        }
+        entries.sort_by_key(|(_, _, mtime)| *mtime);
+        let mut remaining_files = entries.len();
+        for (path, len, _) in entries {
+            if remaining_files <= max_files && total_bytes <= max_total_bytes {
+                break;
+            }
+            if fs::remove_file(&path).is_ok() {
+                remaining_files = remaining_files.saturating_sub(1);
+                total_bytes = total_bytes.saturating_sub(len);
+            }
+        }
         Ok(())
     }
 }

@@ -131,14 +131,9 @@ pub(crate) struct StitchedWorld {
     pub world_depth_m: f64,
 }
 
-fn parse_tile_xy(tile_id: &str) -> (i32, i32) {
-    if tile_id.len() >= 11 && tile_id.starts_with('t') {
-        let tx = tile_id[1..6].parse::<i32>().unwrap_or(0);
-        let ty = tile_id[6..11].parse::<i32>().unwrap_or(0);
-        return (tx, ty);
-    }
-    (0, 0)
-}
+/// Maximum dense raster samples (4096 × 4096 = ~160 MiB across elev+lc+canopy+env) permitted
+/// in `load_stitched_world` so sparse multi-island polygon selections can never OOM on export (P0-A).
+const MAX_STITCHED_RASTER_SAMPLES: u64 = 16_777_216;
 
 pub(crate) fn load_stitched_world(ir_root: &Path) -> Result<StitchedWorld> {
     let manifest = read_manifest(ir_root)?;
@@ -157,29 +152,66 @@ pub(crate) fn load_stitched_world(ir_root: &Path) -> Result<StitchedWorld> {
         });
     }
 
-    let mut parsed = Vec::with_capacity(manifest.tiles.len());
-    let mut min_tx = i32::MAX;
-    let mut max_tx = i32::MIN;
-    let mut min_ty = i32::MAX;
-    let mut max_ty = i32::MIN;
+    // Validate all tile coordinates & dense raster extent BEFORE reading/allocating huge rasters (P0-A)
+    let mut coords = Vec::with_capacity(manifest.tiles.len());
+    let mut min_tx = i64::MAX;
+    let mut max_tx = i64::MIN;
+    let mut min_ty = i64::MAX;
+    let mut max_ty = i64::MIN;
     for tid in &manifest.tiles {
-        let (tx, ty) = parse_tile_xy(tid);
-        min_tx = min_tx.min(tx);
-        max_tx = max_tx.max(tx);
-        min_ty = min_ty.min(ty);
-        max_ty = max_ty.max(ty);
+        let (tx, ty) = wf_ir::projection::parse_tile_id(tid)
+            .ok_or_else(|| anyhow::anyhow!("Malformed tile identifier in manifest: '{tid}'"))?;
+        let tx64 = i64::from(tx);
+        let ty64 = i64::from(ty);
+        min_tx = min_tx.min(tx64);
+        max_tx = max_tx.max(tx64);
+        min_ty = min_ty.min(ty64);
+        max_ty = max_ty.max(ty64);
+        coords.push((tid.as_str(), tx64, ty64));
+    }
+
+    let cols_u64 = u64::try_from(max_tx.saturating_sub(min_tx).saturating_add(1))
+        .context("stitched tile column span overflow")?;
+    let rows_u64 = u64::try_from(max_ty.saturating_sub(min_ty).saturating_add(1))
+        .context("stitched tile row span overflow")?;
+
+    // Inspect first tile raster dimensions before full multi-tile load & allocation
+    let first_rasters = read_tile_rasters(&ir_root.join("tiles").join(&first_tile_id))?;
+    let tw_u64 = u64::from(first_rasters.width.max(1));
+    let th_u64 = u64::from(first_rasters.height.max(1));
+    let full_w_u64 = cols_u64
+        .checked_mul(tw_u64)
+        .ok_or_else(|| anyhow::anyhow!("Stitched dense raster width overflow"))?;
+    let full_h_u64 = rows_u64
+        .checked_mul(th_u64)
+        .ok_or_else(|| anyhow::anyhow!("Stitched dense raster height overflow"))?;
+    let total_samples = full_w_u64
+        .checked_mul(full_h_u64)
+        .ok_or_else(|| anyhow::anyhow!("Stitched dense raster sample count overflow"))?;
+    if total_samples > MAX_STITCHED_RASTER_SAMPLES {
+        anyhow::bail!(
+            "Sparse selection spans {cols_u64}×{rows_u64} sectors ({full_w_u64}×{full_h_u64} = {total_samples} dense raster samples), exceeding the safe {MAX_STITCHED_RASTER_SAMPLES}-sample ceiling for dense stitched exports (BeamNG/FS25/Minecraft). Export individual sectors, select a contiguous region, use a coarser scale, or export to ETS2/ATS (which writes sparse sectors)."
+        );
+    }
+
+    let mut parsed = Vec::with_capacity(coords.len());
+    for (idx, (tid, tx, ty)) in coords.into_iter().enumerate() {
         let tile_dir = ir_root.join("tiles").join(tid);
-        let r = read_tile_rasters(&tile_dir)?;
+        let r = if idx == 0 {
+            first_rasters.clone()
+        } else {
+            read_tile_rasters(&tile_dir)?
+        };
         let v = read_tile_vectors(&tile_dir)?;
         parsed.push((tx, ty, r, v));
     }
 
-    let cols = (max_tx - min_tx + 1).max(1) as usize;
-    let rows = (max_ty - min_ty + 1).max(1) as usize;
-    let tw = parsed[0].2.width as usize;
-    let th = parsed[0].2.height as usize;
-    let full_w = cols * tw;
-    let full_h = rows * th;
+    let cols = cols_u64 as usize;
+    let rows = rows_u64 as usize;
+    let tw = tw_u64 as usize;
+    let th = th_u64 as usize;
+    let full_w = full_w_u64 as usize;
+    let full_h = full_h_u64 as usize;
     let mut elevation_m = vec![0.0f32; full_w * full_h];
     let mut landcover = vec![1u8; full_w * full_h];
     let mut merged = wf_ir::schema::TileVectors::default();
@@ -1520,5 +1552,48 @@ mod tests {
             .read_to_string(&mut vehicles)
             .unwrap();
         assert!(vehicles.contains("series6M.xml"));
+    }
+
+    #[test]
+    fn sparse_two_island_export_rejects_oversized_dense_extent_before_allocation() {
+        let dir = tempdir().unwrap();
+        let ir_root = dir.path().join("ir/v1");
+        // Two disconnected Ultra-res (128x128) tiles 474x481 sectors apart (would allocate 34.8 GiB if unguarded!)
+        let t0 = "t+0000+0000".to_string();
+        let t1 = "t+0473+0480".to_string();
+        let manifest = WorldManifest {
+            schema_version: "1.0.0".to_string(),
+            origin_lat: 0.0,
+            origin_lon: 0.0,
+            origin_sw_lat: Some(0.0),
+            origin_sw_lon: Some(0.0),
+            projection_span_lon_deg: Some(17.0),
+            scale: ScaleMode::OneToOne,
+            preset: DataPreset::Ultra,
+            tile_size_m: 4000.0,
+            tiles: vec![t0.clone(), t1.clone()],
+            attribution: vec![],
+        };
+        write_manifest(&ir_root, &manifest).unwrap();
+        let r = TileRasters {
+            width: 128,
+            height: 128,
+            elevation_m: vec![10.0; 128 * 128],
+            landcover: vec![1; 128 * 128],
+            canopy_m: vec![0; 128 * 128],
+            environment_rgba: vec![128; 128 * 128 * 4],
+        };
+        for tid in [&t0, &t1] {
+            let td = ir_root.join("tiles").join(tid);
+            write_tile_rasters(&td, &r).unwrap();
+            write_tile_vectors(&td, &TileVectors::default()).unwrap();
+        }
+        let err = load_stitched_world(&ir_root)
+            .err()
+            .expect("sparse 474x481 dense raster MUST be rejected before allocation!");
+        assert!(
+            err.to_string().contains("exceeding the safe"),
+            "unexpected error: {err}"
+        );
     }
 }

@@ -34,6 +34,12 @@ pub fn apply_scale_and_prune(vectors: &mut TileVectors, scale: ScaleMode) {
             r.class.as_str(),
             "motorway" | "motorway_link" | "trunk" | "trunk_link" | "primary" | "primary_link"
         ),
+        ScaleMode::OneToFifty | ScaleMode::OneToOneHundred | ScaleMode::OneToTwoHundredFifty => {
+            matches!(
+                r.class.as_str(),
+                "motorway" | "motorway_link" | "trunk" | "trunk_link" | "primary"
+            )
+        }
         ScaleMode::OneToOne => true,
     });
     for r in &mut vectors.roads {

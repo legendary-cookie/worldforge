@@ -14,7 +14,23 @@ import {
   slugify,
   summarizeValidationMetrics,
 } from "../src/utils.ts";
-import { computeSectorGrid, mergePlaceBboxes } from "../src/data/atlas.ts";
+import {
+  ATLAS_PLACES,
+  computeSectorGrid,
+  mergePlaceBboxes,
+  scaleDivisor,
+} from "../src/data/atlas.ts";
+import {
+  MAX_SECTOR_BUDGET,
+  boundaryFingerprint,
+  computePolygonSectorPlan,
+  findCountryAtPoint,
+  getContinentBoundary,
+  getCountryBoundary,
+  getCountryBoundaryById,
+  makeLocalProjector,
+  recommendFullCoverageScale,
+} from "../src/data/worldBoundaries.ts";
 
 test("slugify prevents collisions and preserves coordinate sign letters", () => {
   const north = formatCustomPlaceName(47.37, 8.54);
@@ -332,4 +348,338 @@ test("parseValidationReport rejects malformed receipts safely", () => {
   assert.ok(valid !== null);
   assert.equal(valid!.certification_status, "playable_certified");
   assert.equal(valid!.levels.length, 1);
+});
+
+test("real world boundaries cover Arctic Canada, Greenland, Russia, Svalbard, and microstates with zero 72N cutoff", () => {
+  const ca = getCountryBoundary("CA");
+  const gl = getCountryBoundary("GL");
+  const ru = getCountryBoundary("RU");
+  const no = getCountryBoundary("NO");
+  const de = getCountryBoundary("DE");
+  const sg = getCountryBoundary("SG");
+  assert.ok(ca && ca.bbox[2] >= 83.0, `Canada north must reach >= 83°N, got ${ca?.bbox[2]}`);
+  assert.ok(gl && gl.bbox[2] >= 83.5, `Greenland north must reach >= 83.5°N, got ${gl?.bbox[2]}`);
+  assert.ok(ru && ru.bbox[2] >= 81.0, `Russia north must reach >= 81°N, got ${ru?.bbox[2]}`);
+  assert.ok(no && no.bbox[2] >= 80.5, `Norway+Svalbard north must reach >= 80.5°N, got ${no?.bbox[2]}`);
+  assert.ok(de && de.geom.type === "Polygon");
+  assert.ok(sg && sg.name === "Singapore");
+
+  const earth = ATLAS_PLACES.find((p) => p.id === "earth");
+  const na = ATLAS_PLACES.find((p) => p.id === "north_america");
+  const eu = ATLAS_PLACES.find((p) => p.id === "europe");
+  assert.ok(earth?.geojson && earth.bbox[2] >= 83.5);
+  assert.ok(na?.geojson && na.bbox[2] >= 83.5);
+  assert.ok(eu?.geojson && eu.bbox[2] >= 80.5 && eu.bbox[1] <= -24.0);
+
+  // Instant offline point-in-country lookup
+  assert.equal(findCountryAtPoint(52.52, 13.405)?.iso, "DE");
+  assert.equal(findCountryAtPoint(78.0, -42.0)?.iso, "GL");
+  assert.equal(findCountryAtPoint(80.0, -80.0)?.iso, "CA");
+  assert.equal(findCountryAtPoint(65.0, 100.0)?.iso, "RU");
+  assert.equal(findCountryAtPoint(1.35, 103.82)?.iso, "SG");
+  assert.equal(findCountryAtPoint(0.0, -150.0), null);
+});
+
+test("polygon-filtered sector plans exclude ocean/neighbors and cover 100% of Planet Earth", () => {
+  assert.equal(scaleDivisor("OneToFifty"), 50);
+  assert.equal(scaleDivisor("OneToOneHundred"), 100);
+  assert.equal(scaleDivisor("OneToTwoHundredFifty"), 250);
+
+  // Germany at 1:19 uses real border shape -> strictly fewer sectors than full rectangular bbox!
+  const de = ATLAS_PLACES.find((p) => p.id === "de")!;
+  const rectGrid = computeSectorGrid(de.bbox, "OneToNineteen");
+  const polyPlan = computePolygonSectorPlan(
+    de.geojson,
+    de.bbox,
+    "OneToNineteen",
+    MAX_SECTOR_BUDGET,
+    de.center,
+    true
+  );
+  assert.equal(polyPlan.isPolygonFiltered, true);
+  assert.ok(
+    polyPlan.totalSectors < rectGrid.totalSectors,
+    `Germany polygon sectors (${polyPlan.totalSectors}) must be fewer than rectangular box (${rectGrid.totalSectors})`
+  );
+  assert.equal(polyPlan.plannedSectors, polyPlan.totalSectors);
+  assert.equal(polyPlan.features.length, polyPlan.plannedSectors);
+
+  // Full Planet Earth at 1:250 covers 100% of ALL landmasses in well under 4,096 land sectors!
+  const earth = getContinentBoundary("earth")!;
+  const earthPlan = computePolygonSectorPlan(
+    earth.geojson,
+    earth.bbox,
+    "OneToTwoHundredFifty",
+    MAX_SECTOR_BUDGET,
+    [20, 10],
+    true
+  );
+  assert.equal(earthPlan.plannedSectors, earthPlan.totalSectors);
+  assert.ok(
+    earthPlan.totalSectors >= 120 && earthPlan.totalSectors <= 1600,
+    `Expected realistic 100% Earth land-only sectors at 1:250, got ${earthPlan.totalSectors}`
+  );
+
+  // Auto-recommend finds a valid 100% full-coverage scale for Earth
+  const rec = recommendFullCoverageScale(earth.geojson, earth.bbox, [20, 10], MAX_SECTOR_BUDGET);
+  assert.ok(rec.sectors <= MAX_SECTOR_BUDGET);
+  assert.ok(rec.scale === "OneToOneHundred" || rec.scale === "OneToTwoHundredFifty");
+
+  // Multi-select Germany + France preserves real combined MultiPolygon (no giant rectangle!)
+  const fr = ATLAS_PLACES.find((p) => p.id === "fr")!;
+  const merged = mergePlaceBboxes([de, fr]);
+  assert.ok(merged.geojson && (merged.geojson as { type: string }).type === "MultiPolygon");
+});
+
+test("v0.12.0 pass-1 fixes: exact Germany+Australia 1:19 plan, TM parity, antimeridian dual preview, unique IDs, mixed multi-select & fingerprint", () => {
+  // 1. P1-01: Germany + Australia at 1:19 MUST run exact scan (never underestimate at 1,907!)
+  const de = ATLAS_PLACES.find((p) => p.id === "de")!;
+  const au = ATLAS_PLACES.find((p) => p.id === "au")!;
+  const deAu = mergePlaceBboxes([de, au]);
+  const plan19 = computePolygonSectorPlan(
+    deAu.geojson,
+    deAu.bbox,
+    "OneToNineteen",
+    MAX_SECTOR_BUDGET,
+    deAu.center,
+    false
+  );
+  assert.equal(plan19.isExact, true, "Germany + Australia at 1:19 must be exact");
+  assert.equal(plan19.plannedSectors, plan19.totalSectors);
+  assert.ok(
+    plan19.totalSectors >= 1980,
+    `Exact Germany + Australia at 1:19 must not drop sectors (got ${plan19.totalSectors})`
+  );
+  const rec = recommendFullCoverageScale(deAu.geojson, deAu.bbox, deAu.center, MAX_SECTOR_BUDGET);
+  assert.equal(rec.isExact, true);
+  assert.ok(rec.sectors <= MAX_SECTOR_BUDGET);
+
+  // 2. P1-03: WGS-84 Transverse Mercator projector matches Rust round-trip at high latitude (<= 12° span)
+  const tm = makeLocalProjector(78.0, 15.0, 6.0);
+  const [px, py] = tm.project(79.5, 18.0);
+  const [rlat, rlon] = tm.unproject(px, py);
+  assert.ok(Math.abs(rlat - 79.5) < 1e-4, `TM round-trip lat drift: ${rlat}`);
+  assert.ok(Math.abs(rlon - 18.0) < 1e-4, `TM round-trip lon drift: ${rlon}`);
+
+  // 3. P1-02: Antimeridian-spanning Fiji emits preview polygons on BOTH eastern (+177..+180) and western (-180..-179) sides!
+  const fj = getCountryBoundary("FJ")!;
+  const fjPlan = computePolygonSectorPlan(
+    fj.geom,
+    fj.bbox,
+    "OneToFifty",
+    MAX_SECTOR_BUDGET,
+    [-17.5, 179.0],
+    true
+  );
+  const hasEast = fjPlan.features.some((f) =>
+    f.geometry.coordinates[0].some((pt) => pt[0] > 170)
+  );
+  const hasWest = fjPlan.features.some((f) =>
+    f.geometry.coordinates[0].some((pt) => pt[0] < -170)
+  );
+  assert.ok(hasEast && hasWest, "Fiji preview must cover BOTH sides of ±180° antimeridian");
+
+  // 4. P1-05: Mixed multi-select (country with GeoJSON + unresolved custom city) preserves BOTH geometries!
+  const customCity = {
+    id: "custom_city",
+    name: "Unresolved City",
+    scope: "city" as const,
+    areaKm2: 16,
+    recommendedScale: "OneToOne" as const,
+    bbox: [35.6, 139.6, 35.8, 139.8] as [number, number, number, number],
+    center: [35.7, 139.7] as [number, number],
+  };
+  const mixed = mergePlaceBboxes([de, customCity]);
+  const mixedPlan = computePolygonSectorPlan(
+    mixed.geojson,
+    mixed.bbox,
+    "OneToOneHundred",
+    MAX_SECTOR_BUDGET,
+    mixed.center,
+    true
+  );
+  const hitsJapanBox = mixedPlan.features.some((f) =>
+    f.geometry.coordinates[0].some((pt) => pt[0] > 130)
+  );
+  assert.ok(hitsJapanBox, "Mixed multi-select must preserve unresolved fallback rectangle");
+
+  // 5. P2-01 / P2-A: Unique boundary IDs AND canonical primary mapping (CY -> Cyprus, CY_N_CYPRUS -> N. Cyprus)
+  const nCyprus = findCountryAtPoint(35.3, 33.6);
+  const sCyprus = findCountryAtPoint(34.8, 33.0);
+  assert.ok(nCyprus && sCyprus);
+  assert.notEqual(nCyprus.boundaryId, sCyprus.boundaryId);
+  assert.equal(getCountryBoundary("CY")?.name, "Cyprus");
+  assert.equal(getCountryBoundary("CY")?.boundaryId, "CY");
+  assert.equal(nCyprus.boundaryId, "CY_N_CYPRUS");
+  assert.equal(getCountryBoundary("SO")?.name, "Somalia");
+  assert.equal(getCountryBoundaryById(nCyprus.boundaryId)?.name, nCyprus.name);
+  assert.equal(getCountryBoundaryById(sCyprus.boundaryId)?.name, sCyprus.name);
+
+  // 6. P1-06: Stable geometry fingerprint changes when polygon coordinates change
+  const fpA = boundaryFingerprint(de.geojson);
+  const fpB = boundaryFingerprint(au.geojson);
+  assert.notEqual(fpA, fpB);
+  assert.equal(boundaryFingerprint(null), "none");
+});
+
+test("v0.12.0 pass-2 fixes: two-holes land strip, narrow 84N polar exactness, and hole work budget", () => {
+  // 1. P1-A: Two interior rectangular holes separated by a narrow land strip inside 0..0.12° square -> ALL 16 sectors!
+  const twoHoles = {
+    type: "Polygon",
+    coordinates: [
+      [
+        [0.0, 0.0],
+        [0.12, 0.0],
+        [0.12, 0.12],
+        [0.0, 0.12],
+        [0.0, 0.0],
+      ],
+      [
+        [0.005, 0.005],
+        [0.058, 0.005],
+        [0.058, 0.115],
+        [0.005, 0.115],
+        [0.005, 0.005],
+      ],
+      [
+        [0.062, 0.005],
+        [0.115, 0.005],
+        [0.115, 0.115],
+        [0.062, 0.115],
+        [0.062, 0.005],
+      ],
+    ],
+  };
+  const thPlan = computePolygonSectorPlan(
+    twoHoles,
+    [0.0, 0.0, 0.12, 0.12],
+    "OneToOne",
+    64,
+    [0.06, 0.06],
+    true
+  );
+  assert.equal(thPlan.isExact, true);
+  // 4x4 grid has 16 cells: 2 cells in col 2 (0.072..0.108, y=0.036..0.108) lie 100% inside Hole 2 -> excluded.
+  // The 2 cells in col 1 (0.036..0.072, y=0.036..0.108) have all 4 corners + center inside holes,
+  // yet contain the narrow 0.058..0.062 land strip -> MUST be retained (14 sectors, NOT 12 and NOT 16)!
+  assert.equal(
+    thPlan.totalSectors,
+    14,
+    "Must retain all 14 land-intersecting sectors including strip between two holes (excluding 2 pure-hole cells)"
+  );
+  const coversStripCenter = thPlan.features.some((f) => {
+    const ring = f.geometry.coordinates[0];
+    const lons = ring.map((p) => p[0]);
+    const lats = ring.map((p) => p[1]);
+    return (
+      Math.min(...lons) <= 0.06 &&
+      Math.max(...lons) >= 0.06 &&
+      Math.min(...lats) <= 0.055 &&
+      Math.max(...lats) >= 0.055
+    );
+  });
+  assert.equal(coversStripCenter, true, "Narrow land strip between two holes must be covered!");
+
+  // 2. P1-C: Narrow polar polygon above 84°N (84.2..84.4°N, 10.0..10.1°E) returns genuinely intersecting exact sectors!
+  const polarPoly = {
+    type: "Polygon",
+    coordinates: [
+      [
+        [10.0, 84.2],
+        [10.1, 84.2],
+        [10.1, 84.4],
+        [10.0, 84.4],
+        [10.0, 84.2],
+      ],
+    ],
+  };
+  const pPlan = computePolygonSectorPlan(
+    polarPoly,
+    [84.2, 10.0, 84.4, 10.1],
+    "OneToOne",
+    64,
+    [84.3, 10.05],
+    true
+  );
+  assert.equal(pPlan.isExact, true);
+  assert.ok(pPlan.features.length >= 1);
+  for (const feat of pPlan.features) {
+    const lats = feat.geometry.coordinates[0].map((pt) => pt[1]);
+    assert.ok(
+      Math.max(...lats) >= 84.19 && Math.min(...lats) <= 84.41,
+      `Every exact polar sector must overlap [84.2, 84.4], got lats=${lats}`
+    );
+  }
+
+  // 3. P0-B: High-vertex hole polygon trips MAX_PLANNER_OPS cleanly (never freezes browser!)
+  const heavyHole: number[][] = [];
+  for (let i = 0; i < 4000; i++) {
+    const ang = (i / 4000) * Math.PI * 2;
+    heavyHole.push([5.0 + 2.0 * Math.cos(ang), 5.0 + 2.0 * Math.sin(ang)]);
+  }
+  heavyHole.push(heavyHole[0]);
+  const heavyPoly = {
+    type: "Polygon",
+    coordinates: [
+      [
+        [0, 0],
+        [10, 0],
+        [10, 10],
+        [0, 10],
+        [0, 0],
+      ],
+      heavyHole,
+    ],
+  };
+  const heavyPlan = computePolygonSectorPlan(
+    heavyPoly,
+    [0, 0, 10, 10],
+    "OneToOne",
+    4096,
+    [5, 5],
+    false
+  );
+  assert.equal(heavyPlan.isExact, false);
+  assert.equal(heavyPlan.budgetExceeded, true);
+
+  // 4. NEW-P1-1: Real fine-scale countries (France 1:1, USA 1:10) and high-vertex Nominatim borders
+  //    (5k & 15k verts) with budget 16 MUST succeed cleanly via anchor-windowed spiral planning!
+  const fr = getCountryBoundary("FR");
+  assert.ok(fr);
+  const fr1to1 = computePolygonSectorPlan(fr.geojson, fr.bbox, "OneToOne", 16, [48.8566, 2.3522], false);
+  assert.notEqual(fr1to1.budgetExceeded, true, "France at 1:1 (budget 16) must not exceed budget");
+  assert.equal(fr1to1.plannedSectors, 16);
+
+  const us = getCountryBoundary("US");
+  assert.ok(us);
+  const us1to10 = computePolygonSectorPlan(us.geojson, us.bbox, "OneToTen", 16, [39.8, -98.5], false);
+  assert.notEqual(us1to10.budgetExceeded, true, "USA at 1:10 (budget 16) must not exceed budget");
+  assert.equal(us1to10.plannedSectors, 16);
+
+  for (const [verts, scale] of [
+    [5000, "OneToOne"],
+    [5000, "OneToFive"],
+    [15000, "OneToTen"],
+  ] as const) {
+    const nomRing: number[][] = [];
+    for (let i = 0; i < verts; i++) {
+      const ang = (i / verts) * Math.PI * 2;
+      nomRing.push([10.4 + 4.0 * Math.cos(ang), 51.1 + 3.5 * Math.sin(ang)]);
+    }
+    nomRing.push(nomRing[0]);
+    const nomPlan = computePolygonSectorPlan(
+      { type: "Polygon", coordinates: [nomRing] },
+      [47.6, 6.4, 54.6, 14.4],
+      scale,
+      16,
+      [51.1, 10.4],
+      false
+    );
+    assert.notEqual(
+      nomPlan.budgetExceeded,
+      true,
+      `Realistic ${verts}-vertex region at ${scale} (budget 16) must succeed cleanly`
+    );
+    assert.equal(nomPlan.plannedSectors, 16);
+  }
 });

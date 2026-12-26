@@ -19,7 +19,8 @@ public sealed record ManifestDto(
     [property: JsonPropertyName("tiles")] List<string> Tiles,
     [property: JsonPropertyName("attribution")] List<AttributionDto> Attribution,
     [property: JsonPropertyName("origin_sw_lat")] double? OriginSwLat = null,
-    [property: JsonPropertyName("origin_sw_lon")] double? OriginSwLon = null);
+    [property: JsonPropertyName("origin_sw_lon")] double? OriginSwLon = null,
+    [property: JsonPropertyName("projection_span_lon_deg")] double? ProjectionSpanLonDeg = null);
 
 public sealed record RoadDto(
     [property: JsonPropertyName("id")] ulong Id,
