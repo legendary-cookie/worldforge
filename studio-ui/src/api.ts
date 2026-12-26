@@ -142,6 +142,13 @@ export interface ProgressFrame {
   total?: number;
   pct?: number;
   message: string;
+  downloaded_bytes?: number;
+  total_bytes?: number | null;
+  resumed_bytes?: number;
+  speed_bps?: number;
+  eta_seconds?: number | null;
+  active_streams?: number;
+  target_streams?: number;
 }
 
 declare global {
@@ -290,7 +297,54 @@ export interface PbfCatalogEntry {
   scope: "country" | "continent" | "planet";
   local_path?: string | null;
   local_bytes?: number | null;
+  partial_bytes?: number | null;
+  partial_total_bytes?: number | null;
+  recommended_streams?: number;
   last_modified?: string | null;
+}
+
+export interface AppUpdateInfo {
+  current_version: string;
+  latest_version?: string | null;
+  update_available: boolean;
+  release_url: string;
+  release_notes: string;
+  asset_name?: string | null;
+  asset_bytes?: number | null;
+  has_sha256: boolean;
+  in_place_supported: boolean;
+  check_error?: string | null;
+}
+
+export interface AppUpdateInstallResponse {
+  version: string;
+  installer_path: string;
+  bytes: number;
+  sha256: string;
+  launched: boolean;
+  release_url: string;
+}
+
+export async function checkAppUpdate(force = false): Promise<AppUpdateInfo | null> {
+  try {
+    const qs = force ? "?force=true" : "";
+    const res = await fetch(`/api/app/update-check${qs}`);
+    if (!res.ok) return null;
+    return res.json();
+  } catch {
+    return null;
+  }
+}
+
+export async function installAppUpdate(): Promise<AppUpdateInstallResponse> {
+  const res = await fetch("/api/app/update-install", {
+    method: "POST",
+    headers: authHeaders(),
+  });
+  if (!res.ok) {
+    throw new Error(await readApiError(res, `App update failed (${res.status})`));
+  }
+  return res.json();
 }
 
 export async function getSupportedGeofabrikCountries(): Promise<string[]> {
@@ -533,12 +587,15 @@ export async function validateEts2EditorOneShot(
 export async function downloadGeofabrikPbf(
   countryCode: string,
   forceRefresh = false,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  streams?: number | null
 ): Promise<{
   path: string;
   bytes: number;
   cached: boolean;
   verified_online?: boolean;
+  resumed_bytes?: number;
+  streams_used?: number;
   last_modified?: string | null;
   key: string;
   label: string;
@@ -546,7 +603,11 @@ export async function downloadGeofabrikPbf(
   const res = await fetch("/api/sources/geofabrik", {
     method: "POST",
     headers: authHeaders({ "Content-Type": "application/json" }),
-    body: JSON.stringify({ country_code: countryCode, force_refresh: forceRefresh }),
+    body: JSON.stringify({
+      country_code: countryCode,
+      force_refresh: forceRefresh,
+      streams: streams && streams >= 1 ? streams : null,
+    }),
     signal,
   });
   if (!res.ok) {
@@ -555,12 +616,28 @@ export async function downloadGeofabrikPbf(
   return res.json();
 }
 
-export async function cancelGeofabrikDownload(countryCode?: string): Promise<void> {
-  await fetch("/api/sources/geofabrik/cancel", {
+export async function cancelGeofabrikDownload(countryCode?: string): Promise<PluginEvent> {
+  const res = await fetch("/api/sources/geofabrik/cancel", {
     method: "POST",
     headers: authHeaders({ "Content-Type": "application/json" }),
     body: JSON.stringify({ country_code: countryCode ?? null }),
   });
+  if (!res.ok) {
+    throw new Error(await readApiError(res, `Cancel request failed (${res.status})`));
+  }
+  return res.json();
+}
+
+export async function discardGeofabrikPartial(countryCode: string): Promise<PluginEvent> {
+  const res = await fetch("/api/sources/geofabrik/discard-partial", {
+    method: "POST",
+    headers: authHeaders({ "Content-Type": "application/json" }),
+    body: JSON.stringify({ country_code: countryCode }),
+  });
+  if (!res.ok) {
+    throw new Error(await readApiError(res, "Failed to discard partial download"));
+  }
+  return res.json();
 }
 
 export interface InspectedBuilding {

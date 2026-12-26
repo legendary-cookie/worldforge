@@ -162,6 +162,35 @@ export function formatByteRange(minBytes: number, maxBytes: number): string {
   return loFmt === hiFmt ? `~${hiFmt}` : `~${loFmt}–${hiFmt}`;
 }
 
+export function formatTransferSpeed(bps?: number | null): string {
+  if (typeof bps !== "number" || !Number.isFinite(bps) || bps <= 0) return "";
+  if (bps >= 1024 * 1024) return `${(bps / (1024 * 1024)).toFixed(1)} MB/s`;
+  if (bps >= 1024) return `${Math.round(bps / 1024)} KB/s`;
+  return `${Math.round(bps)} B/s`;
+}
+
+export function formatEta(seconds?: number | null): string {
+  if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds < 0) return "";
+  const s = Math.round(seconds);
+  if (s < 60) return `${s}s`;
+  if (s < 3600) {
+    const m = Math.floor(s / 60);
+    const rem = s % 60;
+    return `${m}m ${String(rem).padStart(2, "0")}s`;
+  }
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  return `${h}h ${String(m).padStart(2, "0")}m`;
+}
+
+export function formatEtaClock(seconds?: number | null, nowMs = Date.now()): string {
+  if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds <= 0) return "";
+  const target = new Date(nowMs + Math.round(seconds) * 1000);
+  const hh = String(target.getHours()).padStart(2, "0");
+  const mm = String(target.getMinutes()).padStart(2, "0");
+  return `~${hh}:${mm}`;
+}
+
 export interface OutputSizeEstimate {
   irMinBytes: number;
   irMaxBytes: number;
@@ -320,6 +349,20 @@ export function parseWsMessage(raw: string): {
                 ? Math.max(0, Math.min(100, parsed.pct))
                 : undefined,
             message: parsed.message,
+            downloaded_bytes:
+              typeof parsed.downloaded_bytes === "number" ? parsed.downloaded_bytes : undefined,
+            total_bytes:
+              typeof parsed.total_bytes === "number" ? parsed.total_bytes : undefined,
+            resumed_bytes:
+              typeof parsed.resumed_bytes === "number" ? parsed.resumed_bytes : undefined,
+            speed_bps:
+              typeof parsed.speed_bps === "number" ? parsed.speed_bps : undefined,
+            eta_seconds:
+              typeof parsed.eta_seconds === "number" ? parsed.eta_seconds : undefined,
+            active_streams:
+              typeof parsed.active_streams === "number" ? parsed.active_streams : undefined,
+            target_streams:
+              typeof parsed.target_streams === "number" ? parsed.target_streams : undefined,
           },
         };
       }
@@ -752,4 +795,56 @@ export function summarizeValidationMetrics(
   }
 
   return pills;
+}
+
+/** Matches an incoming WebSocket progress frame against currently active UI operations. */
+export function progressFrameMatchesActive(
+  pid: string | undefined,
+  activeBuildProjectId: string | null,
+  downloadingPbfKey: string | null,
+  updatingApp: boolean
+): boolean {
+  if (!pid) return true;
+  if (pid === activeBuildProjectId) return true;
+  if (
+    downloadingPbfKey !== null &&
+    (pid === `pbf_download:${downloadingPbfKey}` || pid === "pbf_download")
+  ) {
+    return true;
+  }
+  if (pid === "app_update" && updatingApp) return true;
+  return false;
+}
+
+/**
+ * Decides whether a matched WebSocket progress frame should append a new Activity Log entry
+ * (logging once when a stage begins and once upon reaching 100% completion, preventing spam).
+ */
+export function nextProgressLogDecision(
+  prevStageKey: string | null,
+  prevCompletedKey: string | null,
+  pid: string | undefined,
+  stage: string | undefined,
+  pct: number | undefined
+): { shouldLog: boolean; nextStageKey: string; nextCompletedKey: string | null } {
+  const stageKey = `${pid ?? ""}:${stage ?? ""}`;
+  if (stageKey !== prevStageKey) {
+    return {
+      shouldLog: true,
+      nextStageKey: stageKey,
+      nextCompletedKey: pct === 100 ? stageKey : null,
+    };
+  }
+  if (pct === 100 && prevCompletedKey !== stageKey) {
+    return {
+      shouldLog: true,
+      nextStageKey: stageKey,
+      nextCompletedKey: stageKey,
+    };
+  }
+  return {
+    shouldLog: false,
+    nextStageKey: stageKey,
+    nextCompletedKey: prevCompletedKey,
+  };
 }

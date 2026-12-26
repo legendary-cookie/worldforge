@@ -37,10 +37,11 @@ use wf_sources::elevation::{
 };
 use wf_sources::enrichers::AttributionCollector;
 use wf_sources::osm::{
-    LandcoverPolygon, download_geofabrik_pbf_with_progress, fetch_osm_bbox_full,
-    geofabrik_spec_for_key, pbf_cache_paths, pbf_canonical_stem, pbf_extract_catalog,
-    rasterize_landcover_with_polygons, read_osm_pbf_bboxes_bounded, read_pbf_cache_metadata,
-    supported_geofabrik_countries,
+    LandcoverPolygon, MAX_PBF_STREAMS, PbfDownloadProgress, discard_pbf_partial,
+    download_geofabrik_pbf_with_progress, fetch_osm_bbox_full, geofabrik_spec_for_key,
+    pbf_cache_paths, pbf_canonical_stem, pbf_extract_catalog, rasterize_landcover_with_polygons,
+    read_osm_pbf_bboxes_bounded, read_pbf_cache_metadata, read_pbf_partial_progress,
+    resolve_auto_pbf_streams, supported_geofabrik_countries,
 };
 
 #[cfg(target_os = "windows")]
@@ -104,6 +105,59 @@ fn emit_progress(
         "total": total,
         "pct": pct,
         "message": message
+    });
+    let _ = tx.send(payload.to_string());
+}
+
+fn format_eta_short(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m {:02}s", secs / 60, secs % 60)
+    } else {
+        let h = secs / 3600;
+        let m = (secs % 3600) / 60;
+        format!("{h}h {m:02}m")
+    }
+}
+
+fn format_speed_short(bps: f64) -> String {
+    if !bps.is_finite() || bps <= 0.0 {
+        return String::new();
+    }
+    if bps >= 1024.0 * 1024.0 {
+        format!("{:.1} MB/s", bps / (1024.0 * 1024.0))
+    } else if bps >= 1024.0 {
+        format!("{:.0} KB/s", bps / 1024.0)
+    } else {
+        format!("{:.0} B/s", bps)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_transfer_progress(
+    tx: &broadcast::Sender<String>,
+    project_id: &str,
+    stage: &str,
+    pct: usize,
+    message: &str,
+    p: PbfDownloadProgress,
+) {
+    let payload = serde_json::json!({
+        "type": "progress",
+        "project_id": project_id,
+        "stage": stage,
+        "current": pct.min(100),
+        "total": 100usize,
+        "pct": pct.min(100),
+        "message": message,
+        "downloaded_bytes": p.downloaded_bytes,
+        "total_bytes": p.total_bytes,
+        "resumed_bytes": p.resumed_bytes,
+        "speed_bps": p.speed_bps,
+        "eta_seconds": p.eta_seconds,
+        "active_streams": p.active_streams,
+        "target_streams": p.target_streams,
     });
     let _ = tx.send(payload.to_string());
 }
@@ -394,6 +448,9 @@ pub struct GeofabrikRequest {
     pub country_code: String,
     #[serde(default)]
     pub force_refresh: bool,
+    /// Parallel HTTP Range connections (`None` or `0` = Auto: 24 on Planet/S3, 4 on Geofabrik; `1..=100` explicit).
+    #[serde(default)]
+    pub streams: Option<usize>,
 }
 
 #[derive(Deserialize, Default)]
@@ -402,12 +459,19 @@ pub struct CancelGeofabrikRequest {
     pub country_code: Option<String>,
 }
 
+#[derive(Deserialize)]
+pub struct DiscardPartialRequest {
+    pub country_code: String,
+}
+
 #[derive(Serialize)]
 pub struct GeofabrikResponse {
     pub path: String,
     pub bytes: u64,
     pub cached: bool,
     pub verified_online: bool,
+    pub resumed_bytes: u64,
+    pub streams_used: usize,
     pub last_modified: Option<String>,
     pub key: String,
     pub label: String,
@@ -423,7 +487,40 @@ pub struct PbfCatalogEntry {
     pub scope: &'static str,
     pub local_path: Option<String>,
     pub local_bytes: Option<u64>,
+    pub partial_bytes: Option<u64>,
+    pub partial_total_bytes: Option<u64>,
+    pub recommended_streams: usize,
     pub last_modified: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+pub struct AppUpdateQuery {
+    #[serde(default)]
+    pub force: Option<String>,
+}
+
+#[derive(Serialize, Clone)]
+pub struct AppUpdateInfo {
+    pub current_version: String,
+    pub latest_version: Option<String>,
+    pub update_available: bool,
+    pub release_url: String,
+    pub release_notes: String,
+    pub asset_name: Option<String>,
+    pub asset_bytes: Option<u64>,
+    pub has_sha256: bool,
+    pub in_place_supported: bool,
+    pub check_error: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct AppUpdateInstallResponse {
+    pub version: String,
+    pub installer_path: String,
+    pub bytes: u64,
+    pub sha256: String,
+    pub launched: bool,
+    pub release_url: String,
 }
 
 #[derive(Serialize)]
@@ -2626,9 +2723,37 @@ async fn list_supported_geofabrik() -> Json<Vec<&'static str>> {
     Json(supported_geofabrik_countries().to_vec())
 }
 
-fn active_pbf_downloads() -> &'static Mutex<HashMap<String, Arc<AtomicBool>>> {
-    static MAP: OnceLock<Mutex<HashMap<String, Arc<AtomicBool>>>> = OnceLock::new();
+enum ActivePbfOp {
+    Download(Arc<AtomicBool>),
+    Discard(Arc<AtomicBool>),
+}
+
+impl ActivePbfOp {
+    fn same_token(&self, token: &Arc<AtomicBool>) -> bool {
+        match self {
+            ActivePbfOp::Download(f) | ActivePbfOp::Discard(f) => Arc::ptr_eq(f, token),
+        }
+    }
+}
+
+fn active_pbf_downloads() -> &'static Mutex<HashMap<String, ActivePbfOp>> {
+    static MAP: OnceLock<Mutex<HashMap<String, ActivePbfOp>>> = OnceLock::new();
     MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cancel_active_pbf_downloads_for(target: Option<&str>) -> usize {
+    let mut cancelled_count = 0usize;
+    if let Ok(map) = active_pbf_downloads().lock() {
+        for (k, op) in map.iter() {
+            if target.is_none_or(|t| t == k)
+                && let ActivePbfOp::Download(flag) = op
+            {
+                flag.store(true, Ordering::Relaxed);
+                cancelled_count += 1;
+            }
+        }
+    }
+    cancelled_count
 }
 
 fn global_pbf_download_semaphore() -> Arc<tokio::sync::Semaphore> {
@@ -2648,7 +2773,7 @@ impl Drop for PbfDownloadLease {
         if let Ok(mut map) = active_pbf_downloads().lock()
             && map
                 .get(&self.key)
-                .is_some_and(|existing| Arc::ptr_eq(existing, &self.cancel))
+                .is_some_and(|existing| existing.same_token(&self.cancel))
         {
             map.remove(&self.key);
         }
@@ -2683,6 +2808,7 @@ async fn list_geofabrik_catalog(State(state): State<AppState>) -> Json<Vec<PbfCa
                 } else {
                     None
                 };
+                let partial = read_pbf_partial_progress(spec, &pbf_dir);
                 PbfCatalogEntry {
                     key: spec.key,
                     label: spec.label,
@@ -2694,6 +2820,9 @@ async fn list_geofabrik_catalog(State(state): State<AppState>) -> Json<Vec<PbfCa
                         .as_ref()
                         .map(|_| pbf_path.to_string_lossy().to_string()),
                     local_bytes: local_meta.map(|m| m.len()),
+                    partial_bytes: partial.map(|(d, _)| d),
+                    partial_total_bytes: partial.map(|(_, t)| t),
+                    recommended_streams: resolve_auto_pbf_streams(spec.url, None),
                     last_modified: saved.and_then(|s| s.last_modified),
                 }
             })
@@ -2710,6 +2839,8 @@ pub fn build_router(state: AppState) -> Router {
     let has_ui_error = state.ui_error_html.is_some();
     let mut router = Router::new()
         .route("/api/health", get(health))
+        .route("/api/app/update-check", get(app_update_check))
+        .route("/api/app/update-install", post(app_update_install))
         .route("/api/atlas/search", get(atlas_search))
         .route("/api/atlas/boundary", get(atlas_boundary))
         .route(
@@ -2729,6 +2860,10 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/sources/geofabrik/cancel",
             post(cancel_geofabrik_download),
+        )
+        .route(
+            "/api/sources/geofabrik/discard-partial",
+            post(discard_geofabrik_partial),
         )
         .route("/api/dialog/pick-pbf", post(pick_pbf_dialog))
         .route("/api/plugins", get(list_plugins))
@@ -3784,7 +3919,7 @@ async fn fetch_geofabrik(
                 ),
             ));
         }
-        map.insert(lock_key.clone(), cancel.clone());
+        map.insert(lock_key.clone(), ActivePbfOp::Download(cancel.clone()));
     }
     let lease = Arc::new(PbfDownloadLease {
         key: lock_key,
@@ -3797,61 +3932,95 @@ async fn fetch_geofabrik(
     };
 
     let dest_dir = state.workspace_root.join("pbf_cache");
-    emit_progress(
+    let requested_streams = req
+        .streams
+        .filter(|&n| n >= 1)
+        .map(|n| n.min(MAX_PBF_STREAMS));
+    let stream_hint = requested_streams.unwrap_or_else(|| resolve_auto_pbf_streams(spec.url, None));
+    let progress_id = format!("pbf_download:{}", spec.key);
+    emit_transfer_progress(
         &state.progress_tx,
-        "pbf_download",
+        &progress_id,
         "pbf",
         0,
-        100,
         &format!(
-            "Checking latest {} .osm.pbf ({})...",
+            "Checking latest {} .osm.pbf ({}, {} streams)...",
             spec.label,
             if spec.approx_mb >= 1024 {
                 format!("~{:.1} GB", spec.approx_mb as f64 / 1024.0)
             } else {
                 format!("~{} MB", spec.approx_mb)
-            }
+            },
+            stream_hint
         ),
+        PbfDownloadProgress {
+            target_streams: stream_hint,
+            ..Default::default()
+        },
     );
 
     let tx_prog = state.progress_tx.clone();
     let label = spec.label;
     let lease_for_worker = lease.clone();
+    let progress_id_worker = progress_id.clone();
     let dl_res = download_geofabrik_pbf_with_progress(
         spec.key,
         &dest_dir,
         req.force_refresh,
+        requested_streams,
         Some(cancel.clone()),
-        move |done, total_opt| {
+        move |p| {
             let _hold_lease = &lease_for_worker;
-            let done_mb = done as f64 / (1024.0 * 1024.0);
-            let (cur, tot, msg) = if let Some(total) = total_opt.filter(|&t| t > 0) {
-                let pct = ((done as f64 / total as f64) * 100.0).clamp(0.0, 100.0);
+            let done_mb = p.downloaded_bytes as f64 / (1024.0 * 1024.0);
+            let speed_txt = format_speed_short(p.speed_bps);
+            let eta_txt = p
+                .eta_seconds
+                .map(|s| format!("ETA {}", format_eta_short(s)))
+                .unwrap_or_default();
+            let stream_txt = if p.active_streams > 1 {
+                format!("{} streams", p.active_streams)
+            } else if p.active_streams == 1 {
+                "1 stream".to_string()
+            } else {
+                String::new()
+            };
+            let extras: Vec<String> = [speed_txt, stream_txt, eta_txt]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect();
+            let suffix = if extras.is_empty() {
+                String::new()
+            } else {
+                format!(" · {}", extras.join(" · "))
+            };
+            let (pct, msg) = if let Some(total) = p.total_bytes.filter(|&t| t > 0) {
+                let pct_f = ((p.downloaded_bytes as f64 / total as f64) * 100.0).clamp(0.0, 100.0);
                 let total_str = if total >= 1024 * 1024 * 1024 {
                     format!("{:.2} GB", total as f64 / (1024.0 * 1024.0 * 1024.0))
                 } else {
                     format!("{:.1} MB", total as f64 / (1024.0 * 1024.0))
                 };
-                let done_str = if done >= 1024 * 1024 * 1024 {
-                    format!("{:.2} GB", done as f64 / (1024.0 * 1024.0 * 1024.0))
+                let done_str = if p.downloaded_bytes >= 1024 * 1024 * 1024 {
+                    format!(
+                        "{:.2} GB",
+                        p.downloaded_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+                    )
                 } else {
                     format!("{done_mb:.1} MB")
                 };
                 (
-                    pct.round() as usize,
-                    100usize,
+                    pct_f.round() as usize,
                     format!(
-                        "Downloading latest {label} .osm.pbf: {done_str} / {total_str} ({pct:.1}%)"
+                        "Downloading latest {label} .osm.pbf: {done_str} / {total_str} ({pct_f:.1}%){suffix}"
                     ),
                 )
             } else {
                 (
                     0usize,
-                    100usize,
-                    format!("Downloading latest {label} .osm.pbf: {done_mb:.1} MB..."),
+                    format!("Downloading latest {label} .osm.pbf: {done_mb:.1} MB{suffix}..."),
                 )
             };
-            emit_progress(&tx_prog, "pbf_download", "pbf", cur, tot, &msg);
+            emit_transfer_progress(&tx_prog, &progress_id_worker, "pbf", pct, &msg, p);
         },
     )
     .await;
@@ -3863,10 +4032,10 @@ async fn fetch_geofabrik(
         Ok(r) => r,
         Err(e) => {
             if cancel.load(Ordering::Relaxed) {
-                return Err(json_err(
-                    StatusCode::CONFLICT,
-                    "PBF download cancelled by user",
-                ));
+                return Err(json_err(StatusCode::CONFLICT, e.to_string()));
+            }
+            if wf_sources::osm::is_pbf_lock_conflict_error(&e) {
+                return Err(json_err(StatusCode::CONFLICT, e.to_string()));
             }
             return Err(json_err(
                 StatusCode::BAD_GATEWAY,
@@ -3881,29 +4050,770 @@ async fn fetch_geofabrik(
         } else {
             ", cached offline (freshness check unreachable)"
         }
+    } else if res.resumed_bytes > 0 {
+        ", resumed & completed"
     } else {
         ""
     };
-    emit_progress(
+    emit_transfer_progress(
         &state.progress_tx,
         "pbf_download",
         "pbf",
-        100,
         100,
         &format!(
             "{} latest .osm.pbf ready ({:.1} MB{cache_note})",
             res.label,
             res.bytes as f64 / (1024.0 * 1024.0),
         ),
+        PbfDownloadProgress {
+            downloaded_bytes: res.bytes,
+            total_bytes: Some(res.bytes),
+            resumed_bytes: res.resumed_bytes,
+            speed_bps: 0.0,
+            eta_seconds: Some(0),
+            active_streams: 0,
+            target_streams: res.streams_used,
+        },
     );
     Ok(Json(GeofabrikResponse {
         path: res.path.to_string_lossy().to_string(),
         bytes: res.bytes,
         cached: res.cached,
         verified_online: res.verified_online,
+        resumed_bytes: res.resumed_bytes,
+        streams_used: res.streams_used,
         last_modified: res.last_modified,
         key: res.key.to_string(),
         label: res.label.to_string(),
+    }))
+}
+
+async fn discard_geofabrik_partial(
+    State(state): State<AppState>,
+    Json(req): Json<DiscardPartialRequest>,
+) -> Result<Json<PluginEvent>, (StatusCode, Json<PluginEvent>)> {
+    let trimmed = req.country_code.trim();
+    let Some(spec) = geofabrik_spec_for_key(trimmed) else {
+        return Err(json_err(
+            StatusCode::BAD_REQUEST,
+            format!("Unknown .osm.pbf extract key '{trimmed}'"),
+        ));
+    };
+    let lock_key = pbf_canonical_stem(spec);
+    let sentinel = Arc::new(AtomicBool::new(false));
+    {
+        let mut map = active_pbf_downloads()
+            .lock()
+            .map_err(|_| json_err(StatusCode::INTERNAL_SERVER_ERROR, "Download lock poisoned"))?;
+        if map.contains_key(&lock_key) {
+            return Err(json_err(
+                StatusCode::CONFLICT,
+                format!(
+                    "Cannot discard partial download for {} while it is actively downloading; pause/cancel it first",
+                    spec.label
+                ),
+            ));
+        }
+        // Hold per-extract in-process Discard reservation across async discard so no download can
+        // race in, while keeping cancel_geofabrik_download from counting discards as downloads (P1-5 / P2-3)
+        map.insert(lock_key.clone(), ActivePbfOp::Discard(sentinel.clone()));
+    }
+    struct DiscardSentinelGuard {
+        key: String,
+        sentinel: Arc<AtomicBool>,
+    }
+    impl Drop for DiscardSentinelGuard {
+        fn drop(&mut self) {
+            if let Ok(mut map) = active_pbf_downloads().lock()
+                && map
+                    .get(&self.key)
+                    .is_some_and(|existing| existing.same_token(&self.sentinel))
+            {
+                map.remove(&self.key);
+            }
+        }
+    }
+    let _guard = DiscardSentinelGuard {
+        key: lock_key,
+        sentinel,
+    };
+
+    let pbf_dir = state.workspace_root.join("pbf_cache");
+    let res = tokio::task::spawn_blocking(move || discard_pbf_partial(spec, &pbf_dir))
+        .await
+        .map_err(|e| {
+            json_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Task error: {e}"),
+            )
+        })?;
+    res.map_err(|e| {
+        let code = if wf_sources::osm::is_pbf_lock_conflict_error(&e) {
+            StatusCode::CONFLICT
+        } else {
+            StatusCode::INTERNAL_SERVER_ERROR
+        };
+        json_err(
+            code,
+            format!("Could not discard partial download for {}: {e}", spec.label),
+        )
+    })?;
+    Ok(Json(PluginEvent {
+        status: "ok".to_string(),
+        message: format!("Discarded saved partial download for {}", spec.label),
+        data: None,
+    }))
+}
+
+// =========================================================================
+// 1-Click In-App Self-Updater (GitHub Releases + Mandatory SHA-256 Verify)
+// =========================================================================
+
+const GITHUB_RELEASES_LATEST_API: &str =
+    "https://api.github.com/repos/legendary-cookie/worldforge/releases/latest";
+const GITHUB_RELEASES_PAGE: &str = "https://github.com/legendary-cookie/worldforge/releases";
+const GITHUB_RELEASE_DOWNLOAD_PREFIX: &str =
+    "https://github.com/legendary-cookie/worldforge/releases/download/";
+const MAX_APP_INSTALLER_BYTES: u64 = 512 * 1024 * 1024;
+
+fn parse_semver_triple(raw: &str) -> Option<(u64, u64, u64)> {
+    let clean = raw.trim().trim_start_matches(['v', 'V']);
+    let main = clean.split(['-', '+']).next()?;
+    let mut parts = main.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next()?.parse::<u64>().ok()?;
+    let patch = parts.next()?.parse::<u64>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+fn is_newer_version(current: &str, latest: &str) -> bool {
+    match (parse_semver_triple(current), parse_semver_triple(latest)) {
+        (Some(c), Some(l)) => l > c,
+        _ => false,
+    }
+}
+
+fn parse_sha256_sidecar(raw: &str) -> Option<String> {
+    let tok = raw.split_whitespace().next()?.trim().to_ascii_lowercase();
+    if tok.len() == 64 && tok.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(tok)
+    } else {
+        None
+    }
+}
+
+fn is_trusted_release_download_url(url: &str) -> bool {
+    url.starts_with(GITHUB_RELEASE_DOWNLOAD_PREFIX)
+}
+
+fn is_trusted_github_api_host(url: &reqwest::Url) -> bool {
+    url.scheme() == "https"
+        && url
+            .host_str()
+            .is_some_and(|h| h.eq_ignore_ascii_case("api.github.com"))
+}
+
+fn is_trusted_github_asset_host(url: &reqwest::Url) -> bool {
+    if url.scheme() != "https" {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let h = host.to_ascii_lowercase();
+    // Exact allowlist only (no wildcard *.githubusercontent.com; P1-2)
+    h == "github.com"
+        || h == "objects.githubusercontent.com"
+        || h == "release-assets.githubusercontent.com"
+}
+
+fn build_github_api_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 4 {
+            return attempt.error("Too many redirects on GitHub Releases API");
+        }
+        if !is_trusted_github_api_host(attempt.url()) {
+            let bad = attempt.url().to_string();
+            return attempt.error(format!("Refusing untrusted GitHub API redirect: {bad}"));
+        }
+        attempt.follow()
+    })
+}
+
+fn build_github_asset_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 6 {
+            return attempt.error("Too many redirects on release asset download");
+        }
+        if !is_trusted_github_asset_host(attempt.url()) {
+            let bad = attempt.url().to_string();
+            return attempt.error(format!("Refusing untrusted release asset redirect: {bad}"));
+        }
+        attempt.follow()
+    })
+}
+
+struct ParsedLatestRelease {
+    info: AppUpdateInfo,
+    installer_url: Option<String>,
+    sha256_url: Option<String>,
+}
+
+fn select_paired_release_assets(
+    assets: &[serde_json::Value],
+) -> (Option<String>, Option<u64>, Option<String>, Option<String>) {
+    let mut trusted: Vec<(&str, &str, Option<u64>)> = Vec::new();
+    for a in assets {
+        let name = a.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        let dl = a
+            .get("browser_download_url")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if !name.is_empty() && is_trusted_release_download_url(dl) {
+            trusted.push((name, dl, a.get("size").and_then(|v| v.as_u64())));
+        }
+    }
+    // Find Windows x64 NSIS installer and require its EXACT matching `<name>.sha256` sidecar (P2-6)
+    for &(name, dl, sz) in &trusted {
+        if name.ends_with("x64-setup.exe") {
+            let expected_sha_name = format!("{name}.sha256");
+            let sha_dl = trusted
+                .iter()
+                .find(|&&(sn, _, _)| sn == expected_sha_name)
+                .map(|&(_, sdl, _)| sdl.to_string());
+            return (Some(name.to_string()), sz, Some(dl.to_string()), sha_dl);
+        }
+    }
+    (None, None, None, None)
+}
+
+async fn fetch_latest_github_release() -> Result<ParsedLatestRelease, String> {
+    let current = env!("CARGO_PKG_VERSION").to_string();
+    let client = reqwest::Client::builder()
+        .user_agent(concat!(
+            "WorldForge/",
+            env!("CARGO_PKG_VERSION"),
+            " (+https://github.com/legendary-cookie/worldforge)"
+        ))
+        .redirect(build_github_api_redirect_policy())
+        .connect_timeout(std::time::Duration::from_secs(8))
+        .timeout(std::time::Duration::from_secs(12))
+        .build()
+        .map_err(|e| format!("HTTP client error: {e}"))?;
+
+    let resp = client
+        .get(GITHUB_RELEASES_LATEST_API)
+        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+        .send()
+        .await
+        .map_err(|e| format!("Could not reach GitHub Releases: {e}"))?;
+    if !resp.status().is_success() || !is_trusted_github_api_host(resp.url()) {
+        return Err(format!("GitHub Releases returned HTTP {}", resp.status()));
+    }
+    let raw_bytes = read_response_bytes_bounded(resp, 512 * 1024).await?;
+    let json: serde_json::Value = serde_json::from_slice(&raw_bytes)
+        .map_err(|_| "Invalid GitHub release JSON".to_string())?;
+
+    let tag = json
+        .get("tag_name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    let latest_version = tag.trim_start_matches(['v', 'V']).to_string();
+    let release_url = json
+        .get("html_url")
+        .and_then(|v| v.as_str())
+        .filter(|u| u.starts_with("https://github.com/legendary-cookie/worldforge/releases/"))
+        .unwrap_or(GITHUB_RELEASES_PAGE)
+        .to_string();
+    let release_notes = json
+        .get("body")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .chars()
+        .take(1200)
+        .collect::<String>();
+
+    let (asset_name, asset_bytes, installer_url, sha256_url) = json
+        .get("assets")
+        .and_then(|a| a.as_array())
+        .map(|arr| select_paired_release_assets(arr))
+        .unwrap_or((None, None, None, None));
+
+    let update_available = is_newer_version(&current, &latest_version);
+    Ok(ParsedLatestRelease {
+        info: AppUpdateInfo {
+            current_version: current,
+            latest_version: if latest_version.is_empty() {
+                None
+            } else {
+                Some(latest_version)
+            },
+            update_available,
+            release_url,
+            release_notes,
+            asset_name,
+            asset_bytes,
+            has_sha256: sha256_url.is_some(),
+            in_place_supported: cfg!(target_os = "windows"),
+            check_error: None,
+        },
+        installer_url,
+        sha256_url,
+    })
+}
+
+fn app_update_cache() -> &'static Mutex<Option<(std::time::Instant, bool, AppUpdateInfo)>> {
+    static CACHE: OnceLock<Mutex<Option<(std::time::Instant, bool, AppUpdateInfo)>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn app_update_cache_is_fresh(elapsed: std::time::Duration, is_ok: bool, force_check: bool) -> bool {
+    let ttl = if !is_ok || force_check {
+        std::time::Duration::from_secs(30)
+    } else {
+        std::time::Duration::from_secs(900)
+    };
+    elapsed < ttl
+}
+
+fn app_update_check_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+fn app_update_inflight() -> &'static AtomicBool {
+    static FLAG: OnceLock<AtomicBool> = OnceLock::new();
+    FLAG.get_or_init(|| AtomicBool::new(false))
+}
+
+async fn app_update_check(Query(q): Query<AppUpdateQuery>) -> Json<AppUpdateInfo> {
+    let force_check = q
+        .force
+        .as_deref()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+    // Coalesce concurrent checks and enforce a 30s minimum outbound cooldown for BOTH success
+    // and failure responses even with force=true (P2-5)
+    let _singleflight = app_update_check_lock().lock().await;
+    if let Ok(guard) = app_update_cache().lock()
+        && let Some((ts, is_ok, ref cached)) = *guard
+        && app_update_cache_is_fresh(ts.elapsed(), is_ok, force_check)
+    {
+        return Json(cached.clone());
+    }
+
+    match fetch_latest_github_release().await {
+        Ok(parsed) => {
+            if let Ok(mut guard) = app_update_cache().lock() {
+                *guard = Some((std::time::Instant::now(), true, parsed.info.clone()));
+            }
+            Json(parsed.info)
+        }
+        Err(err) => {
+            let err_info = AppUpdateInfo {
+                current_version: env!("CARGO_PKG_VERSION").to_string(),
+                latest_version: None,
+                update_available: false,
+                release_url: GITHUB_RELEASES_PAGE.to_string(),
+                release_notes: String::new(),
+                asset_name: None,
+                asset_bytes: None,
+                has_sha256: false,
+                in_place_supported: cfg!(target_os = "windows"),
+                check_error: Some(err),
+            };
+            if let Ok(mut guard) = app_update_cache().lock() {
+                *guard = Some((std::time::Instant::now(), false, err_info.clone()));
+            }
+            Json(err_info)
+        }
+    }
+}
+
+/// Opens a verified installer file in read-only share-locked mode (`FILE_SHARE_READ` on Windows,
+/// denying concurrent write/delete!) and hashes the exact on-disk bytes from that immutable handle
+/// so no process can substitute the executable between verification and launch (P1-1 TOCTOU guard).
+fn open_locked_and_verify_installer(
+    path: &std::path::Path,
+    expected_sha256: &str,
+) -> Result<(std::fs::File, String), (StatusCode, Json<PluginEvent>)> {
+    ensure_not_symlink_or_reparse_strict(path, false)?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_SHARE_READ (1) ONLY: permits CreateProcessW to map image while blocking write/delete
+        opts.share_mode(1);
+    }
+    let mut file = opts.open(path).map_err(|e| {
+        json_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Failed to lock verified installer: {e}"),
+        )
+    })?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf).map_err(|e| {
+            json_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed reading staged installer for SHA-256 verification: {e}"),
+            )
+        })?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let actual = hex::encode(hasher.finalize());
+    if actual != expected_sha256 {
+        return Err(json_err(
+            StatusCode::BAD_GATEWAY,
+            format!(
+                "On-disk SHA-256 verification FAILED (expected {expected_sha256}, got {actual}); refusing to launch"
+            ),
+        ));
+    }
+    Ok((file, actual))
+}
+
+async fn app_update_install(
+    State(state): State<AppState>,
+) -> Result<Json<AppUpdateInstallResponse>, (StatusCode, Json<PluginEvent>)> {
+    use tokio::io::AsyncWriteExt;
+
+    if app_update_inflight()
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err(json_err(
+            StatusCode::CONFLICT,
+            "An app update download is already in progress",
+        ));
+    }
+    struct UpdateFlagGuard;
+    impl Drop for UpdateFlagGuard {
+        fn drop(&mut self) {
+            app_update_inflight().store(false, Ordering::SeqCst);
+        }
+    }
+    let _flag_guard = UpdateFlagGuard;
+
+    let parsed = fetch_latest_github_release()
+        .await
+        .map_err(|e| json_err(StatusCode::BAD_GATEWAY, e))?;
+    if !parsed.info.update_available {
+        return Err(json_err(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "WorldForge Studio v{} is already up to date",
+                parsed.info.current_version
+            ),
+        ));
+    }
+    let Some(installer_url) = parsed.installer_url else {
+        return Err(json_err(
+            StatusCode::BAD_GATEWAY,
+            "Latest GitHub release does not include a Windows x64 installer asset",
+        ));
+    };
+    let Some(sha_url) = parsed.sha256_url else {
+        return Err(json_err(
+            StatusCode::BAD_GATEWAY,
+            "Latest GitHub release is missing its .sha256 checksum file; refusing unverified installer download",
+        ));
+    };
+    let raw_asset_name = parsed
+        .info
+        .asset_name
+        .as_deref()
+        .unwrap_or("WorldForge_Studio_update_x64-setup.exe");
+    let safe_name: String = raw_asset_name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(*c, '.' | '-' | '_' | ' '))
+        .collect();
+    if !safe_name.ends_with(".exe") || safe_name.contains("..") {
+        return Err(json_err(
+            StatusCode::BAD_GATEWAY,
+            "Invalid installer filename on release",
+        ));
+    }
+
+    let dl_client = reqwest::Client::builder()
+        .user_agent(concat!(
+            "WorldForge/",
+            env!("CARGO_PKG_VERSION"),
+            " (+https://github.com/legendary-cookie/worldforge)"
+        ))
+        .redirect(build_github_asset_redirect_policy())
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .read_timeout(std::time::Duration::from_secs(30))
+        .build()
+        .map_err(|e| {
+            json_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("HTTP error: {e}"),
+            )
+        })?;
+
+    // 1. Download & parse mandatory SHA-256 sidecar first
+    let sha_resp = dl_client.get(&sha_url).send().await.map_err(|e| {
+        json_err(
+            StatusCode::BAD_GATEWAY,
+            format!("SHA-256 fetch failed: {e}"),
+        )
+    })?;
+    if !sha_resp.status().is_success() || !is_trusted_github_asset_host(sha_resp.url()) {
+        return Err(json_err(
+            StatusCode::BAD_GATEWAY,
+            "Refusing untrusted or unavailable .sha256 release sidecar",
+        ));
+    }
+    let sha_bytes = read_response_bytes_bounded(sha_resp, 4096)
+        .await
+        .map_err(|e| json_err(StatusCode::BAD_GATEWAY, e))?;
+    let expected_sha256 = parse_sha256_sidecar(&String::from_utf8_lossy(&sha_bytes))
+        .ok_or_else(|| json_err(StatusCode::BAD_GATEWAY, "Malformed .sha256 checksum file"))?;
+
+    // 2. Stage NSIS installer into a reparse-checked directory using an unpredictable, exclusively
+    //    created filename (create_new(true)) so no attacker can pre-plant a symlink or predictable file (P1-1)
+    let updates_dir = state.workspace_root.join("updates");
+    ensure_dir_chain_no_reparse(&state.workspace_root, &updates_dir)?;
+    tokio::fs::create_dir_all(&updates_dir)
+        .await
+        .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, format!("Dir error: {e}")))?;
+    ensure_dir_chain_no_reparse(&state.workspace_root, &updates_dir)?;
+
+    let mut rand_bytes = [0u8; 8];
+    let _ = getrandom::fill(&mut rand_bytes);
+    let unique_stem = safe_name
+        .strip_suffix(".exe")
+        .unwrap_or("WorldForge_update");
+    let final_path = updates_dir.join(format!("{unique_stem}-{}.exe", hex::encode(rand_bytes)));
+
+    struct UpdatePartGuard {
+        path: PathBuf,
+        armed: bool,
+    }
+    impl Drop for UpdatePartGuard {
+        fn drop(&mut self) {
+            if self.armed {
+                let _ = std::fs::remove_file(&self.path);
+            }
+        }
+    }
+    let mut part_guard = UpdatePartGuard {
+        path: final_path.clone(),
+        armed: true,
+    };
+
+    let version_str = parsed
+        .info
+        .latest_version
+        .clone()
+        .unwrap_or_else(|| "latest".to_string());
+    emit_transfer_progress(
+        &state.progress_tx,
+        "app_update",
+        "update",
+        0,
+        &format!("Downloading WorldForge Studio v{version_str} installer..."),
+        PbfDownloadProgress {
+            total_bytes: parsed.info.asset_bytes,
+            active_streams: 1,
+            target_streams: 1,
+            ..Default::default()
+        },
+    );
+
+    let mut resp = dl_client.get(&installer_url).send().await.map_err(|e| {
+        json_err(
+            StatusCode::BAD_GATEWAY,
+            format!("Installer fetch failed: {e}"),
+        )
+    })?;
+    if !resp.status().is_success() || !is_trusted_github_asset_host(resp.url()) {
+        return Err(json_err(
+            StatusCode::BAD_GATEWAY,
+            "Refusing untrusted or unavailable installer download URL",
+        ));
+    }
+    let expected_len = resp.content_length().or(parsed.info.asset_bytes);
+    if let Some(len) = expected_len
+        && len > MAX_APP_INSTALLER_BYTES
+    {
+        return Err(json_err(
+            StatusCode::BAD_GATEWAY,
+            "Installer exceeds 512 MiB safety limit",
+        ));
+    }
+
+    let fp_create = final_path.clone();
+    let std_file = tokio::task::spawn_blocking(move || {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // Exclusive write lock (share_mode 0) while streaming installer bytes (P1-1)
+            opts.share_mode(0);
+        }
+        opts.open(&fp_create)
+    })
+    .await
+    .map_err(|e| {
+        json_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Task error: {e}"),
+        )
+    })?
+    .map_err(|e| {
+        json_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Exclusive installer create error: {e}"),
+        )
+    })?;
+    let file = tokio::fs::File::from_std(std_file);
+    let mut writer = tokio::io::BufWriter::with_capacity(256 * 1024, file);
+    let mut hasher = Sha256::new();
+    let mut copied: u64 = 0;
+    let started_at = std::time::Instant::now();
+    let mut last_emit = std::time::Instant::now();
+
+    while let Some(chunk) = tokio::time::timeout(std::time::Duration::from_secs(30), resp.chunk())
+        .await
+        .map_err(|_| json_err(StatusCode::GATEWAY_TIMEOUT, "Update download stalled (30s)"))?
+        .map_err(|e| json_err(StatusCode::BAD_GATEWAY, format!("Stream error: {e}")))?
+    {
+        copied = copied.saturating_add(chunk.len() as u64);
+        if copied > MAX_APP_INSTALLER_BYTES {
+            return Err(json_err(
+                StatusCode::BAD_GATEWAY,
+                "Installer stream exceeded 512 MiB safety limit",
+            ));
+        }
+        hasher.update(&chunk);
+        writer.write_all(&chunk).await.map_err(|e| {
+            json_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Write error: {e}"),
+            )
+        })?;
+        if last_emit.elapsed() >= std::time::Duration::from_millis(350) {
+            let dt = started_at.elapsed().as_secs_f64().max(0.1);
+            let speed = copied as f64 / dt;
+            let eta = expected_len.and_then(|tot| {
+                if speed >= 512.0 && tot > copied {
+                    Some(((tot - copied) as f64 / speed).ceil() as u64)
+                } else {
+                    None
+                }
+            });
+            let pct = expected_len
+                .filter(|&t| t > 0)
+                .map(|t| {
+                    ((copied as f64 / t as f64) * 100.0)
+                        .clamp(0.0, 100.0)
+                        .round() as usize
+                })
+                .unwrap_or(0);
+            let eta_str = eta
+                .map(|s| format!(" · ETA {}", format_eta_short(s)))
+                .unwrap_or_default();
+            emit_transfer_progress(
+                &state.progress_tx,
+                "app_update",
+                "update",
+                pct,
+                &format!(
+                    "Downloading WorldForge Studio v{version_str}: {:.1} MB ({pct}%) · {}{eta_str}",
+                    copied as f64 / (1024.0 * 1024.0),
+                    format_speed_short(speed)
+                ),
+                PbfDownloadProgress {
+                    downloaded_bytes: copied,
+                    total_bytes: expected_len,
+                    resumed_bytes: 0,
+                    speed_bps: speed,
+                    eta_seconds: eta,
+                    active_streams: 1,
+                    target_streams: 1,
+                },
+            );
+            last_emit = std::time::Instant::now();
+        }
+    }
+    writer.flush().await.map_err(|e| {
+        json_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Flush error: {e}"),
+        )
+    })?;
+    drop(writer);
+
+    let stream_sha256 = hex::encode(hasher.finalize());
+    if stream_sha256 != expected_sha256 {
+        return Err(json_err(
+            StatusCode::BAD_GATEWAY,
+            format!(
+                "SHA-256 verification FAILED for v{version_str} installer (expected {expected_sha256}, got {stream_sha256}); download discarded"
+            ),
+        ));
+    }
+
+    // Re-open with FILE_SHARE_READ-only lock (blocking concurrent write/delete) and verify exact on-disk
+    // SHA-256 directly through that immutable handle, keeping it held across Command::spawn() (P1-1)!
+    let fp_verify = final_path.clone();
+    let exp_sha_verify = expected_sha256.clone();
+    let (_locked_handle, actual_sha256) = tokio::task::spawn_blocking(move || {
+        open_locked_and_verify_installer(&fp_verify, &exp_sha_verify)
+    })
+    .await
+    .map_err(|e| {
+        json_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Verify task error: {e}"),
+        )
+    })??;
+    part_guard.armed = false;
+
+    emit_transfer_progress(
+        &state.progress_tx,
+        "app_update",
+        "update",
+        100,
+        &format!(
+            "WorldForge Studio v{version_str} verified (SHA-256 OK) — launching in-place installer..."
+        ),
+        PbfDownloadProgress {
+            downloaded_bytes: copied,
+            total_bytes: Some(copied),
+            resumed_bytes: 0,
+            speed_bps: 0.0,
+            eta_seconds: Some(0),
+            active_streams: 0,
+            target_streams: 1,
+        },
+    );
+
+    #[cfg(target_os = "windows")]
+    let launched = std::process::Command::new(&final_path).spawn().is_ok();
+    #[cfg(not(target_os = "windows"))]
+    let launched = false;
+    drop(_locked_handle);
+
+    Ok(Json(AppUpdateInstallResponse {
+        version: version_str,
+        installer_path: final_path.to_string_lossy().to_string(),
+        bytes: copied,
+        sha256: actual_sha256,
+        launched,
+        release_url: parsed.info.release_url,
     }))
 }
 
@@ -3923,15 +4833,7 @@ async fn cancel_geofabrik_download(
         }
         None => None,
     };
-    let mut cancelled_count = 0usize;
-    if let Ok(map) = active_pbf_downloads().lock() {
-        for (k, flag) in map.iter() {
-            if target.as_deref().is_none_or(|t| t == k) {
-                flag.store(true, Ordering::Relaxed);
-                cancelled_count += 1;
-            }
-        }
-    }
+    let cancelled_count = cancel_active_pbf_downloads_for(target.as_deref());
     Ok(Json(PluginEvent {
         status: "ok".to_string(),
         message: if cancelled_count > 0 {
@@ -3939,7 +4841,7 @@ async fn cancel_geofabrik_download(
         } else {
             "No active .osm.pbf download to cancel".to_string()
         },
-        data: None,
+        data: Some(serde_json::json!({ "cancelled_count": cancelled_count })),
     }))
 }
 
@@ -9704,5 +10606,162 @@ mod tests {
         );
         parse_boundary_polygons(&clean_geom)
             .expect("Refined boundary with pruned tiny islet must always parse cleanly");
+
+        // 11. v0.14.0: App self-updater semver, SHA-256 sidecar, strict host/asset pairing,
+        //     Windows share-locked TOCTOU staging verification & ETA formatting checks
+        use super::{
+            format_eta_short, is_newer_version, is_trusted_github_asset_host,
+            is_trusted_release_download_url, open_locked_and_verify_installer,
+            parse_sha256_sidecar, select_paired_release_assets,
+        };
+        assert!(is_newer_version("0.13.0", "0.14.0"));
+        assert!(is_newer_version("0.14.0", "v0.14.1"));
+        assert!(is_newer_version("0.14.0", "1.0.0"));
+        assert!(!is_newer_version("0.14.0", "0.14.0"));
+        assert!(!is_newer_version("0.14.0", "0.13.9"));
+        assert_eq!(
+            parse_sha256_sidecar(
+                "bb50e543d6bcdc971877e39a02c2aa9e59a93f07da8b8fade2fa2244e25d3732  WorldForge Studio_0.13.0_x64-setup.exe"
+            )
+            .as_deref(),
+            Some("bb50e543d6bcdc971877e39a02c2aa9e59a93f07da8b8fade2fa2244e25d3732")
+        );
+        assert!(parse_sha256_sidecar("not-a-valid-sha").is_none());
+        assert!(is_trusted_release_download_url(
+            "https://github.com/legendary-cookie/worldforge/releases/download/v0.14.0/WorldForge.Studio_0.14.0_x64-setup.exe"
+        ));
+        assert!(!is_trusted_release_download_url(
+            "https://evil.example/WorldForge.Studio_0.14.0_x64-setup.exe"
+        ));
+        // P1-2: Strict exact host allowlist (reject raw.githubusercontent.com & non-HTTPS)
+        assert!(is_trusted_github_asset_host(
+            &reqwest::Url::parse("https://objects.githubusercontent.com/abc").unwrap()
+        ));
+        assert!(is_trusted_github_asset_host(
+            &reqwest::Url::parse("https://release-assets.githubusercontent.com/abc").unwrap()
+        ));
+        assert!(!is_trusted_github_asset_host(
+            &reqwest::Url::parse("https://raw.githubusercontent.com/abc").unwrap()
+        ));
+        assert!(!is_trusted_github_asset_host(
+            &reqwest::Url::parse("http://github.com/abc").unwrap()
+        ));
+        // P2-6: Exact <installer-name>.sha256 pairing rejects mismatched checksum from another asset
+        let mismatched_assets = vec![
+            serde_json::json!({
+                "name": "WorldForge.Studio_0.14.0_x64-setup.exe",
+                "size": 34_000_000u64,
+                "browser_download_url": "https://github.com/legendary-cookie/worldforge/releases/download/v0.14.0/WorldForge.Studio_0.14.0_x64-setup.exe"
+            }),
+            serde_json::json!({
+                "name": "OtherApp_0.14.0_x64-setup.exe.sha256",
+                "size": 100u64,
+                "browser_download_url": "https://github.com/legendary-cookie/worldforge/releases/download/v0.14.0/OtherApp_0.14.0_x64-setup.exe.sha256"
+            }),
+        ];
+        let (aname, _, aurl, asha) = select_paired_release_assets(&mismatched_assets);
+        assert_eq!(
+            aname.as_deref(),
+            Some("WorldForge.Studio_0.14.0_x64-setup.exe")
+        );
+        assert!(aurl.is_some());
+        assert!(
+            asha.is_none(),
+            "Mismatched .sha256 filename must NOT be paired with installer"
+        );
+        // P1-1: Staged installer share-locked verification blocks concurrent write, delete & rename on Windows
+        let stage_dir = tempfile::tempdir().unwrap();
+        let staged = stage_dir.path().join("WorldForge-test-abcd1234.exe");
+        let renamed_target = stage_dir.path().join("WorldForge-test-renamed.exe");
+        let fake_exe = b"MZ-verified-installer-payload";
+        std::fs::write(&staged, fake_exe).unwrap();
+        let good_sha = {
+            use sha2::Digest;
+            hex::encode(sha2::Sha256::digest(fake_exe))
+        };
+        let (locked, verified_sha) = open_locked_and_verify_installer(&staged, &good_sha)
+            .expect("valid staged installer must pass share-locked verification");
+        assert_eq!(verified_sha, good_sha);
+        #[cfg(windows)]
+        {
+            assert!(
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&staged)
+                    .is_err(),
+                "FILE_SHARE_READ-only lock must block concurrent writes to verified installer"
+            );
+            assert!(
+                std::fs::remove_file(&staged).is_err(),
+                "FILE_SHARE_READ-only lock must block concurrent deletion of verified installer"
+            );
+            assert!(
+                std::fs::rename(&staged, &renamed_target).is_err(),
+                "FILE_SHARE_READ-only lock must block concurrent rename/swap of verified installer"
+            );
+        }
+        let _ = &renamed_target;
+        drop(locked);
+        assert!(
+            open_locked_and_verify_installer(&staged, &"0".repeat(64)).is_err(),
+            "wrong SHA-256 must fail on-disk verification"
+        );
+        // P2-5: Failed update checks respect the 30s cooldown just like forced checks
+        use super::app_update_cache_is_fresh;
+        assert!(app_update_cache_is_fresh(
+            std::time::Duration::from_secs(10),
+            false,
+            false
+        ));
+        assert!(app_update_cache_is_fresh(
+            std::time::Duration::from_secs(10),
+            false,
+            true
+        ));
+        assert!(!app_update_cache_is_fresh(
+            std::time::Duration::from_secs(31),
+            false,
+            false
+        ));
+        assert!(app_update_cache_is_fresh(
+            std::time::Duration::from_secs(60),
+            true,
+            false
+        ));
+        assert!(!app_update_cache_is_fresh(
+            std::time::Duration::from_secs(60),
+            true,
+            true
+        ));
+        // Pass-3 P2-3: Cancel ignores Discard reservations and only counts/cancels real Downloads
+        {
+            use super::{ActivePbfOp, active_pbf_downloads, cancel_active_pbf_downloads_for};
+            let discard_tok = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let dl_tok = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            {
+                let mut map = active_pbf_downloads().lock().unwrap();
+                map.insert(
+                    "__test_discard_only".to_string(),
+                    ActivePbfOp::Discard(discard_tok.clone()),
+                );
+                map.insert(
+                    "__test_real_dl".to_string(),
+                    ActivePbfOp::Download(dl_tok.clone()),
+                );
+            }
+            assert_eq!(
+                cancel_active_pbf_downloads_for(Some("__test_discard_only")),
+                0
+            );
+            assert!(!discard_tok.load(std::sync::atomic::Ordering::Relaxed));
+            assert_eq!(cancel_active_pbf_downloads_for(Some("__test_real_dl")), 1);
+            assert!(dl_tok.load(std::sync::atomic::Ordering::Relaxed));
+            let mut map = active_pbf_downloads().lock().unwrap();
+            map.remove("__test_discard_only");
+            map.remove("__test_real_dl");
+        }
+        assert_eq!(format_eta_short(45), "45s");
+        assert_eq!(format_eta_short(125), "2m 05s");
+        assert_eq!(format_eta_short(3725), "1h 02m");
     }
 }

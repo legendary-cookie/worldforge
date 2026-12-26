@@ -6,6 +6,33 @@ Convert any real-world city, region, country, multi-country combo, continent, or
 
 ---
 
+## What's New in v0.14.0 ("Turbo Multi-Stream Resumable Downloader, Live Speed/ETA & 1-Click In-App Auto-Updater Edition" — Up to 100 Parallel HTTP Range Streams, True Pause/Resume Checkpoints, Live Rolling Speed & ETA Telemetry, Clean Activity Log & SHA-256 Verified In-Place Upgrades)
+
+**Zero paid map DLCs required**: Upgrades cleanly **in-place** right over `v0.13.0` (no uninstall needed; all saved projects and downloaded `.osm.pbf` extracts are preserved automatically), and future releases can now be installed with **1 click directly inside WorldForge Studio**.
+
+- **IDM/FDM-Style Multi-Connection Resumable `.osm.pbf` Downloader (`wf-sources` + `wf-server` + `studio-ui`)**:
+  - Added a configurable **`Streams`** selector (`Auto | 4 | 8 | 16 | 32 | 64 | 100`) for 1-click `.osm.pbf` downloads (`Auto` dynamically selects **`24` streams** on Amazon S3 / Planet OSM `89.94 GB` snapshots and a polite **`4` streams** on Geofabrik.de mirrors), powered by concurrent HTTP `Range` + `If-Range` workers writing directly to disjoint offsets (`seek_write` / `write_at`).
+  - **Adaptive `429`/`503` Backoff & Shared `Retry-After`**: Automatically halves concurrency down to `1` stream on rate limits, keeps surviving workers awake until all in-flight chunks settle (zero stranded chunks), and coordinates global `Retry-After` deadlines across all workers.
+  - **Crash-Safe True Pause / Resume & Discard**: Persists chunk bitmaps atomically (`.part` + `.part.state.json`) after `sync_data()` flushes `.part` bytes, recovers orphaned Windows `.bak.*` checkpoints on startup, invalidates stale bitmaps before destructive truncation, holds an `Arc<PbfExtractFileLock>` cross-process filesystem lease across every blocking write, checkpoint, discard, and atomic finalization, enforces strict RFC 9110 strong ETag / 29-byte IMF-fixdate strong-date `Last-Modified` and exact `Content-Range` total validation (preventing mixed-snapshot corruption), isolates single-stream fallback into `.stream.<rand>` temp files so existing segmented progress is never lost, and includes **`Pause & Save`**, **`Resume`**, **`Discard`**, and **`Copy URL (IDM/FDM)`** buttons.
+- **Live Speed (`MB/s`), Active Streams & ETA (`~HH:MM`) + Clean Activity Log**:
+  - Added a rolling 5-second throughput meter (`ThroughputMeter`) broadcasting live `speed_bps`, `eta_seconds`, `active_streams`, and `downloaded_bytes / total_bytes` per extract (`pbf_download:<key>`) into the Studio progress bar (showing live speed, stream count, remaining time, and estimated completion clock time).
+  - Deduplicated WebSocket progress frames in the **Activity Log** so long Planet Earth / country downloads update the live status bar smoothly in place without flooding 100 duplicate log lines.
+- **1-Click Verified In-Place App Auto-Updater (`GET /api/app/update-check`, `POST /api/app/update-install`)**:
+  - Automatically checks GitHub Releases on launch (and on demand by clicking the **`v0.14.0`** header badge, with singleflight coalescing and 30s success/failure cooldowns) and surfaces an **`Update vX.Y.Z`** pill & popover whenever a newer release is published.
+  - Downloads the official Windows x64 NSIS installer over per-hop allowlisted HTTPS (`github.com` / `objects.githubusercontent.com` / `release-assets.githubusercontent.com`), requires an exact `<installer-name>.sha256` sidecar, verifies the installer byte-for-byte inside a reparse-checked directory using exclusive `share_mode(0)` creation followed by `FILE_SHARE_READ`-only on-disk re-hashing held across `Command::spawn()`, and launches the in-place upgrade without uninstalling or touching user data.
+
+### Verification Summary (v0.14.0)
+
+- **Automated Test Suites (`152/152` passed, `0` warnings)**:
+  - Rust workspace: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (**`81/81`** passed across `wf-ir`, `wf-sources`, `wf-compiler`, `wf-export-gltf`, `wf-exporters`, `wf-server`, `wf-desktop`, and `e2e_smoke`, including deterministic mock-server regressions for 8-stream downloads, pause/resume, synchronized late-`429` + `Retry-After`, strong vs weak ETag / strict RFC 9110 IMF-fixdate checks, `Content-Range` mismatch, write-failure rollback, cross-process `PbfExtractFileLock` / parent-drop during blocking write & finalization, Windows `FILE_SHARE_READ` write/delete/rename denial, and backup recovery).
+  - C# SCS exporter: unchanged since `v0.13.0` (`52/52` verified).
+  - Studio UI frontend: `pnpm --dir studio-ui test` (**`19/19`** passed) + `tsc && vite build`.
+- **Live End-to-End, Security & Cross-Family Risk-Gate Verification**:
+  - Live Playwright Studio UI QA against release `wf-server` (`0` HTTP `>=400`, `0` console errors, `0` page errors, `0` button overflow): verified **`Auto (24x)`** on Planet Earth, **`Auto (4x)`** on Germany, stream chips `Auto / 4 / 8 / 16 / 32 / 64 / 100`, `Copy URL (IDM/FDM)`, and clickable `v0.14.0` update check.
+  - Security & independent cross-family review: `gitleaks` (`0` leaks across git history & source trees), `semgrep` (`0` findings across `213` rules), and 5-pass independent cross-family risk-gate audit by **`Codex gpt-6.3-astra`** → **`APPROVE`** (`0 P0`, `0 P1`, `0 P2`).
+
+---
+
 ## What's New in v0.13.0 ("Crisp Real Borders, 1-Click Live PBF & Storage Estimates Edition" — Natural Earth 50m + Live Exact OSM Country Borders, Clean Optional Sector Grid Toggle, 1-Click Always-Latest `.osm.pbf` Downloader & Live MB/GB/TB Output Size Telemetry)
 
 **Zero paid map DLCs required**: Every real-border build runs natively on base ETS2 `1.62.4.2s` (`base.scs` + `base_map.scs` + `base_share.scs` + `base_vehicle.scs` + `def.scs`) and all other supported games (`glTF/GLB`, `BeamNG.drive`, `Minecraft 1.21`, `Farming Simulator 22/25`).

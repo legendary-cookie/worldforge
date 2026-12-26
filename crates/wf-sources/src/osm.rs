@@ -2206,20 +2206,44 @@ pub struct PbfCacheMetadata {
     pub bytes: u64,
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct PbfResumeState {
+    pub url: String,
+    pub etag: Option<String>,
+    pub last_modified: Option<String>,
+    pub total_bytes: u64,
+    pub chunk_size: u64,
+    pub completed_chunks: Vec<bool>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PbfDownloadProgress {
+    pub downloaded_bytes: u64,
+    pub total_bytes: Option<u64>,
+    pub resumed_bytes: u64,
+    pub speed_bps: f64,
+    pub eta_seconds: Option<u64>,
+    pub active_streams: usize,
+    pub target_streams: usize,
+}
+
 #[derive(Debug, Clone)]
 pub struct PbfDownloadResult {
     pub path: std::path::PathBuf,
     pub bytes: u64,
     pub cached: bool,
     pub verified_online: bool,
+    pub resumed_bytes: u64,
+    pub streams_used: usize,
     pub last_modified: Option<String>,
     pub key: &'static str,
     pub label: &'static str,
 }
 
-/// Hard safety ceiling on single `.osm.pbf` download size (128 GiB covers Planet ~78 GiB + growth
+/// Hard safety ceiling on single `.osm.pbf` download size (128 GiB covers Planet ~90 GiB + growth
 /// while preventing runaway/infinite chunked responses from filling the disk).
 pub const MAX_PBF_DOWNLOAD_BYTES: u64 = 128 * 1024 * 1024 * 1024;
+pub const MAX_PBF_STREAMS: usize = 100;
 
 pub const PBF_EXTRACT_CATALOG: &[PbfExtractSpec] = &[
     // Planet & Continents (daily updated -latest.osm.pbf snapshots)
@@ -2228,7 +2252,7 @@ pub const PBF_EXTRACT_CATALOG: &[PbfExtractSpec] = &[
         label: "Planet Earth",
         url: "https://planet.openstreetmap.org/pbf/planet-latest.osm.pbf",
         browse_url: "https://planet.openstreetmap.org/",
-        approx_mb: 78_000,
+        approx_mb: 92_100,
         scope: "planet",
     },
     PbfExtractSpec {
@@ -2967,18 +2991,614 @@ pub fn pbf_cache_paths(
     (pbf, meta)
 }
 
+pub fn pbf_partial_paths(
+    spec: &PbfExtractSpec,
+    dest_dir: &Path,
+) -> (std::path::PathBuf, std::path::PathBuf) {
+    let stem = pbf_canonical_stem(spec);
+    let part = dest_dir.join(format!("{stem}-latest.osm.pbf.part"));
+    let state = dest_dir.join(format!("{stem}-latest.osm.pbf.part.state.json"));
+    (part, state)
+}
+
+pub fn read_pbf_partial_progress(spec: &PbfExtractSpec, dest_dir: &Path) -> Option<(u64, u64)> {
+    let (part_path, state_path) = pbf_partial_paths(spec, dest_dir);
+    let part_meta = std::fs::metadata(&part_path).ok()?;
+    let st: PbfResumeState = if let Ok(raw) = std::fs::read_to_string(&state_path)
+        && let Ok(parsed) = serde_json::from_str(&raw)
+    {
+        parsed
+    } else {
+        // Read-only fallback to a valid `.bak.*` backup if Windows crashed mid-rename (P2-3)
+        let stem = pbf_canonical_stem(spec);
+        find_best_resume_state_backup(dest_dir, &stem).map(|(_, st)| st)?
+    };
+    if st.total_bytes == 0
+        || st.chunk_size == 0
+        || !part_meta.is_file()
+        || part_meta.len() != st.total_bytes
+    {
+        return None;
+    }
+    let expected_chunks = st.total_bytes.div_ceil(st.chunk_size) as usize;
+    if st.completed_chunks.len() != expected_chunks {
+        return None;
+    }
+    let mut done_bytes = 0u64;
+    for (idx, &ok) in st.completed_chunks.iter().enumerate() {
+        if ok {
+            let start = (idx as u64).saturating_mul(st.chunk_size);
+            let end = start.saturating_add(st.chunk_size).min(st.total_bytes);
+            done_bytes = done_bytes.saturating_add(end.saturating_sub(start));
+        }
+    }
+    if done_bytes == 0 || done_bytes >= st.total_bytes {
+        return None;
+    }
+    Some((done_bytes, st.total_bytes))
+}
+
+#[derive(Debug)]
+pub struct PbfLockConflictError(pub String);
+
+impl std::fmt::Display for PbfLockConflictError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for PbfLockConflictError {}
+
+pub fn is_pbf_lock_conflict_error(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<PbfLockConflictError>().is_some()
+}
+
+pub fn pbf_lock_path(dest_dir: &Path, stem: &str) -> std::path::PathBuf {
+    dest_dir.join(format!("{stem}-latest.osm.pbf.lock"))
+}
+
+/// Cross-process exclusive filesystem lease for a single canonical `.osm.pbf` extract stem.
+/// Serializes downloads, partial-file discards, and finalization across concurrent tasks and
+/// separate app instances (P1-5). Shared via `Arc` into every blocking write/checkpoint task so
+/// the lock is never released while any mutating I/O remains in flight (P1-5 / P1-7).
+struct PbfExtractFileLock {
+    file: std::fs::File,
+}
+
+impl PbfExtractFileLock {
+    fn try_acquire(dest_dir: &Path, stem: &str) -> Result<Self> {
+        std::fs::create_dir_all(dest_dir)?;
+        let lock_path = pbf_lock_path(dest_dir, stem);
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|e| {
+                anyhow::anyhow!("Failed to open PBF lock file {}: {e}", lock_path.display())
+            })?;
+        match file.try_lock() {
+            Ok(()) => Ok(Self { file }),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                Err(anyhow::Error::new(PbfLockConflictError(format!(
+                    "Another download or partial-cleanup operation is already active for '{stem}'"
+                ))))
+            }
+            Err(std::fs::TryLockError::Error(e)) => anyhow::bail!(
+                "Failed to acquire exclusive lock for '{stem}' ({}): {e}",
+                lock_path.display()
+            ),
+        }
+    }
+}
+
+impl Drop for PbfExtractFileLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+/// RFC 9110 §8.8.3 & §13.1.5: Only strong quoted entity tags (`"..."`, NOT weak `W/"..."`)
+/// establish byte-for-byte identity suitable for `If-Range` and segmented Range reassembly (P1-3).
+fn is_strong_etag(val: &str) -> bool {
+    let t = val.trim();
+    t.starts_with('"') && t.ends_with('"') && t.len() >= 2
+}
+
+/// Parses a strict RFC 9110 §5.6.7 IMF-fixdate (`Sun, 06 Nov 1994 08:49:37 GMT`) into Unix seconds.
+/// Enforces exact 29-byte grammar (single ASCII spaces, `, `, `:`, `GMT`), ASCII-digit-only numeric
+/// fields (rejecting `+`/`-` signs and tabs/extra spaces), valid calendar day bounds, and weekday consistency.
+fn parse_http_date_unix_secs(raw: &str) -> Option<i64> {
+    let b = raw.trim().as_bytes();
+    if b.len() != 29 {
+        return None;
+    }
+    if b[3] != b','
+        || b[4] != b' '
+        || b[7] != b' '
+        || b[11] != b' '
+        || b[16] != b' '
+        || b[19] != b':'
+        || b[22] != b':'
+        || b[25] != b' '
+        || &b[26..29] != b"GMT"
+    {
+        return None;
+    }
+    let expected_dow: i64 = match &b[0..3] {
+        b"Sun" => 0,
+        b"Mon" => 1,
+        b"Tue" => 2,
+        b"Wed" => 3,
+        b"Thu" => 4,
+        b"Fri" => 5,
+        b"Sat" => 6,
+        _ => return None,
+    };
+    let parse_digits = |slice: &[u8]| -> Option<i64> {
+        if !slice.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        std::str::from_utf8(slice).ok()?.parse::<i64>().ok()
+    };
+    let day = u32::try_from(parse_digits(&b[5..7])?).ok()?;
+    let month: u32 = match &b[8..11] {
+        b"Jan" => 1,
+        b"Feb" => 2,
+        b"Mar" => 3,
+        b"Apr" => 4,
+        b"May" => 5,
+        b"Jun" => 6,
+        b"Jul" => 7,
+        b"Aug" => 8,
+        b"Sep" => 9,
+        b"Oct" => 10,
+        b"Nov" => 11,
+        b"Dec" => 12,
+        _ => return None,
+    };
+    let year = parse_digits(&b[12..16])?;
+    if !(1970..=9999).contains(&year) {
+        return None;
+    }
+    let is_leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => return None,
+    };
+    if day < 1 || day > max_day {
+        return None;
+    }
+    let hour = parse_digits(&b[17..19])?;
+    let minute = parse_digits(&b[20..22])?;
+    let second = parse_digits(&b[23..25])?;
+    if !(0..=23).contains(&hour) || !(0..=59).contains(&minute) || !(0..=59).contains(&second) {
+        return None;
+    }
+    // Howard Hinnant's exact civil-to-days algorithm (epoch 1970-01-01 = Thursday = 4)
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400; // [0, 399]
+    let m = i64::from(month);
+    let d = i64::from(day);
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1; // [0, 365]
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy; // [0, 146096]
+    let days_since_epoch = era * 146_097 + doe - 719_468;
+    if (days_since_epoch + 4).rem_euclid(7) != expected_dow {
+        return None;
+    }
+    Some(days_since_epoch * 86_400 + hour * 3_600 + minute * 60 + second)
+}
+
+/// RFC 9110 §8.8.2.2 strong-date validator eligibility: without origin-server clock knowledge,
+/// a client treats `Last-Modified` as a strong validator only when BOTH `Last-Modified` and `Date`
+/// are valid HTTP-dates and `Date` is at least 60 seconds later than `Last-Modified` (P1-2).
+fn is_strong_last_modified(last_modified: Option<&str>, date: Option<&str>) -> bool {
+    let Some(lm_secs) = last_modified.and_then(parse_http_date_unix_secs) else {
+        return false;
+    };
+    let Some(date_secs) = date.and_then(parse_http_date_unix_secs) else {
+        return false;
+    };
+    date_secs >= lm_secs.saturating_add(60)
+}
+
+fn find_best_resume_state_backup_strict(
+    dest_dir: &Path,
+    stem: &str,
+) -> std::io::Result<Option<(std::path::PathBuf, PbfResumeState)>> {
+    let bak_prefix = format!("{stem}-latest.osm.pbf.part.state.json.bak.");
+    let entries = match std::fs::read_dir(dest_dir) {
+        Ok(it) => it,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let mut best: Option<(usize, std::path::PathBuf, PbfResumeState)> = None;
+    for entry_res in entries {
+        let entry = entry_res?;
+        let name = entry.file_name();
+        if !name.to_string_lossy().starts_with(&bak_prefix) {
+            continue;
+        }
+        let path = entry.path();
+        let raw = std::fs::read_to_string(&path)?;
+        let Ok(st) = serde_json::from_str::<PbfResumeState>(&raw) else {
+            continue;
+        };
+        let done_count = st.completed_chunks.iter().filter(|&&b| b).count();
+        if best
+            .as_ref()
+            .is_none_or(|(best_done, _, _)| done_count >= *best_done)
+        {
+            best = Some((done_count, path, st));
+        }
+    }
+    Ok(best.map(|(_, path, st)| (path, st)))
+}
+
+fn find_best_resume_state_backup(
+    dest_dir: &Path,
+    stem: &str,
+) -> Option<(std::path::PathBuf, PbfResumeState)> {
+    find_best_resume_state_backup_strict(dest_dir, stem)
+        .ok()
+        .flatten()
+}
+
+/// Must only be called while holding `PbfExtractFileLock` for `stem`. If a Windows crash occurred
+/// between moving the prior state file to `.bak.<rand>` and renaming the new `.tmp.<rand>` into
+/// place, restores the best valid `.bak.*` file BEFORE stale-temp cleanup deletes backups (P2-1/P2-3).
+/// Propagates I/O errors so destructive cleanup never runs after a failed recovery.
+fn recover_resume_state_backup_if_needed(dest_dir: &Path, stem: &str) -> std::io::Result<bool> {
+    let state_path = dest_dir.join(format!("{stem}-latest.osm.pbf.part.state.json"));
+    if state_path.exists() {
+        return Ok(false);
+    }
+    if let Some((bak_path, _)) = find_best_resume_state_backup_strict(dest_dir, stem)? {
+        std::fs::rename(&bak_path, &state_path)?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn is_trusted_pbf_redirect_host(host: &str) -> bool {
+    matches!(
+        host.to_ascii_lowercase().as_str(),
+        "download.geofabrik.de"
+            | "planet.openstreetmap.org"
+            | "planet.osm.org"
+            | "osm-planet-eu-central-1.s3.amazonaws.com"
+            | "osm-planet-eu-central-1.s3.dualstack.eu-central-1.amazonaws.com"
+            | "osm-planet-us-west-2.s3.amazonaws.com"
+            | "osm-planet-us-west-2.s3.dualstack.us-west-2.amazonaws.com"
+    )
+}
+
+fn build_pbf_redirect_policy(require_https: bool) -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.error("Too many redirects while downloading .osm.pbf");
+        }
+        let scheme = attempt.url().scheme().to_string();
+        let host = attempt.url().host_str().unwrap_or_default().to_string();
+        let url_str = attempt.url().to_string();
+        if require_https {
+            if scheme != "https" {
+                return attempt.error(format!(
+                    "Refusing non-HTTPS redirect while downloading .osm.pbf: {url_str}"
+                ));
+            }
+            if !is_trusted_pbf_redirect_host(&host) {
+                return attempt.error(format!(
+                    "Refusing untrusted redirect host while downloading .osm.pbf: {host}"
+                ));
+            }
+        } else if !matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1")
+            && !is_trusted_pbf_redirect_host(&host)
+        {
+            return attempt.error(format!(
+                "Refusing untrusted redirect host in test mode: {host}"
+            ));
+        }
+        attempt.follow()
+    })
+}
+
+fn remove_file_if_exists(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Invalidates any existing resume bitmap BEFORE destructively truncating/resizing `.part` (P1-4),
+/// ensuring an interruption between truncation and writing the fresh bitmap can never leave old
+/// `true` chunk markers describing freshly zero-filled data.
+fn reset_segmented_part_invalidating_state(
+    part_path: &Path,
+    state_path: &Path,
+    total_bytes: u64,
+) -> std::io::Result<()> {
+    remove_file_if_exists(state_path)?;
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(part_path)?;
+    f.set_len(total_bytes)?;
+    Ok(())
+}
+
+pub fn discard_pbf_partial(spec: &PbfExtractSpec, dest_dir: &Path) -> Result<()> {
+    let stem = pbf_canonical_stem(spec);
+    let _lock = PbfExtractFileLock::try_acquire(dest_dir, &stem)?;
+    let (part_path, state_path) = pbf_partial_paths(spec, dest_dir);
+    remove_file_if_exists(&state_path)?;
+    remove_file_if_exists(&part_path)?;
+
+    let state_prefix = format!("{stem}-latest.osm.pbf.part.state.json.");
+    let stream_prefix = format!("{stem}-latest.osm.pbf.stream.");
+    let entries = match std::fs::read_dir(dest_dir) {
+        Ok(it) => it,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    for entry_res in entries {
+        let entry = entry_res?;
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str.starts_with(&state_prefix) || name_str.starts_with(&stream_prefix) {
+            remove_file_if_exists(&entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+pub fn resolve_auto_pbf_streams(url: &str, server_header: Option<&str>) -> usize {
+    let url_l = url.to_ascii_lowercase();
+    let srv_l = server_header.unwrap_or("").to_ascii_lowercase();
+    if url_l.contains("planet.openstreetmap.org")
+        || srv_l.contains("amazons3")
+        || srv_l.contains("cloudfront")
+        || srv_l.contains("fastly")
+    {
+        24
+    } else if url_l.contains("geofabrik.de") {
+        4
+    } else {
+        8
+    }
+}
+
+pub fn choose_pbf_chunk_size(total_bytes: u64, streams: usize) -> u64 {
+    let base: u64 = if total_bytes <= 256 * 1024 * 1024 {
+        2 * 1024 * 1024
+    } else if total_bytes <= 2 * 1024 * 1024 * 1024 {
+        4 * 1024 * 1024
+    } else if total_bytes <= 16 * 1024 * 1024 * 1024 {
+        8 * 1024 * 1024
+    } else {
+        16 * 1024 * 1024
+    };
+    let s = streams.max(1) as u64;
+    let target_per_stream = (total_bytes / s).max(256 * 1024);
+    base.min(target_per_stream).max(256 * 1024)
+}
+
 fn cleanup_stale_pbf_temps(dest_dir: &Path, stem: &str) {
-    let part_prefix = format!("{stem}-latest.osm.pbf.part.");
+    let legacy_part_prefix = format!("{stem}-latest.osm.pbf.part.");
+    let state_name = format!("{stem}-latest.osm.pbf.part.state.json");
     let old_prefix = format!("{stem}-latest.osm.pbf.old.");
+    let stream_prefix = format!("{stem}-latest.osm.pbf.stream.");
     if let Ok(entries) = std::fs::read_dir(dest_dir) {
         for entry in entries.flatten() {
             let name = entry.file_name();
             let name_str = name.to_string_lossy();
-            if name_str.starts_with(&part_prefix) || name_str.starts_with(&old_prefix) {
+            if (name_str.starts_with(&legacy_part_prefix) && name_str != state_name)
+                || name_str.starts_with(&old_prefix)
+                || name_str.starts_with(&stream_prefix)
+            {
                 let _ = std::fs::remove_file(entry.path());
             }
         }
     }
+}
+
+#[cfg(test)]
+static TEST_FAIL_NEXT_WRITE_AT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+static TEST_BLOCK_WRITE_ARMED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+static TEST_BLOCK_WRITE_ENTERED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+static TEST_BLOCK_WRITE_RELEASE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+static TEST_BLOCK_FINALIZE_ARMED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+static TEST_BLOCK_FINALIZE_ENTERED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+static TEST_BLOCK_FINALIZE_RELEASE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+static TEST_WORKER0_EMPTY_QUEUE_WAITS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+static TEST_LAST_RAW_DL_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn write_all_at(file: &std::fs::File, mut offset: u64, mut buf: &[u8]) -> std::io::Result<()> {
+    #[cfg(unix)]
+    use std::os::unix::fs::FileExt;
+    #[cfg(windows)]
+    use std::os::windows::fs::FileExt;
+
+    #[cfg(test)]
+    if TEST_BLOCK_WRITE_ARMED.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        TEST_BLOCK_WRITE_ENTERED.store(true, std::sync::atomic::Ordering::SeqCst);
+        while !TEST_BLOCK_WRITE_RELEASE.load(std::sync::atomic::Ordering::SeqCst) {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    #[cfg(test)]
+    if TEST_FAIL_NEXT_WRITE_AT.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        return Err(std::io::Error::other("injected positional write failure"));
+    }
+
+    while !buf.is_empty() {
+        #[cfg(windows)]
+        let n = file.seek_write(buf, offset)?;
+        #[cfg(unix)]
+        let n = file.write_at(buf, offset)?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "failed to write slice to .part file",
+            ));
+        }
+        offset = offset.saturating_add(n as u64);
+        buf = &buf[n..];
+    }
+    Ok(())
+}
+
+fn save_resume_state_atomic(state_path: &Path, state: &PbfResumeState) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let mut rand_bytes = [0u8; 8];
+    let _ = getrandom::fill(&mut rand_bytes);
+    let suffix = hex::encode(rand_bytes);
+    let parent = state_path.parent().unwrap_or_else(|| Path::new("."));
+    let fname = state_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("pbf.part.state.json");
+    let tmp_path = parent.join(format!("{fname}.tmp.{suffix}"));
+    let bak_path = parent.join(format!("{fname}.bak.{suffix}"));
+
+    let json = serde_json::to_vec(state).map_err(std::io::Error::other)?;
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&tmp_path)?;
+        f.write_all(&json)?;
+        f.sync_all()?;
+    }
+
+    #[cfg(windows)]
+    {
+        // Move old state aside to `.bak.<rand>` instead of deleting it first so a failed rename
+        // rolls back cleanly without ever losing previously saved progress (P2-3).
+        let had_existing = state_path.exists();
+        if had_existing && let Err(e) = std::fs::rename(state_path, &bak_path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+        if let Err(e) = std::fs::rename(&tmp_path, state_path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            if had_existing {
+                let _ = std::fs::rename(&bak_path, state_path);
+            }
+            return Err(e);
+        }
+        if had_existing {
+            let _ = std::fs::remove_file(&bak_path);
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = &bak_path;
+        if let Err(e) = std::fs::rename(&tmp_path, state_path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+        Ok(())
+    }
+}
+
+/// Synchronizes `.part` data to durable storage BEFORE persisting the resume bitmap so a power
+/// loss or crash can never leave `completed_chunks[i] == true` pointing at unsynced data (P2-3/P1).
+fn sync_and_save_resume_state(
+    part_file: &std::fs::File,
+    state_path: &Path,
+    state: &PbfResumeState,
+) -> std::io::Result<()> {
+    part_file.sync_data()?;
+    save_resume_state_atomic(state_path, state)
+}
+
+/// Rolling 5-second throughput meter producing smooth MB/s and ETA values without biasing
+/// against bytes already present from a resumed partial download.
+struct ThroughputMeter {
+    started_at: std::time::Instant,
+    samples: std::collections::VecDeque<(std::time::Instant, u64)>,
+}
+
+impl ThroughputMeter {
+    fn new() -> Self {
+        let now = std::time::Instant::now();
+        let mut samples = std::collections::VecDeque::with_capacity(64);
+        samples.push_back((now, 0));
+        Self {
+            started_at: now,
+            samples,
+        }
+    }
+
+    fn record_and_speed(&mut self, session_bytes: u64) -> f64 {
+        let now = std::time::Instant::now();
+        self.samples.push_back((now, session_bytes));
+        while self.samples.len() > 2 {
+            if let Some(&(t, _)) = self.samples.front()
+                && now.duration_since(t) > std::time::Duration::from_secs(6)
+            {
+                self.samples.pop_front();
+                continue;
+            }
+            break;
+        }
+        if let Some(&(t0, b0)) = self.samples.front() {
+            let dt = now.duration_since(t0).as_secs_f64();
+            if dt >= 0.35 && session_bytes >= b0 {
+                return (session_bytes - b0) as f64 / dt;
+            }
+        }
+        let total_dt = now.duration_since(self.started_at).as_secs_f64();
+        if total_dt >= 0.1 {
+            session_bytes as f64 / total_dt
+        } else {
+            0.0
+        }
+    }
+}
+
+fn compute_eta_seconds(downloaded: u64, total: Option<u64>, speed_bps: f64) -> Option<u64> {
+    let tot = total?;
+    if downloaded >= tot {
+        return Some(0);
+    }
+    if !speed_bps.is_finite() || speed_bps < 512.0 {
+        return None;
+    }
+    let rem = tot.saturating_sub(downloaded) as f64;
+    Some((rem / speed_bps).ceil().min(86_400.0 * 30.0) as u64)
 }
 
 pub fn read_pbf_cache_metadata(meta_path: &Path) -> Option<PbfCacheMetadata> {
@@ -2990,68 +3610,132 @@ pub async fn download_geofabrik_pbf(
     country_code: &str,
     dest_dir: &Path,
 ) -> Result<(std::path::PathBuf, u64, bool)> {
-    let res = download_geofabrik_pbf_with_progress(country_code, dest_dir, false, None, |_, _| {})
-        .await?;
+    let res =
+        download_geofabrik_pbf_with_progress(country_code, dest_dir, false, None, None, |_| {})
+            .await?;
     Ok((res.path, res.bytes, res.cached))
 }
 
-/// Downloads the current latest daily `-latest.osm.pbf` snapshot from Geofabrik / OSM Planet.
-/// Checks remote `Last-Modified` / `ETag` / `Content-Length` via HTTP `HEAD` before reusing any
-/// cached file so clicking always delivers the latest extract available on the server.
+#[derive(Clone, Copy)]
+struct DownloadTarget<'a> {
+    key: &'static str,
+    label: &'static str,
+    url: &'a str,
+    stem: &'a str,
+    require_https: bool,
+}
+
+/// Downloads the current latest daily `-latest.osm.pbf` snapshot from Geofabrik / OSM Planet
+/// using IDM/FDM-style multi-connection HTTP Range segmented transfers with true pause/resume,
+/// adaptive 429/503 concurrency backoff, live rolling speed (`speed_bps`), and ETA.
 pub async fn download_geofabrik_pbf_with_progress<F>(
     country_code: &str,
     dest_dir: &Path,
     force_refresh: bool,
+    requested_streams: Option<usize>,
     cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     on_progress: F,
 ) -> Result<PbfDownloadResult>
 where
-    F: Fn(u64, Option<u64>) + Send + 'static,
+    F: Fn(PbfDownloadProgress) + Send + Sync + 'static,
 {
-    use std::sync::atomic::Ordering;
-    use tokio::io::AsyncWriteExt;
-
-    struct PartCleanupGuard {
-        path: std::path::PathBuf,
-        armed: bool,
-    }
-    impl Drop for PartCleanupGuard {
-        fn drop(&mut self) {
-            if self.armed {
-                let _ = std::fs::remove_file(&self.path);
-            }
-        }
-    }
-
     let spec = geofabrik_spec_for_key(country_code).ok_or_else(|| {
         anyhow::anyhow!("No Geofabrik/OSM PBF extract mapped for '{country_code}'")
     })?;
+    let stem = pbf_canonical_stem(spec);
+    let target = DownloadTarget {
+        key: spec.key,
+        label: spec.label,
+        url: spec.url,
+        stem: &stem,
+        require_https: true,
+    };
+    download_pbf_target_with_progress(
+        target,
+        dest_dir,
+        force_refresh,
+        requested_streams,
+        cancel,
+        std::sync::Arc::new(on_progress),
+    )
+    .await
+}
+
+async fn download_pbf_target_with_progress(
+    target: DownloadTarget<'_>,
+    dest_dir: &Path,
+    force_refresh: bool,
+    requested_streams: Option<usize>,
+    cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    on_progress: std::sync::Arc<dyn Fn(PbfDownloadProgress) + Send + Sync>,
+) -> Result<PbfDownloadResult> {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+
+    let check_url_trust = |url: &reqwest::Url| -> Result<()> {
+        if target.require_https {
+            if url.scheme() != "https" {
+                anyhow::bail!("Refusing non-HTTPS URL while downloading .osm.pbf: {url}");
+            }
+            let host = url.host_str().unwrap_or_default();
+            if !is_trusted_pbf_redirect_host(host) {
+                anyhow::bail!("Refusing untrusted host while downloading .osm.pbf: {host}");
+            }
+        }
+        Ok(())
+    };
+    let parsed_initial = reqwest::Url::parse(target.url)?;
+    check_url_trust(&parsed_initial)?;
+
     tokio::fs::create_dir_all(dest_dir).await?;
-    let (out_path, meta_path) = pbf_cache_paths(spec, dest_dir);
+    let lock_dir = dest_dir.to_path_buf();
+    let lock_stem = target.stem.to_string();
+    // Hold cross-process exclusive filesystem lease via Arc across HEAD, partial reuse/reset,
+    // ALL blocking write/checkpoint closures, and finalization (P1-5 / P1-7).
+    let extract_lock = Arc::new(
+        tokio::task::spawn_blocking(move || PbfExtractFileLock::try_acquire(&lock_dir, &lock_stem))
+            .await??,
+    );
+
+    let out_path = dest_dir.join(format!("{}-latest.osm.pbf", target.stem));
+    let meta_path = dest_dir.join(format!("{}-latest.osm.pbf.meta.json", target.stem));
+    let part_path = dest_dir.join(format!("{}-latest.osm.pbf.part", target.stem));
+    let state_path = dest_dir.join(format!("{}-latest.osm.pbf.part.state.json", target.stem));
 
     if cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
         anyhow::bail!("Download cancelled by user");
     }
 
     let head_client = reqwest::Client::builder()
-        .user_agent("WorldForge/0.13.0 (+https://github.com/legendary-cookie/worldforge)")
+        .user_agent("WorldForge/0.14.0 (+https://github.com/legendary-cookie/worldforge)")
+        .redirect(build_pbf_redirect_policy(target.require_https))
         .connect_timeout(std::time::Duration::from_secs(10))
         .timeout(std::time::Duration::from_secs(12))
         .build()?;
 
-    // Check live server headers so cached extracts automatically refresh when Geofabrik publishes a new daily build
     let mut remote_last_modified: Option<String> = None;
+    let mut remote_date: Option<String> = None;
     let mut remote_etag: Option<String> = None;
     let mut remote_len: Option<u64> = None;
+    let mut remote_server: Option<String> = None;
+    let mut accept_ranges = false;
+    let mut resolved_url = target.url.to_string();
     let mut head_ok = false;
-    if let Ok(head_resp) = head_client.head(spec.url).send().await
+
+    if let Ok(head_resp) = head_client.head(target.url).send().await
         && head_resp.status().is_success()
-        && head_resp.url().scheme() == "https"
+        && check_url_trust(head_resp.url()).is_ok()
     {
         head_ok = true;
+        resolved_url = head_resp.url().to_string();
         remote_last_modified = head_resp
             .headers()
             .get(reqwest::header::LAST_MODIFIED)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        remote_date = head_resp
+            .headers()
+            .get(reqwest::header::DATE)
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
         remote_etag = head_resp
@@ -3059,7 +3743,22 @@ where
             .get(reqwest::header::ETAG)
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
-        remote_len = head_resp.content_length();
+        remote_server = head_resp
+            .headers()
+            .get(reqwest::header::SERVER)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        remote_len = head_resp
+            .headers()
+            .get(reqwest::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .filter(|&n| n > 0);
+        accept_ranges = head_resp
+            .headers()
+            .get(reqwest::header::ACCEPT_RANGES)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.eq_ignore_ascii_case("bytes"));
     }
 
     if !force_refresh
@@ -3075,7 +3774,6 @@ where
         let matches_remote = if head_ok {
             if let Some(ref sm) = saved_meta {
                 let len_ok = remote_len.is_none_or(|rl| rl == local_fs_meta.len());
-                // Prefer ETag when both sides expose one so a matching Last-Modified cannot mask a changed ETag
                 let validator_ok = match (&remote_etag, &sm.etag) {
                     (Some(a), Some(b)) => a == b,
                     _ => match (&remote_last_modified, &sm.last_modified) {
@@ -3088,7 +3786,6 @@ where
                 false
             }
         } else {
-            // Offline fallback: keep existing cached extract cleanly (marked verified_online = false)
             true
         };
         if matches_remote {
@@ -3097,33 +3794,1134 @@ where
                 bytes: local_fs_meta.len(),
                 cached: true,
                 verified_online: head_ok,
+                resumed_bytes: 0,
+                streams_used: 0,
                 last_modified: remote_last_modified
                     .or_else(|| saved_meta.and_then(|m| m.last_modified)),
-                key: spec.key,
-                label: spec.label,
+                key: target.key,
+                label: target.label,
             });
         }
     }
 
-    let canonical_stem = pbf_canonical_stem(spec);
     let dest_owned = dest_dir.to_path_buf();
     let dest_clean = dest_owned.clone();
-    let stem_clean = canonical_stem.clone();
-    let _ = tokio::task::spawn_blocking(move || cleanup_stale_pbf_temps(&dest_clean, &stem_clean))
-        .await;
+    let stem_clean = target.stem.to_string();
+    let lock_clean = extract_lock.clone();
+    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        let _hold = lock_clean;
+        // Recover any Windows `.bak.*` checkpoint left by a mid-rename crash BEFORE cleanup;
+        // propagate recovery errors so cleanup never deletes an unrecovered backup (P2-1/P2-3).
+        recover_resume_state_backup_if_needed(&dest_clean, &stem_clean)?;
+        cleanup_stale_pbf_temps(&dest_clean, &stem_clean);
+        Ok(())
+    })
+    .await??;
 
+    let target_streams = match requested_streams {
+        Some(n) if n >= 1 => n.min(MAX_PBF_STREAMS),
+        _ => resolve_auto_pbf_streams(&resolved_url, remote_server.as_deref()),
+    };
+
+    if let Some(exp) = remote_len
+        && exp > MAX_PBF_DOWNLOAD_BYTES
+    {
+        anyhow::bail!(
+            "Remote .osm.pbf size ({exp} bytes) exceeds safety limit ({MAX_PBF_DOWNLOAD_BYTES} bytes)"
+        );
+    }
+
+    // RFC 9110 §8.8.2.2 & §13.1.5: Segmented Range transfers require a strong ETag (`"..."`, NOT
+    // weak `W/"..."`), or (when no weak ETag is present) a strong-comparison-eligible Last-Modified
+    // whose parsed HTTP-date is at least 60 seconds earlier than a valid parsed `Date` header (P1-2).
+    let strong_remote_etag = remote_etag
+        .as_deref()
+        .filter(|s| is_strong_etag(s))
+        .map(|s| s.trim().to_string());
+    let weak_etag_present = remote_etag.is_some() && strong_remote_etag.is_none();
+    let eligible_last_modified =
+        if is_strong_last_modified(remote_last_modified.as_deref(), remote_date.as_deref()) {
+            remote_last_modified
+                .as_deref()
+                .map(|s| s.trim().to_string())
+        } else {
+            None
+        };
+    let has_validator =
+        strong_remote_etag.is_some() || (!weak_etag_present && eligible_last_modified.is_some());
+    let use_segmented = accept_ranges
+        && has_validator
+        && target_streams > 1
+        && remote_len.is_some_and(|len| len >= 512 * 1024);
+
+    let make_stream_tmp_path = || {
+        let mut rb = [0u8; 8];
+        let _ = getrandom::fill(&mut rb);
+        dest_owned.join(format!(
+            "{}-latest.osm.pbf.stream.{}",
+            target.stem,
+            hex::encode(rb)
+        ))
+    };
+
+    let (staging_path, copied, resumed_bytes, streams_used, final_last_modified, final_etag) =
+        if use_segmented {
+            let total_bytes = remote_len.unwrap();
+            let state_path_read = state_path.clone();
+            let part_path_read = part_path.clone();
+            let existing_state = tokio::task::spawn_blocking(move || {
+                let pmeta = std::fs::metadata(&part_path_read).ok()?;
+                if !pmeta.is_file() || pmeta.len() != total_bytes {
+                    return None;
+                }
+                let raw = std::fs::read_to_string(&state_path_read).ok()?;
+                serde_json::from_str::<PbfResumeState>(&raw).ok()
+            })
+            .await
+            .ok()
+            .flatten();
+
+            let validator_matches = |st: &PbfResumeState| -> bool {
+                if st.total_bytes != total_bytes || st.chunk_size == 0 {
+                    return false;
+                }
+                let exp_chunks = total_bytes.div_ceil(st.chunk_size) as usize;
+                if st.completed_chunks.len() != exp_chunks {
+                    return false;
+                }
+                let etag_ok = match (&strong_remote_etag, &st.etag) {
+                    (Some(a), Some(b)) => is_strong_etag(b) && a.trim() == b.trim(),
+                    (None, None) => true,
+                    _ => false,
+                };
+                let lm_ok = match (&remote_last_modified, &st.last_modified) {
+                    (Some(a), Some(b)) => a.trim() == b.trim(),
+                    (None, None) => true,
+                    _ => false,
+                };
+                (strong_remote_etag.is_some() || eligible_last_modified.is_some())
+                    && etag_ok
+                    && lm_ok
+            };
+
+            let mut resume_state = if !force_refresh
+                && let Some(st) = existing_state
+                && validator_matches(&st)
+            {
+                st
+            } else {
+                let chunk_size = choose_pbf_chunk_size(total_bytes, target_streams);
+                let num_chunks = total_bytes.div_ceil(chunk_size) as usize;
+                let part_create = part_path.clone();
+                let sp_invalidate = state_path.clone();
+                let lock_reset = extract_lock.clone();
+                tokio::task::spawn_blocking(move || {
+                    let _hold = lock_reset;
+                    reset_segmented_part_invalidating_state(
+                        &part_create,
+                        &sp_invalidate,
+                        total_bytes,
+                    )
+                })
+                .await??;
+                let st = PbfResumeState {
+                    url: resolved_url.clone(),
+                    etag: strong_remote_etag.clone(),
+                    last_modified: remote_last_modified.clone(),
+                    total_bytes,
+                    chunk_size,
+                    completed_chunks: vec![false; num_chunks],
+                };
+                let sp = state_path.clone();
+                let st_clone = st.clone();
+                let lock_init_cp = extract_lock.clone();
+                tokio::task::spawn_blocking(move || {
+                    let _hold = lock_init_cp;
+                    save_resume_state_atomic(&sp, &st_clone)
+                })
+                .await??;
+                st
+            };
+
+            let chunk_size = resume_state.chunk_size;
+            let num_chunks = resume_state.completed_chunks.len();
+            let mut pending: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
+            let mut initial_done = 0u64;
+            for (idx, &done) in resume_state.completed_chunks.iter().enumerate() {
+                if done {
+                    let s = (idx as u64).saturating_mul(chunk_size);
+                    let e = s.saturating_add(chunk_size).min(total_bytes);
+                    initial_done = initial_done.saturating_add(e.saturating_sub(s));
+                } else {
+                    pending.push_back(idx);
+                }
+            }
+
+            let worker_count = target_streams.min(pending.len().max(1));
+            let part_open = part_path.clone();
+            let shared_file = Arc::new(
+                tokio::task::spawn_blocking(move || {
+                    std::fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .open(&part_open)
+                })
+                .await??,
+            );
+
+            let dl_client = reqwest::Client::builder()
+                .user_agent("WorldForge/0.14.0 (+https://github.com/legendary-cookie/worldforge)")
+                .redirect(build_pbf_redirect_policy(target.require_https))
+                .connect_timeout(std::time::Duration::from_secs(20))
+                .read_timeout(std::time::Duration::from_secs(30))
+                .pool_max_idle_per_host(worker_count)
+                .build()?;
+
+            let transfer_started = std::time::Instant::now();
+            let backoff_until_ms = Arc::new(AtomicU64::new(0));
+            let queue = Arc::new(std::sync::Mutex::new(pending));
+            let inflight_chunks = Arc::new(AtomicUsize::new(0));
+            let (q_tx, _q_rx_keep) = tokio::sync::watch::channel(0u64);
+            let state_arc = Arc::new(std::sync::Mutex::new(resume_state.clone()));
+            let checkpoint_io_lock = Arc::new(std::sync::Mutex::new(()));
+            let downloaded_total = Arc::new(AtomicU64::new(initial_done));
+            let session_bytes = Arc::new(AtomicU64::new(0));
+            let active_limit = Arc::new(AtomicUsize::new(worker_count));
+            let active_workers = Arc::new(AtomicUsize::new(0));
+            let max_streams_observed = Arc::new(AtomicUsize::new(worker_count));
+            let abort_flag = Arc::new(AtomicBool::new(false));
+            let first_err: Arc<std::sync::Mutex<Option<String>>> =
+                Arc::new(std::sync::Mutex::new(None));
+            let range_fallback = Arc::new(AtomicBool::new(false));
+            let meter = Arc::new(std::sync::Mutex::new(ThroughputMeter::new()));
+            let last_emit = Arc::new(std::sync::Mutex::new(std::time::Instant::now()));
+            let last_checkpoint = Arc::new(std::sync::Mutex::new(std::time::Instant::now()));
+            let if_range_hdr = strong_remote_etag
+                .clone()
+                .or_else(|| eligible_last_modified.clone());
+
+            // Emit initial progress immediately so UI displays resume offset + target streams
+            on_progress(PbfDownloadProgress {
+                downloaded_bytes: initial_done,
+                total_bytes: Some(total_bytes),
+                resumed_bytes: initial_done,
+                speed_bps: 0.0,
+                eta_seconds: None,
+                active_streams: worker_count,
+                target_streams: worker_count,
+            });
+
+            let mut handles = Vec::with_capacity(worker_count);
+            for worker_id in 0..worker_count {
+                let client = dl_client.clone();
+                let file = shared_file.clone();
+                let lease_w = extract_lock.clone();
+                let q = queue.clone();
+                let inflight = inflight_chunks.clone();
+                let q_tx_c = q_tx.clone();
+                let mut q_rx_c = q_tx.subscribe();
+                let st_arc = state_arc.clone();
+                let cp_io_lock = checkpoint_io_lock.clone();
+                let dl_tot = downloaded_total.clone();
+                let sess_b = session_bytes.clone();
+                let act_lim = active_limit.clone();
+                let act_wrk = active_workers.clone();
+                let backoff_ms = backoff_until_ms.clone();
+                let abort = abort_flag.clone();
+                let err_slot = first_err.clone();
+                let rng_fb = range_fallback.clone();
+                let cancel_c = cancel.clone();
+                let url_c = resolved_url.clone();
+                let exp_etag = strong_remote_etag.clone();
+                let exp_lm = remote_last_modified.clone();
+                let if_range_c = if_range_hdr.clone();
+                let meter_c = meter.clone();
+                let last_emit_c = last_emit.clone();
+                let last_cp_c = last_checkpoint.clone();
+                let state_p = state_path.clone();
+                let prog_cb = on_progress.clone();
+                let require_https = target.require_https;
+
+                handles.push(tokio::spawn(async move {
+                    struct ActiveGuard(Arc<AtomicUsize>);
+                    impl Drop for ActiveGuard {
+                        fn drop(&mut self) {
+                            self.0.fetch_sub(1, Ordering::Relaxed);
+                        }
+                    }
+                    struct InflightGuard {
+                        inflight: Arc<AtomicUsize>,
+                        q_tx: tokio::sync::watch::Sender<u64>,
+                        active: bool,
+                    }
+                    impl InflightGuard {
+                        fn release(mut self) {
+                            if self.active {
+                                self.active = false;
+                                self.inflight.fetch_sub(1, Ordering::SeqCst);
+                                self.q_tx.send_modify(|v| *v = v.wrapping_add(1));
+                            }
+                        }
+                    }
+                    impl Drop for InflightGuard {
+                        fn drop(&mut self) {
+                            if self.active {
+                                self.active = false;
+                                self.inflight.fetch_sub(1, Ordering::SeqCst);
+                                self.q_tx.send_modify(|v| *v = v.wrapping_add(1));
+                            }
+                        }
+                    }
+
+                    act_wrk.fetch_add(1, Ordering::Relaxed);
+                    let _active_guard = ActiveGuard(act_wrk.clone());
+
+                    let mut retries: HashMap<usize, u8> = HashMap::new();
+                    loop {
+                        if abort.load(Ordering::Relaxed)
+                            || cancel_c.as_ref().is_some_and(|c| c.load(Ordering::Relaxed))
+                        {
+                            break;
+                        }
+                        // Adaptive concurrency backoff: stand down gracefully if host rate-limited us.
+                        // Worker 0 never stands down because active_limit >= 1 always.
+                        if worker_id >= act_lim.load(Ordering::SeqCst) {
+                            break;
+                        }
+
+                        // Observe watch version BEFORE locking queue so no requeue/completion signal can be missed (P1-6).
+                        let _ = q_rx_c.borrow_and_update();
+                        let popped = {
+                            let Ok(mut guard) = q.lock() else { break };
+                            if let Some(idx) = guard.pop_front() {
+                                inflight.fetch_add(1, Ordering::SeqCst);
+                                Some(idx)
+                            } else if inflight.load(Ordering::SeqCst) == 0 {
+                                None
+                            } else {
+                                Some(usize::MAX)
+                            }
+                        };
+                        let idx = match popped {
+                            None => break,
+                            Some(usize::MAX) => {
+                                // Queue is currently empty, but other workers still have chunks in flight that
+                                // could receive 429/503 and requeue before retiring (P1-6). Wait until notified.
+                                #[cfg(test)]
+                                if worker_id == 0 {
+                                    TEST_WORKER0_EMPTY_QUEUE_WAITS.fetch_add(1, Ordering::SeqCst);
+                                }
+                                tokio::select! {
+                                    _ = q_rx_c.changed() => {}
+                                    _ = tokio::time::sleep(std::time::Duration::from_millis(80)) => {}
+                                }
+                                continue;
+                            }
+                            Some(i) => i,
+                        };
+                        let inflight_guard = InflightGuard {
+                            inflight: inflight.clone(),
+                            q_tx: q_tx_c.clone(),
+                            active: true,
+                        };
+                        let requeue_back = |chunk_idx: usize, ig: InflightGuard| {
+                            if let Ok(mut g) = q.lock() {
+                                g.push_back(chunk_idx);
+                            }
+                            ig.release();
+                        };
+                        let requeue_front = |chunk_idx: usize, ig: InflightGuard| {
+                            if let Ok(mut g) = q.lock() {
+                                g.push_front(chunk_idx);
+                            }
+                            ig.release();
+                        };
+                        let signal_abort = || {
+                            abort.store(true, Ordering::Relaxed);
+                            q_tx_c.send_modify(|v| *v = v.wrapping_add(1));
+                        };
+
+                        // Respect shared global Retry-After / 429 cooldown across ALL surviving workers (P2)
+                        let mut cancelled_in_backoff = false;
+                        loop {
+                            if abort.load(Ordering::Relaxed)
+                                || cancel_c.as_ref().is_some_and(|c| c.load(Ordering::Relaxed))
+                            {
+                                cancelled_in_backoff = true;
+                                break;
+                            }
+                            let now_ms = transfer_started.elapsed().as_millis() as u64;
+                            let target_ms = backoff_ms.load(Ordering::SeqCst);
+                            if target_ms <= now_ms {
+                                break;
+                            }
+                            let wait_ms = (target_ms - now_ms).min(100);
+                            tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
+                        }
+                        if cancelled_in_backoff {
+                            requeue_front(idx, inflight_guard);
+                            break;
+                        }
+
+                        let start = (idx as u64).saturating_mul(chunk_size);
+                        let end_excl = start.saturating_add(chunk_size).min(total_bytes);
+                        let expected_chunk_len = end_excl.saturating_sub(start);
+                        if expected_chunk_len == 0 {
+                            inflight_guard.release();
+                            continue;
+                        }
+                        let range_hdr = format!("bytes={}-{}", start, end_excl - 1);
+
+                        let mut req_builder = client
+                            .get(&url_c)
+                            .header(reqwest::header::RANGE, &range_hdr);
+                        if let Some(ref if_range_val) = if_range_c {
+                            req_builder =
+                                req_builder.header(reqwest::header::IF_RANGE, if_range_val);
+                        }
+                        let req_fut = req_builder.send();
+
+                        let resp_res = tokio::select! {
+                            _ = async {
+                                while !abort.load(Ordering::Relaxed)
+                                    && !cancel_c.as_ref().is_some_and(|c| c.load(Ordering::Relaxed))
+                                {
+                                    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                                }
+                            } => {
+                                requeue_front(idx, inflight_guard);
+                                break;
+                            }
+                            res = tokio::time::timeout(std::time::Duration::from_secs(30), req_fut) => res
+                        };
+
+                        let mut resp = match resp_res {
+                            Ok(Ok(r)) => r,
+                            Ok(Err(e)) => {
+                                let tries = retries.entry(idx).or_insert(0);
+                                *tries += 1;
+                                if *tries <= 5 {
+                                    requeue_back(idx, inflight_guard);
+                                    tokio::time::sleep(std::time::Duration::from_millis(
+                                        400 * u64::from(*tries),
+                                    ))
+                                    .await;
+                                    continue;
+                                }
+                                if let Ok(mut eguard) = err_slot.lock()
+                                    && eguard.is_none()
+                                {
+                                    *eguard = Some(format!("Chunk {idx} request error: {e}"));
+                                }
+                                signal_abort();
+                                inflight_guard.release();
+                                break;
+                            }
+                            Err(_) => {
+                                let tries = retries.entry(idx).or_insert(0);
+                                *tries += 1;
+                                if *tries <= 5 {
+                                    requeue_back(idx, inflight_guard);
+                                    tokio::time::sleep(std::time::Duration::from_millis(
+                                        500 * u64::from(*tries),
+                                    ))
+                                    .await;
+                                    continue;
+                                }
+                                if let Ok(mut eguard) = err_slot.lock()
+                                    && eguard.is_none()
+                                {
+                                    *eguard = Some(format!(
+                                        "Chunk {idx} timed out waiting for headers"
+                                    ));
+                                }
+                                signal_abort();
+                                inflight_guard.release();
+                                break;
+                            }
+                        };
+
+                        if require_https
+                            && (resp.url().scheme() != "https"
+                                || !is_trusted_pbf_redirect_host(
+                                    resp.url().host_str().unwrap_or_default(),
+                                ))
+                        {
+                            if let Ok(mut eguard) = err_slot.lock()
+                                && eguard.is_none()
+                            {
+                                *eguard = Some(format!(
+                                    "Refusing untrusted redirect target: {}",
+                                    resp.url()
+                                ));
+                            }
+                            signal_abort();
+                            inflight_guard.release();
+                            break;
+                        }
+
+                        let status = resp.status();
+                        if status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                            || status == reqwest::StatusCode::SERVICE_UNAVAILABLE
+                        {
+                            // Adaptive IDM-style backoff: halve concurrency down to 1, publish shared
+                            // Retry-After cooldown BEFORE requeue so surviving workers honor Retry-After
+                            // even if this worker retires immediately (P1-6 / P2).
+                            let cur = act_lim.load(Ordering::SeqCst);
+                            if cur > 1 {
+                                let next = (cur / 2).max(1);
+                                let _ = act_lim.compare_exchange(
+                                    cur,
+                                    next,
+                                    Ordering::SeqCst,
+                                    Ordering::SeqCst,
+                                );
+                            }
+                            let retry_secs = resp
+                                .headers()
+                                .get(reqwest::header::RETRY_AFTER)
+                                .and_then(|v| v.to_str().ok())
+                                .and_then(|s| s.trim().parse::<u64>().ok())
+                                .map(|s| s.clamp(1, 15));
+                            let tries = retries.entry(idx).or_insert(0);
+                            *tries += 1;
+                            if *tries <= 8 {
+                                let delay =
+                                    retry_secs.unwrap_or_else(|| (1u64 << (*tries).min(4)).min(15));
+                                let until = transfer_started
+                                    .elapsed()
+                                    .as_millis()
+                                    .saturating_add(u128::from(delay) * 1000)
+                                    .min(u128::from(u64::MAX)) as u64;
+                                backoff_ms.fetch_max(until, Ordering::SeqCst);
+                                requeue_back(idx, inflight_guard);
+                                if worker_id >= act_lim.load(Ordering::SeqCst) {
+                                    break;
+                                }
+                                continue;
+                            }
+                            if let Ok(mut eguard) = err_slot.lock()
+                                && eguard.is_none()
+                            {
+                                *eguard = Some(format!(
+                                    "Server rate-limited chunk {idx} with HTTP {}",
+                                    status.as_u16()
+                                ));
+                            }
+                            signal_abort();
+                            inflight_guard.release();
+                            break;
+                        }
+
+                        if status == reqwest::StatusCode::OK {
+                            let got_etag = resp
+                                .headers()
+                                .get(reqwest::header::ETAG)
+                                .and_then(|v| v.to_str().ok())
+                                .map(str::trim);
+                            let got_lm = resp
+                                .headers()
+                                .get(reqwest::header::LAST_MODIFIED)
+                                .and_then(|v| v.to_str().ok())
+                                .map(str::trim);
+                            let validator_changed = exp_etag
+                                .as_deref()
+                                .map(str::trim)
+                                .is_some_and(|w| got_etag.is_some_and(|g| g != w))
+                                || exp_lm
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .is_some_and(|w| got_lm.is_some_and(|g| g != w));
+                            if validator_changed {
+                                if let Ok(mut eguard) = err_slot.lock()
+                                    && eguard.is_none()
+                                {
+                                    *eguard = Some(
+                                        "Upstream .osm.pbf snapshot updated mid-download (If-Range mismatch); click Download again to fetch the fresh daily file".to_string(),
+                                    );
+                                }
+                            } else {
+                                // Upstream ignored Range header; fall back cleanly to single-stream download
+                                rng_fb.store(true, Ordering::Relaxed);
+                            }
+                            signal_abort();
+                            inflight_guard.release();
+                            break;
+                        }
+
+                        if status != reqwest::StatusCode::PARTIAL_CONTENT {
+                            let tries = retries.entry(idx).or_insert(0);
+                            *tries += 1;
+                            if status.is_server_error() && *tries <= 5 {
+                                requeue_back(idx, inflight_guard);
+                                tokio::time::sleep(std::time::Duration::from_millis(
+                                    500 * u64::from(*tries),
+                                ))
+                                .await;
+                                continue;
+                            }
+                            if let Ok(mut eguard) = err_slot.lock()
+                                && eguard.is_none()
+                            {
+                                *eguard = Some(format!(
+                                    "Unexpected HTTP {} for byte range {range_hdr}",
+                                    status.as_u16()
+                                ));
+                            }
+                            signal_abort();
+                            inflight_guard.release();
+                            break;
+                        }
+
+                        // Verify COMPLETE Content-Range including exact total after `/` (P1-3)
+                        let expected_cr = format!("bytes {}-{}/{}", start, end_excl - 1, total_bytes);
+                        let cr_ok = resp
+                            .headers()
+                            .get(reqwest::header::CONTENT_RANGE)
+                            .and_then(|v| v.to_str().ok())
+                            .is_some_and(|v| v.trim() == expected_cr);
+                        if !cr_ok {
+                            if let Ok(mut eguard) = err_slot.lock()
+                                && eguard.is_none()
+                            {
+                                *eguard = Some(format!(
+                                    "Mismatched Content-Range header for {range_hdr} (expected {expected_cr})"
+                                ));
+                            }
+                            signal_abort();
+                            inflight_guard.release();
+                            break;
+                        }
+
+                        // Require consistent representation identity (ETag and/or Last-Modified) on EVERY chunk (P1-3)
+                        let got_etag = resp
+                            .headers()
+                            .get(reqwest::header::ETAG)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::trim);
+                        let got_lm = resp
+                            .headers()
+                            .get(reqwest::header::LAST_MODIFIED)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::trim);
+                        let etag_ok = match exp_etag.as_deref().map(str::trim) {
+                            Some(want) if !want.is_empty() => got_etag == Some(want),
+                            _ => true,
+                        };
+                        let lm_ok = match exp_lm.as_deref().map(str::trim) {
+                            Some(want) if !want.is_empty() => got_lm == Some(want),
+                            _ => true,
+                        };
+                        if !etag_ok || !lm_ok {
+                            if let Ok(mut eguard) = err_slot.lock()
+                                && eguard.is_none()
+                            {
+                                *eguard = Some(
+                                    "Upstream .osm.pbf representation validator missing or changed mid-download (ETag/Last-Modified mismatch); click Download again to fetch a consistent snapshot".to_string(),
+                                );
+                            }
+                            signal_abort();
+                            inflight_guard.release();
+                            break;
+                        }
+
+                        // Stream chunk in 512 KiB write buffers directly into disjoint offset of .part
+                        let mut written_in_chunk = 0u64;
+                        let mut chunk_accounted = 0u64;
+                        let mut pending_buf: Vec<u8> = Vec::with_capacity(512 * 1024);
+                        let mut chunk_failed = false;
+
+                        loop {
+                            let piece_res = tokio::select! {
+                                _ = async {
+                                    while !abort.load(Ordering::Relaxed)
+                                        && !cancel_c.as_ref().is_some_and(|c| c.load(Ordering::Relaxed))
+                                    {
+                                        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                                    }
+                                } => {
+                                    chunk_failed = true;
+                                    break;
+                                }
+                                res = tokio::time::timeout(std::time::Duration::from_secs(30), resp.chunk()) => res
+                            };
+
+                            match piece_res {
+                                Ok(Ok(Some(bytes))) => {
+                                    let new_chunk_total = written_in_chunk
+                                        .saturating_add(pending_buf.len() as u64)
+                                        .saturating_add(bytes.len() as u64);
+                                    if new_chunk_total > expected_chunk_len {
+                                        chunk_failed = true;
+                                        break;
+                                    }
+                                    pending_buf.extend_from_slice(&bytes);
+                                    let delta = bytes.len() as u64;
+                                    chunk_accounted = chunk_accounted.saturating_add(delta);
+                                    let cur_dl = dl_tot.fetch_add(delta, Ordering::Relaxed) + delta;
+                                    let cur_sess =
+                                        sess_b.fetch_add(delta, Ordering::Relaxed) + delta;
+
+                                    if pending_buf.len() >= 512 * 1024 {
+                                        let write_off = start.saturating_add(written_in_chunk);
+                                        let to_write = std::mem::take(&mut pending_buf);
+                                        let wlen = to_write.len() as u64;
+                                        let f_clone = file.clone();
+                                        let lock_for_write = lease_w.clone();
+                                        let wres = tokio::task::spawn_blocking(move || {
+                                            let _hold = lock_for_write;
+                                            write_all_at(&f_clone, write_off, &to_write)
+                                        })
+                                        .await;
+                                        match wres {
+                                            Ok(Ok(())) => written_in_chunk += wlen,
+                                            _ => {
+                                                chunk_failed = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+
+                                    let should_emit =
+                                        last_emit_c.lock().ok().is_some_and(|mut t| {
+                                            if t.elapsed() >= std::time::Duration::from_millis(400)
+                                            {
+                                                *t = std::time::Instant::now();
+                                                true
+                                            } else {
+                                                false
+                                            }
+                                        });
+                                    if should_emit {
+                                        let speed = meter_c
+                                            .lock()
+                                            .ok()
+                                            .map(|mut m| m.record_and_speed(cur_sess))
+                                            .unwrap_or(0.0);
+                                        let clamped_dl = cur_dl.min(total_bytes);
+                                        prog_cb(PbfDownloadProgress {
+                                            downloaded_bytes: clamped_dl,
+                                            total_bytes: Some(total_bytes),
+                                            resumed_bytes: initial_done,
+                                            speed_bps: speed,
+                                            eta_seconds: compute_eta_seconds(
+                                                clamped_dl,
+                                                Some(total_bytes),
+                                                speed,
+                                            ),
+                                            active_streams: act_wrk
+                                                .load(Ordering::Relaxed)
+                                                .min(act_lim.load(Ordering::Relaxed))
+                                                .max(1),
+                                            target_streams: act_lim.load(Ordering::Relaxed),
+                                        });
+                                    }
+                                }
+                                Ok(Ok(None)) => break,
+                                _ => {
+                                    chunk_failed = true;
+                                    break;
+                                }
+                            }
+                        }
+
+                        if !chunk_failed && !pending_buf.is_empty() {
+                            let write_off = start.saturating_add(written_in_chunk);
+                            let to_write = std::mem::take(&mut pending_buf);
+                            let wlen = to_write.len() as u64;
+                            let f_clone = file.clone();
+                            let lock_for_write = lease_w.clone();
+                            match tokio::task::spawn_blocking(move || {
+                                let _hold = lock_for_write;
+                                write_all_at(&f_clone, write_off, &to_write)
+                            })
+                            .await
+                            {
+                                Ok(Ok(())) => written_in_chunk += wlen,
+                                _ => chunk_failed = true,
+                            }
+                        }
+
+                        if chunk_failed || written_in_chunk != expected_chunk_len {
+                            // Roll back exact counted bytes for this attempt (including any buffer
+                            // already moved into a failed write_all_at call) so progress/ETA stay exact (P2-1)
+                            if chunk_accounted > 0 {
+                                let _ = dl_tot.fetch_update(
+                                    Ordering::Relaxed,
+                                    Ordering::Relaxed,
+                                    |cur| Some(cur.saturating_sub(chunk_accounted)),
+                                );
+                                let _ = sess_b.fetch_update(
+                                    Ordering::Relaxed,
+                                    Ordering::Relaxed,
+                                    |cur| Some(cur.saturating_sub(chunk_accounted)),
+                                );
+                            }
+                            if abort.load(Ordering::Relaxed)
+                                || cancel_c.as_ref().is_some_and(|c| c.load(Ordering::Relaxed))
+                            {
+                                requeue_front(idx, inflight_guard);
+                                break;
+                            }
+                            let tries = retries.entry(idx).or_insert(0);
+                            *tries += 1;
+                            if *tries <= 5 {
+                                requeue_back(idx, inflight_guard);
+                                tokio::time::sleep(std::time::Duration::from_millis(
+                                    400 * u64::from(*tries),
+                                ))
+                                .await;
+                                continue;
+                            }
+                            if let Ok(mut eguard) = err_slot.lock()
+                                && eguard.is_none()
+                            {
+                                *eguard = Some(format!(
+                                    "Chunk {idx} failed after retries ({written_in_chunk}/{expected_chunk_len} bytes)"
+                                ));
+                            }
+                            signal_abort();
+                            inflight_guard.release();
+                            break;
+                        }
+
+                        // Mark chunk complete and checkpoint resume bitmap periodically (~2s),
+                        // serialized through `checkpoint_io_lock` so snapshots stay strictly monotonic (P1-7 / P2-3).
+                        let need_cp = {
+                            if let Ok(mut st) = st_arc.lock() {
+                                st.completed_chunks[idx] = true;
+                                last_cp_c.lock().ok().is_some_and(|mut t| {
+                                    if t.elapsed() >= std::time::Duration::from_secs(2) {
+                                        *t = std::time::Instant::now();
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                })
+                            } else {
+                                false
+                            }
+                        };
+                        if need_cp {
+                            let sp = state_p.clone();
+                            let st_for_cp = st_arc.clone();
+                            let io_lk = cp_io_lock.clone();
+                            let ab_for_cp = abort.clone();
+                            let f_for_cp = file.clone();
+                            let lock_for_cp = lease_w.clone();
+                            let cp_res =
+                                tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+                                    let _hold = lock_for_cp;
+                                    let _io_guard = io_lk.lock().map_err(|_| {
+                                        std::io::Error::other("checkpoint lock poisoned")
+                                    })?;
+                                    if ab_for_cp.load(Ordering::Relaxed) {
+                                        return Ok(());
+                                    }
+                                    let snap = st_for_cp
+                                        .lock()
+                                        .map_err(|_| std::io::Error::other("resume state poisoned"))?
+                                        .clone();
+                                    sync_and_save_resume_state(&f_for_cp, &sp, &snap)
+                                })
+                                .await;
+                            if let Ok(Err(e)) = cp_res {
+                                if let Ok(mut eguard) = err_slot.lock()
+                                    && eguard.is_none()
+                                {
+                                    *eguard = Some(format!(
+                                        "Failed to persist resume checkpoint: {e}"
+                                    ));
+                                }
+                                signal_abort();
+                                inflight_guard.release();
+                                break;
+                            }
+                        }
+                        inflight_guard.release();
+                    }
+                }));
+            }
+
+            struct JoinAbortGuard {
+                handles: Vec<tokio::task::JoinHandle<()>>,
+                abort_flag: Arc<AtomicBool>,
+                q_tx: tokio::sync::watch::Sender<u64>,
+                shared_file: Arc<std::fs::File>,
+                state_arc: Arc<std::sync::Mutex<PbfResumeState>>,
+                checkpoint_io_lock: Arc<std::sync::Mutex<()>>,
+                _extract_lock: Arc<PbfExtractFileLock>,
+                state_path: std::path::PathBuf,
+                armed: bool,
+            }
+            impl Drop for JoinAbortGuard {
+                fn drop(&mut self) {
+                    if self.armed {
+                        self.abort_flag.store(true, Ordering::Relaxed);
+                        self.q_tx.send_modify(|v| *v = v.wrapping_add(1));
+                        for h in &self.handles {
+                            h.abort();
+                        }
+                        if let Ok(_io_guard) = self.checkpoint_io_lock.lock()
+                            && let Ok(st) = self.state_arc.lock()
+                        {
+                            let _ = sync_and_save_resume_state(
+                                &self.shared_file,
+                                &self.state_path,
+                                &st,
+                            );
+                        }
+                    }
+                }
+            }
+
+            let mut join_guard = JoinAbortGuard {
+                handles,
+                abort_flag: abort_flag.clone(),
+                q_tx: q_tx.clone(),
+                shared_file: shared_file.clone(),
+                state_arc: state_arc.clone(),
+                checkpoint_io_lock: checkpoint_io_lock.clone(),
+                _extract_lock: extract_lock.clone(),
+                state_path: state_path.clone(),
+                armed: true,
+            };
+            // Retain all handles inside `join_guard` until every worker joins so dropping the
+            // parent future mid-await reliably aborts every remaining worker (P1-7).
+            for h in &mut join_guard.handles {
+                let _ = h.await;
+            }
+            join_guard.armed = false;
+            drop(join_guard);
+
+            // Always persist latest completed_chunks state before returning on cancel or error
+            if let Ok(st) = state_arc.lock() {
+                resume_state = st.clone();
+            }
+            let all_done = resume_state.completed_chunks.len() == num_chunks
+                && resume_state.completed_chunks.iter().all(|&b| b);
+
+            #[cfg(test)]
+            TEST_LAST_RAW_DL_TOTAL
+                .store(downloaded_total.load(Ordering::Relaxed), Ordering::SeqCst);
+
+            if range_fallback.load(Ordering::Relaxed) {
+                drop(shared_file);
+                // Fall back into an isolated `.stream.<rand>` temp file so any previously saved
+                // segmented `.part` progress is never destroyed on cancel/failure (P2-2).
+                let stream_tmp = make_stream_tmp_path();
+                let (c, r, s, lm, et) = download_single_stream(
+                    target,
+                    &resolved_url,
+                    &stream_tmp,
+                    extract_lock.clone(),
+                    remote_len,
+                    remote_last_modified,
+                    remote_etag,
+                    cancel,
+                    on_progress.clone(),
+                )
+                .await?;
+                (stream_tmp, c, r, s, lm, et)
+            } else {
+                if !all_done {
+                    let sp = state_path.clone();
+                    let snap = resume_state.clone();
+                    let io_lk = checkpoint_io_lock.clone();
+                    let f_final = shared_file.clone();
+                    let lock_final = extract_lock.clone();
+                    let cp_save = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+                        let _hold = lock_final;
+                        let _io_guard = io_lk
+                            .lock()
+                            .map_err(|_| std::io::Error::other("checkpoint lock poisoned"))?;
+                        sync_and_save_resume_state(&f_final, &sp, &snap)
+                    })
+                    .await;
+                    drop(shared_file);
+                    let cp_err = match cp_save {
+                        Ok(Ok(())) => None,
+                        Ok(Err(e)) => Some(e.to_string()),
+                        Err(e) => Some(e.to_string()),
+                    };
+                    if cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
+                        if let Some(ce) = cp_err {
+                            anyhow::bail!(
+                                "Download cancelled by user, but saving resume checkpoint failed: {ce}"
+                            );
+                        }
+                        anyhow::bail!(
+                            "Download paused/cancelled by user (progress saved for resume)"
+                        );
+                    }
+                    if let Ok(eguard) = first_err.lock()
+                        && let Some(ref msg) = *eguard
+                    {
+                        if let Some(ce) = cp_err {
+                            anyhow::bail!(
+                                "{msg} (additionally, saving resume checkpoint failed: {ce})"
+                            );
+                        }
+                        anyhow::bail!("{msg}");
+                    }
+                    if let Some(ce) = cp_err {
+                        anyhow::bail!(
+                            "Segmented .osm.pbf download did not complete and checkpoint save failed: {ce}"
+                        );
+                    }
+                    anyhow::bail!(
+                        "Segmented .osm.pbf download did not complete all chunks; click Download to resume"
+                    );
+                }
+                // Flush final `.part` data before releasing file handle for atomic finalization
+                let f_sync = shared_file.clone();
+                let lock_sync = extract_lock.clone();
+                tokio::task::spawn_blocking(move || {
+                    let _hold = lock_sync;
+                    f_sync.sync_data()
+                })
+                .await??;
+                drop(shared_file);
+                (
+                    part_path.clone(),
+                    total_bytes,
+                    initial_done,
+                    max_streams_observed.load(Ordering::Relaxed),
+                    remote_last_modified,
+                    strong_remote_etag,
+                )
+            }
+        } else {
+            let stream_tmp = make_stream_tmp_path();
+            let (c, r, s, lm, et) = download_single_stream(
+                target,
+                &resolved_url,
+                &stream_tmp,
+                extract_lock.clone(),
+                remote_len,
+                remote_last_modified,
+                remote_etag,
+                cancel,
+                on_progress.clone(),
+            )
+            .await?;
+            (stream_tmp, c, r, s, lm, et)
+        };
+
+    // Execute ALL shared-path finalization (atomic rename/rollback, backup removal, state/partial
+    // cleanup, and metadata publication) inside ONE lease-owning `spawn_blocking` closure so
+    // dropping the parent future can never let finalization outlive `extract_lock` (P1-1).
     let mut rand_bytes = [0u8; 8];
     let _ = getrandom::fill(&mut rand_bytes);
     let suffix = hex::encode(rand_bytes);
-    let part_path = dest_owned.join(format!("{canonical_stem}-latest.osm.pbf.part.{suffix}"));
+    let backup_path = dest_owned.join(format!("{}-latest.osm.pbf.old.{suffix}", target.stem));
+    let meta_obj = PbfCacheMetadata {
+        url: target.url.to_string(),
+        last_modified: final_last_modified.clone(),
+        etag: final_etag,
+        bytes: copied,
+    };
+    let meta_json = serde_json::to_vec_pretty(&meta_obj).ok();
+    let lock_finalize = extract_lock.clone();
+    let out_finalize = out_path.clone();
+    let staging_finalize = staging_path.clone();
+    let part_finalize = part_path.clone();
+    let state_finalize = state_path.clone();
+    let meta_finalize = meta_path.clone();
+    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        let _hold = lock_finalize;
+        #[cfg(test)]
+        if TEST_BLOCK_FINALIZE_ARMED.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            TEST_BLOCK_FINALIZE_ENTERED.store(true, std::sync::atomic::Ordering::SeqCst);
+            while !TEST_BLOCK_FINALIZE_RELEASE.load(std::sync::atomic::Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        let had_existing = out_finalize.exists();
+        if had_existing {
+            std::fs::rename(&out_finalize, &backup_path)?;
+        }
+        if let Err(e) = std::fs::rename(&staging_finalize, &out_finalize) {
+            if had_existing {
+                let _ = std::fs::rename(&backup_path, &out_finalize);
+            }
+            return Err(e);
+        }
+        if had_existing {
+            let _ = remove_file_if_exists(&backup_path);
+        }
+        let _ = remove_file_if_exists(&state_finalize);
+        if staging_finalize != part_finalize {
+            // Single-stream succeeded: remove any now-obsolete segmented partial file
+            let _ = remove_file_if_exists(&part_finalize);
+        }
+        if let Some(bytes) = meta_json {
+            let _ = std::fs::write(&meta_finalize, bytes);
+        }
+        Ok(())
+    })
+    .await??;
+
+    on_progress(PbfDownloadProgress {
+        downloaded_bytes: copied,
+        total_bytes: Some(copied),
+        resumed_bytes,
+        speed_bps: 0.0,
+        eta_seconds: Some(0),
+        active_streams: 0,
+        target_streams: streams_used,
+    });
+
+    Ok(PbfDownloadResult {
+        path: out_path,
+        bytes: copied,
+        cached: false,
+        verified_online: true,
+        resumed_bytes,
+        streams_used,
+        last_modified: final_last_modified,
+        key: target.key,
+        label: target.label,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn download_single_stream(
+    target: DownloadTarget<'_>,
+    url: &str,
+    part_path: &Path,
+    extract_lock: std::sync::Arc<PbfExtractFileLock>,
+    remote_len: Option<u64>,
+    remote_last_modified: Option<String>,
+    remote_etag: Option<String>,
+    cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    on_progress: std::sync::Arc<dyn Fn(PbfDownloadProgress) + Send + Sync>,
+) -> Result<(u64, u64, usize, Option<String>, Option<String>)> {
+    use std::sync::atomic::Ordering;
+    use tokio::io::AsyncWriteExt;
+
+    struct PartCleanupGuard {
+        path: std::path::PathBuf,
+        _extract_lock: std::sync::Arc<PbfExtractFileLock>,
+        armed: bool,
+    }
+    impl Drop for PartCleanupGuard {
+        fn drop(&mut self) {
+            if self.armed {
+                let _ = std::fs::remove_file(&self.path);
+            }
+        }
+    }
+
     let mut part_guard = PartCleanupGuard {
-        path: part_path.clone(),
+        path: part_path.to_path_buf(),
+        _extract_lock: extract_lock,
         armed: true,
     };
 
-    // Large extracts (Europe / Planet) can take hours on residential connections; use connect + per-read stall timeouts
     let dl_client = reqwest::Client::builder()
-        .user_agent("WorldForge/0.13.0 (+https://github.com/legendary-cookie/worldforge)")
+        .user_agent("WorldForge/0.14.0 (+https://github.com/legendary-cookie/worldforge)")
+        .redirect(build_pbf_redirect_policy(target.require_https))
         .connect_timeout(std::time::Duration::from_secs(20))
         .read_timeout(std::time::Duration::from_secs(30))
         .build()?;
@@ -3136,13 +4934,16 @@ where
         }, if cancel.is_some() => {
             anyhow::bail!("Download cancelled by user");
         }
-        res = tokio::time::timeout(std::time::Duration::from_secs(30), dl_client.get(spec.url).send()) => {
+        res = tokio::time::timeout(std::time::Duration::from_secs(30), dl_client.get(url).send()) => {
             res.map_err(|_| anyhow::anyhow!("Timed out waiting for .osm.pbf response headers"))??.error_for_status()?
         }
     };
-    if resp.url().scheme() != "https" {
+    if target.require_https
+        && (resp.url().scheme() != "https"
+            || !is_trusted_pbf_redirect_host(resp.url().host_str().unwrap_or_default()))
+    {
         anyhow::bail!(
-            "Refusing non-HTTPS redirect target while downloading .osm.pbf: {}",
+            "Refusing untrusted redirect target while downloading .osm.pbf: {}",
             resp.url()
         );
     }
@@ -3167,11 +4968,20 @@ where
         .map(str::to_string)
         .or(remote_etag);
 
-    on_progress(0, expected_len);
-    let file = tokio::fs::File::create(&part_path).await?;
+    let mut meter = ThroughputMeter::new();
+    on_progress(PbfDownloadProgress {
+        downloaded_bytes: 0,
+        total_bytes: expected_len,
+        resumed_bytes: 0,
+        speed_bps: 0.0,
+        eta_seconds: None,
+        active_streams: 1,
+        target_streams: 1,
+    });
+
+    let file = tokio::fs::File::create(part_path).await?;
     let mut writer = tokio::io::BufWriter::with_capacity(256 * 1024, file);
     let mut copied: u64 = 0;
-    let mut last_report_bytes: u64 = 0;
     let mut last_report_at = std::time::Instant::now();
 
     loop {
@@ -3200,11 +5010,17 @@ where
             );
         }
         writer.write_all(&chunk).await?;
-        if copied.saturating_sub(last_report_bytes) >= 2 * 1024 * 1024
-            || last_report_at.elapsed() >= std::time::Duration::from_millis(450)
-        {
-            on_progress(copied, expected_len);
-            last_report_bytes = copied;
+        if last_report_at.elapsed() >= std::time::Duration::from_millis(400) {
+            let speed = meter.record_and_speed(copied);
+            on_progress(PbfDownloadProgress {
+                downloaded_bytes: copied,
+                total_bytes: expected_len,
+                resumed_bytes: 0,
+                speed_bps: speed,
+                eta_seconds: compute_eta_seconds(copied, expected_len, speed),
+                active_streams: 1,
+                target_streams: 1,
+            });
             last_report_at = std::time::Instant::now();
         }
     }
@@ -3219,44 +5035,8 @@ where
     {
         anyhow::bail!("Incomplete .osm.pbf download ({copied} of {exp} bytes); please retry");
     }
-
-    // Atomic replace that works cleanly on Windows even when overwriting an older cached extract
-    let backup_path = dest_owned.join(format!("{canonical_stem}-latest.osm.pbf.old.{suffix}"));
-    let had_existing = tokio::fs::try_exists(&out_path).await.unwrap_or(false);
-    if had_existing {
-        tokio::fs::rename(&out_path, &backup_path).await?;
-    }
-    if let Err(e) = tokio::fs::rename(&part_path, &out_path).await {
-        if had_existing {
-            let _ = tokio::fs::rename(&backup_path, &out_path).await;
-        }
-        return Err(e.into());
-    }
     part_guard.armed = false;
-    if had_existing {
-        let _ = tokio::fs::remove_file(&backup_path).await;
-    }
-
-    let meta_obj = PbfCacheMetadata {
-        url: spec.url.to_string(),
-        last_modified: final_last_modified.clone(),
-        etag: final_etag,
-        bytes: copied,
-    };
-    if let Ok(meta_json) = serde_json::to_vec_pretty(&meta_obj) {
-        let _ = tokio::fs::write(&meta_path, meta_json).await;
-    }
-    on_progress(copied, Some(copied));
-
-    Ok(PbfDownloadResult {
-        path: out_path,
-        bytes: copied,
-        cached: false,
-        verified_online: true,
-        last_modified: final_last_modified,
-        key: spec.key,
-        label: spec.label,
-    })
+    Ok((copied, 0, 1, final_last_modified, final_etag))
 }
 
 #[cfg(test)]
@@ -3687,5 +5467,1177 @@ mod tests {
                 "Supported code {code} missing URL"
             );
         }
+        assert_eq!(
+            resolve_auto_pbf_streams(
+                "https://planet.openstreetmap.org/pbf/planet-latest.osm.pbf",
+                Some("AmazonS3")
+            ),
+            24
+        );
+        assert_eq!(
+            resolve_auto_pbf_streams(
+                "https://download.geofabrik.de/europe/germany-latest.osm.pbf",
+                Some("nginx")
+            ),
+            4
+        );
+    }
+
+    #[tokio::test]
+    async fn segmented_pbf_downloader_supports_multistream_resume_and_429_backoff() {
+        use sha2::{Digest, Sha256};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Build deterministic 6 MiB payload (3 chunks of 2 MiB on 2 streams, 8 chunks of 768 KiB on 8 streams)
+        let payload_len = 6 * 1024 * 1024usize;
+        let payload: Arc<Vec<u8>> = Arc::new(
+            (0..payload_len)
+                .map(|i| ((i.wrapping_mul(31) ^ (i >> 7)) & 0xff) as u8)
+                .collect(),
+        );
+        let expected_sha = hex::encode(Sha256::digest(&*payload));
+        let max_allowed_inflight = Arc::new(AtomicUsize::new(64));
+        let cur_inflight = Arc::new(AtomicUsize::new(0));
+        let peak_inflight = Arc::new(AtomicUsize::new(0));
+        let throttle_429_hits = Arc::new(AtomicUsize::new(0));
+        let chunk_delay_ms = Arc::new(AtomicUsize::new(0));
+        let served_ranges = Arc::new(AtomicUsize::new(0));
+        let auto_cancel_flag: Arc<std::sync::Mutex<Option<Arc<AtomicBool>>>> =
+            Arc::new(std::sync::Mutex::new(None));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let srv_payload = payload.clone();
+        let srv_max = max_allowed_inflight.clone();
+        let srv_cur = cur_inflight.clone();
+        let srv_peak = peak_inflight.clone();
+        let srv_429 = throttle_429_hits.clone();
+        let srv_delay = chunk_delay_ms.clone();
+        let srv_served = served_ranges.clone();
+        let srv_cancel = auto_cancel_flag.clone();
+
+        let srv_handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let data = srv_payload.clone();
+                let max_c = srv_max.clone();
+                let cur_c = srv_cur.clone();
+                let peak_c = srv_peak.clone();
+                let hits_429 = srv_429.clone();
+                let delay_c = srv_delay.clone();
+                let served_c = srv_served.clone();
+                let cancel_slot = srv_cancel.clone();
+                tokio::spawn(async move {
+                    let mut req_buf = vec![0u8; 4096];
+                    let Ok(n) = sock.read(&mut req_buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    let req_str = String::from_utf8_lossy(&req_buf[..n]);
+                    let first_line = req_str.lines().next().unwrap_or("");
+                    let is_head = first_line.starts_with("HEAD ");
+                    let range_hdr = req_str.lines().find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        if k.eq_ignore_ascii_case("range") {
+                            Some(v.trim().to_string())
+                        } else {
+                            None
+                        }
+                    });
+                    if is_head {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nETag: \"mock-v1\"\r\nServer: AmazonS3\r\nConnection: close\r\n\r\n",
+                            data.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        return;
+                    }
+                    let active = cur_c.fetch_add(1, Ordering::SeqCst) + 1;
+                    let mut p = peak_c.load(Ordering::SeqCst);
+                    while active > p {
+                        match peak_c.compare_exchange(p, active, Ordering::SeqCst, Ordering::SeqCst)
+                        {
+                            Ok(_) => break,
+                            Err(v) => p = v,
+                        }
+                    }
+                    if active > max_c.load(Ordering::SeqCst) {
+                        hits_429.fetch_add(1, Ordering::SeqCst);
+                        let resp = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        cur_c.fetch_sub(1, Ordering::SeqCst);
+                        return;
+                    }
+                    let dms = delay_c.load(Ordering::SeqCst) as u64;
+                    if dms > 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(dms)).await;
+                    }
+                    let req_num = served_c.fetch_add(1, Ordering::SeqCst) + 1;
+                    if req_num >= 3 {
+                        let maybe_flag = cancel_slot.lock().ok().and_then(|g| g.clone());
+                        if let Some(flag) = maybe_flag {
+                            // Let chunks 1 & 2 finish committing, then cancel chunk 3+ deterministically
+                            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+                            flag.store(true, Ordering::Relaxed);
+                            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                            cur_c.fetch_sub(1, Ordering::SeqCst);
+                            return;
+                        }
+                    }
+                    if let Some(rh) = range_hdr
+                        && let Some(spec) = rh.strip_prefix("bytes=")
+                        && let Some((s, e)) = spec.split_once('-')
+                        && let (Ok(start), Ok(end)) = (s.parse::<usize>(), e.parse::<usize>())
+                        && start <= end
+                        && end < data.len()
+                    {
+                        let slice = &data[start..=end];
+                        let hdr = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{end}/{}\r\nAccept-Ranges: bytes\r\nETag: \"mock-v1\"\r\nConnection: close\r\n\r\n",
+                            slice.len(),
+                            data.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(slice).await;
+                    } else {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: \"mock-v1\"\r\nConnection: close\r\n\r\n",
+                            data.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(&data).await;
+                    }
+                    cur_c.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+        });
+
+        let url = format!("http://{addr}/mock-latest.osm.pbf");
+        let tmp = tempfile::tempdir().unwrap();
+
+        // 1. Multi-stream parallel transfer (8 streams) -> byte-exact SHA-256
+        let res1 = download_pbf_target_with_progress(
+            DownloadTarget {
+                key: "MOCK1",
+                label: "Mock1",
+                url: &url,
+                stem: "mock1",
+                require_https: false,
+            },
+            tmp.path(),
+            false,
+            Some(8),
+            None,
+            Arc::new(|_| {}),
+        )
+        .await
+        .expect("8-stream segmented download must succeed");
+        assert_eq!(res1.bytes as usize, payload_len);
+        assert!(res1.streams_used >= 4);
+        let got1 = hex::encode(Sha256::digest(std::fs::read(&res1.path).unwrap()));
+        assert_eq!(got1, expected_sha);
+
+        // 2. Mid-download cancel preserves .part & .part.state.json, then resume finishes byte-exact!
+        //    6 MiB on 2 streams = 3 chunks of 2 MiB; mock server deterministically completes chunks 1 & 2
+        //    then triggers cancel on chunk 3!
+        served_ranges.store(0, Ordering::SeqCst);
+        let cancel = Arc::new(AtomicBool::new(false));
+        *auto_cancel_flag.lock().unwrap() = Some(cancel.clone());
+        let res_cancel = download_pbf_target_with_progress(
+            DownloadTarget {
+                key: "MOCK2",
+                label: "Mock2",
+                url: &url,
+                stem: "mock2",
+                require_https: false,
+            },
+            tmp.path(),
+            false,
+            Some(2),
+            Some(cancel),
+            Arc::new(|_| {}),
+        )
+        .await;
+        *auto_cancel_flag.lock().unwrap() = None;
+        assert!(res_cancel.is_err(), "Cancelled transfer must return Err");
+        assert!(
+            tmp.path().join("mock2-latest.osm.pbf.part").exists(),
+            "Partial .part file must be kept on pause/cancel for resume"
+        );
+        assert!(
+            tmp.path()
+                .join("mock2-latest.osm.pbf.part.state.json")
+                .exists(),
+            "Partial state bitmap must be saved on pause/cancel"
+        );
+
+        let res_resume = download_pbf_target_with_progress(
+            DownloadTarget {
+                key: "MOCK2",
+                label: "Mock2",
+                url: &url,
+                stem: "mock2",
+                require_https: false,
+            },
+            tmp.path(),
+            false,
+            Some(2),
+            None,
+            Arc::new(|_| {}),
+        )
+        .await
+        .expect("Resumed transfer must complete cleanly");
+        assert_eq!(res_resume.bytes as usize, payload_len);
+        assert!(
+            res_resume.resumed_bytes > 0,
+            "Resumed transfer must reuse completed chunks (>0 resumed_bytes)"
+        );
+        assert!(
+            !tmp.path()
+                .join("mock2-latest.osm.pbf.part.state.json")
+                .exists(),
+            "State file must be cleaned up after completion"
+        );
+        let got2 = hex::encode(Sha256::digest(std::fs::read(&res_resume.path).unwrap()));
+        assert_eq!(got2, expected_sha);
+
+        // 3. Adaptive 429 backoff: cap server at max 2 concurrent streams while requesting 8
+        max_allowed_inflight.store(2, Ordering::SeqCst);
+        chunk_delay_ms.store(15, Ordering::SeqCst);
+        let res_429 = download_pbf_target_with_progress(
+            DownloadTarget {
+                key: "MOCK3",
+                label: "Mock3",
+                url: &url,
+                stem: "mock3",
+                require_https: false,
+            },
+            tmp.path(),
+            false,
+            Some(8),
+            None,
+            Arc::new(|_| {}),
+        )
+        .await
+        .expect("Downloader must adaptively step down on 429 and complete cleanly");
+        assert_eq!(res_429.bytes as usize, payload_len);
+        let got3 = hex::encode(Sha256::digest(std::fs::read(&res_429.path).unwrap()));
+        assert_eq!(got3, expected_sha);
+
+        srv_handle.abort();
+    }
+
+    #[test]
+    fn pbf_redirect_host_allowlist_and_invalidated_bitmap_before_truncate() {
+        assert!(is_trusted_pbf_redirect_host("download.geofabrik.de"));
+        assert!(is_trusted_pbf_redirect_host("planet.openstreetmap.org"));
+        assert!(is_trusted_pbf_redirect_host("planet.osm.org"));
+        assert!(is_trusted_pbf_redirect_host(
+            "osm-planet-eu-central-1.s3.amazonaws.com"
+        ));
+        assert!(!is_trusted_pbf_redirect_host("evil.example.com"));
+        assert!(!is_trusted_pbf_redirect_host("my-bucket.s3.amazonaws.com"));
+        assert!(!is_trusted_pbf_redirect_host("s3.amazonaws.com"));
+
+        // P1-4: Old state bitmap MUST be deleted BEFORE truncating/opening `.part`.
+        // Point `part_path` at a directory so opening `.part` fails deterministically,
+        // and verify `state_path` was already invalidated before the error returned!
+        let tmp = tempfile::tempdir().unwrap();
+        let part_as_dir = tmp.path().join("bad-latest.osm.pbf.part");
+        std::fs::create_dir_all(&part_as_dir).unwrap();
+        let state_path = tmp.path().join("bad-latest.osm.pbf.part.state.json");
+        std::fs::write(&state_path, r#"{"completed_chunks":[true,false]}"#).unwrap();
+        assert!(state_path.exists());
+        let err = reset_segmented_part_invalidating_state(&part_as_dir, &state_path, 1024 * 1024);
+        assert!(err.is_err(), "Opening directory as .part must fail");
+        assert!(
+            !state_path.exists(),
+            "Stale resume bitmap must be invalidated BEFORE attempting to truncate/open .part"
+        );
+
+        // P1-3 / Pass-3 P1-2: Strong vs weak ETag and RFC 9110 §8.8.2.2 strong-date comparison
+        assert!(is_strong_etag("\"abc123\""));
+        assert!(!is_strong_etag("W/\"abc123\""));
+        assert!(!is_strong_etag("w/\"abc123\""));
+        assert!(!is_strong_etag(""));
+        assert!(
+            !is_strong_last_modified(Some("Sat, 26 Dec 2026 00:00:00 GMT"), None),
+            "Missing Date header must NOT qualify Last-Modified as strong"
+        );
+        assert!(
+            !is_strong_last_modified(
+                Some("Sat, 26 Dec 2026 00:00:00 GMT"),
+                Some("not-a-valid-http-date")
+            ),
+            "Malformed Date header must NOT qualify Last-Modified as strong"
+        );
+        assert!(
+            !is_strong_last_modified(
+                Some("Sat, 32 Dec 2026 00:00:00 GMT"),
+                Some("Sat, 26 Dec 2026 01:00:00 GMT")
+            ),
+            "Malformed Last-Modified calendar day must NOT qualify"
+        );
+        assert!(
+            !is_strong_last_modified(
+                Some("Sat, 26 Dec 2026 00:05:00 GMT"),
+                Some("Sat, 26 Dec 2026 00:00:00 GMT")
+            ),
+            "Date earlier than Last-Modified must NOT qualify"
+        );
+        assert!(
+            !is_strong_last_modified(
+                Some("Sat, 26 Dec 2026 00:00:00 GMT"),
+                Some("Sat, 26 Dec 2026 00:00:00 GMT")
+            ),
+            "Date equal to Last-Modified must NOT qualify"
+        );
+        assert!(
+            !is_strong_last_modified(
+                Some("Sat, 26 Dec 2026 00:00:00 GMT"),
+                Some("Sat, 26 Dec 2026 00:00:30 GMT")
+            ),
+            "Date < 60s after Last-Modified must NOT qualify under RFC 9110 §8.8.2.2"
+        );
+        assert!(
+            !is_strong_last_modified(
+                Some("Sat, 26 Dec 2026 00:00:00 GMT"),
+                Some("Sat, 26 Dec 2026 00:+1:00 GMT")
+            ),
+            "Leading '+' sign in IMF-fixdate numeric field must be rejected"
+        );
+        assert!(
+            !is_strong_last_modified(
+                Some("Sat, 26 Dec 2026 00:00:00 GMT"),
+                Some("Sat, 26  Dec 2026 00:05:00 GMT")
+            ),
+            "Extra ASCII spaces violating IMF-fixdate grammar must be rejected"
+        );
+        assert!(
+            !is_strong_last_modified(
+                Some("Sat, 26 Dec 2026 00:00:00 GMT"),
+                Some("Sat, 26\tDec 2026 00:05:00 GMT")
+            ),
+            "Tab separators violating IMF-fixdate grammar must be rejected"
+        );
+        assert!(
+            !is_strong_last_modified(
+                Some("Sat, 26 Dec 2026 00:00:00 GMT"),
+                Some("Sun, 26 Dec 2026 00:05:00 GMT")
+            ),
+            "Inconsistent weekday name in IMF-fixdate must be rejected"
+        );
+        assert!(
+            is_strong_last_modified(
+                Some("Sat, 26 Dec 2026 00:00:00 GMT"),
+                Some("Sat, 26 Dec 2026 00:01:00 GMT")
+            ),
+            "Date >= 60s after Last-Modified qualifies as strong validator"
+        );
+
+        // P2-1 / P2-3: Backup recovery restores valid `.bak.*` checkpoint if Windows crashed mid-rename,
+        // and propagates I/O failure WITHOUT deleting `.bak.*` when target cannot be read/recovered!
+        let bak_dir = tempfile::tempdir().unwrap();
+        let bak_path = bak_dir
+            .path()
+            .join("rec-latest.osm.pbf.part.state.json.bak.deadbeef");
+        let rec_state = PbfResumeState {
+            url: "https://download.geofabrik.de/europe/rec-latest.osm.pbf".to_string(),
+            etag: Some("\"v1\"".to_string()),
+            last_modified: None,
+            total_bytes: 4 * 1024 * 1024,
+            chunk_size: 2 * 1024 * 1024,
+            completed_chunks: vec![true, false],
+        };
+        std::fs::write(&bak_path, serde_json::to_vec(&rec_state).unwrap()).unwrap();
+        assert!(recover_resume_state_backup_if_needed(bak_dir.path(), "rec").unwrap());
+        let restored_path = bak_dir.path().join("rec-latest.osm.pbf.part.state.json");
+        assert!(restored_path.exists());
+        assert!(!bak_path.exists());
+
+        // Failed recovery: unreadable backup (directory with `.bak.` prefix) propagates Err and preserves other `.bak.` files!
+        let fail_dir = tempfile::tempdir().unwrap();
+        let bad_bak = fail_dir
+            .path()
+            .join("failrec-latest.osm.pbf.part.state.json.bak.0001");
+        std::fs::create_dir_all(&bad_bak).unwrap();
+        let good_bak = fail_dir
+            .path()
+            .join("failrec-latest.osm.pbf.part.state.json.bak.0002");
+        std::fs::write(&good_bak, serde_json::to_vec(&rec_state).unwrap()).unwrap();
+        assert!(
+            recover_resume_state_backup_if_needed(fail_dir.path(), "failrec").is_err(),
+            "I/O failure reading backup must propagate Err instead of being swallowed"
+        );
+        assert!(
+            good_bak.exists(),
+            "Recoverable backup must remain untouched when recovery errors"
+        );
+    }
+
+    #[tokio::test]
+    async fn segmented_pbf_edge_cases_validators_content_range_late_429_write_rollback_locks_and_drop()
+     {
+        use sha2::{Digest, Sha256};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 4 MiB payload -> 2 chunks of 2 MiB on 2 streams
+        let payload_len = 4 * 1024 * 1024usize;
+        let payload: Arc<Vec<u8>> = Arc::new(
+            (0..payload_len)
+                .map(|i| ((i.wrapping_mul(17) ^ (i >> 5)) & 0xff) as u8)
+                .collect(),
+        );
+        let expected_sha = hex::encode(Sha256::digest(&*payload));
+
+        #[derive(Clone, Copy)]
+        enum MockMode {
+            NoValidators,
+            WeakEtagOnly,
+            LastModifiedMissingDate,
+            LastModifiedEarlierDate,
+            LastModifiedValidStrongDate,
+            OmitChunkEtag,
+            RotateEtagOnSecondChunk,
+            WrongContentRangeTotal,
+            Late429AfterWorker0Drains,
+            RedirectToUntrustedHost,
+            Normal,
+        }
+
+        let mode = Arc::new(std::sync::Mutex::new(MockMode::Normal));
+        let req_count = Arc::new(AtomicUsize::new(0));
+        let saw_if_range = Arc::new(AtomicBool::new(false));
+        let mid_stream_cancel: Arc<std::sync::Mutex<Option<Arc<AtomicBool>>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let late429_wait_baseline = Arc::new(AtomicUsize::new(0));
+        let t_429_issued: Arc<std::sync::Mutex<Option<std::time::Instant>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let t_429_retried: Arc<std::sync::Mutex<Option<std::time::Instant>>> =
+            Arc::new(std::sync::Mutex::new(None));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let srv_payload = payload.clone();
+        let srv_mode = mode.clone();
+        let srv_reqs = req_count.clone();
+        let srv_if_range = saw_if_range.clone();
+        let srv_mid_cancel = mid_stream_cancel.clone();
+        let srv_wait_base = late429_wait_baseline.clone();
+        let srv_t429_issued = t_429_issued.clone();
+        let srv_t429_retried = t_429_retried.clone();
+
+        let srv_handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let data = srv_payload.clone();
+                let m = *srv_mode.lock().unwrap();
+                let reqs = srv_reqs.clone();
+                let ifr = srv_if_range.clone();
+                let mc = srv_mid_cancel.clone();
+                let wb = srv_wait_base.clone();
+                let t_iss = srv_t429_issued.clone();
+                let t_ret = srv_t429_retried.clone();
+                tokio::spawn(async move {
+                    let mut req_buf = vec![0u8; 4096];
+                    let Ok(n) = sock.read(&mut req_buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    let req_str = String::from_utf8_lossy(&req_buf[..n]);
+                    let first_line = req_str.lines().next().unwrap_or("");
+                    let is_head = first_line.starts_with("HEAD ");
+                    let range_hdr = req_str.lines().find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        if k.eq_ignore_ascii_case("range") {
+                            Some(v.trim().to_string())
+                        } else {
+                            None
+                        }
+                    });
+                    if req_str.lines().any(|l| {
+                        l.split_once(':')
+                            .is_some_and(|(k, _)| k.eq_ignore_ascii_case("if-range"))
+                    }) {
+                        ifr.store(true, Ordering::SeqCst);
+                    }
+
+                    if matches!(m, MockMode::RedirectToUntrustedHost) {
+                        let resp = "HTTP/1.1 302 Found\r\nLocation: http://evil.example.com/fake.osm.pbf\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        return;
+                    }
+
+                    if is_head {
+                        let hdr = match m {
+                            MockMode::NoValidators => format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                                data.len()
+                            ),
+                            MockMode::WeakEtagOnly => format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nETag: W/\"weak-v1\"\r\nLast-Modified: Sat, 26 Dec 2026 00:00:00 GMT\r\nDate: Sat, 26 Dec 2026 01:00:00 GMT\r\nConnection: close\r\n\r\n",
+                                data.len()
+                            ),
+                            MockMode::LastModifiedMissingDate => format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nLast-Modified: Sat, 26 Dec 2026 00:00:00 GMT\r\nConnection: close\r\n\r\n",
+                                data.len()
+                            ),
+                            MockMode::LastModifiedEarlierDate => format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nLast-Modified: Sat, 26 Dec 2026 01:00:00 GMT\r\nDate: Sat, 26 Dec 2026 00:00:00 GMT\r\nConnection: close\r\n\r\n",
+                                data.len()
+                            ),
+                            MockMode::LastModifiedValidStrongDate => format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nLast-Modified: Sat, 26 Dec 2026 00:00:00 GMT\r\nDate: Sat, 26 Dec 2026 01:00:00 GMT\r\nConnection: close\r\n\r\n",
+                                data.len()
+                            ),
+                            _ => format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nETag: \"edge-v1\"\r\nLast-Modified: Sat, 26 Dec 2026 00:00:00 GMT\r\nDate: Sat, 26 Dec 2026 01:00:00 GMT\r\nConnection: close\r\n\r\n",
+                                data.len()
+                            ),
+                        };
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        return;
+                    }
+
+                    let rnum = reqs.fetch_add(1, Ordering::SeqCst) + 1;
+                    if let Some(rh) = range_hdr
+                        && let Some(spec) = rh.strip_prefix("bytes=")
+                        && let Some((s, e)) = spec.split_once('-')
+                        && let (Ok(start), Ok(end)) = (s.parse::<usize>(), e.parse::<usize>())
+                        && start <= end
+                        && end < data.len()
+                    {
+                        match m {
+                            MockMode::LastModifiedValidStrongDate => {
+                                let slice = &data[start..=end];
+                                let hdr = format!(
+                                    "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{end}/{}\r\nLast-Modified: Sat, 26 Dec 2026 00:00:00 GMT\r\nDate: Sat, 26 Dec 2026 01:00:00 GMT\r\nConnection: close\r\n\r\n",
+                                    slice.len(),
+                                    data.len()
+                                );
+                                let _ = sock.write_all(hdr.as_bytes()).await;
+                                let _ = sock.write_all(slice).await;
+                            }
+                            MockMode::OmitChunkEtag => {
+                                let slice = &data[start..=end];
+                                let hdr = format!(
+                                    "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{end}/{}\r\nLast-Modified: Sat, 26 Dec 2026 00:00:00 GMT\r\nConnection: close\r\n\r\n",
+                                    slice.len(),
+                                    data.len()
+                                );
+                                let _ = sock.write_all(hdr.as_bytes()).await;
+                                let _ = sock.write_all(slice).await;
+                            }
+                            MockMode::RotateEtagOnSecondChunk => {
+                                let etag = if rnum >= 2 {
+                                    "\"edge-v2\""
+                                } else {
+                                    "\"edge-v1\""
+                                };
+                                let slice = &data[start..=end];
+                                let hdr = format!(
+                                    "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{end}/{}\r\nETag: {etag}\r\nLast-Modified: Sat, 26 Dec 2026 00:00:00 GMT\r\nConnection: close\r\n\r\n",
+                                    slice.len(),
+                                    data.len()
+                                );
+                                let _ = sock.write_all(hdr.as_bytes()).await;
+                                let _ = sock.write_all(slice).await;
+                            }
+                            MockMode::WrongContentRangeTotal => {
+                                let slice = &data[start..=end];
+                                let hdr = format!(
+                                    "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{end}/{}\r\nETag: \"edge-v1\"\r\nLast-Modified: Sat, 26 Dec 2026 00:00:00 GMT\r\nConnection: close\r\n\r\n",
+                                    slice.len(),
+                                    data.len() + 4096
+                                );
+                                let _ = sock.write_all(hdr.as_bytes()).await;
+                                let _ = sock.write_all(slice).await;
+                            }
+                            MockMode::Late429AfterWorker0Drains => {
+                                // Chunk 0 completes immediately; chunk 1 waits deterministically until
+                                // worker 0 specifically enters empty-queue wait (TEST_WORKER0_EMPTY_QUEUE_WAITS > base)
+                                // BEFORE issuing 429 with Retry-After: 1, then timestamps 429 issuance vs retry receipt!
+                                if start == 0 {
+                                    let slice = &data[start..=end];
+                                    let hdr = format!(
+                                        "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{end}/{}\r\nETag: \"edge-v1\"\r\nLast-Modified: Sat, 26 Dec 2026 00:00:00 GMT\r\nConnection: close\r\n\r\n",
+                                        slice.len(),
+                                        data.len()
+                                    );
+                                    let _ = sock.write_all(hdr.as_bytes()).await;
+                                    let _ = sock.write_all(slice).await;
+                                } else if rnum <= 2 {
+                                    let base = wb.load(Ordering::SeqCst);
+                                    for _ in 0..200 {
+                                        if TEST_WORKER0_EMPTY_QUEUE_WAITS.load(Ordering::SeqCst)
+                                            > base
+                                        {
+                                            break;
+                                        }
+                                        tokio::time::sleep(std::time::Duration::from_millis(5))
+                                            .await;
+                                    }
+                                    let resp = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                                    let _ = sock.write_all(resp.as_bytes()).await;
+                                    let _ = sock.flush().await;
+                                    *t_iss.lock().unwrap() = Some(std::time::Instant::now());
+                                } else {
+                                    *t_ret.lock().unwrap() = Some(std::time::Instant::now());
+                                    let slice = &data[start..=end];
+                                    let hdr = format!(
+                                        "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{end}/{}\r\nETag: \"edge-v1\"\r\nLast-Modified: Sat, 26 Dec 2026 00:00:00 GMT\r\nConnection: close\r\n\r\n",
+                                        slice.len(),
+                                        data.len()
+                                    );
+                                    let _ = sock.write_all(hdr.as_bytes()).await;
+                                    let _ = sock.write_all(slice).await;
+                                }
+                            }
+                            MockMode::Normal
+                            | MockMode::NoValidators
+                            | MockMode::WeakEtagOnly
+                            | MockMode::LastModifiedMissingDate
+                            | MockMode::LastModifiedEarlierDate
+                            | MockMode::RedirectToUntrustedHost => {
+                                let slice = &data[start..=end];
+                                let hdr = format!(
+                                    "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{end}/{}\r\nETag: \"edge-v1\"\r\nLast-Modified: Sat, 26 Dec 2026 00:00:00 GMT\r\nConnection: close\r\n\r\n",
+                                    slice.len(),
+                                    data.len()
+                                );
+                                let _ = sock.write_all(hdr.as_bytes()).await;
+                                let _ = sock.write_all(slice).await;
+                            }
+                        }
+                    } else {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            data.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let maybe_cancel = mc.lock().ok().and_then(|g| g.clone());
+                        if let Some(flag) = maybe_cancel {
+                            // Stream first 64 KiB so download_single_stream actually creates & writes
+                            // its `.stream.<rand>` temp file, then trigger mid-body cancel (P2-2)!
+                            let _ = sock.write_all(&data[..65_536]).await;
+                            let _ = sock.flush().await;
+                            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+                            flag.store(true, Ordering::Relaxed);
+                            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                        } else {
+                            let _ = sock.write_all(&data).await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let url = format!("http://{addr}/edge-latest.osm.pbf");
+        let tmp = tempfile::tempdir().unwrap();
+
+        // 1. P1-3 & P2-2: Missing validators -> falls back to single-stream into `.stream.<rand>`;
+        //    cancelling MID-BODY deletes `.stream.<rand>` while preserving pre-existing `.part`!
+        *mode.lock().unwrap() = MockMode::NoValidators;
+        let sentinel_part = tmp.path().join("noval-latest.osm.pbf.part");
+        std::fs::write(&sentinel_part, b"saved-segmented-partial").unwrap();
+        let cancel_mid = Arc::new(AtomicBool::new(false));
+        *mid_stream_cancel.lock().unwrap() = Some(cancel_mid.clone());
+        let cancel_err = download_pbf_target_with_progress(
+            DownloadTarget {
+                key: "NOVAL",
+                label: "NoVal",
+                url: &url,
+                stem: "noval",
+                require_https: false,
+            },
+            tmp.path(),
+            false,
+            Some(4),
+            Some(cancel_mid),
+            Arc::new(|_| {}),
+        )
+        .await
+        .expect_err("Mid-body cancelled single-stream fallback must fail");
+        *mid_stream_cancel.lock().unwrap() = None;
+        assert!(cancel_err.to_string().contains("cancelled"));
+        assert_eq!(
+            std::fs::read(&sentinel_part).unwrap(),
+            b"saved-segmented-partial",
+            "Mid-body cancelled single-stream fallback must NOT destroy existing segmented .part file"
+        );
+        let leaked_streams = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".stream."))
+            .count();
+        assert_eq!(
+            leaked_streams, 0,
+            "Cancelled single-stream must clean up its isolated .stream.<rand> file"
+        );
+        let res_noval = download_pbf_target_with_progress(
+            DownloadTarget {
+                key: "NOVAL",
+                label: "NoVal",
+                url: &url,
+                stem: "noval",
+                require_https: false,
+            },
+            tmp.path(),
+            false,
+            Some(4),
+            None,
+            Arc::new(|_| {}),
+        )
+        .await
+        .expect("Missing validators must fall back cleanly to single-stream");
+        assert_eq!(res_noval.streams_used, 1);
+        assert!(
+            !sentinel_part.exists(),
+            "Obsolete segmented .part should be cleaned up once single-stream succeeds"
+        );
+        assert_eq!(
+            hex::encode(Sha256::digest(std::fs::read(&res_noval.path).unwrap())),
+            expected_sha
+        );
+
+        // 1b. P1-3 / Pass-3 P1-2: Weak ETag, Last-Modified missing Date, and Date < Last-Modified
+        //     all fall back cleanly to single-stream; valid Date >= Last-Modified + 60s uses segmented mode!
+        *mode.lock().unwrap() = MockMode::WeakEtagOnly;
+        let res_weak = download_pbf_target_with_progress(
+            DownloadTarget {
+                key: "WEAK",
+                label: "Weak",
+                url: &url,
+                stem: "weak",
+                require_https: false,
+            },
+            tmp.path(),
+            false,
+            Some(4),
+            None,
+            Arc::new(|_| {}),
+        )
+        .await
+        .expect("Weak ETag must safely fall back to single-stream");
+        assert_eq!(res_weak.streams_used, 1);
+
+        *mode.lock().unwrap() = MockMode::LastModifiedMissingDate;
+        let res_lm_nodate = download_pbf_target_with_progress(
+            DownloadTarget {
+                key: "LMND",
+                label: "LmNd",
+                url: &url,
+                stem: "lmnd",
+                require_https: false,
+            },
+            tmp.path(),
+            false,
+            Some(4),
+            None,
+            Arc::new(|_| {}),
+        )
+        .await
+        .expect("Last-Modified without Date must safely fall back to single-stream");
+        assert_eq!(res_lm_nodate.streams_used, 1);
+
+        *mode.lock().unwrap() = MockMode::LastModifiedEarlierDate;
+        let res_lm_early = download_pbf_target_with_progress(
+            DownloadTarget {
+                key: "LMEARLY",
+                label: "LmEarly",
+                url: &url,
+                stem: "lmearly",
+                require_https: false,
+            },
+            tmp.path(),
+            false,
+            Some(4),
+            None,
+            Arc::new(|_| {}),
+        )
+        .await
+        .expect("Date earlier than Last-Modified must safely fall back to single-stream");
+        assert_eq!(res_lm_early.streams_used, 1);
+
+        *mode.lock().unwrap() = MockMode::LastModifiedValidStrongDate;
+        let res_lm_strong = download_pbf_target_with_progress(
+            DownloadTarget {
+                key: "LMOK",
+                label: "LmOk",
+                url: &url,
+                stem: "lmok",
+                require_https: false,
+            },
+            tmp.path(),
+            false,
+            Some(2),
+            None,
+            Arc::new(|_| {}),
+        )
+        .await
+        .expect("Valid Date >= Last-Modified + 60s must succeed in segmented mode");
+        assert_eq!(res_lm_strong.streams_used, 2);
+        assert_eq!(
+            hex::encode(Sha256::digest(std::fs::read(&res_lm_strong.path).unwrap())),
+            expected_sha
+        );
+
+        // 2. P1-3: Missing ETag on 206 chunk response MUST fail (never silently skip validator check)
+        *mode.lock().unwrap() = MockMode::OmitChunkEtag;
+        req_count.store(0, Ordering::SeqCst);
+        let err_omit = download_pbf_target_with_progress(
+            DownloadTarget {
+                key: "OMIT",
+                label: "Omit",
+                url: &url,
+                stem: "omit",
+                require_https: false,
+            },
+            tmp.path(),
+            false,
+            Some(2),
+            None,
+            Arc::new(|_| {}),
+        )
+        .await
+        .expect_err("Missing ETag on 206 chunk must abort");
+        assert!(
+            err_omit.to_string().contains("validator"),
+            "Expected validator error, got: {err_omit}"
+        );
+        assert!(
+            saw_if_range.load(Ordering::SeqCst),
+            "Segmented requests must send If-Range validator"
+        );
+
+        // 3. P1-3: Rotated ETag mid-download MUST abort
+        *mode.lock().unwrap() = MockMode::RotateEtagOnSecondChunk;
+        req_count.store(0, Ordering::SeqCst);
+        let err_rot = download_pbf_target_with_progress(
+            DownloadTarget {
+                key: "ROT",
+                label: "Rot",
+                url: &url,
+                stem: "rot",
+                require_https: false,
+            },
+            tmp.path(),
+            false,
+            Some(2),
+            None,
+            Arc::new(|_| {}),
+        )
+        .await
+        .expect_err("Rotated ETag mid-download must abort");
+        assert!(err_rot.to_string().contains("validator"));
+
+        // 4. P1-3: Wrong Content-Range total after `/` MUST abort
+        *mode.lock().unwrap() = MockMode::WrongContentRangeTotal;
+        req_count.store(0, Ordering::SeqCst);
+        let err_cr = download_pbf_target_with_progress(
+            DownloadTarget {
+                key: "CR",
+                label: "Cr",
+                url: &url,
+                stem: "cr",
+                require_https: false,
+            },
+            tmp.path(),
+            false,
+            Some(2),
+            None,
+            Arc::new(|_| {}),
+        )
+        .await
+        .expect_err("Mismatched Content-Range total must abort");
+        assert!(err_cr.to_string().contains("Content-Range"));
+
+        // 5. P1-2: Untrusted redirect host is rejected BEFORE following
+        *mode.lock().unwrap() = MockMode::RedirectToUntrustedHost;
+        let err_redir = download_pbf_target_with_progress(
+            DownloadTarget {
+                key: "REDIR",
+                label: "Redir",
+                url: &url,
+                stem: "redir",
+                require_https: false,
+            },
+            tmp.path(),
+            false,
+            Some(2),
+            None,
+            Arc::new(|_| {}),
+        )
+        .await
+        .expect_err("Untrusted redirect host must be rejected");
+        assert!(
+            err_redir.to_string().contains("untrusted redirect")
+                || err_redir.to_string().contains("error sending request")
+                || err_redir.to_string().contains("redirect"),
+            "Expected redirect refusal, got: {err_redir}"
+        );
+
+        // 6. P1-6 & Pass-3 P2-2: Synchronized late 429 AFTER worker 0 specifically enters empty-queue wait;
+        //    worker 1 retires AND surviving worker 0 honors global Retry-After: 1 measured strictly from
+        //    429 issuance to retry receipt!
+        *mode.lock().unwrap() = MockMode::Late429AfterWorker0Drains;
+        req_count.store(0, Ordering::SeqCst);
+        *t_429_issued.lock().unwrap() = None;
+        *t_429_retried.lock().unwrap() = None;
+        let wait_base = TEST_WORKER0_EMPTY_QUEUE_WAITS.load(Ordering::SeqCst);
+        late429_wait_baseline.store(wait_base, Ordering::SeqCst);
+        let res_late429 = download_pbf_target_with_progress(
+            DownloadTarget {
+                key: "LATE429",
+                label: "Late429",
+                url: &url,
+                stem: "late429",
+                require_https: false,
+            },
+            tmp.path(),
+            false,
+            Some(2),
+            None,
+            Arc::new(|_| {}),
+        )
+        .await
+        .expect("Worker 0 must wake up and consume requeued chunk after late 429");
+        assert!(
+            TEST_WORKER0_EMPTY_QUEUE_WAITS.load(Ordering::SeqCst) > wait_base,
+            "Worker 0 specifically must have entered empty-queue wait before chunk 1 returned 429"
+        );
+        let issued_at = t_429_issued
+            .lock()
+            .unwrap()
+            .expect("Mock server must have recorded 429 issuance timestamp");
+        let retried_at = t_429_retried
+            .lock()
+            .unwrap()
+            .expect("Mock server must have recorded retry receipt timestamp");
+        assert!(
+            retried_at.duration_since(issued_at) >= std::time::Duration::from_millis(850),
+            "Interval from 429 issuance to retry receipt must honor Retry-After: 1s (got {:?})",
+            retried_at.duration_since(issued_at)
+        );
+        assert_eq!(
+            hex::encode(Sha256::digest(std::fs::read(&res_late429.path).unwrap())),
+            expected_sha
+        );
+
+        // 7. P2-1: Positional write failure after mem::take rolls back exact internal byte count
+        //    verified against UNCLAMPED downloaded_total (exact == payload_len, zero drift!)
+        *mode.lock().unwrap() = MockMode::Normal;
+        req_count.store(0, Ordering::SeqCst);
+        TEST_FAIL_NEXT_WRITE_AT.store(true, Ordering::SeqCst);
+        TEST_LAST_RAW_DL_TOTAL.store(0, Ordering::SeqCst);
+        let res_write_retry = download_pbf_target_with_progress(
+            DownloadTarget {
+                key: "WFAIL",
+                label: "Wfail",
+                url: &url,
+                stem: "wfail",
+                require_https: false,
+            },
+            tmp.path(),
+            false,
+            Some(2),
+            None,
+            Arc::new(|_| {}),
+        )
+        .await
+        .expect("Single positional write failure must roll back accounting and succeed on retry");
+        assert_eq!(
+            TEST_LAST_RAW_DL_TOTAL.load(Ordering::SeqCst),
+            payload_len as u64,
+            "Unclamped internal downloaded_total must equal payload_len with zero upward drift"
+        );
+        assert_eq!(
+            hex::encode(Sha256::digest(
+                std::fs::read(&res_write_retry.path).unwrap()
+            )),
+            expected_sha
+        );
+
+        // 8. P1-5: Exclusive PbfExtractFileLock blocks concurrent download & discard with typed conflict error
+        let de_spec = geofabrik_spec_for_key("DE").unwrap();
+        let de_stem = pbf_canonical_stem(de_spec);
+        let held_lock = PbfExtractFileLock::try_acquire(tmp.path(), &de_stem).unwrap();
+        let discard_conflict = discard_pbf_partial(de_spec, tmp.path())
+            .expect_err("discard_pbf_partial must reject when extract lock is held");
+        assert!(is_pbf_lock_conflict_error(&discard_conflict));
+        let dl_conflict = download_pbf_target_with_progress(
+            DownloadTarget {
+                key: "DE",
+                label: "Germany",
+                url: &url,
+                stem: &de_stem,
+                require_https: false,
+            },
+            tmp.path(),
+            false,
+            Some(2),
+            None,
+            Arc::new(|_| {}),
+        )
+        .await
+        .expect_err("Concurrent download must reject when extract lock is held");
+        assert!(is_pbf_lock_conflict_error(&dl_conflict));
+        drop(held_lock);
+        discard_pbf_partial(de_spec, tmp.path())
+            .expect("discard_pbf_partial must succeed once lock is released");
+
+        // 9a. P1-5 & P1-7: Dropping parent download future WHILE a blocking positional write is in
+        //     flight MUST keep PbfExtractFileLock held until the blocking write exits!
+        *mode.lock().unwrap() = MockMode::Normal;
+        req_count.store(0, Ordering::SeqCst);
+        TEST_BLOCK_WRITE_ENTERED.store(false, Ordering::SeqCst);
+        TEST_BLOCK_WRITE_RELEASE.store(false, Ordering::SeqCst);
+        TEST_BLOCK_WRITE_ARMED.store(true, Ordering::SeqCst);
+        let dl_task = tokio::spawn({
+            let url_c = url.clone();
+            let dir_c = tmp.path().to_path_buf();
+            async move {
+                download_pbf_target_with_progress(
+                    DownloadTarget {
+                        key: "DROP1",
+                        label: "Drop1",
+                        url: &url_c,
+                        stem: "drop1",
+                        require_https: false,
+                    },
+                    &dir_c,
+                    false,
+                    Some(2),
+                    None,
+                    Arc::new(|_| {}),
+                )
+                .await
+            }
+        });
+        for _ in 0..200 {
+            if TEST_BLOCK_WRITE_ENTERED.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(TEST_BLOCK_WRITE_ENTERED.load(Ordering::SeqCst));
+        dl_task.abort();
+        let _ = dl_task.await;
+        assert!(
+            PbfExtractFileLock::try_acquire(tmp.path(), "drop1").is_err(),
+            "Exclusive lease must stay held while an in-flight blocking write_all_at is still executing"
+        );
+        TEST_BLOCK_WRITE_RELEASE.store(true, Ordering::SeqCst);
+        let mut released = false;
+        for _ in 0..100 {
+            if let Ok(lk) = PbfExtractFileLock::try_acquire(tmp.path(), "drop1") {
+                drop(lk);
+                released = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(released);
+        let res_after_drop = download_pbf_target_with_progress(
+            DownloadTarget {
+                key: "DROP1",
+                label: "Drop1",
+                url: &url,
+                stem: "drop1",
+                require_https: false,
+            },
+            tmp.path(),
+            false,
+            Some(2),
+            None,
+            Arc::new(|_| {}),
+        )
+        .await
+        .expect("Resume after dropped parent future must complete byte-exact");
+        assert_eq!(
+            hex::encode(Sha256::digest(std::fs::read(&res_after_drop.path).unwrap())),
+            expected_sha
+        );
+
+        // 9b. Pass-3 P1-1: Dropping parent future DURING finalization rename MUST ALSO keep
+        //     PbfExtractFileLock held until finalization finishes, then release cleanly with intact output!
+        *mode.lock().unwrap() = MockMode::Normal;
+        req_count.store(0, Ordering::SeqCst);
+        TEST_BLOCK_FINALIZE_ENTERED.store(false, Ordering::SeqCst);
+        TEST_BLOCK_FINALIZE_RELEASE.store(false, Ordering::SeqCst);
+        TEST_BLOCK_FINALIZE_ARMED.store(true, Ordering::SeqCst);
+        let fin_task = tokio::spawn({
+            let url_c = url.clone();
+            let dir_c = tmp.path().to_path_buf();
+            async move {
+                download_pbf_target_with_progress(
+                    DownloadTarget {
+                        key: "DROPFIN",
+                        label: "DropFin",
+                        url: &url_c,
+                        stem: "dropfin",
+                        require_https: false,
+                    },
+                    &dir_c,
+                    false,
+                    Some(2),
+                    None,
+                    Arc::new(|_| {}),
+                )
+                .await
+            }
+        });
+        for _ in 0..200 {
+            if TEST_BLOCK_FINALIZE_ENTERED.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            TEST_BLOCK_FINALIZE_ENTERED.load(Ordering::SeqCst),
+            "Finalization closure must have entered before parent drop"
+        );
+        fin_task.abort();
+        let _ = fin_task.await;
+        assert!(
+            PbfExtractFileLock::try_acquire(tmp.path(), "dropfin").is_err(),
+            "Exclusive lease must stay held while finalization rename is still executing"
+        );
+        TEST_BLOCK_FINALIZE_RELEASE.store(true, Ordering::SeqCst);
+        let mut fin_released = false;
+        for _ in 0..100 {
+            if let Ok(lk) = PbfExtractFileLock::try_acquire(tmp.path(), "dropfin") {
+                drop(lk);
+                fin_released = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            fin_released,
+            "Lease must release after finalization finishes"
+        );
+        let finalized_pbf = tmp.path().join("dropfin-latest.osm.pbf");
+        assert_eq!(
+            hex::encode(Sha256::digest(std::fs::read(&finalized_pbf).unwrap())),
+            expected_sha,
+            "Finalized .osm.pbf must be complete and byte-exact"
+        );
+
+        srv_handle.abort();
     }
 }

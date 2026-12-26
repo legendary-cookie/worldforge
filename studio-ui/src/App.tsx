@@ -33,6 +33,7 @@ import {
   X,
 } from "@phosphor-icons/react";
 import {
+  AppUpdateInfo,
   AtlasPlanSectorsResponse,
   AttributionEntry,
   DataPreset,
@@ -46,8 +47,10 @@ import {
   buildProject,
   cancelBuild,
   cancelGeofabrikDownload,
+  checkAppUpdate,
   createEts2Profile,
   deleteProject,
+  discardGeofabrikPartial,
   downloadGeofabrikPbf,
   exportHaulpackManifest,
   exportProject,
@@ -58,6 +61,7 @@ import {
   getProjectValidation,
   getSessionToken,
   getSupportedGeofabrikCountries,
+  installAppUpdate,
   installEts2Mod,
   launchEts2Editor,
   listPlugins,
@@ -100,9 +104,14 @@ import {
   formatBytes,
   formatCertificationLabel,
   formatCustomPlaceName,
+  formatEta,
+  formatEtaClock,
   formatScale,
+  formatTransferSpeed,
+  nextProgressLogDecision,
   parseValidationReport,
   parseWsMessage,
+  progressFrameMatchesActive,
   scaleAwareClickBbox,
   shortHash,
   slugify,
@@ -331,7 +340,22 @@ export default function App() {
   const [downloadingPbfKey, setDownloadingPbfKey] = useState<string | null>(null);
   const downloadingPbfKeyRef = useRef<string | null>(null);
   const [confirmLargePbfKey, setConfirmLargePbfKey] = useState<string | null>(null);
+  const [pbfStreams, setPbfStreams] = useState<number>(() => {
+    try {
+      const saved = Number(window.localStorage.getItem("wf-pbf-streams"));
+      if ([0, 4, 8, 16, 32, 64, 100].includes(saved)) return saved;
+    } catch {}
+    return 0; // 0 = Auto (24 streams on Planet/S3, 4 on Geofabrik)
+  });
   const pbfDownloadAbortRef = useRef<AbortController | null>(null);
+  const pbfCancelFallbackTimerRef = useRef<number | null>(null);
+  const [appUpdate, setAppUpdate] = useState<AppUpdateInfo | null>(null);
+  const [updatePanelOpen, setUpdatePanelOpen] = useState(false);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [updatingApp, setUpdatingApp] = useState(false);
+  const updatingAppRef = useRef(false);
+  const lastLoggedProgressKeyRef = useRef<string | null>(null);
+  const lastLoggedCompletedKeyRef = useRef<string | null>(null);
   const [plugins, setPlugins] = useState<PluginManifest[]>([]);
   const [selectedPlugin, setSelectedPlugin] = useState("gltf");
   const [dlcMode, setDlcMode] = useState("base");
@@ -362,7 +386,7 @@ export default function App() {
   const [statusLine, setStatusLine] = useState("WorldForge Studio ready.");
   const [logOpen, setLogOpen] = useState(false);
   const [activityLog, setActivityLog] = useState<LogEntry[]>([
-    { ts: formatNow(), message: "WorldForge Studio v0.13.0 ready." },
+    { ts: formatNow(), message: "WorldForge Studio v0.14.0 ready." },
   ]);
 
   const reportStatus = useCallback((message: string) => {
@@ -913,6 +937,9 @@ export default function App() {
     void refreshPbfCatalog();
 
     void refreshProjects();
+    void checkAppUpdate(false).then((info) => {
+      if (info) setAppUpdate(info);
+    });
 
     let ws: WebSocket | null = null;
     let disposed = false;
@@ -930,14 +957,35 @@ export default function App() {
         const raw = String(ev.data);
         if (raw === "connected") return;
         const parsed = parseWsMessage(raw);
-        if (
-          parsed.progress &&
-          (!parsed.progress.project_id ||
-            parsed.progress.project_id === activeBuildProjectIdRef.current ||
-            (parsed.progress.project_id === "pbf_download" &&
-              downloadingPbfKeyRef.current !== null))
-        ) {
+        if (parsed.progress) {
+          const pid = parsed.progress.project_id;
+          const matchesActive = progressFrameMatchesActive(
+            pid,
+            activeBuildProjectIdRef.current,
+            downloadingPbfKeyRef.current,
+            updatingAppRef.current
+          );
+          if (!matchesActive) {
+            return;
+          }
           setProgress(parsed.progress);
+          // Update status line live in place without spamming duplicate lines into Activity Log (P2-4)
+          setStatusLine(parsed.text);
+          const dec = nextProgressLogDecision(
+            lastLoggedProgressKeyRef.current,
+            lastLoggedCompletedKeyRef.current,
+            pid,
+            parsed.progress.stage,
+            parsed.progress.pct
+          );
+          lastLoggedProgressKeyRef.current = dec.nextStageKey;
+          lastLoggedCompletedKeyRef.current = dec.nextCompletedKey;
+          if (dec.shouldLog) {
+            setActivityLog((prev) =>
+              [{ ts: formatNow(), message: parsed.text }, ...prev].slice(0, LOG_RING_LIMIT)
+            );
+          }
+          return;
         }
         reportStatus(parsed.text);
       };
@@ -1805,6 +1853,93 @@ export default function App() {
     }
   };
 
+  const handleCheckAppUpdate = async (manual = true) => {
+    if (checkingUpdate) return;
+    setCheckingUpdate(true);
+    try {
+      const info = await checkAppUpdate(manual);
+      if (info) {
+        setAppUpdate(info);
+        if (info.update_available) {
+          setUpdatePanelOpen(true);
+          reportStatus(
+            `Update available: WorldForge Studio v${info.latest_version} (upgrades in-place, keeps all maps & .osm.pbf files).`
+          );
+        } else if (manual) {
+          if (info.check_error) {
+            reportStatus(`Update check skipped (${info.check_error}).`);
+          } else {
+            reportStatus(`WorldForge Studio v${info.current_version} is up to date.`);
+          }
+        }
+      }
+    } finally {
+      setCheckingUpdate(false);
+    }
+  };
+
+  const handleInstallAppUpdate = async () => {
+    if (updatingApp || busy) return;
+    lastLoggedProgressKeyRef.current = null;
+    lastLoggedCompletedKeyRef.current = null;
+    updatingAppRef.current = true;
+    setUpdatingApp(true);
+    setBusy(true);
+    setBusyLabel("Downloading verified update...");
+    try {
+      const res = await installAppUpdate();
+      if (res.launched) {
+        reportStatus(
+          `WorldForge Studio v${res.version} verified (SHA-256 OK) and installer launched — upgrades in-place without uninstalling.`
+        );
+      } else {
+        reportStatus(
+          `WorldForge Studio v${res.version} verified at ${res.installer_path} (SHA-256 OK).`
+        );
+      }
+      setUpdatePanelOpen(false);
+    } catch (err) {
+      reportStatus(`App update error: ${String(err)}`);
+    } finally {
+      updatingAppRef.current = false;
+      lastLoggedProgressKeyRef.current = null;
+      lastLoggedCompletedKeyRef.current = null;
+      setUpdatingApp(false);
+      setBusy(false);
+      setProgress((prev) => (prev?.project_id === "app_update" ? null : prev));
+    }
+  };
+
+  const handlePbfStreamsChange = (streams: number) => {
+    setPbfStreams(streams);
+    try {
+      window.localStorage.setItem("wf-pbf-streams", String(streams));
+    } catch {}
+  };
+
+  const handleCopyPbfUrl = async (url: string, label: string) => {
+    if (navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(url);
+        reportStatus(`Copied direct ${label} .osm.pbf URL (ready for IDM / FDM).`);
+      } catch {
+        reportStatus(`Direct URL: ${url}`);
+      }
+    } else {
+      reportStatus(`Direct URL: ${url}`);
+    }
+  };
+
+  const handleDiscardPartialPbf = async (extract: PbfCatalogEntry) => {
+    try {
+      const ev = await discardGeofabrikPartial(extract.key);
+      reportStatus(ev.message);
+      void refreshPbfCatalog();
+    } catch (err) {
+      reportStatus(`Discard partial error: ${String(err)}`);
+    }
+  };
+
   const handleDownloadGeofabrik = (
     targetExtract?: PbfCatalogEntry | null,
     forceRefresh = false
@@ -1814,10 +1949,12 @@ export default function App() {
     const label = extract?.label ?? selectedPlace.countryCode ?? "Region";
     if (!key) return;
 
-    // Guard accidental clicks on huge 10+ GB extracts (Europe 31 GB / Planet 78 GB) with a 2-click confirmation
+    const hasPartial = Boolean(extract?.partial_bytes && extract.partial_bytes > 0);
+    // Guard accidental clicks on huge 10+ GB extracts (Europe 31 GB / Planet 90 GB) unless resuming an already-started download
     if (
       extract &&
       extract.approx_mb >= 10_000 &&
+      !hasPartial &&
       confirmLargePbfKey !== extract.key
     ) {
       setConfirmLargePbfKey(extract.key);
@@ -1829,14 +1966,33 @@ export default function App() {
     }
 
     setConfirmLargePbfKey(null);
+    if (pbfCancelFallbackTimerRef.current !== null) {
+      window.clearTimeout(pbfCancelFallbackTimerRef.current);
+      pbfCancelFallbackTimerRef.current = null;
+    }
     pbfDownloadAbortRef.current?.abort();
     const controller = new AbortController();
     pbfDownloadAbortRef.current = controller;
     downloadingPbfKeyRef.current = key;
+    lastLoggedProgressKeyRef.current = null;
+    lastLoggedCompletedKeyRef.current = null;
     setDownloadingPbfKey(key);
     setBusy(true);
-    setBusyLabel(`Fetching latest ${label} .osm.pbf...`);
-    downloadGeofabrikPbf(key, forceRefresh, controller.signal)
+    const streamLabel =
+      pbfStreams > 0
+        ? `${pbfStreams} streams`
+        : `Auto (${extract?.recommended_streams ?? 8} streams)`;
+    setBusyLabel(
+      hasPartial
+        ? `Resuming ${label} .osm.pbf (${streamLabel})...`
+        : `Fetching latest ${label} .osm.pbf (${streamLabel})...`
+    );
+    downloadGeofabrikPbf(
+      key,
+      forceRefresh,
+      controller.signal,
+      pbfStreams > 0 ? pbfStreams : null
+    )
       .then((r) => {
         if (pbfDownloadAbortRef.current !== controller) return;
         setPbfPath(r.path);
@@ -1846,7 +2002,9 @@ export default function App() {
           ? r.verified_online === false
             ? "cached offline — freshness check unreachable"
             : "already up to date"
-          : "downloaded latest";
+          : r.resumed_bytes && r.resumed_bytes > 0
+            ? `resumed + finished (${r.streams_used ?? 1} streams)`
+            : `downloaded latest (${r.streams_used ?? 1} streams)`;
         const dateNote = r.last_modified ? ` · ${r.last_modified}` : "";
         reportStatus(
           `${r.label} .osm.pbf ready (${formatBytes(r.bytes)}, ${freshness}${dateNote})`
@@ -1854,17 +2012,31 @@ export default function App() {
         void refreshPbfCatalog();
       })
       .catch((err) => {
-        if (pbfDownloadAbortRef.current === controller && !controller.signal.aborted) {
-          reportStatus(`PBF download error: ${String(err)}`);
+        if (pbfDownloadAbortRef.current === controller) {
+          if (controller.signal.aborted) {
+            reportStatus("Download connection aborted locally.");
+          } else {
+            const msg = err instanceof Error ? err.message : String(err);
+            reportStatus(msg);
+          }
         }
+        void refreshPbfCatalog();
       })
       .finally(() => {
         if (pbfDownloadAbortRef.current === controller) {
+          if (pbfCancelFallbackTimerRef.current !== null) {
+            window.clearTimeout(pbfCancelFallbackTimerRef.current);
+            pbfCancelFallbackTimerRef.current = null;
+          }
           pbfDownloadAbortRef.current = null;
           downloadingPbfKeyRef.current = null;
+          lastLoggedProgressKeyRef.current = null;
+          lastLoggedCompletedKeyRef.current = null;
           setDownloadingPbfKey(null);
           setBusy(false);
-          setProgress((prev) => (prev?.project_id === "pbf_download" ? null : prev));
+          setProgress((prev) =>
+            prev?.project_id?.startsWith("pbf_download") ? null : prev
+          );
         }
       });
   };
@@ -1872,15 +2044,32 @@ export default function App() {
   const handleCancelGeofabrik = () => {
     const activeKey = downloadingPbfKeyRef.current ?? downloadingPbfKey;
     const activeCtrl = pbfDownloadAbortRef.current;
-    setBusyLabel("Cancelling .osm.pbf download...");
+    setBusyLabel("Stopping .osm.pbf download...");
     void cancelGeofabrikDownload(activeKey ?? undefined)
-      .catch(() => {})
-      .finally(() => {
-        if (activeCtrl && pbfDownloadAbortRef.current === activeCtrl) {
-          activeCtrl.abort();
+      .then((ev) => {
+        const count =
+          typeof ev.data?.cancelled_count === "number" ? ev.data.cancelled_count : 0;
+        if (count === 0) {
+          reportStatus(ev.message || "No active .osm.pbf download to cancel.");
+          return;
         }
+        // Let the original download request flush its checkpoint and return the authoritative
+        // backend status (saved for resume vs. non-resumable vs. checkpoint error) (P2-2).
+        // Only abort locally after a 10s fallback if the connection itself stalls.
+        if (activeCtrl && pbfDownloadAbortRef.current === activeCtrl) {
+          if (pbfCancelFallbackTimerRef.current !== null) {
+            window.clearTimeout(pbfCancelFallbackTimerRef.current);
+          }
+          pbfCancelFallbackTimerRef.current = window.setTimeout(() => {
+            if (pbfDownloadAbortRef.current === activeCtrl) {
+              activeCtrl.abort();
+            }
+          }, 10_000);
+        }
+      })
+      .catch((err) => {
+        reportStatus(`Cancel request error: ${err instanceof Error ? err.message : String(err)}`);
       });
-    reportStatus("Cancelling .osm.pbf download...");
   };
 
   const handleCopyLog = async () => {
@@ -1941,9 +2130,75 @@ export default function App() {
           </div>
           <div className="brand-title">
             <span className="brand-name">WorldForge</span>
-            <span className="brand-tag">v0.13.0</span>
+            <button
+              type="button"
+              className="brand-tag brand-tag-btn"
+              onClick={() => void handleCheckAppUpdate(true)}
+              disabled={checkingUpdate}
+              title="Click to check for WorldForge Studio updates (in-place upgrade — no uninstall needed)"
+            >
+              {checkingUpdate ? "Checking..." : "v0.14.0"}
+            </button>
+            {appUpdate?.update_available && appUpdate.latest_version && (
+              <button
+                type="button"
+                className="update-pill"
+                onClick={() => setUpdatePanelOpen((v) => !v)}
+                title={`WorldForge Studio v${appUpdate.latest_version} is available (1-click in-place update)`}
+              >
+                <DownloadSimple size={12} weight="bold" />
+                Update v{appUpdate.latest_version}
+              </button>
+            )}
           </div>
         </div>
+
+        {updatePanelOpen && appUpdate?.update_available && appUpdate.latest_version && (
+          <div className="update-popover" role="dialog" aria-label="WorldForge Studio Update">
+            <div className="update-popover-head">
+              <span>WorldForge Studio v{appUpdate.latest_version} available</span>
+              <button
+                type="button"
+                className="hud-close-btn"
+                onClick={() => setUpdatePanelOpen(false)}
+                aria-label="Close update notice"
+              >
+                <X size={13} />
+              </button>
+            </div>
+            <p className="pbf-guide-text">
+              Upgrades <strong>in-place</strong> right over v{appUpdate.current_version} (no uninstall needed). All saved projects and downloaded <code className="mono">.osm.pbf</code> files stay untouched.
+            </p>
+            <div className="pbf-guide-actions">
+              {appUpdate.in_place_supported && appUpdate.has_sha256 && (
+                <button
+                  type="button"
+                  className="btn primary compact btn-wrap"
+                  disabled={busy || updatingApp}
+                  onClick={() => void handleInstallAppUpdate()}
+                >
+                  {updatingApp ? (
+                    <SpinnerGap size={13} className="spin" />
+                  ) : (
+                    <DownloadSimple size={13} weight="bold" />
+                  )}
+                  {updatingApp
+                    ? "Downloading & Verifying..."
+                    : `1-Click Update (${appUpdate.asset_bytes ? formatBytes(appUpdate.asset_bytes) : "Installer"})`}
+                </button>
+              )}
+              <a
+                href={appUpdate.release_url}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="btn secondary compact"
+                style={{ textDecoration: "none" }}
+              >
+                Release Notes <ArrowSquareOut size={12} />
+              </a>
+            </div>
+          </div>
+        )}
 
         <button
           type="button"
@@ -2662,14 +2917,46 @@ export default function App() {
                           <span className="field-hint mono">
                             {recommendedPbfExtract.local_bytes
                               ? `Saved ${formatBytes(recommendedPbfExtract.local_bytes)}`
-                              : `~${formatBytes(recommendedPbfExtract.approx_mb * 1024 * 1024)}`}
+                              : recommendedPbfExtract.partial_bytes &&
+                                  recommendedPbfExtract.partial_total_bytes
+                                ? `Paused ${formatBytes(recommendedPbfExtract.partial_bytes)} / ${formatBytes(recommendedPbfExtract.partial_total_bytes)}`
+                                : `~${formatBytes(recommendedPbfExtract.approx_mb * 1024 * 1024)}`}
                           </span>
                         )}
                       </div>
                       <p className="pbf-guide-text">
                         A free daily OpenStreetMap file stored on your PC — unlocks fast unlimited{" "}
-                        {MAX_LIVE_OVERPASS_SECTORS + 1}–{MAX_SECTOR_BUDGET.toLocaleString()}-sector builds with zero Overpass caps. Clicking Download checks for today&apos;s latest snapshot automatically.
+                        {MAX_LIVE_OVERPASS_SECTORS + 1}–{MAX_SECTOR_BUDGET.toLocaleString()}-sector builds with zero Overpass caps. Multi-stream transfers support live speed/ETA and pause/resume.
                       </p>
+
+                      <div className="streams-row" aria-label="Parallel download streams">
+                        <span className="streams-label">
+                          Streams
+                          {pbfStreams === 0 && recommendedPbfExtract?.recommended_streams
+                            ? ` (Auto: ${recommendedPbfExtract.recommended_streams}×)`
+                            : ""}
+                        </span>
+                        <div className="streams-chips">
+                          {[0, 4, 8, 16, 32, 64, 100].map((n) => (
+                            <button
+                              key={n}
+                              type="button"
+                              disabled={busy}
+                              aria-pressed={pbfStreams === n}
+                              className={`stream-chip ${pbfStreams === n ? "active" : ""}`}
+                              title={
+                                n === 0
+                                  ? "Auto: 24 parallel streams on Planet S3/CDN, polite 4 on Geofabrik (adaptive 429 backoff)"
+                                  : `Use up to ${n} parallel HTTP Range streams (auto-throttles down on HTTP 429)`
+                              }
+                              onClick={() => handlePbfStreamsChange(n)}
+                            >
+                              {n === 0 ? "Auto" : `${n}`}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
                       {recommendedPbfExtract && (
                         <div className="pbf-guide-actions">
                           {downloadingPbfKey === recommendedPbfExtract.key ? (
@@ -2679,7 +2966,7 @@ export default function App() {
                               onClick={handleCancelGeofabrik}
                             >
                               <Stop size={13} weight="fill" />
-                              Cancel Download
+                              Pause &amp; Save
                             </button>
                           ) : (
                             <button
@@ -2691,11 +2978,27 @@ export default function App() {
                               <DownloadSimple size={14} weight="bold" />
                               {confirmLargePbfKey === recommendedPbfExtract.key
                                 ? `Confirm ${recommendedPbfExtract.label} (~${formatBytes(recommendedPbfExtract.approx_mb * 1024 * 1024)})`
-                                : recommendedPbfExtract.local_path
-                                  ? `Update Latest ${recommendedPbfExtract.label}`
-                                  : `1-Click Latest ${recommendedPbfExtract.label} (~${formatBytes(recommendedPbfExtract.approx_mb * 1024 * 1024)})`}
+                                : recommendedPbfExtract.partial_bytes &&
+                                    recommendedPbfExtract.partial_total_bytes
+                                  ? `Resume ${recommendedPbfExtract.label} (${Math.round((recommendedPbfExtract.partial_bytes / recommendedPbfExtract.partial_total_bytes) * 100)}%)`
+                                  : recommendedPbfExtract.local_path
+                                    ? `Update Latest ${recommendedPbfExtract.label}`
+                                    : `1-Click Latest ${recommendedPbfExtract.label} (~${formatBytes(recommendedPbfExtract.approx_mb * 1024 * 1024)})`}
                             </button>
                           )}
+                          {recommendedPbfExtract.partial_bytes &&
+                            downloadingPbfKey !== recommendedPbfExtract.key && (
+                              <button
+                                type="button"
+                                className="btn secondary compact"
+                                disabled={busy}
+                                title="Delete paused partial download and start fresh next time"
+                                onClick={() => void handleDiscardPartialPbf(recommendedPbfExtract)}
+                              >
+                                <Trash size={12} />
+                                Discard
+                              </button>
+                            )}
                           {recommendedPbfExtract.local_path &&
                             pbfPath !== recommendedPbfExtract.local_path && (
                               <button
@@ -2716,7 +3019,7 @@ export default function App() {
                           rel="noopener noreferrer"
                           className="pbf-ext-link"
                         >
-                          Geofabrik.de Extracts <ArrowSquareOut size={12} />
+                          Geofabrik.de <ArrowSquareOut size={12} />
                         </a>
                         <a
                           href="https://planet.openstreetmap.org/"
@@ -2724,8 +3027,24 @@ export default function App() {
                           rel="noopener noreferrer"
                           className="pbf-ext-link"
                         >
-                          Planet OSM (Full Earth) <ArrowSquareOut size={12} />
+                          Planet OSM <ArrowSquareOut size={12} />
                         </a>
+                        {recommendedPbfExtract && (
+                          <button
+                            type="button"
+                            className="pbf-ext-link pbf-copy-btn"
+                            title="Copy direct -latest.osm.pbf download URL for IDM / FDM"
+                            onClick={() =>
+                              void handleCopyPbfUrl(
+                                recommendedPbfExtract.url,
+                                recommendedPbfExtract.label
+                              )
+                            }
+                          >
+                            <Copy size={12} />
+                            Copy URL (IDM/FDM)
+                          </button>
+                        )}
                       </div>
                     </div>
                   </>
@@ -2750,7 +3069,7 @@ export default function App() {
                       onClick={handleCancelGeofabrik}
                     >
                       <Stop size={14} weight="fill" />
-                      Cancel Download
+                      Pause &amp; Save Download
                     </button>
                   ) : (
                     <button
@@ -2762,7 +3081,10 @@ export default function App() {
                       <DownloadSimple size={14} />
                       {confirmLargePbfKey === recommendedPbfExtract.key
                         ? `Confirm ${recommendedPbfExtract.label} (~${formatBytes(recommendedPbfExtract.approx_mb * 1024 * 1024)})`
-                        : `Download Latest ${recommendedPbfExtract.label} (~${formatBytes(recommendedPbfExtract.approx_mb * 1024 * 1024)})`}
+                        : recommendedPbfExtract.partial_bytes &&
+                            recommendedPbfExtract.partial_total_bytes
+                          ? `Resume ${recommendedPbfExtract.label} (${Math.round((recommendedPbfExtract.partial_bytes / recommendedPbfExtract.partial_total_bytes) * 100)}%)`
+                          : `Download Latest ${recommendedPbfExtract.label} (~${formatBytes(recommendedPbfExtract.approx_mb * 1024 * 1024)})`}
                     </button>
                   ))}
               </div>
@@ -3431,7 +3753,11 @@ export default function App() {
             <div className="progress-box">
               <div className="progress-head">
                 <span className="progress-stage">
-                  {progress?.stage ?? busyLabel}
+                  {progress?.stage === "pbf"
+                    ? "Downloading .osm.pbf"
+                    : progress?.stage === "update"
+                      ? "Updating Studio"
+                      : progress?.stage ?? busyLabel}
                 </span>
                 <span className="mono">
                   {progressPct !== null ? `${progressPct}%` : "…"}
@@ -3443,6 +3769,33 @@ export default function App() {
                   style={{ width: progressPct !== null ? `${progressPct}%` : "35%" }}
                 />
               </div>
+              {progress &&
+                (typeof progress.downloaded_bytes === "number" ||
+                  typeof progress.speed_bps === "number" ||
+                  typeof progress.eta_seconds === "number") && (
+                  <div className="progress-meta-row mono">
+                    <span>
+                      {typeof progress.downloaded_bytes === "number"
+                        ? progress.total_bytes
+                          ? `${formatBytes(progress.downloaded_bytes)} / ${formatBytes(progress.total_bytes)}`
+                          : formatBytes(progress.downloaded_bytes)
+                        : ""}
+                    </span>
+                    <span>
+                      {[
+                        formatTransferSpeed(progress.speed_bps),
+                        progress.active_streams && progress.active_streams > 0
+                          ? `${progress.active_streams}×`
+                          : "",
+                        typeof progress.eta_seconds === "number" && progress.eta_seconds > 0
+                          ? `ETA ${formatEta(progress.eta_seconds)} (${formatEtaClock(progress.eta_seconds)})`
+                          : "",
+                      ]
+                        .filter(Boolean)
+                        .join(" · ")}
+                    </span>
+                  </div>
+                )}
             </div>
           )}
 
@@ -3461,6 +3814,21 @@ export default function App() {
                   >
                     <Stop size={14} weight="fill" />
                     Cancel
+                  </button>
+                </div>
+              ) : downloadingPbfKey !== null ? (
+                <div className="btn-row-2">
+                  <button type="button" className="btn" disabled>
+                    <SpinnerGap size={15} className="spin" />
+                    Downloading...
+                  </button>
+                  <button
+                    type="button"
+                    className="btn danger"
+                    onClick={handleCancelGeofabrik}
+                  >
+                    <Stop size={14} weight="fill" />
+                    Pause
                   </button>
                 </div>
               ) : (

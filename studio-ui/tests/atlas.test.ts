@@ -823,3 +823,72 @@ test("v0.13.0 P1-1: all 242 bundled 50m countries plan across all scales at budg
   assert.equal(advLandAnchor.isExact, false);
   assert.equal(advLandAnchor.budgetExceeded, true);
 });
+
+test("v0.14.0: transfer speed, ETA clock, and extended multi-stream WS progress frames parse cleanly", async () => {
+  const { formatEta, formatEtaClock, formatTransferSpeed, parseWsMessage } = await import(
+    "../src/utils.ts"
+  );
+  assert.equal(formatTransferSpeed(142.8 * 1024 * 1024), "142.8 MB/s");
+  assert.equal(formatTransferSpeed(512 * 1024), "512 KB/s");
+  assert.equal(formatTransferSpeed(0), "");
+  assert.equal(formatEta(45), "45s");
+  assert.equal(formatEta(612), "10m 12s");
+  assert.equal(formatEta(3725), "1h 02m");
+  assert.equal(formatEta(Number.NaN), "");
+  const fixedNow = new Date(2026, 11, 26, 22, 10, 0).getTime();
+  assert.equal(formatEtaClock(600, fixedNow), "~22:20");
+
+  const parsed = parseWsMessage(
+    JSON.stringify({
+      type: "progress",
+      project_id: "pbf_download",
+      stage: "pbf",
+      current: 15,
+      total: 100,
+      pct: 15,
+      message: "Downloading latest Planet Earth: 13.5 GB / 89.94 GB (15.0%) · 142.8 MB/s · 24 streams · ETA 9m 15s",
+      downloaded_bytes: 14_500_000_000,
+      total_bytes: 96_568_245_666,
+      resumed_bytes: 0,
+      speed_bps: 149_736_652,
+      eta_seconds: 555,
+      active_streams: 24,
+      target_streams: 24,
+    })
+  );
+  assert.ok(parsed.progress);
+  assert.equal(parsed.progress.active_streams, 24);
+  assert.equal(parsed.progress.eta_seconds, 555);
+  assert.equal(parsed.progress.downloaded_bytes, 14_500_000_000);
+
+  // Per-extract progress isolation & consecutive transfer Activity Log lifecycle (P2-4 / Pass-2 P2)
+  const { nextProgressLogDecision, progressFrameMatchesActive } = await import("../src/utils.ts");
+  assert.equal(progressFrameMatchesActive("pbf_download:DE", null, "DE", false), true);
+  assert.equal(progressFrameMatchesActive("pbf_download:EARTH", null, "DE", false), false);
+  assert.equal(progressFrameMatchesActive("app_update", null, "DE", false), false);
+  assert.equal(progressFrameMatchesActive("app_update", null, null, true), true);
+
+  // Run 1: 0% -> 0% -> 50% -> 100% -> 100% logs ONLY start and first completion!
+  let sKey: string | null = null;
+  let cKey: string | null = null;
+  let logged = 0;
+  for (const pct of [0, 0, 15, 50, 100, 100]) {
+    const dec = nextProgressLogDecision(sKey, cKey, "pbf_download:DE", "pbf", pct);
+    sKey = dec.nextStageKey;
+    cKey = dec.nextCompletedKey;
+    if (dec.shouldLog) logged += 1;
+  }
+  assert.equal(logged, 2, "Single transfer must log only stage start and first 100% completion");
+
+  // Resetting refs between consecutive identical transfers guarantees Run 2 logs start + completion!
+  sKey = null;
+  cKey = null;
+  let loggedRun2 = 0;
+  for (const pct of [0, 42, 100]) {
+    const dec = nextProgressLogDecision(sKey, cKey, "pbf_download:DE", "pbf", pct);
+    sKey = dec.nextStageKey;
+    cKey = dec.nextCompletedKey;
+    if (dec.shouldLog) loggedRun2 += 1;
+  }
+  assert.equal(loggedRun2, 2, "Consecutive identical transfer must log fresh start and completion");
+});

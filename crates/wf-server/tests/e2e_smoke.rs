@@ -532,6 +532,14 @@ async fn auth_token_protects_post_and_ws_and_injects_meta() {
         .unwrap();
     assert_eq!(del_unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
 
+    // POST /api/app/update-install without token -> 401
+    let upd_unauth = client
+        .post(format!("http://{addr}/api/app/update-install"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(upd_unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+
     // preview-world.glb without token -> 401
     let world_unauth = client
         .get(format!("http://{addr}/api/projects/demo/preview-world.glb"))
@@ -1478,4 +1486,42 @@ async fn v0120_boundary_polygon_tiling_macro_scales_and_overpass_cap() {
         .await
         .unwrap();
     assert_eq!(cancel_all_res.status(), reqwest::StatusCode::OK);
+
+    // 10. v0.14.0: Catalog exposes recommended_streams (24 Planet S3, 4 Geofabrik),
+    //     discard-partial validates key cleanly, and /api/app/update-check returns current version
+    let earth_entry = catalog.iter().find(|e| e["key"] == "EARTH").unwrap();
+    let de_entry = catalog.iter().find(|e| e["key"] == "DE").unwrap();
+    assert_eq!(earth_entry["recommended_streams"], 24);
+    assert_eq!(de_entry["recommended_streams"], 4);
+
+    let bad_discard = client
+        .post(format!(
+            "http://{addr}/api/sources/geofabrik/discard-partial"
+        ))
+        .json(&serde_json::json!({ "country_code": "NO_SUCH_KEY" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_discard.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let ok_discard = client
+        .post(format!(
+            "http://{addr}/api/sources/geofabrik/discard-partial"
+        ))
+        .json(&serde_json::json!({ "country_code": "DE" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_discard.status(), reqwest::StatusCode::OK);
+
+    let upd_info: serde_json::Value = client
+        .get(format!("http://{addr}/api/app/update-check"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(upd_info["current_version"], env!("CARGO_PKG_VERSION"));
+    assert!(upd_info["in_place_supported"].is_boolean());
 }
