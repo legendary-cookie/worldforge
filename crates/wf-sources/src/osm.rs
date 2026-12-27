@@ -2756,7 +2756,7 @@ impl PagedSortedNodeStore {
                 .read_exact(&mut raw)
                 .map_err(|e| anyhow::anyhow!("Failed reading node spill page {page_idx}: {e}"))?;
             let mut entries = Vec::with_capacity(count);
-            for chunk in raw.chunks_exact(NodeEntry::RECORD_BYTES) {
+            for chunk in raw.as_chunks::<{ NodeEntry::RECORD_BYTES }>().0 {
                 entries.push(NodeEntry::read_le(chunk));
             }
             self.cache[slot] = Some((page_idx, entries));
@@ -4019,9 +4019,8 @@ impl<'a> IdSetCursor<'a> {
                 .map_err(|e| anyhow::anyhow!("Failed reading required-ID page {page_idx}: {e}"))?;
             self.cached_page.clear();
             self.cached_page.reserve(count);
-            for chunk in raw.chunks_exact(8) {
-                self.cached_page
-                    .push(i64::from_le_bytes(chunk.try_into().unwrap()));
+            for chunk in raw.as_chunks::<8>().0 {
+                self.cached_page.push(i64::from_le_bytes(*chunk));
             }
             self.cached_page_idx = Some(page_idx);
         }
@@ -4241,8 +4240,8 @@ impl SpillableMacroWayStore {
         use std::sync::atomic::Ordering;
         if !self.spilled {
             let mut seen = 0usize;
-            for prio in 0..3 {
-                for mw in self.in_mem_tiers[prio].drain(..) {
+            for tier in &mut self.in_mem_tiers {
+                for mw in tier.drain(..) {
                     seen += 1;
                     if seen.is_multiple_of(4096)
                         && cancel.is_some_and(|c| c.load(Ordering::Relaxed))
@@ -4255,8 +4254,8 @@ impl SpillableMacroWayStore {
             return Ok(());
         }
 
-        for prio in 0..3 {
-            if let Some(mut w) = self.tier_writers[prio].take() {
+        for writer_slot in &mut self.tier_writers {
+            if let Some(mut w) = writer_slot.take() {
                 w.flush()?;
             }
         }
@@ -4314,8 +4313,8 @@ impl SpillableMacroWayStore {
                 r.read_exact(&mut raw_refs)
                     .map_err(|e| anyhow::anyhow!("Truncated macro way spill refs: {e}"))?;
                 let mut refs = Vec::with_capacity(ref_count);
-                for ch in raw_refs.chunks_exact(8) {
-                    refs.push(i64::from_le_bytes(ch.try_into().unwrap()));
+                for ch in raw_refs.as_chunks::<8>().0 {
+                    refs.push(i64::from_le_bytes(*ch));
                 }
                 let was_pre_sampled = (flags & (1 << 0)) != 0;
                 let kind_tag = (flags >> 1) & 0x03;
