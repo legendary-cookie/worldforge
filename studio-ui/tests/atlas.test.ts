@@ -1220,3 +1220,271 @@ test("v0.15.0 Pass-1 fixes: catalog region focus clears saved project target & s
   });
   assert.ok(unverifiedWarn && unverifiedWarn.includes("Source coverage unverified"));
 });
+
+test("v0.16.0: Keep 1:19 quick-intent maps Earth/continent/country/bbox cleanly, leaves unmatched empty, and enforces full-coverage & safe auto-install batch rules", async () => {
+  const {
+    atlas19BatchProjectId,
+    computeAtlas19BatchSummary,
+    computeAtlas19BatchTileBudget,
+    resolveAtlas19QuickIntent,
+    shouldAutoInstallAtlas19Batch,
+    slugify,
+  } = await import("../src/utils.ts");
+  const sampleCatalog = [
+    {
+      slug: "eu_central",
+      name: "Central Europe & Alps",
+      continent: "Europe",
+      bbox: [45.8, 5.8, 55.1, 24.2] as [number, number, number, number],
+      country_codes: ["DE", "AT", "CH"],
+      pbf_key: "EUROPE",
+      pbf_cached: true,
+      pbf_source_key: "EARTH",
+      est_sectors_19: 168,
+      full_rect_sectors_19: 252,
+      est_archive_mb: 840,
+      built: false,
+    },
+    {
+      slug: "eu_west",
+      name: "Western Europe & British Isles",
+      continent: "Europe",
+      bbox: [41.3, -10.6, 60.9, 9.6] as [number, number, number, number],
+      country_codes: ["GB", "FR"],
+      pbf_key: "EUROPE",
+      pbf_cached: true,
+      pbf_source_key: "EARTH",
+      est_sectors_19: 210,
+      full_rect_sectors_19: 828,
+      est_archive_mb: 1050,
+      built: true,
+    },
+    {
+      slug: "as_korea_japan",
+      name: "Japan & Korean Peninsula",
+      continent: "Asia",
+      bbox: [30.2, 124.2, 45.6, 145.9] as [number, number, number, number],
+      country_codes: ["JP", "KR"],
+      pbf_key: "ASIA",
+      pbf_cached: false,
+      pbf_source_key: null,
+      est_sectors_19: 145,
+      full_rect_sectors_19: 598,
+      est_archive_mb: 980,
+      built: false,
+    },
+  ];
+
+  // 1. Earth -> All + selects unbuilt packs across Earth
+  const earthIntent = resolveAtlas19QuickIntent({
+    placeName: "Earth — Full Planet",
+    placeScope: "continent",
+    catalog: sampleCatalog,
+  });
+  assert.equal(earthIntent.continentFilter, "All");
+  assert.deepEqual(earthIntent.selectedSlugs, ["eu_central", "as_korea_japan"]);
+
+  // 2. Europe -> Europe filter + unbuilt European packs
+  const euIntent = resolveAtlas19QuickIntent({
+    placeName: "Europe",
+    placeScope: "continent",
+    catalog: sampleCatalog,
+  });
+  assert.equal(euIntent.continentFilter, "Europe");
+  assert.deepEqual(euIntent.selectedSlugs, ["eu_central"]);
+
+  // 3. Germany -> Europe filter + eu_central specifically
+  const deIntent = resolveAtlas19QuickIntent({
+    placeName: "Germany",
+    placeScope: "country",
+    countryCode: "DE",
+    parent: "Europe",
+    catalog: sampleCatalog,
+  });
+  assert.equal(deIntent.continentFilter, "Europe");
+  assert.deepEqual(deIntent.selectedSlugs, ["eu_central"]);
+
+  // 4. P2-07: Custom bbox overlaps Japan -> selects as_korea_japan; open ocean/Antarctica -> empty!
+  const jpBoxIntent = resolveAtlas19QuickIntent({
+    placeName: "Custom Tokyo Box",
+    placeScope: "custom",
+    placeBbox: [35.0, 139.0, 36.0, 140.0],
+    catalog: sampleCatalog,
+  });
+  assert.deepEqual(jpBoxIntent.selectedSlugs, ["as_korea_japan"]);
+
+  const oceanIntent = resolveAtlas19QuickIntent({
+    placeName: "South Pole Station",
+    placeScope: "custom",
+    placeBbox: [-85.0, -10.0, -80.0, 10.0],
+    catalog: sampleCatalog,
+  });
+  assert.deepEqual(oceanIntent.selectedSlugs, []);
+
+  // 5. P1-01: Batch tile budget MUST use exact projection-aware full rectangular sectors (NOT land-only or linear!)
+  assert.equal(computeAtlas19BatchTileBudget(sampleCatalog[0]), 252);
+  assert.equal(
+    computeAtlas19BatchTileBudget({
+      bbox: sampleCatalog[1].bbox,
+      est_sectors_19: 210,
+    }),
+    828
+  );
+
+  // 6. P1-09: Dedicated batch project ID never collides with manual catalog project ID
+  assert.notEqual(
+    atlas19BatchProjectId("eu_central"),
+    slugify("Central Europe & Alps", sampleCatalog[0].bbox)
+  );
+  assert.equal(atlas19BatchProjectId("eu_central"), "atlas19_batch_eu_central");
+
+  // 7. P2-04: Auto-install ONLY triggers when 100% of requested parts succeeded + fresh Core + not stopped/cancelled
+  assert.equal(
+    shouldAutoInstallAtlas19Batch({
+      autoInstall: true,
+      requestedCount: 3,
+      completed: 3,
+      failed: 0,
+      cancelled: false,
+      stoppedEarly: false,
+      coreFresh: true,
+    }),
+    true
+  );
+  assert.equal(
+    shouldAutoInstallAtlas19Batch({
+      autoInstall: true,
+      requestedCount: 3,
+      completed: 2,
+      failed: 1,
+      cancelled: false,
+      stoppedEarly: false,
+      coreFresh: true,
+    }),
+    false
+  );
+  assert.equal(
+    shouldAutoInstallAtlas19Batch({
+      autoInstall: true,
+      requestedCount: 3,
+      completed: 1,
+      failed: 0,
+      cancelled: false,
+      stoppedEarly: true,
+      coreFresh: true,
+    }),
+    false
+  );
+  assert.equal(
+    shouldAutoInstallAtlas19Batch({
+      autoInstall: true,
+      requestedCount: 3,
+      completed: 3,
+      failed: 0,
+      cancelled: false,
+      stoppedEarly: false,
+      coreFresh: false,
+    }),
+    false
+  );
+
+  // 8. Batch summary accurately tallies sectors, bytes, Planet Earth PBF readiness, and missing keys
+  const sum = computeAtlas19BatchSummary(sampleCatalog, ["eu_central", "as_korea_japan"]);
+  assert.equal(sum.count, 2);
+  assert.equal(sum.readyCount, 1);
+  assert.equal(sum.usesPlanetPbf, true);
+  assert.equal(sum.totalSectors, 168 + 145);
+  assert.deepEqual(sum.missingPbfKeys, ["ASIA"]);
+
+  // 9. Pass-2 P1-05, P2-02, P2-05: Mixed-ready selections MUST NEVER auto-install, unconfirmed Core
+  //    MUST surface an explicit error, projection-aware fallback matches Web Mercator for US West,
+  //    and unmatched country with `parent: "Europe"` matches ONLY bbox overlap (NOT the whole continent)!
+  const { evaluateAtlas19BatchCompletion } = await import("../src/utils.ts");
+  const mixedReadyEval = evaluateAtlas19BatchCompletion({
+    autoInstall: true,
+    requestedCount: 10,
+    readyCount: 3,
+    completed: 3,
+    failed: 0,
+    cancelled: false,
+    stoppedEarly: false,
+    coreConfirmedFresh: true,
+  });
+  assert.equal(mixedReadyEval.skippedUnavailable, 7);
+  assert.equal(mixedReadyEval.allowAutoInstall, false);
+  assert.equal(mixedReadyEval.coreUnconfirmedError, null);
+
+  const unconfirmedCoreEval = evaluateAtlas19BatchCompletion({
+    autoInstall: true,
+    requestedCount: 2,
+    readyCount: 2,
+    completed: 2,
+    failed: 0,
+    cancelled: false,
+    stoppedEarly: false,
+    coreConfirmedFresh: false,
+  });
+  assert.equal(unconfirmedCoreEval.allowAutoInstall, false);
+  assert.ok(unconfirmedCoreEval.coreUnconfirmedError?.includes("Rebuild Shared Core"));
+
+  // Projection-aware fallback for US West (`[31.3, -125, 49.1, -102]`): 29x30 = 870 sectors (Web Mercator!)
+  assert.equal(
+    computeAtlas19BatchTileBudget({
+      bbox: [31.3, -125.0, 49.1, -102.0],
+      est_sectors_19: 520,
+    }),
+    870
+  );
+
+  // Unmatched country with `parent: "Europe"` + bbox in Berlin -> selects ONLY `eu_central`, NOT all of Europe!
+  const parentFallback = resolveAtlas19QuickIntent({
+    placeName: "Custom Central Spot",
+    placeScope: "country",
+    countryCode: "XX",
+    parent: "Europe",
+    placeBbox: [52.0, 13.0, 53.0, 14.0],
+    catalog: sampleCatalog,
+  });
+  assert.deepEqual(parentFallback.selectedSlugs, ["eu_central"]);
+  // Unmatched country with `parent: "Europe"` + no overlapping bbox -> empty, NOT all of Europe!
+  const parentNoBox = resolveAtlas19QuickIntent({
+    placeName: "Far Atlantic Island",
+    placeScope: "country",
+    countryCode: "XX",
+    parent: "Europe",
+    placeBbox: [10.0, -40.0, 11.0, -39.0],
+    catalog: sampleCatalog,
+  });
+  assert.deepEqual(parentNoBox.selectedSlugs, []);
+
+  // 10. Pass-3 P2-07: Zero-export cancellation with unconfirmed/absent Core MUST return a neutral
+  //     stopped message and NEVER claim "shared Core confirmed ready"!
+  const { formatAtlas19BatchCompletionMessage } = await import("../src/utils.ts");
+  const zeroCancel = formatAtlas19BatchCompletionMessage({
+    gameTarget: "ets2",
+    requestedCount: 4,
+    completed: 0,
+    failed: 0,
+    skippedUnavailable: 0,
+    stoppedEarly: true,
+    allowAutoInstall: false,
+    coreConfirmedFresh: false,
+    errors: [],
+  });
+  assert.equal(zeroCancel.outcome, "ok");
+  assert.ok(!zeroCancel.message.includes("shared Core confirmed ready"));
+  assert.ok(zeroCancel.message.includes("0/4"));
+
+  const partialConfirmedStop = formatAtlas19BatchCompletionMessage({
+    gameTarget: "ets2",
+    requestedCount: 4,
+    completed: 1,
+    failed: 0,
+    skippedUnavailable: 0,
+    stoppedEarly: true,
+    allowAutoInstall: false,
+    coreConfirmedFresh: true,
+    errors: [],
+  });
+  assert.ok(partialConfirmedStop.message.includes("shared Core confirmed ready"));
+});

@@ -2574,3 +2574,98 @@ a.banner-action {
   gap: 5px;
   margin-top: 2px;
 }
+
+.atlas19-batch-card {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 10px 11px;
+  border-radius: var(--radius-card);
+  border: 1px solid var(--accent-border);
+  background: linear-gradient(155deg, rgba(16, 185, 129, 0.11), rgba(15, 23, 42, 0.72));
+  transition: box-shadow 0.25s ease, border-color 0.25s ease;
+}
+
+.atlas19-batch-card.pulse-highlight {
+  box-shadow: 0 0 0 2px var(--accent), 0 0 20px rgba(45, 212, 191, 0.35);
+  border-color: var(--accent);
+}
+
+.atlas19-batch-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.atlas19-batch-source {
+  font-size: 10.5px;
+  color: var(--ink-secondary);
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.atlas19-batch-source.ok {
+  color: var(--status-ok);
+}
+
+.atlas19-batch-tools {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.atlas19-batch-opt {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--ink-secondary);
+  cursor: pointer;
+}
+
+.atlas19-batch-opt input[type="checkbox"],
+.atlas19-region-check input[type="checkbox"] {
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.atlas19-batch-meta {
+  font-size: 10px;
+  color: var(--ink-muted);
+}
+
+.atlas19-batch-progress {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.atlas19-batch-bar {
+  height: 6px;
+  border-radius: 999px;
+  background: var(--bg-inset);
+  overflow: hidden;
+  border: 1px solid var(--border-subtle);
+}
+
+.atlas19-batch-bar-fill {
+  height: 100%;
+  background: var(--accent);
+  transition: width 0.25s ease;
+}
+
+.atlas19-region-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  cursor: pointer;
+  flex: 1;
+}
+
+.atlas19-region-card.selected {
+  border-color: var(--accent);
+  background: rgba(45, 212, 191, 0.06);
+}

@@ -1449,11 +1449,29 @@ public static class ModVerifier
         return string.Join('/', segs);
     }
 
+    internal static (int MaxTotalEntries, long MaxSingleEntryBytes, long MaxSingleArchiveBytes, long MaxTotalExpandedBytes) ComputeAtlasComboExtractionLimits(int partCount)
+    {
+        var archiveCount = Math.Max(2, partCount + 1);
+        var maxTotalEntries = Math.Min(1_500_000, Math.Max(100_000, archiveCount * 35_000));
+        const long maxSingleEntryBytes = 256L * 1024L * 1024L;
+        const long maxSingleArchiveBytes = 4_000_000_000L;
+        var maxTotalExpandedBytes = Math.Min(64_000_000_000L, Math.Max(4_000_000_000L, (long)archiveCount * maxSingleArchiveBytes));
+        return (maxTotalEntries, maxSingleEntryBytes, maxSingleArchiveBytes, maxTotalExpandedBytes);
+    }
+
     public static VerifyResult VerifyAtlasCombo(
         string coreScsPath,
         IReadOnlyList<string> partScsPaths,
         string atlasWorldName,
         string gameTarget = "ets2")
+        => VerifyAtlasComboCore(coreScsPath, partScsPaths, atlasWorldName, gameTarget, limitsOverride: null);
+
+    internal static VerifyResult VerifyAtlasComboCore(
+        string coreScsPath,
+        IReadOnlyList<string> partScsPaths,
+        string atlasWorldName,
+        string gameTarget,
+        (int MaxTotalEntries, long MaxSingleEntryBytes, long MaxSingleArchiveBytes, long MaxTotalExpandedBytes)? limitsOverride)
     {
         var target = GameProbe.NormalizeGameTarget(gameTarget);
         var l1Errors = new List<string>();
@@ -1531,8 +1549,11 @@ public static class ModVerifier
             var bomFiles = new List<string>();
             var totalExpanded = 0L;
             var totalEntries = 0;
-            const int maxTotalEntries = 100_000;
-            const long maxTotalExpandedBytes = 4_000_000_000L;
+            // v0.16.0: Scale combo extraction ceilings proportionally across multi-GB 1:19 Earth combos
+            // (up to 64 GB total across 34+ packs) while enforcing strict per-entry (256 MiB) AND
+            // independent per-archive (4 GB) zip-bomb ceilings in BOTH extraction passes (P1-08)!
+            var (maxTotalEntries, maxSingleEntryBytes, maxSingleArchiveBytes, maxTotalExpandedBytes) =
+                limitsOverride ?? ComputeAtlasComboExtractionLimits(partScsPaths.Count);
 
             bool ExtractEntryBounded(
                 ZipArchiveEntry entry,
@@ -1541,6 +1562,7 @@ public static class ModVerifier
                 string rootFullWithSep,
                 string label,
                 bool checkBom,
+                ref long archiveExpandedCounter,
                 ref long expandedCounter)
             {
                 var destPath = Path.GetFullPath(Path.Combine(rootDir, Path.Combine(normalizedRel.Split('/'))));
@@ -1554,6 +1576,7 @@ public static class ModVerifier
                 using var fs = new FileStream(destPath, FileMode.Create, FileAccess.Write, FileShare.None);
                 var buf = new byte[81920];
                 var firstRead = true;
+                var entryExpanded = 0L;
                 int n;
                 while ((n = es.Read(buf, 0, buf.Length)) > 0)
                 {
@@ -1567,10 +1590,22 @@ public static class ModVerifier
                             bomFiles.Add($"{label}:{normalizedRel}");
                         }
                     }
+                    entryExpanded += n;
+                    if (entryExpanded > maxSingleEntryBytes)
+                    {
+                        l1Errors.Add($"Archive entry '{normalizedRel}' in '{label}' exceeded single-entry safety limit ({maxSingleEntryBytes} bytes)");
+                        return false;
+                    }
+                    archiveExpandedCounter += n;
+                    if (archiveExpandedCounter > maxSingleArchiveBytes)
+                    {
+                        l1Errors.Add($"Archive '{label}' expanded bytes exceeded per-archive safety ceiling ({maxSingleArchiveBytes} bytes)");
+                        return false;
+                    }
                     expandedCounter += n;
                     if (expandedCounter > maxTotalExpandedBytes)
                     {
-                        l1Errors.Add("Expanded combo archive bytes exceeded 4 GB verification ceiling");
+                        l1Errors.Add($"Expanded combo archive bytes exceeded aggregate verification ceiling ({maxTotalExpandedBytes} bytes)");
                         return false;
                     }
                     fs.Write(buf, 0, n);
@@ -1584,6 +1619,7 @@ public static class ModVerifier
                 var hasManifest = false;
                 var hasMbd = false;
                 var sectorCount = 0;
+                var archiveExpanded = 0L;
                 var portsForArchive = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 var perArchivePaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 foreach (var entry in archive.Entries)
@@ -1635,7 +1671,7 @@ public static class ModVerifier
                         }
                     }
 
-                    if (!ExtractEntryBounded(entry, rel, tmpMerged, extractRootFull, label, checkBom: true, ref totalExpanded))
+                    if (!ExtractEntryBounded(entry, rel, tmpMerged, extractRootFull, label, checkBom: true, ref archiveExpanded, ref totalExpanded))
                     {
                         return;
                     }
@@ -1656,7 +1692,7 @@ public static class ModVerifier
             }
 
             ExtractArchiveIntoMerged(coreScsPath, Path.GetFileName(coreScsPath), isCore: true);
-            for (var pi = 0; pi < partScsPaths.Count; pi++)
+            for (var pi = 0; pi < partScsPaths.Count && l1Errors.Count == 0; pi++)
             {
                 var partPath = partScsPaths[pi];
                 ExtractArchiveIntoMerged(partPath, Path.GetFileName(partPath), isCore: false, partIndex: pi);
@@ -1688,6 +1724,7 @@ public static class ModVerifier
                         File.WriteAllBytes(Path.Combine(pMapDir, $"{atlasWorldName}.mbd"), coreMbdBytes);
                         var pTmpRoot = Path.GetFullPath(pTmp);
                         if (!pTmpRoot.EndsWith(Path.DirectorySeparatorChar)) pTmpRoot += Path.DirectorySeparatorChar;
+                        var pArchiveExpanded = 0L;
                         using (var pArch = ZipFile.OpenRead(partPath))
                         {
                             foreach (var e in pArch.Entries)
@@ -1701,7 +1738,7 @@ public static class ModVerifier
                                 }
                                 if (!rel.StartsWith($"map/{atlasWorldName}/", StringComparison.OrdinalIgnoreCase))
                                     continue;
-                                if (!ExtractEntryBounded(e, rel, pTmp, pTmpRoot, pLabel, checkBom: false, ref uidPassExpanded))
+                                if (!ExtractEntryBounded(e, rel, pTmp, pTmpRoot, pLabel, checkBom: false, ref pArchiveExpanded, ref uidPassExpanded))
                                     break;
                             }
                         }

@@ -3,10 +3,11 @@ use crate::atlas19::{
     Atlas19Registry, DEFAULT_ATLAS_WORLD, allocate_atlas19_slot, allocate_next_custom_part_tag,
     atlas19_root, canonical_core_archive_base, canonical_core_archive_name,
     canonical_part_archive_base, canonical_part_archive_name, compute_core_input_fingerprint,
-    compute_local_tile_bounds, find_curated_region, infer_continent_from_lat_lon,
+    compute_full_rect_sectors_19, compute_local_tile_bounds, infer_continent_from_lat_lon,
     is_core_fresh_for_parts, is_valid_gateway_ferry_token, is_valid_part_tag,
     load_registry_checked as load_atlas19_registry, normalize_atlas_slug,
-    preferred_anchor_for_lat_lon, save_registry_atomic as save_atlas19_registry,
+    preferred_anchor_for_lat_lon, resolve_curated_region_for_origin,
+    resolve_registered_part_region, save_registry_atomic as save_atlas19_registry,
 };
 use crate::plugin::{
     PluginEvent, PluginManifest, PluginRegistry, run_plugin_command, run_plugin_command_structured,
@@ -35,7 +36,10 @@ use wf_exporters::{export_beamng_zip, export_fs25_zip, export_minecraft_zip_with
 use wf_ir::io::{
     read_manifest, read_tile_buildings_and_roads, read_tile_elevation, read_tile_roads,
 };
-use wf_ir::projection::{LocalProjector, TileCoord, parse_tile_id};
+use wf_ir::projection::{
+    LocalProjector, MAX_MERCATOR_LAT_DEG, TileCoord, compute_bbox_projected_grid_bounds,
+    parse_tile_id,
+};
 use wf_ir::schema::{
     AttributionEntry, BuildingFeature, DataPreset, RoadFeature, ScaleMode, TileRasters,
     TileVectors, WorldManifest,
@@ -47,11 +51,12 @@ use wf_sources::elevation::{
 };
 use wf_sources::enrichers::AttributionCollector;
 use wf_sources::osm::{
-    LandcoverPolygon, MAX_PBF_STREAMS, PbfDownloadProgress, discard_pbf_partial,
-    download_geofabrik_pbf_with_progress, fetch_osm_bbox_full, geofabrik_spec_for_key,
-    pbf_cache_paths, pbf_canonical_stem, pbf_extract_catalog, rasterize_landcover_with_polygons,
-    read_osm_pbf_bboxes_bounded, read_pbf_cache_metadata, read_pbf_partial_progress,
-    resolve_auto_pbf_streams, supported_geofabrik_countries,
+    LandcoverPolygon, MAX_PBF_STREAMS, PbfDownloadProgress, PbfStreamOptions, ThroughputMeter,
+    compute_eta_seconds, discard_pbf_partial, download_geofabrik_pbf_with_progress,
+    fetch_osm_bbox_full, geofabrik_spec_for_key, pbf_cache_paths, pbf_canonical_stem,
+    pbf_extract_catalog, rasterize_landcover_with_polygons, read_osm_pbf_streaming,
+    read_pbf_cache_metadata, read_pbf_partial_progress, resolve_auto_pbf_streams,
+    supported_geofabrik_countries,
 };
 
 #[cfg(target_os = "windows")]
@@ -745,8 +750,6 @@ const MAX_BOUNDARY_VERTS: usize = 250_000;
 const MAX_PLANNER_EXACT_CELLS: i64 = 250_000;
 const MAX_PLANNER_OPS: usize = 24_000_000;
 const MAX_HTTP_BOUNDARY_BYTES: usize = 8 * 1024 * 1024;
-const MAX_PBF_NODES: usize = 2_500_000;
-const MAX_PBF_WAYS: usize = 300_000;
 const MAX_TERRARIUM_DOWNLOADS_PER_BUILD: usize = 512;
 
 type SingleflightOutcome = Result<Vec<u8>, (u16, String)>;
@@ -5474,36 +5477,51 @@ async fn build_project(
         None
     };
 
-    let (tile_ids, total_estimated_tiles, corridor_bbox) =
+    let (tile_ids, total_estimated_tiles, corridor_bbox, bbox_grid_plan) =
         if let Some((c_ids, c_total, c_bbox)) = corridor_plan {
-            (c_ids, c_total, Some(c_bbox))
+            (c_ids, c_total, Some(c_bbox), None)
         } else if let Some(ref p_plan) = polygon_plan {
             (
                 p_plan.tile_ids.clone(),
                 p_plan.total_land_tiles,
                 Some(p_plan.query_bbox),
+                None,
             )
-        } else if let Some([south, west, north, east]) = req.bbox {
-            let lat_mid = (south + north) * 0.5;
-            let width_m = ((east - west).abs() * 111_320.0 * lat_mid.to_radians().cos().max(0.1))
-                / req.scale.divisor();
-            let height_m = ((north - south).abs() * 111_320.0) / req.scale.divisor();
-            let cols = ((width_m / 4000.0).ceil() as usize).max(1);
-            let rows = ((height_m / 4000.0).ceil() as usize).max(1);
-            let total = cols.saturating_mul(rows);
+        } else if let Some(bb) = req.bbox {
+            let grid = compute_bbox_projected_grid_bounds(bb, req.scale.divisor());
+            let total = grid.cols.saturating_mul(grid.rows);
 
-            let (take_cols, take_rows) = compute_grid_slice(cols, rows, max_tiles);
+            let (take_cols, take_rows) = compute_grid_slice(grid.cols, grid.rows, max_tiles);
+            // Pass-4 NEW-P2-02: When budget-constrained (`take_cols < grid.cols || take_rows < grid.rows`),
+            // center the slice around the requested bbox's center tile (clamped inside the projected
+            // grid) so small Southern Hemisphere TM bboxes with `max_tiles=1` pick row `0` containing
+            // the requested area instead of negative parallel-sag row `-1`!
+            let (start_tx, start_ty) = if take_cols < grid.cols || take_rows < grid.rows {
+                let tile_span_m = (4000.0 * req.scale.divisor()).max(1.0);
+                let (ax, ay) = grid
+                    .proj
+                    .project((bb[0] + bb[2]) * 0.5, (bb[1] + bb[3]) * 0.5);
+                let anchor_tx = (ax / tile_span_m).floor() as i32;
+                let anchor_ty = (ay / tile_span_m).floor() as i32;
+                let max_start_tx = grid.max_tx - (take_cols as i32) + 1;
+                let max_start_ty = grid.max_ty - (take_rows as i32) + 1;
+                let sx = (anchor_tx - (take_cols as i32) / 2).clamp(grid.min_tx, max_start_tx);
+                let sy = (anchor_ty - (take_rows as i32) / 2).clamp(grid.min_ty, max_start_ty);
+                (sx, sy)
+            } else {
+                (grid.min_tx, grid.min_ty)
+            };
             let mut ids = Vec::new();
-            for ty in 0..(take_rows as i32) {
-                for tx in 0..(take_cols as i32) {
+            for ty in start_ty..(start_ty + take_rows as i32) {
+                for tx in start_tx..(start_tx + take_cols as i32) {
                     if ids.len() < max_tiles {
                         ids.push(TileCoord { tx, ty }.to_id());
                     }
                 }
             }
-            (ids, total, None)
+            (ids, total, None, Some(grid))
         } else {
-            (vec!["t+0000+0000".to_string()], 1, None)
+            (vec!["t+0000+0000".to_string()], 1, None, None)
         };
 
     // Guard public Overpass API against >64 sequential live tile downloads; Local PBF & Offline Demo
@@ -5581,48 +5599,89 @@ async fn build_project(
             Some(p_plan.query_bbox),
         )
     } else {
-        let (s_orig, w_orig) = if let Some([cs, cw, _, _]) = corridor_bbox {
-            (cs.clamp(-85.0, 85.0), cw.clamp(-180.0, 180.0))
-        } else if let Some([bs, bw, bn, be]) = req.bbox
-            && (bn - bs).abs() <= total_span_lat * 1.15
-            && (be - bw).abs() <= total_span_lon * 1.15
-        {
-            (bs.clamp(-85.0, 85.0), bw.clamp(-180.0, 180.0))
+        // Pass-6 P1-01: When planning from `req.bbox`, reuse the EXACT `grid.proj` and normalized
+        // `(origin_lat, origin_lon, span_lon)` produced by `compute_bbox_projected_grid_bounds`
+        // (clamped consistently to ±MAX_MERCATOR_LAT_DEG), so polar constrained builds like
+        // `[-85.05, -180, 85.05, 180]` never diverge between tile selection and coverage calculation!
+        let (s_orig, w_orig, span_lon_deg, proj) = if let Some(ref grid) = bbox_grid_plan {
+            (grid.origin_lat, grid.origin_lon, grid.span_lon, grid.proj)
         } else {
-            (
-                (anchor_lat_plan - total_span_lat * 0.5).clamp(-85.0, 85.0),
-                (anchor_lon_plan - total_span_lon * 0.5).clamp(-180.0, 180.0),
-            )
+            let (s_o, w_o) = if let Some([cs, cw, _, _]) = corridor_bbox {
+                (
+                    cs.clamp(-MAX_MERCATOR_LAT_DEG, MAX_MERCATOR_LAT_DEG),
+                    cw.clamp(-180.0, 180.0),
+                )
+            } else {
+                (
+                    (anchor_lat_plan - total_span_lat * 0.5)
+                        .clamp(-MAX_MERCATOR_LAT_DEG, MAX_MERCATOR_LAT_DEG),
+                    (anchor_lon_plan - total_span_lon * 0.5).clamp(-180.0, 180.0),
+                )
+            };
+            let sp = corridor_bbox
+                .map(|[_, bw, _, be]| (be - bw).abs())
+                .unwrap_or(total_span_lon);
+            (s_o, w_o, sp, LocalProjector::new_for_span(s_o, w_o, sp))
         };
-        let span_lon_deg = corridor_bbox
-            .or(req.bbox)
-            .map(|[_, bw, _, be]| (be - bw).abs())
-            .unwrap_or(total_span_lon);
-        let proj = LocalProjector::new_for_span(s_orig, w_orig, span_lon_deg);
-        let (proj_north, proj_east) = proj.unproject(
-            f64::from(max_tx + 1) * tile_span_m,
-            f64::from(max_ty + 1) * tile_span_m,
-        );
-        let (n_orig, e_orig) = if let Some([_, _, cn, ce]) = corridor_bbox {
-            (
-                proj_north.max(cn).clamp(s_orig + 1e-4, 85.0),
-                proj_east.max(ce).clamp(w_orig + 1e-4, 180.0),
-            )
-        } else if let Some([_bs, _bw, bn, be]) = req.bbox {
-            (
-                proj_north.min(bn).clamp(s_orig + 1e-4, 85.0),
-                proj_east.min(be).clamp(w_orig + 1e-4, 180.0),
-            )
+        // Sample all 4 corners of the tile grid with unwrapped unproject so eastern edges near
+        // +180° (New Zealand) AND negative tile rows in Southern Hemisphere TM (P2-05) are covered!
+        let x0 = f64::from(min_tx) * tile_span_m;
+        let x1 = f64::from(max_tx + 1) * tile_span_m;
+        let y0 = f64::from(min_ty) * tile_span_m;
+        let y1 = f64::from(max_ty + 1) * tile_span_m;
+        let mut proj_south = f64::INFINITY;
+        let mut proj_north = f64::NEG_INFINITY;
+        let mut proj_west = f64::INFINITY;
+        let mut proj_east = f64::NEG_INFINITY;
+        for (px, py) in [(x0, y0), (x1, y0), (x0, y1), (x1, y1)] {
+            let (plat, plon) = proj.unproject_unwrapped(px, py);
+            proj_south = proj_south.min(plat);
+            proj_north = proj_north.max(plat);
+            proj_west = proj_west.min(plon);
+            proj_east = proj_east.max(plon);
+        }
+        let clamp_pair = |lo: f64, hi: f64, min_b: f64, max_b: f64| -> (f64, f64) {
+            let lo_safe = if lo.is_finite() { lo } else { min_b };
+            let hi_safe = if hi.is_finite() { hi } else { max_b };
+            let lo_c = lo_safe.clamp(min_b, (max_b - 1e-4).max(min_b));
+            let hi_min = (lo_c + 1e-4).min(max_b);
+            let hi_c = hi_safe.clamp(hi_min, max_b);
+            (lo_c, hi_c)
+        };
+        let (s_cov, w_cov, n_orig, e_orig) = if let Some([cs, cw, cn, ce]) = corridor_bbox {
+            let (s_final, n_final) = clamp_pair(
+                proj_south.min(cs),
+                proj_north.max(cn),
+                -MAX_MERCATOR_LAT_DEG,
+                MAX_MERCATOR_LAT_DEG,
+            );
+            let (w_final, e_final) =
+                clamp_pair(proj_west.min(cw), proj_east.max(ce), -180.0, 180.0);
+            (s_final, w_final, n_final, e_final)
+        } else if let Some([bs, bw, bn, be]) = req.bbox {
+            let (s_final, n_final) = clamp_pair(
+                proj_south.max(bs),
+                proj_north.min(bn),
+                -MAX_MERCATOR_LAT_DEG,
+                MAX_MERCATOR_LAT_DEG,
+            );
+            let (w_final, e_final) =
+                clamp_pair(proj_west.max(bw), proj_east.min(be), -180.0, 180.0);
+            (s_final, w_final, n_final, e_final)
         } else {
-            (
-                proj_north.clamp(s_orig + 1e-4, 85.0),
-                proj_east.clamp(w_orig + 1e-4, 180.0),
-            )
+            let (s_final, n_final) = clamp_pair(
+                proj_south,
+                proj_north,
+                -MAX_MERCATOR_LAT_DEG,
+                MAX_MERCATOR_LAT_DEG,
+            );
+            let (w_final, e_final) = clamp_pair(proj_west, proj_east, -180.0, 180.0);
+            (s_final, w_final, n_final, e_final)
         };
-        let bb = [s_orig, w_orig, n_orig, e_orig];
+        let bb = [s_cov, w_cov, n_orig, e_orig];
         (
-            s_orig,
-            w_orig,
+            s_cov,
+            w_cov,
             n_orig,
             e_orig,
             proj,
@@ -5785,25 +5844,83 @@ async fn build_project(
                 let scale_div = req.scale.divisor();
                 let cancel_pbf = cancel_flag.clone();
                 let lease_pbf = build_lease.clone();
+                let spill_root = state.workspace_root.join("pbf_tmp");
+                ensure_dir_chain_no_reparse(&state.workspace_root, &spill_root)?;
+                let tx_pbf = state.progress_tx.clone();
+                let proj_id_pbf = id.clone();
+                let sel_name_pbf = selection_name.clone();
                 emit_progress(
                     &state.progress_tx,
                     &id,
                     "osm",
                     1,
                     4,
-                    &format!("Reading local .osm.pbf for {selection_name}..."),
+                    &format!("Streaming local .osm.pbf for {selection_name}..."),
                 );
                 match tokio::task::spawn_blocking(move || {
                     let _lease = lease_pbf;
-                    read_osm_pbf_bboxes_bounded(
-                        &pbf_file,
-                        &proj_copy,
-                        &boxes_for_pbf,
-                        scale_div,
-                        Some(&cancel_pbf),
-                        MAX_PBF_NODES,
-                        MAX_PBF_WAYS,
-                    )
+                    let meter_state = std::sync::Mutex::new((
+                        ThroughputMeter::new(),
+                        std::time::Instant::now()
+                            .checked_sub(std::time::Duration::from_secs(1))
+                            .unwrap_or_else(std::time::Instant::now),
+                    ));
+                    let on_progress = |done: u64, total: u64, phase: &str| {
+                        let Ok(mut guard) = meter_state.lock() else {
+                            return;
+                        };
+                        let now = std::time::Instant::now();
+                        if done < total && now.duration_since(guard.1).as_millis() < 250 {
+                            return;
+                        }
+                        guard.1 = now;
+                        let speed = guard.0.record_and_speed(done);
+                        let eta = compute_eta_seconds(done, Some(total), speed);
+                        let pct = if total > 0 {
+                            ((done as f64 / total as f64) * 100.0).round().clamp(0.0, 100.0)
+                                as usize
+                        } else {
+                            0
+                        };
+                        let done_gb = done as f64 / (1024.0 * 1024.0 * 1024.0);
+                        let total_gb = total as f64 / (1024.0 * 1024.0 * 1024.0);
+                        let speed_mb = speed / (1024.0 * 1024.0);
+                        let msg = if total >= 500 * 1024 * 1024 {
+                            format!(
+                                "{phase} ({sel_name_pbf}): {done_gb:.2} / {total_gb:.2} GB ({pct}%) · {speed_mb:.0} MB/s"
+                            )
+                        } else {
+                            let done_mb = done as f64 / (1024.0 * 1024.0);
+                            let total_mb = total as f64 / (1024.0 * 1024.0);
+                            format!(
+                                "{phase} ({sel_name_pbf}): {done_mb:.1} / {total_mb:.1} MB ({pct}%)"
+                            )
+                        };
+                        emit_transfer_progress(
+                            &tx_pbf,
+                            &proj_id_pbf,
+                            "osm",
+                            pct,
+                            &msg,
+                            PbfDownloadProgress {
+                                downloaded_bytes: done,
+                                total_bytes: Some(total),
+                                resumed_bytes: 0,
+                                speed_bps: speed,
+                                eta_seconds: eta,
+                                active_streams: 1,
+                                target_streams: 1,
+                            },
+                        );
+                    };
+                    let opts = PbfStreamOptions {
+                        scale_divisor: scale_div,
+                        spill_dir: Some(&spill_root),
+                        cancel: Some(&cancel_pbf),
+                        progress: Some(&on_progress),
+                        ..Default::default()
+                    };
+                    read_osm_pbf_streaming(&pbf_file, &proj_copy, &boxes_for_pbf, &opts)
                 })
                 .await
                 .map_err(|_| json_err(StatusCode::INTERNAL_SERVER_ERROR, "PBF worker panicked"))?
@@ -10594,11 +10711,13 @@ struct Atlas19CatalogItemStatus {
     pbf_key: &'static str,
     country_codes: &'static [&'static str],
     est_sectors_19: u32,
+    full_rect_sectors_19: u32,
     est_archive_mb: u32,
     preferred_sector_x: i32,
     preferred_sector_z: i32,
     pbf_cached: bool,
     pbf_local_path: Option<String>,
+    pbf_source_key: Option<&'static str>,
     built: bool,
     enabled: bool,
     built_project_id: Option<String>,
@@ -10617,6 +10736,7 @@ struct Atlas19Summary {
     total_buildings: u64,
     ferry_connection_count: usize,
     core_ready: bool,
+    core_needs_rebuild: bool,
     recommended_max_simultaneous_sectors: usize,
     ram_advisory: Option<String>,
 }
@@ -10901,32 +11021,55 @@ async fn atlas19_status(
     let ws = state.workspace_root.clone();
     let resp = tokio::task::spawn_blocking(move || {
         let reg = load_atlas19_registry_err(&ws)?;
-        let pbf_dir = ws.join("pbf");
+        let pbf_dir = ws.join("pbf_cache");
         let game_parts: Vec<Atlas19PartRecord> = reg
             .parts
             .iter()
             .filter(|p| p.game_target == game)
             .cloned()
             .collect();
-        let by_tag: HashMap<String, &Atlas19PartRecord> = game_parts
-            .iter()
-            .map(|p| (p.part_tag.to_ascii_lowercase(), p))
-            .collect();
+        // Pass-5 P2: Resolve EACH registered part to AT MOST ONE canonical curated catalog slug
+        // so legacy records (e.g. Greenland registered as v0.15 `0r` / `na_canada_east_gl`, or
+        // Anchorage registered as v0.15 `0n` / `na_us_west`) never mark TWO regions as built!
+        let mut by_resolved_slug: HashMap<&'static str, &Atlas19PartRecord> = HashMap::new();
+        for p in &game_parts {
+            if let Some((reg_c, _)) = resolve_registered_part_region(p) {
+                by_resolved_slug.entry(reg_c.slug).or_insert(p);
+            }
+        }
+
+        // v0.16.0: Recognize cached Planet Earth (`planet-latest.osm.pbf`) as a valid local PBF source
+        // for ALL 36 curated 1:19 packs when the pack's narrower continent extract is not separately cached!
+        let planet_cached_path: Option<String> = geofabrik_spec_for_key("EARTH").and_then(|spec| {
+            let (pbf_path, _) = pbf_cache_paths(spec, &pbf_dir);
+            let meta = std::fs::metadata(&pbf_path).ok()?;
+            if meta.is_file() && meta.len() > 1024 {
+                Some(pbf_path.to_string_lossy().to_string())
+            } else {
+                None
+            }
+        });
 
         let catalog: Vec<Atlas19CatalogItemStatus> = ATLAS19_CURATED_REGIONS
             .iter()
             .map(|c| {
-                let (pbf_cached, pbf_local_path) = geofabrik_spec_for_key(c.pbf_key)
-                    .map(|spec| {
-                        let (pbf_path, _) = pbf_cache_paths(spec, &pbf_dir);
-                        if pbf_path.is_file() {
-                            (true, Some(pbf_path.to_string_lossy().to_string()))
-                        } else {
-                            (false, None)
-                        }
-                    })
-                    .unwrap_or((false, None));
-                let built_rec = by_tag.get(c.part_tag).copied();
+                let exact_cached = geofabrik_spec_for_key(c.pbf_key).and_then(|spec| {
+                    let (pbf_path, _) = pbf_cache_paths(spec, &pbf_dir);
+                    let meta = std::fs::metadata(&pbf_path).ok()?;
+                    if meta.is_file() && meta.len() > 1024 {
+                        Some(pbf_path.to_string_lossy().to_string())
+                    } else {
+                        None
+                    }
+                });
+                let (pbf_cached, pbf_local_path, pbf_source_key) = if let Some(p) = exact_cached {
+                    (true, Some(p), Some(c.pbf_key))
+                } else if let Some(ref planet_p) = planet_cached_path {
+                    (true, Some(planet_p.clone()), Some("EARTH"))
+                } else {
+                    (false, None, None)
+                };
+                let built_rec = by_resolved_slug.get(c.slug).copied();
                 Atlas19CatalogItemStatus {
                     part_tag: c.part_tag,
                     slug: c.slug,
@@ -10937,11 +11080,13 @@ async fn atlas19_status(
                     pbf_key: c.pbf_key,
                     country_codes: c.country_codes,
                     est_sectors_19: c.est_sectors_19,
+                    full_rect_sectors_19: compute_full_rect_sectors_19(c.bbox),
                     est_archive_mb: c.est_archive_mb,
                     preferred_sector_x: c.preferred_sector_x,
                     preferred_sector_z: c.preferred_sector_z,
                     pbf_cached,
                     pbf_local_path,
+                    pbf_source_key,
                     built: built_rec.is_some(),
                     enabled: built_rec.is_some_and(|r| r.enabled),
                     built_project_id: built_rec.map(|r| r.project_id.clone()),
@@ -11001,6 +11146,7 @@ async fn atlas19_status(
                     0
                 },
                 core_ready,
+                core_needs_rebuild: !active_parts.is_empty() && !core_ready,
                 recommended_max_simultaneous_sectors: recommended_max,
                 ram_advisory,
             },
@@ -11095,28 +11241,81 @@ async fn atlas19_export_part(
             .find(|p| p.game_target == game && p.project_id == req.project_id)
             .cloned();
 
-        // NEW-P2-03: Preserve an already-registered project's curated catalog identity across
-        // reopen -> rebuild -> re-export when `catalog_slug` is omitted!
-        let effective_catalog_slug: Option<String> = req
+        // NEW-P2-03, Pass-5 P2 & Pass-7 P2-02: Preserve an already-registered project's curated
+        // catalog identity AND durable historical provenance across BOTH implicit re-exports AND
+        // Studio's normal explicit canonical `catalog_slug` re-exports (e.g. Studio reopening a
+        // migrated Nunavut record and submitting `catalog_slug: "na_canada_east"`). Fresh explicit
+        // selections or explicit switches to an unrelated region always validate against modern bounds!
+        let explicit_catalog_slug = req
             .catalog_slug
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .or_else(|| existing_same.as_ref().and_then(|ex| ex.catalog_slug.clone()));
+            .filter(|s| !s.is_empty());
+        let existing_resolved = existing_same.as_ref().and_then(resolve_registered_part_region);
+        let existing_provenance_slug: Option<&str> = existing_same
+            .as_ref()
+            .and_then(|ex| ex.legacy_catalog_slug.as_deref().or(ex.catalog_slug.as_deref()));
+        let explicit_matches_existing_identity = existing_same.as_ref().is_some_and(|ex| {
+            explicit_catalog_slug.is_none()
+                || explicit_catalog_slug.is_some_and(|e| {
+                    ex.legacy_catalog_slug
+                        .as_deref()
+                        .is_some_and(|s| s.eq_ignore_ascii_case(e))
+                        || ex
+                            .catalog_slug
+                            .as_deref()
+                            .is_some_and(|s| s.eq_ignore_ascii_case(e))
+                        || existing_resolved.is_some_and(|(rc, _)| {
+                            rc.slug.eq_ignore_ascii_case(e) || rc.part_tag.eq_ignore_ascii_case(e)
+                        })
+                })
+        });
+        let allow_historical_bounds = explicit_matches_existing_identity
+            && existing_same.as_ref().is_some_and(|ex| {
+                ex.legacy_catalog_slug.is_some()
+                    || existing_resolved.is_some_and(|(_, leg)| leg.is_some())
+            });
+        let effective_catalog_slug: Option<String> =
+            if allow_historical_bounds && let Some(prov) = existing_provenance_slug {
+                Some(prov.to_string())
+            } else {
+                explicit_catalog_slug
+                    .map(str::to_string)
+                    .or_else(|| existing_provenance_slug.map(str::to_string))
+            };
 
+        let mut legacy_migration_advisory: Option<&'static str> = None;
+        let mut persisted_legacy_slug: Option<String> = None;
         let curated = match effective_catalog_slug.as_deref() {
             Some(slug_raw) => {
-                let c = find_curated_region(slug_raw).ok_or_else(|| {
+                let (c, legacy_info) = resolve_curated_region_for_origin(
+                    slug_raw,
+                    Some(manifest.origin_lat),
+                    Some(manifest.origin_lon),
+                    allow_historical_bounds,
+                )
+                .ok_or_else(|| {
                     json_err(
                         StatusCode::BAD_REQUEST,
                         format!("Unknown 1:19 Global Atlas catalog region '{slug_raw}'"),
                     )
                 })?;
-                // P2-06: Verify built project origin actually falls within the advertised curated region!
-                let [s, w, n, e] = c.bbox;
+                // P2-06 & Pass-5 P2: Verify built project origin actually falls within the advertised
+                // curated region (or the v0.15 union bbox when migrating a split legacy slug), and
+                // persist `legacy_catalog_slug` whenever the origin falls outside the narrowed modern
+                // bbox so repeated implicit re-exports continue validating durably!
+                let [s, w, n, e] = legacy_info.map(|(bb, _)| bb).unwrap_or(c.bbox);
                 let lat = manifest.origin_lat;
                 let lon = manifest.origin_lon;
+                if let Some((_, adv)) = legacy_info {
+                    legacy_migration_advisory = Some(adv);
+                    let [cs, cw, cn, ce] = c.bbox;
+                    let outside_modern_bbox =
+                        lat < cs - 1.0 || lat > cn + 1.0 || lon < cw - 1.0 || lon > ce + 1.0;
+                    if outside_modern_bbox {
+                        persisted_legacy_slug = Some(slug_raw.to_ascii_lowercase());
+                    }
+                }
                 if lat < s - 1.0 || lat > n + 1.0 || lon < w - 1.0 || lon > e + 1.0 {
                     return Err(json_err(
                         StatusCode::CONFLICT,
@@ -11132,7 +11331,7 @@ async fn atlas19_export_part(
         };
 
         // P2-06 & NEW-P2-02: Determine PBF source identity via canonical extract filenames (not loose substring matching!)
-        let mut coverage_warning: Option<String> = None;
+        let mut coverage_warning: Option<String> = legacy_migration_advisory.map(str::to_string);
         if let Some(c) = curated
             && !proj_pbf_path.is_empty()
             && let Some(req_spec) = geofabrik_spec_for_key(c.pbf_key)
@@ -11195,6 +11394,28 @@ async fn atlas19_export_part(
             .find(|p| p.game_target == game && p.part_tag.eq_ignore_ascii_case(&part_tag))
             .cloned();
 
+        // Pass-6 P1-02: Never silently overwrite/delete an unrelated legacy project currently
+        // occupying physical `part_tag` that logically belongs to a DIFFERENT curated region
+        // (e.g. legacy Nuuk occupying `0r` -> `na_greenland` when exporting `na_canada_east`, or
+        // legacy Anchorage occupying `0n` -> `na_alaska` when exporting `na_us_west`)!
+        if let Some(ref prev) = previous_same_tag
+            && prev.project_id != req.project_id
+        {
+            let prev_resolved_slug = resolve_registered_part_region(prev).map(|(r, _)| r.slug);
+            let incoming_slug = curated.map(|c| c.slug);
+            if prev_resolved_slug.is_some() && prev_resolved_slug != incoming_slug {
+                let prev_region = prev_resolved_slug.unwrap_or("legacy region");
+                let new_region = incoming_slug.unwrap_or(&req.project_id);
+                return Err(json_err(
+                    StatusCode::CONFLICT,
+                    format!(
+                        "Part tag p{part_tag} is currently occupied by unmigrated legacy project '{}' (resolved to '{prev_region}'). Re-export or delete '{}' first to migrate it to its dedicated part tag before exporting '{new_region}' into p{part_tag}.",
+                        prev.project_id, prev.project_id
+                    ),
+                ));
+            }
+        }
+
         let slug = curated
             .map(|c| c.slug.to_string())
             .unwrap_or_else(|| normalize_atlas_slug(&req.project_id));
@@ -11216,10 +11437,12 @@ async fn atlas19_export_part(
             .map(|c| (c.preferred_sector_x, c.preferred_sector_z))
             .unwrap_or_else(|| preferred_anchor_for_lat_lon(manifest.origin_lat, manifest.origin_lon));
 
+        // Exclude the project's own superseded record (e.g. legacy `0r` migrating to `00`) so it
+        // never blocks slot allocation for its own migrated replacement (Pass-4 P2-06)!
         let game_parts_only: Vec<Atlas19PartRecord> = reg
             .parts
             .iter()
-            .filter(|p| p.game_target == game)
+            .filter(|p| p.game_target == game && p.project_id != req.project_id)
             .cloned()
             .collect();
         let (off_x, off_z, padded_box) = allocate_atlas19_slot(
@@ -11370,6 +11593,7 @@ async fn atlas19_export_part(
                 label: label.clone(),
                 continent,
                 catalog_slug: curated.map(|c| c.slug.to_string()),
+                legacy_catalog_slug: persisted_legacy_slug.clone(),
                 game_target: game.to_string(),
                 archive_name: archive_name.clone(),
                 archive_path: live_scs.to_string_lossy().to_string(),
@@ -11423,9 +11647,14 @@ async fn atlas19_export_part(
                 updated_at_unix: now_unix,
             };
 
-            // Build candidate next registry before promoting anything
-            reg.parts
-                .retain(|p| !(p.game_target == game && p.part_tag.eq_ignore_ascii_case(&part_tag)));
+            // Build candidate next registry before promoting anything: transactionally replace BOTH
+            // any previous record at `part_tag` AND any superseded record for the same `project_id`
+            // whose tag migrated (e.g. v0.15 Greenland `0r` -> `00`) (Pass-4 P2-06)!
+            reg.parts.retain(|p| {
+                !(p.game_target == game
+                    && (p.part_tag.eq_ignore_ascii_case(&part_tag)
+                        || p.project_id == req.project_id))
+            });
             reg.parts.push(new_rec.clone());
             reg.parts.sort_by(|a, b| a.part_tag.cmp(&b.part_tag));
 
@@ -11517,6 +11746,14 @@ async fn atlas19_export_part(
                 && prev.archive_name != new_rec.archive_name
                 && let Ok((old_canon, _, _)) =
                     resolve_expected_atlas19_part_archive(&ws, &prev, game)
+            {
+                delete_retired_archive_pair(&old_canon, &mut cleanup_warnings);
+            }
+            if let Some(prev_proj) = existing_same
+                && !prev_proj.part_tag.eq_ignore_ascii_case(&part_tag)
+                && prev_proj.archive_name != new_rec.archive_name
+                && let Ok((old_canon, _, _)) =
+                    resolve_expected_atlas19_part_archive(&ws, &prev_proj, game)
             {
                 delete_retired_archive_pair(&old_canon, &mut cleanup_warnings);
             }
@@ -12353,7 +12590,7 @@ fn commit_atlas19_profile_sync_inner(
         );
         let marker_json = serde_json::json!({
             "managed_by": "WorldForge",
-            "version": "0.15.0",
+            "version": "0.16.0",
             "atlas_world": DEFAULT_ATLAS_WORLD,
             "game": game,
             "profile_name": profile_name,
@@ -14069,6 +14306,7 @@ mod tests {
                 label: "Alps".to_string(),
                 continent: "Europe".to_string(),
                 catalog_slug: None,
+                legacy_catalog_slug: None,
                 game_target: "ets2".to_string(),
                 archive_name: "../outside_ets2.scs".to_string(),
                 archive_path: outside_path.to_string_lossy().to_string(),
@@ -14579,6 +14817,7 @@ mod tests {
                 label: format!("Region {tag}"),
                 continent: "Europe".to_string(),
                 catalog_slug: None,
+                legacy_catalog_slug: None,
                 game_target: "ets2".to_string(),
                 sector_offset_x: (idx as i32) * 20,
                 sector_offset_z: (idx as i32) * 10,

@@ -758,11 +758,13 @@ export interface Atlas19CatalogItem {
   pbf_key: string;
   country_codes: string[];
   est_sectors_19: number;
+  full_rect_sectors_19?: number;
   est_archive_mb: number;
   preferred_sector_x: number;
   preferred_sector_z: number;
   pbf_cached: boolean;
   pbf_local_path: string | null;
+  pbf_source_key?: string | null;
   built: boolean;
   enabled: boolean;
   built_project_id: string | null;
@@ -821,6 +823,7 @@ export interface Atlas19Summary {
   total_buildings: number;
   ferry_connection_count: number;
   core_ready: boolean;
+  core_needs_rebuild?: boolean;
   recommended_max_simultaneous_sectors: number;
   ram_advisory: string | null;
 }
@@ -936,6 +939,18 @@ export async function validateAtlas19Editor(gameTarget = "ets2"): Promise<Plugin
   });
   if (!res.ok) {
     throw new Error(await readApiError(res, "ETS2 editor validation for 1:19 Atlas failed"));
+  }
+  return res.json();
+}
+
+export async function rebuildAtlas19Core(gameTarget = "ets2"): Promise<PluginEvent> {
+  const res = await fetch("/api/atlas19/rebuild-core", {
+    method: "POST",
+    headers: authHeaders({ "Content-Type": "application/json" }),
+    body: JSON.stringify({ game_target: gameTarget }),
+  });
+  if (!res.ok) {
+    throw new Error(await readApiError(res, "Failed to rebuild 1:19 Global Atlas Core"));
   }
   return res.json();
 }

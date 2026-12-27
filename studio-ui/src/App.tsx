@@ -76,6 +76,7 @@ import {
   planAtlasRoute,
   planAtlasSectors,
   probePlugin,
+  rebuildAtlas19Core,
   removeAtlas19Part,
   searchAtlas,
   toggleAtlas19Part,
@@ -84,7 +85,9 @@ import {
   verifyAtlas19Combo,
   verifyEts2GameLog,
 } from "./api";
-import GlobalAtlas19Panel from "./components/GlobalAtlas19Panel";
+import GlobalAtlas19Panel, {
+  type Atlas19BatchState,
+} from "./components/GlobalAtlas19Panel";
 import {
   ATLAS_PLACES,
   AtlasPlace,
@@ -107,13 +110,17 @@ import {
 } from "./data/worldBoundaries";
 import MapPicker from "./components/MapPicker";
 import {
+  atlas19BatchProjectId,
   checkCuratedPbfCoverageWarning,
+  computeAtlas19BatchTileBudget,
   computeCatalogRegionFocusTransition,
   computeDataSourceChangeTransition,
   defaultBuildingBudgetForTier,
   estimateBuildingRetention,
   estimateWorldOutputSizes,
+  evaluateAtlas19BatchCompletion,
   extractPluginValidation,
+  formatAtlas19BatchCompletionMessage,
   formatByteRange,
   formatBytes,
   formatCertificationLabel,
@@ -128,6 +135,7 @@ import {
   progressFrameMatchesActive,
   projectAtlas19PanelView,
   reconcileCuratedProjectIdentity,
+  resolveAtlas19QuickIntent,
   resolvePreferredPbfExtract,
   scaleAwareClickBbox,
   shortHash,
@@ -406,13 +414,31 @@ export default function App() {
   const [statusLine, setStatusLine] = useState("WorldForge Studio ready.");
   const [logOpen, setLogOpen] = useState(false);
   const [activityLog, setActivityLog] = useState<LogEntry[]>([
-    { ts: formatNow(), message: "WorldForge Studio v0.15.0 ready." },
+    { ts: formatNow(), message: "WorldForge Studio v0.16.0 ready." },
   ]);
   const [atlas19Status, setAtlas19Status] = useState<Atlas19StatusResponse | null>(null);
   const [loadingAtlas19, setLoadingAtlas19] = useState(false);
   const [atlas19Validation, setAtlas19Validation] = useState<ValidationReport | null>(null);
   const [atlas19Message, setAtlas19Message] = useState<string | null>(null);
   const [atlas19Outcome, setAtlas19Outcome] = useState<"ok" | "error" | null>(null);
+  const [atlas19ContinentFilterByGame, setAtlas19ContinentFilterByGame] = useState<
+    Record<"ets2" | "ats", string>
+  >({ ets2: "All", ats: "All" });
+  const [atlas19SelectedByGame, setAtlas19SelectedByGame] = useState<
+    Record<"ets2" | "ats", string[]>
+  >({ ets2: [], ats: [] });
+  const [atlas19AutoInstallByGame, setAtlas19AutoInstallByGame] = useState<
+    Record<"ets2" | "ats", boolean>
+  >({ ets2: true, ats: true });
+  const [atlas19PulseNonce, setAtlas19PulseNonce] = useState<number>(0);
+  const [atlas19ConsumedPulseNonce, setAtlas19ConsumedPulseNonce] = useState<number>(0);
+  const [atlas19Batch, setAtlas19Batch] = useState<Atlas19BatchState | null>(null);
+  const atlas19BatchRunningRef = useRef(false);
+  const atlas19StopAfterRef = useRef(false);
+  const atlas19CancelNowRef = useRef(false);
+  const atlas19BannerIntentSeqRef = useRef(0);
+  const gameTargetRef = useRef<"ets2" | "ats">(gameTarget);
+  gameTargetRef.current = gameTarget;
   const [activeCatalogSlug, setActiveCatalogSlug] = useState<string | null>(null);
   const [activeCatalogPbfKey, setActiveCatalogPbfKey] = useState<string | null>(null);
   const [activeCatalogName, setActiveCatalogName] = useState<string | null>(null);
@@ -428,7 +454,9 @@ export default function App() {
   }, []);
 
   const refreshAtlas19 = useCallback(
-    async (targetGame: "ets2" | "ats" = gameTarget) => {
+    async (
+      targetGame: "ets2" | "ats" = gameTarget
+    ): Promise<{ status: Atlas19StatusResponse | null; superseded: boolean }> => {
       atlas19AbortRef.current?.abort();
       const ctrl = new AbortController();
       atlas19AbortRef.current = ctrl;
@@ -436,13 +464,18 @@ export default function App() {
       setLoadingAtlas19(true);
       try {
         const res = await getAtlas19Status(targetGame, ctrl.signal);
-        if (seq !== atlas19SeqRef.current || ctrl.signal.aborted) return;
+        if (seq !== atlas19SeqRef.current || ctrl.signal.aborted) {
+          return { status: null, superseded: true };
+        }
         setAtlas19Status(res);
+        return { status: res, superseded: false };
       } catch {
+        const superseded = seq !== atlas19SeqRef.current || ctrl.signal.aborted;
         // NEW-P2-01: Never leave stale previous-game status visible after a non-aborted fetch error!
-        if (seq === atlas19SeqRef.current && !ctrl.signal.aborted) {
+        if (!superseded) {
           setAtlas19Status(null);
         }
+        return { status: null, superseded };
       } finally {
         if (seq === atlas19SeqRef.current) {
           atlas19AbortRef.current = null;
@@ -1733,6 +1766,24 @@ export default function App() {
   };
 
   const handleCancelBuild = async () => {
+    // P2-03: If a 1:19 batch is running, route ANY visible Cancel button through full batch cancellation
+    // so part N+1 never starts automatically after cancelling part N!
+    if (atlas19BatchRunningRef.current) {
+      atlas19CancelNowRef.current = true;
+      atlas19StopAfterRef.current = true;
+      setAtlas19Batch((prev) =>
+        prev
+          ? {
+              ...prev,
+              stopAfterCurrent: true,
+              currentStage:
+                prev.phase === "building"
+                  ? "Cancelling active part..."
+                  : "Stopping after atomic step...",
+            }
+          : prev
+      );
+    }
     const targetId = activeBuildProjectIdRef.current ?? activeBuildProjectId;
     if (!targetId) return;
     try {
@@ -2241,6 +2292,338 @@ export default function App() {
     );
   };
 
+  const handleOpenAtlas19FromBanner = async () => {
+    setLeftHudOpen(true);
+    setLeftTab("global19");
+    // P2-05: Always route through the sequenced, abort-safe `refreshAtlas19` and discard stale clicks
+    // or cross-game switches before applying the resolved quick intent!
+    const snapGame = gameTargetRef.current;
+    const snapPlace = {
+      name: selectedPlace.name,
+      scope: selectedPlace.scope,
+      countryCode: selectedPlace.countryCode,
+      parent: selectedPlace.parent,
+      bbox: selectedPlace.bbox,
+    };
+    const intentSeq = ++atlas19BannerIntentSeqRef.current;
+    const refreshRes = await refreshAtlas19(snapGame);
+    // P2-03: Discard superseded or aborted refreshes (NEVER fall back to stale captured catalog!)
+    if (
+      refreshRes.superseded ||
+      intentSeq !== atlas19BannerIntentSeqRef.current ||
+      gameTargetRef.current !== snapGame
+    ) {
+      return;
+    }
+    const cat = refreshRes.status?.catalog ?? [];
+    const intent = resolveAtlas19QuickIntent({
+      placeName: snapPlace.name,
+      placeScope: snapPlace.scope,
+      countryCode: snapPlace.countryCode,
+      parent: snapPlace.parent,
+      placeBbox: snapPlace.bbox,
+      catalog: cat,
+    });
+    setAtlas19ContinentFilterByGame((prev) => ({
+      ...prev,
+      [snapGame]: intent.continentFilter,
+    }));
+    setAtlas19SelectedByGame((prev) => ({
+      ...prev,
+      [snapGame]: intent.selectedSlugs,
+    }));
+    setAtlas19PulseNonce((n) => n + 1);
+    const hasPlanet =
+      pbfCatalog.some((e) => e.key === "EARTH" && Boolean(e.local_path)) ||
+      cat.some((c) => c.pbf_source_key === "EARTH");
+    const msg =
+      intent.selectedSlugs.length > 0
+        ? `Opened 1:19 Multi-Part Builder for ${intent.summaryLabel}${
+            hasPlanet ? " (cached Planet Earth .osm.pbf ready)" : ""
+          }. Click "Build & Export" on the left to start automatically.`
+        : "Opened 1:19 Multi-Part Builder. Check one or more regional packs below to build at full 1:19 scale.";
+    setAtlas19Outcome("ok");
+    setAtlas19Message(msg);
+    reportStatus(msg);
+  };
+
+  const handleStopAtlas19BatchAfterCurrent = () => {
+    atlas19StopAfterRef.current = true;
+    setAtlas19Batch((prev) => (prev ? { ...prev, stopAfterCurrent: true } : prev));
+    reportStatus("Will stop 1:19 batch cleanly after the current part finishes & rebuild shared Core.");
+  };
+
+  const handleCancelAtlas19BatchNow = () => {
+    void handleCancelBuild();
+  };
+
+  const handleRebuildAtlas19Core = async () => {
+    if (busy) return;
+    setBusy(true);
+    setBusyLabel("Rebuilding shared wf_earth19 Core...");
+    setAtlas19Validation(null);
+    try {
+      const ev = await rebuildAtlas19Core(gameTarget);
+      setAtlas19Outcome(ev.status === "ok" ? "ok" : "error");
+      setAtlas19Message(ev.message);
+      reportStatus(ev.message);
+      await refreshAtlas19(gameTarget);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setAtlas19Outcome("error");
+      setAtlas19Message(msg);
+      reportStatus(`1:19 Core rebuild error: ${msg}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRunAtlas19Batch = async (
+    regions: Atlas19CatalogItem[],
+    autoInstall: boolean
+  ) => {
+    if (busy || regions.length === 0) return;
+    const ready = regions.filter((r) => r.pbf_cached && Boolean(r.pbf_local_path));
+    if (ready.length === 0) {
+      const missingKeys = [...new Set(regions.map((r) => r.pbf_key))].join(", ");
+      const msg = `Download a local .osm.pbf extract first (${missingKeys} or Planet Earth) before starting a 1:19 batch build.`;
+      setAtlas19Outcome("error");
+      setAtlas19Message(msg);
+      reportStatus(msg);
+      return;
+    }
+
+    const batchGame = gameTarget;
+    atlas19BatchRunningRef.current = true;
+    atlas19StopAfterRef.current = false;
+    atlas19CancelNowRef.current = false;
+    setBusy(true);
+    setAtlas19Validation(null);
+    setAtlas19Outcome(null);
+    setAtlas19Message(null);
+
+    let completed = 0;
+    let failed = 0;
+    let coreRebuiltOnLast = false;
+    let exportAttempted = false;
+    const errors: string[] = [];
+
+    try {
+      for (let i = 0; i < ready.length; i++) {
+        if (atlas19CancelNowRef.current || (i > 0 && atlas19StopAfterRef.current)) {
+          break;
+        }
+        const reg = ready[i];
+        const isLast = i === ready.length - 1 && !atlas19StopAfterRef.current;
+        // P1-09: Dedicated batch project namespace prevents overwriting manual custom builds!
+        const pid = atlas19BatchProjectId(reg.slug);
+        const requiredTiles = computeAtlas19BatchTileBudget(reg, MAX_SECTOR_BUDGET);
+        activeBuildProjectIdRef.current = pid;
+        setActiveBuildProjectId(pid);
+        setBusyLabel(`1:19 Batch (${i + 1}/${ready.length}): Building ${reg.name}...`);
+        setAtlas19Batch({
+          running: true,
+          phase: "building",
+          total: ready.length,
+          currentIndex: i,
+          currentLabel: reg.name,
+          currentTag: reg.part_tag,
+          currentStage: `Building ${requiredTiles.toLocaleString()} full 1:19 sectors from local PBF...`,
+          completed,
+          failed,
+          stopAfterCurrent: atlas19StopAfterRef.current,
+        });
+        setProgress({
+          type: "progress",
+          project_id: pid,
+          stage: "osm",
+          pct: 2,
+          message: `1:19 Batch (${i + 1}/${ready.length}): Streaming PBF for ${reg.name}...`,
+        });
+
+        try {
+          const buildRes = await buildProject(pid, {
+            origin_lat: reg.center[0],
+            origin_lon: reg.center[1],
+            scale: "OneToNineteen",
+            preset,
+            include_non_commercial: false,
+            offline_demo: false,
+            selection_name: reg.name,
+            selection_scope: "region",
+            bbox: reg.bbox,
+            max_tiles: requiredTiles,
+            pbf_path: reg.pbf_local_path ?? undefined,
+            clip_to_boundary: false,
+          });
+          // P1-09: If the user happens to have this batch project open in the workspace, invalidate stale UI freshness!
+          if (builtProjectId === pid || openedProjectId === pid) {
+            setBuiltTiles(buildRes.tiles);
+            setLastBuildKey(null);
+            setLastExportedScsKey(null);
+            setScsValidation(null);
+            setGlbVersion(Date.now());
+          }
+          // P1-01: Refuse silent partial geographic coverage!
+          if (buildRes.tiles.length < buildRes.total_estimated_tiles) {
+            throw new Error(
+              `Partial geographic coverage (${buildRes.tiles.length}/${buildRes.total_estimated_tiles} sectors) — refusing to mark pack complete`
+            );
+          }
+          if (atlas19CancelNowRef.current) break;
+
+          // Clear build cancel ID before entering atomic export phase (P2-02)
+          activeBuildProjectIdRef.current = null;
+          setActiveBuildProjectId(null);
+          setBusyLabel(`1:19 Batch (${i + 1}/${ready.length}): Exporting part p${reg.part_tag}...`);
+          setAtlas19Batch((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  phase: "exporting",
+                  currentStage: `Exporting ${batchGame.toUpperCase()} part p${reg.part_tag}...`,
+                }
+              : prev
+          );
+          const shouldRebuildCore = isLast || atlas19StopAfterRef.current;
+          exportAttempted = true;
+          const ev = await exportAtlas19Part({
+            project_id: pid,
+            game_target: batchGame,
+            catalog_slug: reg.slug,
+            display_title: reg.name,
+            dlc_mode: dlcMode,
+            perf_tier: perfTier,
+            building_budget: buildingBudget,
+            rebuild_core: shouldRebuildCore,
+          });
+          if (ev.status !== "ok") {
+            throw new Error(ev.message || `Export failed for ${reg.name}`);
+          }
+          completed++;
+          coreRebuiltOnLast = shouldRebuildCore;
+          reportStatus(`1:19 Batch (${completed}/${ready.length}): Exported p${reg.part_tag} ${reg.name}`);
+          await refreshAtlas19(batchGame);
+          void refreshProjects();
+        } catch (err) {
+          failed++;
+          const msg = err instanceof Error ? err.message : String(err);
+          errors.push(`p${reg.part_tag} ${reg.name}: ${msg}`);
+          reportStatus(`1:19 Batch part p${reg.part_tag} error: ${msg}`);
+          if (atlas19CancelNowRef.current) break;
+        } finally {
+          activeBuildProjectIdRef.current = null;
+          setActiveBuildProjectId(null);
+        }
+      }
+
+      // P2-02: Query authoritative un-abortable Core status directly so concurrent UI refreshes
+      // cannot supersede verification and cause false Core-ready claims!
+      const fetchAuthoritativeBatchStatus = async (): Promise<Atlas19StatusResponse | null> => {
+        try {
+          const authoritative = await getAtlas19Status(batchGame);
+          if (gameTargetRef.current === batchGame) {
+            setAtlas19Status(authoritative);
+          }
+          return authoritative;
+        } catch {
+          return null;
+        }
+      };
+
+      let postStatus = await fetchAuthoritativeBatchStatus();
+      const needsCoreRecovery =
+        (completed > 0 && !coreRebuiltOnLast) ||
+        (exportAttempted && (postStatus === null || Boolean(postStatus.summary.core_needs_rebuild)));
+      let coreConfirmedFresh = Boolean(
+        postStatus?.summary.core_ready && !postStatus.summary.core_needs_rebuild
+      );
+
+      if (needsCoreRecovery) {
+        setBusyLabel("Rebuilding shared wf_earth19 Core...");
+        setAtlas19Batch((prev) =>
+          prev
+            ? {
+                ...prev,
+                phase: "rebuilding_core",
+                currentStage: "Rebuilding shared wf_earth19 Core...",
+              }
+            : prev
+        );
+        try {
+          await rebuildAtlas19Core(batchGame);
+          postStatus = await fetchAuthoritativeBatchStatus();
+          coreConfirmedFresh = Boolean(
+            postStatus?.summary.core_ready && !postStatus.summary.core_needs_rebuild
+          );
+        } catch (err) {
+          coreConfirmedFresh = false;
+          const msg = err instanceof Error ? err.message : String(err);
+          errors.push(`Core rebuild: ${msg}`);
+        }
+      }
+
+      // P1-05 & P2-02: Pass FULL `regions.length` (never `ready.length`) so skipped unavailable packs
+      // strictly block auto-install, and require confirmed fresh Core before reporting success!
+      const completionEval = evaluateAtlas19BatchCompletion({
+        autoInstall,
+        requestedCount: regions.length,
+        readyCount: ready.length,
+        completed,
+        failed,
+        cancelled: atlas19CancelNowRef.current,
+        stoppedEarly: atlas19StopAfterRef.current && completed < ready.length,
+        coreConfirmedFresh,
+      });
+      if (completionEval.coreUnconfirmedError) {
+        errors.push(completionEval.coreUnconfirmedError);
+      }
+
+      if (completionEval.allowAutoInstall) {
+        setBusyLabel(`Installing 1:19 Atlas combo to ${batchGame.toUpperCase()}...`);
+        setAtlas19Batch((prev) =>
+          prev
+            ? {
+                ...prev,
+                phase: "installing",
+                currentStage: `Installing to ${batchGame.toUpperCase()} + Career Profile...`,
+              }
+            : prev
+        );
+        try {
+          const instEv = await installAtlas19Ets2(batchGame, true);
+          reportStatus(instEv.message);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          errors.push(`Install: ${msg}`);
+        }
+      }
+
+      await fetchAuthoritativeBatchStatus();
+      const stoppedEarly =
+        atlas19CancelNowRef.current || (atlas19StopAfterRef.current && completed < ready.length);
+      const finalSummary = formatAtlas19BatchCompletionMessage({
+        gameTarget: batchGame,
+        requestedCount: regions.length,
+        completed,
+        failed,
+        skippedUnavailable: completionEval.skippedUnavailable,
+        stoppedEarly,
+        allowAutoInstall: completionEval.allowAutoInstall,
+        coreConfirmedFresh,
+        errors,
+      });
+      setAtlas19Outcome(finalSummary.outcome);
+      setAtlas19Message(finalSummary.message);
+      reportStatus(finalSummary.message);
+    } finally {
+      atlas19BatchRunningRef.current = false;
+      setAtlas19Batch(null);
+      setProgress(null);
+      setBusy(false);
+    }
+  };
+
   const handleAddBuiltToAtlas19 = async (
     catalogSlug?: string | null,
     displayTitle?: string | null
@@ -2440,7 +2823,7 @@ export default function App() {
               disabled={checkingUpdate}
               title="Click to check for WorldForge Studio updates (in-place upgrade — no uninstall needed)"
             >
-              {checkingUpdate ? "Checking..." : "v0.15.0"}
+              {checkingUpdate ? "Checking..." : "v0.16.0"}
             </button>
             {appUpdate?.update_available && appUpdate.latest_version && (
               <button
@@ -2744,12 +3127,37 @@ export default function App() {
               builtProjectScale={hasFreshBuild ? scale : null}
               hasFreshBuild={hasFreshBuild}
               downloadingPbfKey={downloadingPbfKey}
+              planetPbfCached={
+                pbfCatalog.some((e) => e.key === "EARTH" && Boolean(e.local_path)) ||
+                Boolean(atlas19Status?.catalog.some((c) => c.pbf_source_key === "EARTH"))
+              }
               comboValidation={atlas19Validation}
               comboMessage={atlas19Message}
               comboOutcome={atlas19Outcome}
+              continentFilter={atlas19ContinentFilterByGame[gameTarget]}
+              selectedSlugs={atlas19SelectedByGame[gameTarget]}
+              autoInstallAfterBatch={atlas19AutoInstallByGame[gameTarget]}
+              pulseNonce={atlas19PulseNonce}
+              lastConsumedPulseNonce={atlas19ConsumedPulseNonce}
+              batchState={atlas19Batch}
+              onChangeContinentFilter={(cont) =>
+                setAtlas19ContinentFilterByGame((prev) => ({ ...prev, [gameTarget]: cont }))
+              }
+              onChangeSelectedSlugs={(slugs) =>
+                setAtlas19SelectedByGame((prev) => ({ ...prev, [gameTarget]: slugs }))
+              }
+              onChangeAutoInstall={(en) =>
+                setAtlas19AutoInstallByGame((prev) => ({ ...prev, [gameTarget]: en }))
+              }
+              onConsumePulseNonce={setAtlas19ConsumedPulseNonce}
               onRefresh={() => void refreshAtlas19(gameTarget)}
               onAddCurrentProject={(slug, title) => void handleAddBuiltToAtlas19(slug, title)}
               onFocusCatalogRegion={handleFocusCatalogRegion}
+              onBuildSingleRegion={(reg) => void handleRunAtlas19Batch([reg], false)}
+              onRunBatch={(regs, autoInst) => void handleRunAtlas19Batch(regs, autoInst)}
+              onStopBatchAfterCurrent={handleStopAtlas19BatchAfterCurrent}
+              onCancelBatchNow={handleCancelAtlas19BatchNow}
+              onRebuildCore={() => void handleRebuildAtlas19Core()}
               onDownloadRegionPbf={(key) => {
                 const entry = pbfCatalog.find((e) => e.key === key);
                 if (entry) handleDownloadGeofabrik(entry, false);
@@ -3609,69 +4017,95 @@ export default function App() {
               </div>
 
               {activeServerPlanError ? (
-                <div className="banner warn">
-                  <WarningCircle size={15} weight="fill" />
-                  <span>{activeServerPlanError}</span>
-                  <button
-                    type="button"
-                    className="banner-action"
-                    onClick={handleAutoFitScale}
-                  >
-                    Auto Fit
-                  </button>
+                <div className="banner warn banner-stack">
+                  <div className="banner-top-row">
+                    <WarningCircle size={15} weight="fill" />
+                    <span>{activeServerPlanError}</span>
+                  </div>
+                  <div className="banner-actions-row">
+                    <button
+                      type="button"
+                      className="banner-action"
+                      onClick={handleAutoFitScale}
+                    >
+                      Auto Fit
+                    </button>
+                    <button
+                      type="button"
+                      className="banner-action primary"
+                      onClick={() => void handleOpenAtlas19FromBanner()}
+                      title="Open the 1-Click 1:19 Multi-Part Builder pre-selected for this region"
+                    >
+                      Keep 1:19 (Multi-Part)
+                    </button>
+                  </div>
                 </div>
               ) : !gridStats.isExact ? (
-                <div className="banner warn">
-                  <WarningCircle size={15} weight="fill" />
-                  <span>
-                    Estimate: ~{gridStats.totalSectors.toLocaleString()} land sectors at{" "}
-                    {formatScale(scale)} (grid too large for exact scan). Click Auto Fit for exact 100% coverage at{" "}
-                    {formatScale(fullScaleRecommendation.scale)} (
-                    {fullScaleRecommendation.sectors.toLocaleString()} exact land sectors).
-                  </span>
-                  <button
-                    type="button"
-                    className="banner-action"
-                    onClick={handleAutoFitScale}
-                  >
-                    Auto Fit
-                  </button>
-                  <button
-                    type="button"
-                    className="banner-action primary"
-                    onClick={() => {
-                      setLeftHudOpen(true);
-                      setLeftTab("global19");
-                      void refreshAtlas19(gameTarget);
-                    }}
-                    title="Keep full 1:19 scale with zero quality reduction using modular multi-part Earth mods"
-                  >
-                    Keep 1:19 (Multi-Part)
-                  </button>
+                <div className="banner warn banner-stack">
+                  <div className="banner-top-row">
+                    <WarningCircle size={15} weight="fill" />
+                    <span>
+                      Estimate: ~{gridStats.totalSectors.toLocaleString()} land sectors at{" "}
+                      {formatScale(scale)} (too large for one single build). Keep full{" "}
+                      <strong>1:19 quality</strong> via modular Multi-Part Earth, or Auto Fit to{" "}
+                      {formatScale(fullScaleRecommendation.scale)} (
+                      {fullScaleRecommendation.sectors.toLocaleString()} sectors).
+                    </span>
+                  </div>
+                  <div className="banner-actions-row">
+                    <button
+                      type="button"
+                      className="banner-action primary"
+                      onClick={() => void handleOpenAtlas19FromBanner()}
+                      title="Open the 1-Click 1:19 Multi-Part Builder pre-selected for this region with zero quality reduction"
+                    >
+                      Keep 1:19 (Multi-Part)
+                    </button>
+                    <button
+                      type="button"
+                      className="banner-action"
+                      onClick={handleAutoFitScale}
+                    >
+                      Auto Fit ({formatScale(fullScaleRecommendation.scale)})
+                    </button>
+                  </div>
                 </div>
               ) : gridStats.totalSectors > effectiveMaxTiles ? (
-                <div className="banner warn">
-                  <WarningCircle size={15} weight="fill" />
-                  <span>
-                    Sample: {plannedSectors.toLocaleString()} of{" "}
-                    {gridStats.totalSectors.toLocaleString()}{" "}
-                    {gridStats.isPolygonFiltered ? "land " : ""}sectors (
-                    {coveragePct >= 1
-                      ? `${coveragePct.toFixed(1)}%`
-                      : `${coveragePct.toFixed(2)}%`}
-                    {" · "}~{Math.round(gridStats.coveredKmW).toLocaleString()} ×{" "}
-                    {Math.round(gridStats.coveredKmH).toLocaleString()} km).{" "}
-                    {gridStats.totalSectors <= MAX_SECTOR_BUDGET
-                      ? "Click Cover 100% to build the entire selection."
-                      : `Switch to ${formatScale(fullScaleRecommendation.scale)} (${fullScaleRecommendation.sectors.toLocaleString()} exact land sectors) for 100% coverage.`}
-                  </span>
-                  <button
-                    type="button"
-                    className="banner-action"
-                    onClick={handleCoverFullSelection}
-                  >
-                    Cover 100%
-                  </button>
+                <div className="banner warn banner-stack">
+                  <div className="banner-top-row">
+                    <WarningCircle size={15} weight="fill" />
+                    <span>
+                      Sample: {plannedSectors.toLocaleString()} of{" "}
+                      {gridStats.totalSectors.toLocaleString()}{" "}
+                      {gridStats.isPolygonFiltered ? "land " : ""}sectors (
+                      {coveragePct >= 1
+                        ? `${coveragePct.toFixed(1)}%`
+                        : `${coveragePct.toFixed(2)}%`}
+                      {" · "}~{Math.round(gridStats.coveredKmW).toLocaleString()} ×{" "}
+                      {Math.round(gridStats.coveredKmH).toLocaleString()} km).{" "}
+                      {gridStats.totalSectors <= MAX_SECTOR_BUDGET
+                        ? "Click Cover 100% to build the entire selection."
+                        : `Use 1:19 Multi-Part Builder for full quality, or switch to ${formatScale(fullScaleRecommendation.scale)} (${fullScaleRecommendation.sectors.toLocaleString()} sectors).`}
+                    </span>
+                  </div>
+                  <div className="banner-actions-row">
+                    {gridStats.totalSectors > MAX_SECTOR_BUDGET && (
+                      <button
+                        type="button"
+                        className="banner-action primary"
+                        onClick={() => void handleOpenAtlas19FromBanner()}
+                      >
+                        Keep 1:19 (Multi-Part)
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="banner-action"
+                      onClick={handleCoverFullSelection}
+                    >
+                      Cover 100%
+                    </button>
+                  </div>
                 </div>
               ) : (
                 <div className="banner ok">

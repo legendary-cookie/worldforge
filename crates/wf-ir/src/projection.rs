@@ -96,7 +96,7 @@ pub struct LocalProjector {
     web_scale: f64,
 }
 
-const MAX_MERCATOR_LAT_DEG: f64 = 85.051_128;
+pub const MAX_MERCATOR_LAT_DEG: f64 = 85.051_128;
 
 fn web_mercator_xy(lat_deg: f64, lon_deg: f64) -> (f64, f64) {
     let lat = lat_deg.clamp(-MAX_MERCATOR_LAT_DEG, MAX_MERCATOR_LAT_DEG);
@@ -211,6 +211,30 @@ impl LocalProjector {
         (x, y)
     }
 
+    /// Same as `unproject`, except longitudinal coordinates are NOT wrapped modulo 360° for
+    /// `WebMercatorLocal` (and TM near ±180° stays unwrapped relative to `origin_lon`), so
+    /// bounding-box coverage checks near the antimeridian (e.g. New Zealand at 166.4°E..179.9°E)
+    /// never wrap `180.4°` into `-179.6°` and collapse east bounds (P1-01).
+    pub fn unproject_unwrapped(&self, x: f64, y: f64) -> (f64, f64) {
+        if self.kind == ProjectionKind::WebMercatorLocal {
+            let wx = self.web_x0 + x / self.web_scale;
+            let wy = self.web_y0 + y / self.web_scale;
+            let lon_deg = (wx / WGS84_A) * 180.0 / PI;
+            let lat_rad = 2.0 * (wy / WGS84_A).exp().atan() - PI * 0.5;
+            let lat_deg = (lat_rad * 180.0 / PI).clamp(-MAX_MERCATOR_LAT_DEG, MAX_MERCATOR_LAT_DEG);
+            return (lat_deg, lon_deg);
+        }
+        let (lat_deg, lon_wrapped) = self.unproject(x, y);
+        let origin_lon_deg = self.origin_lon_rad * 180.0 / PI;
+        let mut lon = lon_wrapped;
+        if x > 0.0 && lon < origin_lon_deg - 180.0 {
+            lon += 360.0;
+        } else if x < 0.0 && lon > origin_lon_deg + 180.0 {
+            lon -= 360.0;
+        }
+        (lat_deg, lon)
+    }
+
     pub fn unproject(&self, x: f64, y: f64) -> (f64, f64) {
         if self.kind == ProjectionKind::WebMercatorLocal {
             let wx = self.web_x0 + x / self.web_scale;
@@ -278,4 +302,161 @@ pub fn tile_id_for_xy(x: f64, y: f64, tile_size_m: f64) -> String {
     let tx = (x / tile_size_m).floor() as i32;
     let ty = (y / tile_size_m).floor() as i32;
     TileCoord { tx, ty }.to_id()
+}
+
+/// Canonical projection-aware rectangular sector grid bounds supporting negative tile indices
+/// (e.g. Southern Hemisphere Transverse Mercator curvature where the SE corner projects south of
+/// the SW origin) (P1-01, P2-05).
+#[derive(Debug, Clone)]
+pub struct ProjectedBboxGrid {
+    pub min_tx: i32,
+    pub max_tx: i32,
+    pub min_ty: i32,
+    pub max_ty: i32,
+    pub cols: usize,
+    pub rows: usize,
+    pub origin_lat: f64,
+    pub origin_lon: f64,
+    pub span_lon: f64,
+    pub proj: LocalProjector,
+}
+
+/// Computes exact projected tile-index bounds (`min_tx..=max_tx`, `min_ty..=max_ty`) by sampling
+/// all four boundary edges of `[south, west, north, east]`, capturing both Northern and Southern
+/// Hemisphere Transverse Mercator parallel curvature extrema (P1-01, P2-05).
+pub fn compute_bbox_projected_grid_bounds(bbox: [f64; 4], scale_divisor: f64) -> ProjectedBboxGrid {
+    let [south, west, north, east] = bbox;
+    let s = south.clamp(-MAX_MERCATOR_LAT_DEG, MAX_MERCATOR_LAT_DEG);
+    let n = north.clamp(s, MAX_MERCATOR_LAT_DEG);
+    let w = west.clamp(-180.0, 180.0);
+    let e = east.clamp(w, 180.0);
+    let span_lon = (e - w).abs();
+    let proj = LocalProjector::new_for_span(s, w, span_lon);
+
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    let mut sample = |lat: f64, lon: f64| {
+        let (x, y) = proj.project(lat, lon);
+        if x < min_x {
+            min_x = x;
+        }
+        if x > max_x {
+            max_x = x;
+        }
+        if y < min_y {
+            min_y = y;
+        }
+        if y > max_y {
+            max_y = y;
+        }
+    };
+    const EDGE_STEPS: usize = 16;
+    for i in 0..=EDGE_STEPS {
+        let t = (i as f64) / (EDGE_STEPS as f64);
+        let lon = w + (e - w) * t;
+        let lat = s + (n - s) * t;
+        sample(s, lon);
+        sample(n, lon);
+        sample(lat, w);
+        sample(lat, e);
+    }
+    // Pass-4 NEW-P2-02: Include analytical Equator extremum (`lat = 0`) when the bbox crosses the
+    // Equator, because Transverse Mercator easting `x(lat, lon)` peaks strictly at `lat = 0`!
+    if s < 0.0 && n > 0.0 {
+        sample(0.0, w);
+        sample(0.0, e);
+        sample(0.0, (w + e) * 0.5);
+    }
+    if !min_x.is_finite() || !max_x.is_finite() || !min_y.is_finite() || !max_y.is_finite() {
+        min_x = 0.0;
+        max_x = 0.0;
+        min_y = 0.0;
+        max_y = 0.0;
+    }
+
+    let tile_span_m = (4000.0 * scale_divisor).max(1.0);
+    let min_tx = (min_x / tile_span_m).floor() as i32;
+    let max_tx = ((max_x / tile_span_m).ceil() as i32 - 1).max(min_tx);
+    let min_ty = (min_y / tile_span_m).floor() as i32;
+    let max_ty = ((max_y / tile_span_m).ceil() as i32 - 1).max(min_ty);
+    let cols = (max_tx - min_tx + 1).max(1) as usize;
+    let rows = (max_ty - min_ty + 1).max(1) as usize;
+    ProjectedBboxGrid {
+        min_tx,
+        max_tx,
+        min_ty,
+        max_ty,
+        cols,
+        rows,
+        origin_lat: s,
+        origin_lon: w,
+        span_lon,
+        proj,
+    }
+}
+
+/// Canonical projection-aware rectangular sector grid calculator shared by BOTH `build_project`
+/// (`wf-server/src/api.rs`) and curated 1:19 Atlas coverage sizing (`wf-server/src/atlas19.rs`).
+pub fn compute_bbox_projected_grid(
+    bbox: [f64; 4],
+    scale_divisor: f64,
+) -> (usize, usize, LocalProjector) {
+    let g = compute_bbox_projected_grid_bounds(bbox, scale_divisor);
+    (g.cols, g.rows, g.proj)
+}
+
+#[cfg(test)]
+mod projected_grid_tests {
+    use super::*;
+
+    #[test]
+    fn southern_hemisphere_tm_grid_captures_negative_y_extent() {
+        // P2-05: In Southern Hemisphere TM (`span_lon = 10° <= 12°`), SE corner `(-40, 150)`
+        // projects ~48 km south (`y < 0`) of SW origin `(-40, 140)`.
+        let bb = [-40.0, 140.0, -35.0, 150.0];
+        let grid = compute_bbox_projected_grid_bounds(bb, 19.0);
+        let tile_span_m = 4000.0 * 19.0;
+        assert!(
+            grid.min_ty < 0,
+            "Southern Hemisphere TM grid must include negative tile row for southern parallel sag, got min_ty={}",
+            grid.min_ty
+        );
+        let x0 = f64::from(grid.min_tx) * tile_span_m;
+        let x1 = f64::from(grid.max_tx + 1) * tile_span_m;
+        let y0 = f64::from(grid.min_ty) * tile_span_m;
+        let y1 = f64::from(grid.max_ty + 1) * tile_span_m;
+        for (lat, lon) in [
+            (bb[0], bb[1]),
+            (bb[0], bb[3]),
+            (bb[2], bb[1]),
+            (bb[2], bb[3]),
+        ] {
+            let (px, py) = grid.proj.project(lat, lon);
+            assert!(
+                px >= x0 - 1e-3 && px <= x1 + 1e-3 && py >= y0 - 1e-3 && py <= y1 + 1e-3,
+                "Corner ({lat}, {lon}) -> ({px}, {py}) escaped grid [{x0}..{x1}] x [{y0}..{y1}]"
+            );
+        }
+    }
+
+    #[test]
+    fn equator_crossing_tm_grid_captures_analytical_equatorial_easting_peak() {
+        // Pass-4 NEW-P2-02: For `[-15, 0, 17, 10.1904]` at 1:19, 16-step sampling lands on ±1°
+        // (`x ≈ 1,139,827 m < 15 * 76,000`), while `lat = 0°` reaches `1,140,003 m` -> 16 columns!
+        let bb = [-15.0, 0.0, 17.0, 10.1904];
+        let grid = compute_bbox_projected_grid_bounds(bb, 19.0);
+        let tile_span_m = 4000.0 * 19.0;
+        let (eq_x, _) = grid.proj.project(0.0, bb[3]);
+        assert!(
+            eq_x > 15.0 * tile_span_m,
+            "Sanity check: equatorial easting {eq_x} should cross 15-sector boundary"
+        );
+        assert_eq!(
+            grid.cols, 16,
+            "Equator-crossing TM grid must include the 16th column for analytical lat=0 extremum"
+        );
+        assert!(f64::from(grid.max_tx + 1) * tile_span_m >= eq_x);
+    }
 }

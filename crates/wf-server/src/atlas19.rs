@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use wf_ir::projection::parse_tile_id;
+use wf_ir::projection::{compute_bbox_projected_grid, parse_tile_id};
 
 pub const DEFAULT_ATLAS_WORLD: &str = "wf_earth19";
 pub const ATLAS_WORLD_SCALE: &str = "OneToNineteen";
@@ -39,6 +39,10 @@ pub struct Atlas19PartRecord {
     pub label: String,
     pub continent: String,
     pub catalog_slug: Option<String>,
+    /// Durable v0.15 legacy split-slug provenance (e.g. `na_canada_east_gl`, `na_us_west`) so
+    /// repeat implicit re-exports of migrated projects keep their union-bbox validation (Pass-5 P2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy_catalog_slug: Option<String>,
     pub game_target: String,
     pub archive_name: String,
     pub archive_path: String,
@@ -98,7 +102,7 @@ pub struct Atlas19Registry {
 impl Default for Atlas19Registry {
     fn default() -> Self {
         Self {
-            version: "0.15.0".to_string(),
+            version: "0.16.0".to_string(),
             atlas_world: DEFAULT_ATLAS_WORLD.to_string(),
             scale: ATLAS_WORLD_SCALE.to_string(),
             parts: Vec::new(),
@@ -107,9 +111,10 @@ impl Default for Atlas19Registry {
     }
 }
 
-/// 33 curated Full-1:19 Earth Regional Packs covering all 6 inhabited continents at 100% native
-/// 1:19 scale with zero landmass shrinking and zero quality reduction. Empty oceans between
-/// continents are compressed into clean sea-lane corridors crossed by real ETS2 ferry ports.
+/// 36 curated Full-1:19 Earth Regional Packs covering all 6 inhabited continents (including Alaska,
+/// Hawaii & Greenland) at 100% native 1:19 scale with zero landmass shrinking, zero quality reduction,
+/// and every single pack strictly covering 100% of its projected Web Mercator/TM bounding box within
+/// the 4,096-sector ceiling (`compute_full_rect_sectors_19 <= 4096`).
 pub const ATLAS19_CURATED_REGIONS: &[Atlas19CatalogRegion] = &[
     // ── Europe (8 full-1:19 regional packs) ────────────────────────────────────────────────────
     Atlas19CatalogRegion {
@@ -258,8 +263,8 @@ pub const ATLAS19_CURATED_REGIONS: &[Atlas19CatalogRegion] = &[
         slug: "as_siberia_west",
         name: "Western & Central Siberia",
         continent: "Asia",
-        bbox: [50.0, 60.0, 73.5, 115.0],
-        center: [61.75, 87.5],
+        bbox: [50.0, 60.0, 73.5, 120.0],
+        center: [61.75, 90.0],
         pbf_key: "RU",
         country_codes: &["RU"],
         est_sectors_19: 640,
@@ -272,8 +277,8 @@ pub const ATLAS19_CURATED_REGIONS: &[Atlas19CatalogRegion] = &[
         slug: "as_siberia_far_east",
         name: "Russian Far East & Kamchatka",
         continent: "Asia",
-        bbox: [42.3, 115.0, 71.5, 179.5],
-        center: [56.9, 147.25],
+        bbox: [42.3, 120.0, 71.5, 179.5],
+        center: [56.9, 149.75],
         pbf_key: "RU",
         country_codes: &["RU"],
         est_sectors_19: 580,
@@ -385,8 +390,8 @@ pub const ATLAS19_CURATED_REGIONS: &[Atlas19CatalogRegion] = &[
         slug: "af_west",
         name: "West & Central Africa",
         continent: "Africa",
-        bbox: [-13.5, -17.6, 25.0, 31.3],
-        center: [5.75, 6.85],
+        bbox: [-9.0, -17.6, 20.0, 31.3],
+        center: [5.5, 6.85],
         pbf_key: "AFRICA",
         country_codes: &["NG"],
         est_sectors_19: 620,
@@ -422,20 +427,48 @@ pub const ATLAS19_CURATED_REGIONS: &[Atlas19CatalogRegion] = &[
         preferred_sector_x: 10,
         preferred_sector_z: 130,
     },
-    // ── North & Central America (6 full-1:19 regional packs) ───────────────────────────────────
+    // ── North & Central America (9 full-1:19 regional packs) ───────────────────────────────────
     Atlas19CatalogRegion {
         part_tag: "0n",
         slug: "na_us_west",
-        name: "Western United States & Alaska",
+        name: "Western United States",
         continent: "North America",
-        bbox: [18.9, -171.8, 71.4, -102.0],
-        center: [41.0, -120.0],
+        bbox: [31.3, -125.0, 49.1, -102.0],
+        center: [40.2, -113.5],
         pbf_key: "US",
         country_codes: &["US"],
-        est_sectors_19: 610,
-        est_archive_mb: 1950,
+        est_sectors_19: 520,
+        est_archive_mb: 1680,
         preferred_sector_x: -146,
         preferred_sector_z: -16,
+    },
+    Atlas19CatalogRegion {
+        part_tag: "0y",
+        slug: "na_alaska",
+        name: "Alaska & Yukon Coast",
+        continent: "North America",
+        bbox: [51.2, -171.8, 71.4, -129.9],
+        center: [61.3, -150.85],
+        pbf_key: "US",
+        country_codes: &["US"],
+        est_sectors_19: 340,
+        est_archive_mb: 980,
+        preferred_sector_x: -188,
+        preferred_sector_z: -48,
+    },
+    Atlas19CatalogRegion {
+        part_tag: "0z",
+        slug: "na_hawaii",
+        name: "Hawaii Islands",
+        continent: "North America",
+        bbox: [18.9, -160.5, 22.3, -154.7],
+        center: [20.6, -157.6],
+        pbf_key: "US",
+        country_codes: &["US"],
+        est_sectors_19: 40,
+        est_archive_mb: 240,
+        preferred_sector_x: -188,
+        preferred_sector_z: 16,
     },
     Atlas19CatalogRegion {
         part_tag: "0o",
@@ -468,30 +501,44 @@ pub const ATLAS19_CURATED_REGIONS: &[Atlas19CatalogRegion] = &[
     Atlas19CatalogRegion {
         part_tag: "0q",
         slug: "na_canada_west",
-        name: "Western Canada & Yukon",
+        name: "Western & Northern Canada",
         continent: "North America",
-        bbox: [48.3, -141.0, 70.0, -95.0],
-        center: [59.15, -118.0],
+        bbox: [48.3, -141.0, 74.5, -85.0],
+        center: [61.4, -113.0],
         pbf_key: "CA",
         country_codes: &["CA"],
-        est_sectors_19: 520,
-        est_archive_mb: 1180,
-        preferred_sector_x: -124,
-        preferred_sector_z: -62,
+        est_sectors_19: 560,
+        est_archive_mb: 1240,
+        preferred_sector_x: -136,
+        preferred_sector_z: -74,
     },
     Atlas19CatalogRegion {
         part_tag: "0r",
-        slug: "na_canada_east_gl",
-        name: "Eastern Canada & Greenland",
+        slug: "na_canada_east",
+        name: "Eastern Canada & Maritimes",
         continent: "North America",
-        bbox: [41.7, -95.0, 83.6, -12.2],
-        center: [62.65, -53.6],
-        pbf_key: "NORTH_AMERICA",
-        country_codes: &["CA", "GL"],
-        est_sectors_19: 610,
-        est_archive_mb: 1320,
+        bbox: [41.7, -95.0, 63.0, -52.0],
+        center: [52.35, -73.5],
+        pbf_key: "CA",
+        country_codes: &["CA"],
+        est_sectors_19: 420,
+        est_archive_mb: 1120,
         preferred_sector_x: -72,
-        preferred_sector_z: -62,
+        preferred_sector_z: -56,
+    },
+    Atlas19CatalogRegion {
+        part_tag: "00",
+        slug: "na_greenland",
+        name: "Greenland & High Arctic",
+        continent: "North America",
+        bbox: [59.5, -86.0, 83.6, -12.2],
+        center: [71.55, -49.1],
+        pbf_key: "NORTH_AMERICA",
+        country_codes: &["GL", "CA"],
+        est_sectors_19: 480,
+        est_archive_mb: 880,
+        preferred_sector_x: -72,
+        preferred_sector_z: -116,
     },
     Atlas19CatalogRegion {
         part_tag: "0s",
@@ -581,11 +628,180 @@ pub const ATLAS19_CURATED_REGIONS: &[Atlas19CatalogRegion] = &[
     },
 ];
 
-pub fn find_curated_region(slug_or_tag: &str) -> Option<&'static Atlas19CatalogRegion> {
+/// Exact projection-aware rectangular 1:19 sector count sharing `compute_bbox_projected_grid`
+/// with `build_project` (`api.rs`). Guaranteed `<= 4096` AND 100% projected geographic coverage
+/// for every curated pack in `ATLAS19_CURATED_REGIONS` (P1-01).
+pub fn compute_full_rect_sectors_19(bbox: [f64; 4]) -> u32 {
+    let (cols, rows, _) = compute_bbox_projected_grid(bbox, 19.0);
+    (cols.saturating_mul(rows)) as u32
+}
+
+pub type LegacySlugMigration = ([f64; 4], &'static str);
+
+/// Resolves a curated 1:19 Atlas region by slug, part tag, OR v0.15 legacy split/narrowed slug
+/// (`na_canada_east_gl` -> `na_canada_east` / `na_greenland`; `na_alaska_hawaii` -> `na_alaska` /
+/// `na_hawaii`; and — ONLY when `allow_historical_bounds == true` for already-registered legacy
+/// records — historical v0.15 `na_us_west` `0n` `[18.9, -171.8, 71.4, -102.0]`,
+/// `as_siberia_far_east` `0c` `[42.3, 115.0, 71.5, 179.5]`, and `af_west` `0k`
+/// `[-13.5, -17.6, 25.0, 31.3]`), returning `(region, Option<(legacy_bbox, migration_advisory)>)`
+/// (Pass-6 P2-01 & P2-02).
+pub fn resolve_curated_region_for_origin(
+    slug_or_tag: &str,
+    origin_lat: Option<f64>,
+    origin_lon: Option<f64>,
+    allow_historical_bounds: bool,
+) -> Option<(&'static Atlas19CatalogRegion, Option<LegacySlugMigration>)> {
     let needle = slug_or_tag.trim().to_ascii_lowercase();
-    ATLAS19_CURATED_REGIONS
+    let in_bbox_tol = |lat: f64, lon: f64, [s, w, n, e]: [f64; 4]| -> bool {
+        lat >= s - 1.0 && lat <= n + 1.0 && lon >= w - 1.0 && lon <= e + 1.0
+    };
+    if allow_historical_bounds && let (Some(lat), Some(lon)) = (origin_lat, origin_lon) {
+        // Historical v0.15 `na_us_west` (`0n`, HEAD 2a2bc73 bbox `[18.9, -171.8, 71.4, -102.0]`)
+        if matches!(needle.as_str(), "na_us_west" | "0n") {
+            let modern_bb = [31.3, -125.0, 49.1, -102.0];
+            let v015_bb = [18.9, -171.8, 71.4, -102.0];
+            if !in_bbox_tol(lat, lon, modern_bb) && in_bbox_tol(lat, lon, v015_bb) {
+                let target_slug = if lat >= 50.0 {
+                    "na_alaska"
+                } else if lat <= 30.0 && lon <= -150.0 {
+                    "na_hawaii"
+                } else {
+                    "na_us_west"
+                };
+                return ATLAS19_CURATED_REGIONS
+                    .iter()
+                    .find(|r| r.slug == target_slug)
+                    .map(|r| {
+                        (
+                            r,
+                            Some((
+                                v015_bb,
+                                "Migrated v0.15 'na_us_west' (0n) origin: Alaska (p0y / na_alaska) and Hawaii (p0z / na_hawaii) are now dedicated full-1:19 packs.",
+                            )),
+                        )
+                    });
+            }
+        }
+        // Historical v0.15 `as_siberia_far_east` (`0c`, HEAD 2a2bc73 bbox `[42.3, 115.0, 71.5, 179.5]`)
+        if matches!(needle.as_str(), "as_siberia_far_east" | "0c") {
+            let modern_bb = [42.3, 120.0, 71.5, 179.5];
+            let v015_bb = [42.3, 115.0, 71.5, 179.5];
+            if !in_bbox_tol(lat, lon, modern_bb) && in_bbox_tol(lat, lon, v015_bb) {
+                return ATLAS19_CURATED_REGIONS
+                    .iter()
+                    .find(|r| r.slug == "as_siberia_far_east")
+                    .map(|r| {
+                        (
+                            r,
+                            Some((
+                                v015_bb,
+                                "Preserved v0.15 'as_siberia_far_east' historical western boundary (115.0°E).",
+                            )),
+                        )
+                    });
+            }
+        }
+        // Historical v0.15 `af_west` (`0k`, HEAD 2a2bc73 bbox `[-13.5, -17.6, 25.0, 31.3]`)
+        if matches!(needle.as_str(), "af_west" | "0k") {
+            let modern_bb = [-9.0, -17.6, 20.0, 31.3];
+            let v015_bb = [-13.5, -17.6, 25.0, 31.3];
+            if !in_bbox_tol(lat, lon, modern_bb) && in_bbox_tol(lat, lon, v015_bb) {
+                return ATLAS19_CURATED_REGIONS
+                    .iter()
+                    .find(|r| r.slug == "af_west")
+                    .map(|r| {
+                        (
+                            r,
+                            Some((
+                                v015_bb,
+                                "Preserved v0.15 'af_west' historical bounds (-13.5°S..25.0°N).",
+                            )),
+                        )
+                    });
+            }
+        }
+    }
+    if let Some(exact) = ATLAS19_CURATED_REGIONS
         .iter()
         .find(|r| r.slug == needle || r.part_tag == needle)
+    {
+        return Some((exact, None));
+    }
+    match needle.as_str() {
+        "na_canada_east_gl" => {
+            // Only map to `na_greenland` when origin actually lies in Greenland's longitude span
+            // (`lon >= -86` north of 63°N, or east of Eastern Canada `-52°W`); Canadian Arctic
+            // projects like `(65, -90)` stay mapped to `na_canada_east` (`0r`) (Pass-4 P2-06)!
+            // Pass-7 P2-01: Return historical union bounds ONLY when `allow_historical_bounds`
+            // authorizes established legacy provenance; fresh explicit alias requests validate
+            // strictly against the resolved modern region's bbox!
+            let target_slug = if (origin_lat.is_some_and(|lat| lat > 63.0)
+                && origin_lon.is_some_and(|lon| lon >= -86.0))
+                || origin_lon.is_some_and(|lon| lon > -52.0)
+            {
+                "na_greenland"
+            } else {
+                "na_canada_east"
+            };
+            let leg = if allow_historical_bounds {
+                Some((
+                    [41.7, -95.0, 83.6, -12.2],
+                    "Migrated v0.15 slug 'na_canada_east_gl': Greenland & High Arctic is now a dedicated full-1:19 pack (p00 / na_greenland).",
+                ))
+            } else {
+                None
+            };
+            ATLAS19_CURATED_REGIONS
+                .iter()
+                .find(|r| r.slug == target_slug)
+                .map(|r| (r, leg))
+        }
+        "na_alaska_hawaii" => {
+            let target_slug = if origin_lat.is_some_and(|lat| lat < 35.0) {
+                "na_hawaii"
+            } else {
+                "na_alaska"
+            };
+            let leg = if allow_historical_bounds {
+                Some((
+                    [18.9, -171.8, 71.4, -129.9],
+                    "Migrated v0.15 slug 'na_alaska_hawaii': Hawaiian Islands is now a dedicated full-1:19 pack (p0z / na_hawaii).",
+                ))
+            } else {
+                None
+            };
+            ATLAS19_CURATED_REGIONS
+                .iter()
+                .find(|r| r.slug == target_slug)
+                .map(|r| (r, leg))
+        }
+        _ => None,
+    }
+}
+
+/// Resolves an already-registered `Atlas19PartRecord` to its single logical curated catalog region
+/// (applying historical v0.15 split/narrowed bounds using its persisted slug and origin).
+pub fn resolve_registered_part_region(
+    part: &Atlas19PartRecord,
+) -> Option<(&'static Atlas19CatalogRegion, Option<LegacySlugMigration>)> {
+    part.legacy_catalog_slug
+        .as_deref()
+        .or(part.catalog_slug.as_deref())
+        .and_then(|s| {
+            resolve_curated_region_for_origin(s, Some(part.origin_lat), Some(part.origin_lon), true)
+        })
+        .or_else(|| {
+            resolve_curated_region_for_origin(
+                &part.part_tag,
+                Some(part.origin_lat),
+                Some(part.origin_lon),
+                true,
+            )
+        })
+}
+
+pub fn find_curated_region(slug_or_tag: &str) -> Option<&'static Atlas19CatalogRegion> {
+    resolve_curated_region_for_origin(slug_or_tag, None, None, false).map(|(r, _)| r)
 }
 
 pub fn is_valid_part_tag(tag: &str) -> bool {
@@ -950,6 +1166,9 @@ pub fn load_registry_checked(workspace_root: &Path) -> std::io::Result<Atlas19Re
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Atlas19Registry::default()),
         Err(e) => return Err(e),
     }
+    // Pass-4 P2-06: Preserve original `part.catalog_slug` provenance on load so implicit re-export
+    // sees the legacy slug, validates against the v0.15 union bbox, emits the migration advisory,
+    // and transactionally replaces the old tag if migrating (e.g. `0r` -> `00`).
     let text = std::fs::read_to_string(&path)?;
     serde_json::from_str::<Atlas19Registry>(&text).map_err(|e| {
         std::io::Error::new(
@@ -1018,8 +1237,8 @@ mod tests {
     use wf_sources::osm::geofabrik_spec_for_key;
 
     #[test]
-    fn all_33_curated_regions_have_unique_tags_slugs_valid_pbf_keys_and_zero_overlaps() {
-        assert_eq!(ATLAS19_CURATED_REGIONS.len(), 33);
+    fn all_36_curated_regions_have_unique_tags_slugs_valid_pbf_keys_and_zero_overlaps() {
+        assert_eq!(ATLAS19_CURATED_REGIONS.len(), 36);
         let mut seen_tags = HashSet::new();
         let mut seen_slugs = HashSet::new();
         let mut placed: Vec<Atlas19PartRecord> = Vec::new();
@@ -1065,6 +1284,7 @@ mod tests {
                 label: reg.name.to_string(),
                 continent: reg.continent.to_string(),
                 catalog_slug: Some(reg.slug.to_string()),
+                legacy_catalog_slug: None,
                 game_target: "ets2".to_string(),
                 archive_name: format!("wf_earth19_p{}_{}_ets2.scs", reg.part_tag, reg.slug),
                 archive_path: String::new(),
@@ -1093,7 +1313,28 @@ mod tests {
             });
         }
 
-        // Verify entire 33-region Global 1:19 Atlas stays safely inside ETS2 float precision limits!
+        // Verify entire 36-region Global 1:19 Atlas stays safely inside ETS2 float precision limits
+        // AND every single curated pack strictly covers 100% of its projected NE geographic corner
+        // (including Alaska, Greenland, US West, and antimeridian-adjacent New Zealand) within <= 4,096 sectors!
+        for reg in ATLAS19_CURATED_REGIONS {
+            let (cols, rows, proj) = compute_bbox_projected_grid(reg.bbox, 19.0);
+            let full_rect = cols * rows;
+            assert!(
+                full_rect <= 4096,
+                "Curated 1:19 pack '{}' ({}) full projected grid ({cols}x{rows}={full_rect}) exceeds 4,096 ceiling!",
+                reg.name,
+                reg.slug
+            );
+            let tile_span_m = 4000.0 * 19.0;
+            let (end_lat, end_lon) =
+                proj.unproject_unwrapped((cols as f64) * tile_span_m, (rows as f64) * tile_span_m);
+            let [_s, _w, n, e] = reg.bbox;
+            assert!(
+                end_lat >= n - 1e-4 && end_lon >= e - 1e-4,
+                "Projected grid for '{}' ({cols}x{rows}) stops at ({end_lat:.3}, {end_lon:.3}), missing requested NE ({n:.3}, {e:.3})!",
+                reg.slug
+            );
+        }
         let min_x = placed.iter().map(|p| p.padded_sector_box[0]).min().unwrap();
         let max_x = placed.iter().map(|p| p.padded_sector_box[1]).max().unwrap();
         let min_z = placed.iter().map(|p| p.padded_sector_box[2]).min().unwrap();
@@ -1128,6 +1369,7 @@ mod tests {
             label: "Liechtenstein".to_string(),
             continent: "Europe".to_string(),
             catalog_slug: None,
+            legacy_catalog_slug: None,
             game_target: "ets2".to_string(),
             archive_name: "wf_earth19_p10_liechtenstein_test_ets2.scs".to_string(),
             archive_path: "/tmp/p10.scs".to_string(),

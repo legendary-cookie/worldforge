@@ -894,6 +894,7 @@ export function computeCatalogRegionFocusTransition(
     name: string;
     bbox: [number, number, number, number];
     est_sectors_19: number;
+    full_rect_sectors_19?: number;
     pbf_cached: boolean;
     pbf_local_path: string | null;
   },
@@ -904,7 +905,7 @@ export function computeCatalogRegionFocusTransition(
     openedProjectId: null,
     activeCatalogSlug: reg.slug,
     scale: "OneToNineteen",
-    maxTiles: Math.min(maxSectorBudget, Math.max(64, reg.est_sectors_19)),
+    maxTiles: computeAtlas19BatchTileBudget(reg, maxSectorBudget),
     fullCoverageMode: false,
     pbfPath: hasCachedPbf ? reg.pbf_local_path! : "",
     sourceKind: hasCachedPbf ? "pbf" : "live",
@@ -1180,4 +1181,330 @@ export function checkCuratedPbfCoverageWarning(params: {
   const regionLabel = activeCatalogName || reqSpec.label;
   const sourceLabel = matched ? `${matched.label} (${matched.key})` : `"${fname}"`;
   return `Partial source coverage: "${regionLabel}" spans multiple countries (recommended PBF: ${reqSpec.label} / ${reqSpec.key}), but the selected file is ${sourceLabel}. Download ${reqSpec.key} or Planet Earth before building for 100% regional coverage.`;
+}
+
+/**
+ * Maps the user's current Atlas selection (Planet Earth, continent, or country) into an
+ * immediate, actionable 1:19 Multi-Part filter & pack pre-selection when clicking
+ * "Keep 1:19 (Multi-Part)" (v0.16.0).
+ */
+export function atlas19BatchProjectId(slug: string): string {
+  const clean = slug
+    .toLowerCase()
+    .replace(/[^a-z0-9_]+/g, "_")
+    .replace(/^_+|_+$/g, "")
+    .slice(0, 32);
+  return `atlas19_batch_${clean || "part"}`;
+}
+
+export function computeAtlas19BatchTileBudget(
+  reg: {
+    bbox: [number, number, number, number];
+    est_sectors_19: number;
+    full_rect_sectors_19?: number;
+  },
+  maxBudget = 4096
+): number {
+  if (typeof reg.full_rect_sectors_19 === "number" && reg.full_rect_sectors_19 > 0) {
+    return Math.min(maxBudget, Math.max(1, Math.round(reg.full_rect_sectors_19)));
+  }
+  // Projection-aware fallback matching `compute_bbox_projected_grid` (`wf-ir/src/projection.rs`)!
+  const [rawS, rawW, rawN, rawE] = reg.bbox;
+  const s = Math.max(-85, Math.min(85, rawS));
+  const n = Math.max(s, Math.min(85, rawN));
+  const w = Math.max(-180, Math.min(180, rawW));
+  const e = Math.max(w, Math.min(180, rawE));
+  const spanLon = Math.abs(e - w);
+  const tileSpanM = 4000 * 19;
+  if (spanLon > 12 || Math.abs(s) > 83) {
+    const WGS84_A = 6378137.0;
+    const rad = Math.PI / 180;
+    const webScale = spanLon > 90 ? 1.0 : Math.max(0.1, Math.cos(s * rad));
+    const dx = WGS84_A * (e - w) * rad * webScale;
+    const wy0 = WGS84_A * Math.log(Math.tan(Math.PI / 4 + (s * rad) / 2));
+    const wy1 = WGS84_A * Math.log(Math.tan(Math.PI / 4 + (n * rad) / 2));
+    const dy = (wy1 - wy0) * webScale;
+    const cols = Math.max(1, Math.ceil(Math.max(0, dx) / tileSpanM));
+    const rows = Math.max(1, Math.ceil(Math.max(0, dy) / tileSpanM));
+    return Math.min(maxBudget, Math.max(1, cols * rows));
+  }
+  const latMid = (s + n) * 0.5;
+  const widthM = (spanLon * 111_320 * Math.max(0.1, Math.cos((latMid * Math.PI) / 180))) / 19;
+  const heightM = (Math.abs(n - s) * 111_320) / 19;
+  const cols = Math.max(1, Math.ceil(widthM / 4000));
+  const rows = Math.max(1, Math.ceil(heightM / 4000));
+  return Math.min(maxBudget, Math.max(1, cols * rows));
+}
+
+export function shouldAutoInstallAtlas19Batch(opts: {
+  autoInstall: boolean;
+  requestedCount: number;
+  completed: number;
+  failed: number;
+  cancelled: boolean;
+  stoppedEarly: boolean;
+  coreFresh: boolean;
+}): boolean {
+  return (
+    opts.autoInstall &&
+    opts.requestedCount > 0 &&
+    opts.completed === opts.requestedCount &&
+    opts.failed === 0 &&
+    !opts.cancelled &&
+    !opts.stoppedEarly &&
+    opts.coreFresh
+  );
+}
+
+/**
+ * Pure batch-plan evaluator shared by `handleRunAtlas19Batch` and orchestration unit tests:
+ * guarantees mixed-ready selections (`ready.length < requestedCount`) NEVER auto-install (P1-05)
+ * and unconfirmed Core recovery ALWAYS flags an explicit error instead of claiming success (P2-02).
+ */
+export function evaluateAtlas19BatchCompletion(params: {
+  autoInstall: boolean;
+  requestedCount: number;
+  readyCount: number;
+  completed: number;
+  failed: number;
+  cancelled: boolean;
+  stoppedEarly: boolean;
+  coreConfirmedFresh: boolean;
+}): {
+  skippedUnavailable: number;
+  allowAutoInstall: boolean;
+  coreUnconfirmedError: string | null;
+} {
+  const skippedUnavailable = Math.max(0, params.requestedCount - params.readyCount);
+  const allowAutoInstall =
+    skippedUnavailable === 0 &&
+    shouldAutoInstallAtlas19Batch({
+      autoInstall: params.autoInstall,
+      requestedCount: params.requestedCount,
+      completed: params.completed,
+      failed: params.failed,
+      cancelled: params.cancelled,
+      stoppedEarly: params.stoppedEarly,
+      coreFresh: params.coreConfirmedFresh,
+    });
+  const coreUnconfirmedError =
+    params.completed > 0 && !params.coreConfirmedFresh
+      ? "Shared Core freshness could not be confirmed — click Rebuild Shared Core before verifying or installing."
+      : null;
+  return { skippedUnavailable, allowAutoInstall, coreUnconfirmedError };
+}
+
+/**
+ * Formats the final 1:19 batch status message deriving every Core-readiness statement directly
+ * from `coreConfirmedFresh` and `completed`, so zero-export cancellation NEVER falsely claims
+ * shared Core readiness (Pass-3 P2-07).
+ */
+export function formatAtlas19BatchCompletionMessage(params: {
+  gameTarget: string;
+  requestedCount: number;
+  completed: number;
+  failed: number;
+  skippedUnavailable: number;
+  stoppedEarly: boolean;
+  allowAutoInstall: boolean;
+  coreConfirmedFresh: boolean;
+  errors: string[];
+}): { outcome: "ok" | "error"; message: string } {
+  const {
+    gameTarget,
+    requestedCount,
+    completed,
+    failed,
+    skippedUnavailable,
+    stoppedEarly,
+    allowAutoInstall,
+    coreConfirmedFresh,
+    errors,
+  } = params;
+  if (errors.length > 0) {
+    return {
+      outcome: "error",
+      message: `1:19 batch finished with ${completed} succeeded, ${failed} failed (auto-install skipped): ${errors[0]}`,
+    };
+  }
+  if (skippedUnavailable > 0) {
+    return {
+      outcome: "ok",
+      message: `1:19 batch finished (${completed}/${requestedCount} built, ${skippedUnavailable} skipped without local PBF; auto-install skipped).`,
+    };
+  }
+  if (stoppedEarly) {
+    if (completed === 0) {
+      return {
+        outcome: "ok",
+        message: `1:19 batch stopped before exporting any parts (0/${requestedCount} exported).`,
+      };
+    }
+    const coreNote = coreConfirmedFresh
+      ? "shared Core confirmed ready — click Install + Career when ready"
+      : "click Rebuild Shared Core before verifying or installing";
+    return {
+      outcome: "ok",
+      message: `1:19 batch stopped (${completed}/${requestedCount} part${
+        completed === 1 ? "" : "s"
+      } exported, ${coreNote}).`,
+    };
+  }
+  return {
+    outcome: "ok",
+    message: `1:19 batch complete: ${completed}/${requestedCount} full-coverage part${
+      completed === 1 ? "" : "s"
+    } exported to /map/wf_earth19.mbd${
+      allowAutoInstall ? ` and installed to ${gameTarget.toUpperCase()}` : ""
+    }.`,
+  };
+}
+
+export function resolveAtlas19QuickIntent(params: {
+  placeName: string;
+  placeScope: string;
+  countryCode?: string | null;
+  parent?: string | null;
+  placeBbox?: [number, number, number, number] | null;
+  catalog: {
+    slug: string;
+    name: string;
+    continent: string;
+    bbox?: [number, number, number, number];
+    country_codes: string[];
+    built: boolean;
+  }[];
+}): { continentFilter: string; selectedSlugs: string[]; summaryLabel: string } {
+  const { placeName, placeScope, countryCode, parent, placeBbox, catalog } = params;
+  if (catalog.length === 0) {
+    return { continentFilter: "All", selectedSlugs: [], summaryLabel: "1:19 Global Atlas" };
+  }
+  const lowName = placeName.trim().toLowerCase();
+  const knownContinents = [
+    "Europe",
+    "Asia",
+    "Africa",
+    "North America",
+    "South America",
+    "Oceania",
+  ];
+  const matchedCont = knownContinents.find(
+    (c) => c.toLowerCase() === lowName || (parent && parent.toLowerCase() === c.toLowerCase())
+  );
+
+  if (lowName.includes("earth") || lowName.includes("planet")) {
+    const unbuilt = catalog.filter((c) => !c.built).map((c) => c.slug);
+    const chosen = unbuilt.length > 0 ? unbuilt : catalog.map((c) => c.slug);
+    return {
+      continentFilter: "All",
+      selectedSlugs: chosen,
+      summaryLabel: `All ${chosen.length} Earth 1:19 Packs`,
+    };
+  }
+
+  if (placeScope === "continent" && matchedCont) {
+    const inCont = catalog.filter((c) => c.continent === matchedCont);
+    const unbuilt = inCont.filter((c) => !c.built).map((c) => c.slug);
+    const chosen = unbuilt.length > 0 ? unbuilt : inCont.map((c) => c.slug);
+    return {
+      continentFilter: matchedCont,
+      selectedSlugs: chosen,
+      summaryLabel: `${matchedCont} (${chosen.length} 1:19 pack${chosen.length === 1 ? "" : "s"})`,
+    };
+  }
+
+  if (countryCode) {
+    const cc = countryCode.toUpperCase() === "UK" ? "GB" : countryCode.toUpperCase();
+    const matching = catalog.filter((c) =>
+      c.country_codes.some((code) => code.toUpperCase() === cc)
+    );
+    if (matching.length > 0) {
+      const primaryCont = matching[0].continent;
+      const allSameCont = matching.every((m) => m.continent === primaryCont);
+      return {
+        continentFilter: allSameCont ? primaryCont : "All",
+        selectedSlugs: matching.map((m) => m.slug),
+        summaryLabel:
+          matching.length === 1
+            ? matching[0].name
+            : `${placeName} (${matching.length} 1:19 packs)`,
+      };
+    }
+  }
+
+  // P2-05: Restrict continent-wide selection strictly to `placeScope === "continent"` so an
+  // unmatched country/city with `parent: "Africa"` falls through to geographic bbox matching first!
+  if (placeBbox) {
+    const [ps, pw, pn, pe] = placeBbox;
+    const overlapping = catalog.filter((c) => {
+      if (!c.bbox) return false;
+      const [cs, cw, cn, ce] = c.bbox;
+      return ps <= cn && pn >= cs && pw <= ce && pe >= cw;
+    });
+    if (overlapping.length > 0) {
+      const primaryCont = overlapping[0].continent;
+      const allSameCont = overlapping.every((m) => m.continent === primaryCont);
+      return {
+        continentFilter: allSameCont ? primaryCont : "All",
+        selectedSlugs: overlapping.map((m) => m.slug),
+        summaryLabel:
+          overlapping.length === 1
+            ? overlapping[0].name
+            : `${placeName} (${overlapping.length} overlapping 1:19 packs)`,
+      };
+    }
+  }
+
+  return {
+    continentFilter: "All",
+    selectedSlugs: [],
+    summaryLabel: "Select 1:19 packs below",
+  };
+}
+
+export function computeAtlas19BatchSummary(
+  catalog: {
+    slug: string;
+    pbf_key: string;
+    pbf_cached: boolean;
+    pbf_source_key?: string | null;
+    est_sectors_19: number;
+    est_archive_mb: number;
+  }[],
+  selectedSlugs: string[]
+): {
+  count: number;
+  readyCount: number;
+  missingPbfKeys: string[];
+  totalSectors: number;
+  totalArchiveBytes: number;
+  usesPlanetPbf: boolean;
+} {
+  const chosenSet = new Set(selectedSlugs);
+  let count = 0;
+  let readyCount = 0;
+  let totalSectors = 0;
+  let totalArchiveBytes = 0;
+  let usesPlanetPbf = false;
+  const missingSet = new Set<string>();
+  for (const reg of catalog) {
+    if (!chosenSet.has(reg.slug)) continue;
+    count++;
+    totalSectors += reg.est_sectors_19;
+    totalArchiveBytes += reg.est_archive_mb * 1024 * 1024;
+    if (reg.pbf_cached) {
+      readyCount++;
+      if (reg.pbf_source_key === "EARTH") usesPlanetPbf = true;
+    } else {
+      missingSet.add(reg.pbf_key);
+    }
+  }
+  return {
+    count,
+    readyCount,
+    missingPbfKeys: [...missingSet],
+    totalSectors,
+    totalArchiveBytes,
+    usesPlanetPbf,
+  };
 }

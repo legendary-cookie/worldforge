@@ -3913,6 +3913,77 @@ public class ExporterScsTests(ITestOutputHelper output)
         }
     }
 
+    [Fact]
+    public void ModVerifier_AtlasComboExtractionLimits_ScaleAcross33PartsWhileGuardingSingleEntriesAndArchives()
+    {
+        var small = ModVerifier.ComputeAtlasComboExtractionLimits(1);
+        Assert.Equal(100_000, small.MaxTotalEntries);
+        Assert.Equal(256L * 1024L * 1024L, small.MaxSingleEntryBytes);
+        Assert.Equal(4_000_000_000L, small.MaxSingleArchiveBytes);
+        Assert.Equal(8_000_000_000L, small.MaxTotalExpandedBytes);
+
+        var fullEarth = ModVerifier.ComputeAtlasComboExtractionLimits(33);
+        Assert.Equal(34 * 35_000, fullEarth.MaxTotalEntries);
+        Assert.Equal(256L * 1024L * 1024L, fullEarth.MaxSingleEntryBytes);
+        Assert.Equal(4_000_000_000L, fullEarth.MaxSingleArchiveBytes);
+        Assert.Equal(64_000_000_000L, fullEarth.MaxTotalExpandedBytes);
+
+        var capped = ModVerifier.ComputeAtlasComboExtractionLimits(200);
+        Assert.Equal(1_500_000, capped.MaxTotalEntries);
+        Assert.Equal(64_000_000_000L, capped.MaxTotalExpandedBytes);
+
+        // P1-08: Exercise the REAL streaming ZipArchive extraction loop for all 3 ceilings:
+        // (1) single-entry overflow, (2) per-archive overflow, and (3) aggregate overflow!
+        var tmp = Path.Combine(Path.GetTempPath(), "wf_zip_limits_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tmp);
+        try
+        {
+            static string MakeZip(string path, params (string Name, int Size)[] files)
+            {
+                using var z = System.IO.Compression.ZipFile.Open(path, System.IO.Compression.ZipArchiveMode.Create);
+                foreach (var (name, size) in files)
+                {
+                    var e = z.CreateEntry(name, System.IO.Compression.CompressionLevel.Fastest);
+                    using var s = e.Open();
+                    var data = new byte[size];
+                    s.Write(data, 0, data.Length);
+                }
+                return path;
+            }
+
+            var coreZip = MakeZip(Path.Combine(tmp, "core.scs"), ("manifest.sii", 64), ("map/wf_earth19.mbd", 64));
+            var bigEntryPart = MakeZip(Path.Combine(tmp, "p_entry.scs"), ("manifest.sii", 64), ("map/wf_earth19/sec+0000+0000.base", 800));
+            var rEntry = ModVerifier.VerifyAtlasComboCore(
+                coreZip, [bigEntryPart], "wf_earth19", "ets2",
+                limitsOverride: (1000, MaxSingleEntryBytes: 512, MaxSingleArchiveBytes: 10_000, MaxTotalExpandedBytes: 50_000));
+            Assert.False(rEntry.Valid);
+            Assert.Contains(rEntry.Validation!.Errors, e => e.Contains("single-entry safety limit", StringComparison.OrdinalIgnoreCase));
+
+            var multiSmallPart = MakeZip(Path.Combine(tmp, "p_arch.scs"),
+                ("manifest.sii", 64),
+                ("map/wf_earth19/sec+0000+0000.base", 400),
+                ("map/wf_earth19/sec+0000+0000.aux", 400),
+                ("map/wf_earth19/sec+0000+0000.data", 400));
+            var rArchive = ModVerifier.VerifyAtlasComboCore(
+                coreZip, [multiSmallPart], "wf_earth19", "ets2",
+                limitsOverride: (1000, MaxSingleEntryBytes: 512, MaxSingleArchiveBytes: 1000, MaxTotalExpandedBytes: 50_000));
+            Assert.False(rArchive.Valid);
+            Assert.Contains(rArchive.Validation!.Errors, e => e.Contains("per-archive safety ceiling", StringComparison.OrdinalIgnoreCase));
+
+            var p1 = MakeZip(Path.Combine(tmp, "p1.scs"), ("manifest.sii", 64), ("map/wf_earth19/sec+0000+0000.base", 400), ("map/wf_earth19/sec+0000+0000.aux", 400));
+            var p2 = MakeZip(Path.Combine(tmp, "p2.scs"), ("manifest.sii", 64), ("map/wf_earth19/sec+0001+0000.base", 400), ("map/wf_earth19/sec+0001+0000.aux", 400));
+            var rTotal = ModVerifier.VerifyAtlasComboCore(
+                coreZip, [p1, p2], "wf_earth19", "ets2",
+                limitsOverride: (1000, MaxSingleEntryBytes: 512, MaxSingleArchiveBytes: 1200, MaxTotalExpandedBytes: 1500));
+            Assert.False(rTotal.Valid);
+            Assert.Contains(rTotal.Validation!.Errors, e => e.Contains("aggregate verification ceiling", StringComparison.OrdinalIgnoreCase));
+        }
+        finally
+        {
+            if (Directory.Exists(tmp)) Directory.Delete(tmp, recursive: true);
+        }
+    }
+
     private static (bool HitAny, int MatchCount) CountReachableMatchingRoads(
         TruckLib.ScsMap.Prefab startPrefab,
         Predicate<TruckLib.ScsMap.Road> isMatch)

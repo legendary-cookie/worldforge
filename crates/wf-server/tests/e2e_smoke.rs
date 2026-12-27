@@ -1564,7 +1564,7 @@ async fn v0150_atlas19_multipart_status_export_verify_and_install() {
     });
     let client = reqwest::Client::new();
 
-    // 1. GET /api/atlas19/status returns all 33 curated 1:19 Earth regions
+    // 1. GET /api/atlas19/status returns all 36 curated 1:19 Earth regions
     let st0: serde_json::Value = client
         .get(format!("http://{addr}/api/atlas19/status?game=ets2"))
         .send()
@@ -1575,7 +1575,7 @@ async fn v0150_atlas19_multipart_status_export_verify_and_install() {
         .unwrap();
     assert_eq!(st0["atlas_world"], "wf_earth19");
     assert_eq!(st0["scale"], "OneToNineteen");
-    assert_eq!(st0["catalog"].as_array().unwrap().len(), 33);
+    assert_eq!(st0["catalog"].as_array().unwrap().len(), 36);
     assert_eq!(st0["summary"]["built_part_count"], 0);
 
     // 2. Build a non-1:19 project and confirm /api/atlas19/export-part rejects shrunk scales with 409!
@@ -1952,4 +1952,1041 @@ async fn v0150_atlas19_multipart_status_export_verify_and_install() {
         "verify-combo must reject archive whose SHA-256 disagrees with registry"
     );
     std::fs::write(&p01_path, orig_p01_bytes).unwrap();
+
+    // 14. v0.16.0 regression guards:
+    // (a) GET /api/atlas19/status MUST read `pbf_cache/` (NOT `pbf/`), surface `planet-latest.osm.pbf`
+    //     as `EARTH` for all 34 packs, prefer narrower cached extracts (`EUROPE`) when present, and
+    //     expose exact `full_rect_sectors_19 <= 4096` for every single curated pack!
+    let pbf_cache_dir = ws_root.join("pbf_cache");
+    std::fs::create_dir_all(&pbf_cache_dir).unwrap();
+    let planet_stub = pbf_cache_dir.join("planet-latest.osm.pbf");
+    std::fs::write(&planet_stub, vec![0u8; 2048]).unwrap();
+    let st_planet: serde_json::Value = client
+        .get(format!("http://{addr}/api/atlas19/status?game=ets2"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let cat_arr = st_planet["catalog"].as_array().unwrap();
+    assert_eq!(cat_arr.len(), 36);
+    assert!(
+        cat_arr.iter().all(|c| {
+            c["pbf_cached"] == true
+                && c["pbf_source_key"] == "EARTH"
+                && c["full_rect_sectors_19"].as_u64().unwrap_or(0) >= 1
+                && c["full_rect_sectors_19"].as_u64().unwrap_or(9999) <= 4096
+        }),
+        "Cached pbf_cache/planet-latest.osm.pbf must mark all 36 curated 1:19 packs pbf_cached=true (EARTH) with full_rect_sectors_19 <= 4096"
+    );
+    // P1-01 end-to-end projection-coverage check on antimeridian-adjacent New Zealand (`166.4°E..179.9°E`):
+    let nz_build: serde_json::Value = client
+        .post(format!("http://{addr}/api/projects/nz_cov_check/build"))
+        .json(&serde_json::json!({
+            "origin_lat": -31.65,
+            "origin_lon": 173.15,
+            "scale": "OneToNineteen",
+            "preset": "Fast",
+            "offline_demo": true,
+            "bbox": [-47.3, 166.4, -16.0, 179.9],
+            "max_tiles": 532,
+            "selection_name": "New Zealand & South Pacific"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let nz_bb = nz_build["built_bbox"].as_array().unwrap();
+    assert!(
+        nz_bb[2].as_f64().unwrap() >= -16.01 && nz_bb[3].as_f64().unwrap() >= 179.85,
+        "New Zealand build must cover full east extent up to 179.9°E without antimeridian collapse: {nz_bb:?}"
+    );
+    assert_eq!(
+        nz_build["tiles"].as_array().unwrap().len(),
+        nz_build["total_estimated_tiles"].as_u64().unwrap() as usize
+    );
+    // Exact narrower extract precedence over EARTH:
+    let europe_stub = pbf_cache_dir.join("europe-latest.osm.pbf");
+    std::fs::write(&europe_stub, vec![0u8; 2048]).unwrap();
+    let st_eu: serde_json::Value = client
+        .get(format!("http://{addr}/api/atlas19/status?game=ets2"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let eu_item = st_eu["catalog"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["slug"] == "eu_central")
+        .unwrap();
+    let jp_item = st_eu["catalog"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["slug"] == "as_korea_japan")
+        .unwrap();
+    assert_eq!(
+        eu_item["pbf_source_key"], "EUROPE",
+        "Exact regional PBF extract must take precedence over Planet Earth fallback"
+    );
+    assert_eq!(jp_item["pbf_source_key"], "EARTH");
+
+    // (b) Interrupted deferred-Core recovery: exporting with rebuild_core=false surfaces
+    //     `core_needs_rebuild: true`, and POST /api/atlas19/rebuild-core clears it cleanly!
+    let def_exp = client
+        .post(format!("http://{addr}/api/atlas19/export-part"))
+        .json(&serde_json::json!({
+            "project_id": "curated_eu_central",
+            "game_target": "ets2",
+            "rebuild_core": false,
+            "allow_synthetic_catalog": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(def_exp.status(), reqwest::StatusCode::OK);
+    let st_need_core: serde_json::Value = client
+        .get(format!("http://{addr}/api/atlas19/status?game=ets2"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(st_need_core["summary"]["core_ready"], false);
+    assert_eq!(st_need_core["summary"]["core_needs_rebuild"], true);
+    let rec_core = client
+        .post(format!("http://{addr}/api/atlas19/rebuild-core"))
+        .json(&serde_json::json!({ "game_target": "ets2" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rec_core.status(), reqwest::StatusCode::OK);
+    let st_rec: serde_json::Value = client
+        .get(format!("http://{addr}/api/atlas19/status?game=ets2"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(st_rec["summary"]["core_ready"], true);
+    assert_eq!(st_rec["summary"]["core_needs_rebuild"], false);
+
+    // (c) Spill-root symlink/junction reparse rejection during PBF build
+    let evil_spill_target = dir.path().join("evil_spill_target");
+    std::fs::create_dir_all(&evil_spill_target).unwrap();
+    let pbf_tmp_link = ws_root.join("pbf_tmp");
+    #[cfg(windows)]
+    let spill_link_ok = std::process::Command::new("cmd")
+        .args([
+            "/C",
+            "mklink",
+            "/J",
+            &pbf_tmp_link.to_string_lossy(),
+            &evil_spill_target.to_string_lossy(),
+        ])
+        .status()
+        .is_ok_and(|s| s.success());
+    #[cfg(unix)]
+    let spill_link_ok = std::os::unix::fs::symlink(&evil_spill_target, &pbf_tmp_link).is_ok();
+    if spill_link_ok {
+        let bad_spill_resp = client
+            .post(format!(
+                "http://{addr}/api/projects/spill_reparse_test/build"
+            ))
+            .json(&serde_json::json!({
+                "origin_lat": 47.14,
+                "origin_lon": 9.52,
+                "scale": "OneToNineteen",
+                "preset": "Fast",
+                "offline_demo": false,
+                "bbox": [47.0, 9.4, 47.2, 9.6],
+                "max_tiles": 1,
+                "pbf_path": planet_stub.to_string_lossy()
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            bad_spill_resp.status(),
+            reqwest::StatusCode::BAD_REQUEST,
+            "Symlink/junction pbf_tmp spill directory must be rejected with 400 Bad Request"
+        );
+        #[cfg(windows)]
+        let _ = std::fs::remove_dir(&pbf_tmp_link);
+        #[cfg(unix)]
+        let _ = std::fs::remove_file(&pbf_tmp_link);
+    }
+
+    // (d) Pass-3 P2-05: Southern Hemisphere Transverse Mercator (`[-40, 140, -35, 150]`, span_lon=10°)
+    //     must emit negative `ty` tiles so the ~48 km southern TM parallel sag is fully covered!
+    let sth_tm_build: serde_json::Value = client
+        .post(format!("http://{addr}/api/projects/sth_tm_cov/build"))
+        .json(&serde_json::json!({
+            "origin_lat": -37.5,
+            "origin_lon": 145.0,
+            "scale": "OneToNineteen",
+            "preset": "Fast",
+            "offline_demo": true,
+            "bbox": [-40.0, 140.0, -35.0, 150.0],
+            "max_tiles": 256,
+            "selection_name": "Southern Victoria TM Check"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sth_tiles = sth_tm_build["tiles"].as_array().unwrap();
+    assert_eq!(
+        sth_tiles.len(),
+        sth_tm_build["total_estimated_tiles"].as_u64().unwrap() as usize
+    );
+    assert!(
+        sth_tiles
+            .iter()
+            .any(|t| t.as_str().is_some_and(|id| id.contains('-'))),
+        "Southern TM build must include negative tile row covering the ~48 km southern parallel sag: {sth_tiles:?}"
+    );
+    let sth_bb = sth_tm_build["built_bbox"].as_array().unwrap();
+    assert!(
+        sth_bb[0].as_f64().unwrap() <= -39.99 && sth_bb[2].as_f64().unwrap() >= -35.01,
+        "Southern TM built_bbox must cover full [-40..-35] latitude range: {sth_bb:?}"
+    );
+
+    // (e) Pass-3 P2-06: Existing v0.15 registry containing renamed slug `na_canada_east_gl` (tag `0r`)
+    //     MUST load cleanly and allow re-exporting its project without passing an explicit replacement slug!
+    let ca_build = client
+        .post(format!(
+            "http://{addr}/api/projects/v015_canada_east_gl/build"
+        ))
+        .json(&serde_json::json!({
+            "origin_lat": 48.0,
+            "origin_lon": -72.0,
+            "scale": "OneToNineteen",
+            "preset": "Fast",
+            "offline_demo": true,
+            "bbox": [47.8, -72.2, 48.2, -71.8],
+            "max_tiles": 1,
+            "selection_name": "Eastern Canada v0.15 Legacy"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ca_build.status(), reqwest::StatusCode::OK);
+    // Inject a genuine v0.15 registry entry referencing legacy `na_canada_east_gl` (`0r`)
+    let reg_path = ws_root.join("atlas19").join("registry.json");
+    let mut reg_json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&reg_path).unwrap()).unwrap();
+    reg_json["parts"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({
+            "part_tag": "0r",
+            "project_id": "v015_canada_east_gl",
+            "slug": "na_canada_east_gl",
+            "label": "Eastern Canada & Greenland",
+            "continent": "North America",
+            "catalog_slug": "na_canada_east_gl",
+            "game_target": "ets2",
+            "archive_name": "wf_earth19_p0r_na_canada_east_gl_ets2.scs",
+            "archive_path": "",
+            "archive_sha256": "",
+            "archive_bytes": 0,
+            "package_version": "0.15.0",
+            "sector_offset_x": -72,
+            "sector_offset_z": -56,
+            "local_tile_bounds": [0, 0, 0, 0],
+            "padded_sector_box": [-73, -71, -57, -55],
+            "emitted_sectors": [[-72, -56]],
+            "gateway_ferry_token": "p0r_gw",
+            "gateway_ferry_name": "Montreal Port",
+            "origin_lat": 48.0,
+            "origin_lon": -72.0,
+            "bounds_min_x": -292000.0,
+            "bounds_max_x": -284000.0,
+            "bounds_min_z": -228000.0,
+            "bounds_max_z": -220000.0,
+            "spawn_position": [-288000.0, 10.0, -224000.0],
+            "spawn_rotation": [0.0, 0.0, 0.0, 1.0],
+            "road_count": 10,
+            "building_count": 5,
+            "enabled": true,
+            "updated_at_unix": 1700000000
+        }));
+    std::fs::write(&reg_path, serde_json::to_string_pretty(&reg_json).unwrap()).unwrap();
+    // Re-export WITHOUT specifying `catalog_slug` -> must seamlessly resolve legacy slug to `na_canada_east` (`0r`)!
+    let legacy_reexport = client
+        .post(format!("http://{addr}/api/atlas19/export-part"))
+        .json(&serde_json::json!({
+            "project_id": "v015_canada_east_gl",
+            "game_target": "ets2",
+            "rebuild_core": false,
+            "allow_synthetic_catalog": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        legacy_reexport.status(),
+        reqwest::StatusCode::OK,
+        "v0.15 legacy `na_canada_east_gl` project must re-export seamlessly without Unknown catalog error (P2-06)"
+    );
+    let st_migrated: serde_json::Value = client
+        .get(format!("http://{addr}/api/atlas19/status?game=ets2"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        st_migrated["catalog"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["slug"] == "na_canada_east" && c["built"] == true),
+        "Migrated v0.15 `na_canada_east_gl` project must show `na_canada_east` as built"
+    );
+
+    // (f) Pass-4 NEW-P2-02 & Pass-5 P1: Budget-limited `max_tiles=1` builds MUST preserve the
+    //     original SW grid projector across tile selection AND coverage unprojection without
+    //     shifting off the requested center or panicking near ±180°!
+    let sth_small: serde_json::Value = client
+        .post(format!("http://{addr}/api/projects/sth_tm_budget1/build"))
+        .json(&serde_json::json!({
+            "origin_lat": -39.95,
+            "origin_lon": 140.05,
+            "scale": "OneToNineteen",
+            "preset": "Fast",
+            "offline_demo": true,
+            "bbox": [-40.0, 140.0, -39.9, 140.1],
+            "max_tiles": 1,
+            "selection_name": "Small Southern TM Budget 1"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        sth_small["tiles"].as_array().unwrap(),
+        &vec![serde_json::json!("t+0000+0000")],
+        "Constrained max_tiles=1 Southern TM build must select anchor row 0 (`t+0000+0000`), not row -1"
+    );
+
+    // Pass-5 P1 counterexample #1: `[0, 0, 10, 20]` at 1:19, max_tiles=1 -> built_bbox MUST contain center `(5, 10)`!
+    let eq_con_resp = client
+        .post(format!("http://{addr}/api/projects/eq_con_budget1/build"))
+        .json(&serde_json::json!({
+            "origin_lat": 5.0,
+            "origin_lon": 10.0,
+            "scale": "OneToNineteen",
+            "preset": "Fast",
+            "offline_demo": true,
+            "bbox": [0.0, 0.0, 10.0, 20.0],
+            "max_tiles": 1,
+            "selection_name": "Equatorial Constrained Budget 1"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(eq_con_resp.status(), reqwest::StatusCode::OK);
+    let eq_con: serde_json::Value = eq_con_resp.json().await.unwrap();
+    let eq_bb = eq_con["built_bbox"].as_array().unwrap();
+    assert!(
+        eq_bb[0].as_f64().unwrap() <= 5.0
+            && eq_bb[2].as_f64().unwrap() >= 5.0
+            && eq_bb[1].as_f64().unwrap() <= 10.0
+            && eq_bb[3].as_f64().unwrap() >= 10.0,
+        "Constrained [0, 0, 10, 20] max_tiles=1 built_bbox must cover requested center (5, 10): {eq_bb:?}"
+    );
+
+    // Pass-5 P1 counterexample #2: `[60, 160, 70, 180]` at 1:19, max_tiles=1 -> MUST return 200 (zero clamp panic!) AND cover center `(65, 170)`!
+    let ant_con_resp = client
+        .post(format!("http://{addr}/api/projects/ant_con_budget1/build"))
+        .json(&serde_json::json!({
+            "origin_lat": 65.0,
+            "origin_lon": 170.0,
+            "scale": "OneToNineteen",
+            "preset": "Fast",
+            "offline_demo": true,
+            "bbox": [60.0, 160.0, 70.0, 180.0],
+            "max_tiles": 1,
+            "selection_name": "Antimeridian High-Lat Constrained Budget 1"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        ant_con_resp.status(),
+        reqwest::StatusCode::OK,
+        "Constrained [60, 160, 70, 180] max_tiles=1 build must succeed without clamp panic (Pass-5 P1)"
+    );
+    let ant_con: serde_json::Value = ant_con_resp.json().await.unwrap();
+    let ant_bb = ant_con["built_bbox"].as_array().unwrap();
+    assert!(
+        ant_bb[0].as_f64().unwrap() <= 65.0
+            && ant_bb[2].as_f64().unwrap() >= 65.0
+            && ant_bb[1].as_f64().unwrap() <= 170.0
+            && ant_bb[3].as_f64().unwrap() >= 170.0,
+        "Constrained [60, 160, 70, 180] max_tiles=1 built_bbox must cover requested center (65, 170): {ant_bb:?}"
+    );
+
+    // Pass-6 P1-01 counterexample: polar Mercator bbox `[-85.05, -180, 85.05, 180]` at 1:19,
+    // max_tiles=1 -> MUST reuse `grid.proj` so built_bbox strictly covers requested center `(0, 0)`!
+    let polar_con_resp = client
+        .post(format!(
+            "http://{addr}/api/projects/polar_con_budget1/build"
+        ))
+        .json(&serde_json::json!({
+            "origin_lat": 0.0,
+            "origin_lon": 0.0,
+            "scale": "OneToNineteen",
+            "preset": "Fast",
+            "offline_demo": true,
+            "bbox": [-85.05, -180.0, 85.05, 180.0],
+            "max_tiles": 1,
+            "selection_name": "Polar Constrained Budget 1"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(polar_con_resp.status(), reqwest::StatusCode::OK);
+    let polar_con: serde_json::Value = polar_con_resp.json().await.unwrap();
+    let polar_bb = polar_con["built_bbox"].as_array().unwrap();
+    assert!(
+        polar_bb[0].as_f64().unwrap() <= 0.0
+            && polar_bb[2].as_f64().unwrap() >= 0.0
+            && polar_bb[1].as_f64().unwrap() <= 0.0
+            && polar_bb[3].as_f64().unwrap() >= 0.0,
+        "Constrained [-85.05, -180, 85.05, 180] max_tiles=1 built_bbox must cover requested center (0, 0): {polar_bb:?}"
+    );
+
+    // (g) Pass-4 P2-06 & Pass-5 P2: Three real v0.15 legacy migration scenarios:
+    //     1. Northern Canadian project at (65.0, -90.0) under `na_canada_east_gl` (`0r`) -> TWO
+    //        consecutive implicit re-exports BOTH succeed via persisted `legacy_catalog_slug`!
+    //     2. Greenland project at Nuuk (64.2, -51.7) pre-migration under `0r` -> `atlas19/status`
+    //        marks ONLY `na_greenland` as built (NOT both `na_canada_east` and `na_greenland`!),
+    //        and two consecutive implicit re-exports migrate `0r` -> `00` with zero duplicates!
+    //     3. Actual v0.15 `na_us_west` (`0n`) Anchorage project at (61.2, -149.9) -> `atlas19/status`
+    //        marks ONLY `na_alaska` as built pre-migration, and two consecutive implicit re-exports
+    //        migrate `0n` -> `0y` (`na_alaska`) with zero duplicates!
+    for (pid, lat, lon, bb) in [
+        (
+            "v015_nunavut_65_m90",
+            65.0,
+            -90.0,
+            [64.8, -90.2, 65.2, -89.8],
+        ),
+        (
+            "v015_nuuk_greenland",
+            64.2,
+            -51.7,
+            [64.0, -51.9, 64.4, -51.5],
+        ),
+        (
+            "v015_anchorage_us_west",
+            61.2,
+            -149.9,
+            [61.0, -150.1, 61.4, -149.7],
+        ),
+    ] {
+        let b = client
+            .post(format!("http://{addr}/api/projects/{pid}/build"))
+            .json(&serde_json::json!({
+                "origin_lat": lat,
+                "origin_lon": lon,
+                "scale": "OneToNineteen",
+                "preset": "Fast",
+                "offline_demo": true,
+                "bbox": bb,
+                "max_tiles": 1,
+                "selection_name": pid
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(b.status(), reqwest::StatusCode::OK);
+    }
+    // 1. Two consecutive implicit re-exports of (65, -90) from v0.15 `na_canada_east_gl` (`0r`)!
+    let mut reg_json2: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&reg_path).unwrap()).unwrap();
+    reg_json2["parts"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|p| p["part_tag"] != "0r");
+    reg_json2["parts"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({
+            "part_tag": "0r",
+            "project_id": "v015_nunavut_65_m90",
+            "slug": "na_canada_east_gl",
+            "label": "Nunavut v0.15",
+            "continent": "North America",
+            "catalog_slug": "na_canada_east_gl",
+            "game_target": "ets2",
+            "archive_name": "wf_earth19_p0r_na_canada_east_gl_ets2.scs",
+            "archive_path": "",
+            "archive_sha256": "",
+            "archive_bytes": 0,
+            "package_version": "0.15.0",
+            "sector_offset_x": -72,
+            "sector_offset_z": -56,
+            "local_tile_bounds": [0, 0, 0, 0],
+            "padded_sector_box": [-73, -71, -57, -55],
+            "emitted_sectors": [[-72, -56]],
+            "gateway_ferry_token": "p0r_gw",
+            "gateway_ferry_name": "Nunavut Port",
+            "origin_lat": 65.0,
+            "origin_lon": -90.0,
+            "bounds_min_x": -292000.0,
+            "bounds_max_x": -284000.0,
+            "bounds_min_z": -228000.0,
+            "bounds_max_z": -220000.0,
+            "spawn_position": [-288000.0, 10.0, -224000.0],
+            "spawn_rotation": [0.0, 0.0, 0.0, 1.0],
+            "road_count": 10,
+            "building_count": 5,
+            "enabled": true,
+            "updated_at_unix": 1700000000
+        }));
+    std::fs::write(&reg_path, serde_json::to_string_pretty(&reg_json2).unwrap()).unwrap();
+    for attempt in 1..=2 {
+        let nunavut_exp = client
+            .post(format!("http://{addr}/api/atlas19/export-part"))
+            .json(&serde_json::json!({
+                "project_id": "v015_nunavut_65_m90",
+                "game_target": "ets2",
+                "rebuild_core": false,
+                "allow_synthetic_catalog": true
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            nunavut_exp.status(),
+            reqwest::StatusCode::OK,
+            "v0.15 Canadian project at (65, -90) implicit re-export attempt #{attempt} must succeed via durable legacy_catalog_slug (Pass-5 P2)"
+        );
+    }
+    // Pass-7 P2-02: Confirm both canonical `na_canada_east` and historical `na_canada_east_gl`
+    // persisted in registry, then test TWO Studio-style EXPLICIT canonical `na_canada_east`
+    // re-exports (reloading registry between exports) AND verify provenance stays intact!
+    let reg_after_nunavut: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&reg_path).unwrap()).unwrap();
+    let nunavut_rec = reg_after_nunavut["parts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["project_id"] == "v015_nunavut_65_m90")
+        .unwrap();
+    assert_eq!(nunavut_rec["catalog_slug"], "na_canada_east");
+    assert_eq!(nunavut_rec["legacy_catalog_slug"], "na_canada_east_gl");
+    for explicit_attempt in 1..=2 {
+        let studio_exp = client
+            .post(format!("http://{addr}/api/atlas19/export-part"))
+            .json(&serde_json::json!({
+                "project_id": "v015_nunavut_65_m90",
+                "game_target": "ets2",
+                "catalog_slug": "na_canada_east",
+                "rebuild_core": false,
+                "allow_synthetic_catalog": true
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            studio_exp.status(),
+            reqwest::StatusCode::OK,
+            "Studio explicit canonical `na_canada_east` re-export #{explicit_attempt} of migrated Nunavut must succeed (Pass-7 P2-02)"
+        );
+        let reloaded_reg: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&reg_path).unwrap()).unwrap();
+        let reloaded_rec = reloaded_reg["parts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["project_id"] == "v015_nunavut_65_m90")
+            .unwrap();
+        assert_eq!(reloaded_rec["catalog_slug"], "na_canada_east");
+        assert_eq!(
+            reloaded_rec["legacy_catalog_slug"], "na_canada_east_gl",
+            "Explicit canonical re-export #{explicit_attempt} must preserve legacy_catalog_slug"
+        );
+    }
+
+    // 2. Nuuk (64.2, -51.7) pre-migration under `0r` (`na_canada_east_gl`): status must mark ONLY
+    //    `na_greenland` as built (NOT both!), then two consecutive implicit exports migrate `0r` -> `00`!
+    let mut reg_json3: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&reg_path).unwrap()).unwrap();
+    reg_json3["parts"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|p| p["part_tag"] != "0r" && p["part_tag"] != "00");
+    reg_json3["parts"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({
+            "part_tag": "0r",
+            "project_id": "v015_nuuk_greenland",
+            "slug": "na_canada_east_gl",
+            "label": "Greenland v0.15",
+            "continent": "North America",
+            "catalog_slug": "na_canada_east_gl",
+            "game_target": "ets2",
+            "archive_name": "wf_earth19_p0r_na_canada_east_gl_ets2.scs",
+            "archive_path": "",
+            "archive_sha256": "",
+            "archive_bytes": 0,
+            "package_version": "0.15.0",
+            "sector_offset_x": -72,
+            "sector_offset_z": -56,
+            "local_tile_bounds": [0, 0, 0, 0],
+            "padded_sector_box": [-73, -71, -57, -55],
+            "emitted_sectors": [[-72, -56]],
+            "gateway_ferry_token": "p0r_gw",
+            "gateway_ferry_name": "Nuuk Port",
+            "origin_lat": 64.2,
+            "origin_lon": -51.7,
+            "bounds_min_x": -292000.0,
+            "bounds_max_x": -284000.0,
+            "bounds_min_z": -228000.0,
+            "bounds_max_z": -220000.0,
+            "spawn_position": [-288000.0, 10.0, -224000.0],
+            "spawn_rotation": [0.0, 0.0, 0.0, 1.0],
+            "road_count": 10,
+            "building_count": 5,
+            "enabled": true,
+            "updated_at_unix": 1700000000
+        }));
+    std::fs::write(&reg_path, serde_json::to_string_pretty(&reg_json3).unwrap()).unwrap();
+    let st_pre_nuuk: serde_json::Value = client
+        .get(format!("http://{addr}/api/atlas19/status?game=ets2"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let pre_cat = st_pre_nuuk["catalog"].as_array().unwrap();
+    let pre_gl = pre_cat
+        .iter()
+        .find(|c| c["slug"] == "na_greenland")
+        .unwrap();
+    let pre_ce = pre_cat
+        .iter()
+        .find(|c| c["slug"] == "na_canada_east")
+        .unwrap();
+    assert_eq!(
+        pre_gl["built"], true,
+        "Pre-migration Nuuk `0r` record must mark `na_greenland` as built"
+    );
+    assert_eq!(
+        pre_ce["built"], false,
+        "Pre-migration Nuuk `0r` record must NOT double-mark `na_canada_east` as built (Pass-5 P2)"
+    );
+    for attempt in 1..=2 {
+        let nuuk_exp = client
+            .post(format!("http://{addr}/api/atlas19/export-part"))
+            .json(&serde_json::json!({
+                "project_id": "v015_nuuk_greenland",
+                "game_target": "ets2",
+                "rebuild_core": false,
+                "allow_synthetic_catalog": true
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            nuuk_exp.status(),
+            reqwest::StatusCode::OK,
+            "Nuuk migration implicit export attempt #{attempt} must succeed"
+        );
+    }
+    let st_nuuk: serde_json::Value = client
+        .get(format!("http://{addr}/api/atlas19/status?game=ets2"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let nuuk_records: Vec<&serde_json::Value> = st_nuuk["parts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|p| p["project_id"] == "v015_nuuk_greenland")
+        .collect();
+    assert_eq!(
+        nuuk_records.len(),
+        1,
+        "Migrating `v015_nuuk_greenland` from `0r` -> `00` must replace the old `0r` entry with zero duplicates: {nuuk_records:?}"
+    );
+    assert_eq!(nuuk_records[0]["part_tag"], "00");
+    assert_eq!(nuuk_records[0]["catalog_slug"], "na_greenland");
+
+    // 3. Actual v0.15 `na_us_west` (`0n`) Anchorage project (61.2, -149.9): pre-migration status
+    //    marks ONLY `na_alaska` as built (NOT `na_us_west`), and two consecutive implicit exports
+    //    migrate `0n` -> `0y` (`na_alaska`) with zero duplicates!
+    let mut reg_json4: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&reg_path).unwrap()).unwrap();
+    reg_json4["parts"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|p| p["part_tag"] != "0n" && p["part_tag"] != "0y");
+    reg_json4["parts"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({
+            "part_tag": "0n",
+            "project_id": "v015_anchorage_us_west",
+            "slug": "na_us_west",
+            "label": "US West & Alaska v0.15",
+            "continent": "North America",
+            "catalog_slug": "na_us_west",
+            "game_target": "ets2",
+            "archive_name": "wf_earth19_p0n_na_us_west_ets2.scs",
+            "archive_path": "",
+            "archive_sha256": "",
+            "archive_bytes": 0,
+            "package_version": "0.15.0",
+            "sector_offset_x": -114,
+            "sector_offset_z": -40,
+            "local_tile_bounds": [0, 0, 0, 0],
+            "padded_sector_box": [-115, -113, -41, -39],
+            "emitted_sectors": [[-114, -40]],
+            "gateway_ferry_token": "p0n_gw",
+            "gateway_ferry_name": "Anchorage Port",
+            "origin_lat": 61.2,
+            "origin_lon": -149.9,
+            "bounds_min_x": -460000.0,
+            "bounds_max_x": -452000.0,
+            "bounds_min_z": -164000.0,
+            "bounds_max_z": -156000.0,
+            "spawn_position": [-456000.0, 10.0, -160000.0],
+            "spawn_rotation": [0.0, 0.0, 0.0, 1.0],
+            "road_count": 10,
+            "building_count": 5,
+            "enabled": true,
+            "updated_at_unix": 1700000000
+        }));
+    std::fs::write(&reg_path, serde_json::to_string_pretty(&reg_json4).unwrap()).unwrap();
+    let st_pre_ak: serde_json::Value = client
+        .get(format!("http://{addr}/api/atlas19/status?game=ets2"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ak_cat = st_pre_ak["catalog"].as_array().unwrap();
+    assert_eq!(
+        ak_cat.iter().find(|c| c["slug"] == "na_alaska").unwrap()["built"],
+        true,
+        "Pre-migration v0.15 `na_us_west` Anchorage record must mark `na_alaska` as built"
+    );
+    assert_eq!(
+        ak_cat.iter().find(|c| c["slug"] == "na_us_west").unwrap()["built"],
+        false,
+        "Pre-migration v0.15 `na_us_west` Anchorage record must NOT double-mark `na_us_west` as built"
+    );
+    for attempt in 1..=2 {
+        let ak_exp = client
+            .post(format!("http://{addr}/api/atlas19/export-part"))
+            .json(&serde_json::json!({
+                "project_id": "v015_anchorage_us_west",
+                "game_target": "ets2",
+                "rebuild_core": false,
+                "allow_synthetic_catalog": true
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            ak_exp.status(),
+            reqwest::StatusCode::OK,
+            "v0.15 `na_us_west` Anchorage implicit export attempt #{attempt} must migrate cleanly to `na_alaska` (Pass-5 P2)"
+        );
+    }
+    let st_ak: serde_json::Value = client
+        .get(format!("http://{addr}/api/atlas19/status?game=ets2"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ak_records: Vec<&serde_json::Value> = st_ak["parts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|p| p["project_id"] == "v015_anchorage_us_west")
+        .collect();
+    assert_eq!(
+        ak_records.len(),
+        1,
+        "Migrating `v015_anchorage_us_west` from `0n` -> `0y` must leave zero duplicate records: {ak_records:?}"
+    );
+    assert_eq!(ak_records[0]["part_tag"], "0y");
+    assert_eq!(ak_records[0]["catalog_slug"], "na_alaska");
+
+    // (h) Pass-6 P1-02 + P2-01 + P2-02 regressions:
+    //     1. P1-02: Exporting a new Eastern Canada (`0r`) project while unmigrated legacy Nuuk
+    //        occupies physical tag `0r` MUST fail with HTTP 409 Conflict and preserve Nuuk's
+    //        registry record AND archive file byte-for-byte!
+    //     2. P2-01: Fresh explicit `catalog_slug: "na_us_west"` at `(40.0, -140.0)` MUST be
+    //        rejected with HTTP 409 Conflict (historical union bounds apply ONLY to registered
+    //        legacy records, NEVER fresh explicit selections!).
+    //     3. P2-02 + Hawaii: Legacy v0.15 `na_us_west` Honolulu `(21.3, -157.8)` migrates to
+    //        `0z` (`na_hawaii`), and narrowed v0.15 `as_siberia_far_east` `(52.0, 117.0)` +
+    //        `af_west` `(23.0, 10.0)` pass TWO consecutive implicit re-exports!
+    for (pid, lat, lon, bb) in [
+        ("fresh_montreal_0r", 45.5, -73.6, [45.3, -73.8, 45.7, -73.4]),
+        (
+            "fresh_pacific_us_west",
+            40.0,
+            -140.0,
+            [39.8, -140.2, 40.2, -139.8],
+        ),
+        (
+            "fresh_nunavut_unreg",
+            65.0,
+            -90.0,
+            [64.8, -90.2, 65.2, -89.8],
+        ),
+        (
+            "v015_honolulu_us_west",
+            21.3,
+            -157.8,
+            [21.1, -158.0, 21.5, -157.6],
+        ),
+        ("v015_siberia_117", 52.0, 117.0, [51.8, 116.8, 52.2, 117.2]),
+        ("v015_af_west_23", 23.0, 10.0, [22.8, 9.8, 23.2, 10.2]),
+    ] {
+        let b = client
+            .post(format!("http://{addr}/api/projects/{pid}/build"))
+            .json(&serde_json::json!({
+                "origin_lat": lat,
+                "origin_lon": lon,
+                "scale": "OneToNineteen",
+                "preset": "Fast",
+                "offline_demo": true,
+                "bbox": bb,
+                "max_tiles": 1,
+                "selection_name": pid
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(b.status(), reqwest::StatusCode::OK);
+    }
+
+    // 1. P1-02: Plant legacy Nuuk on tag `0r` with a sentinel archive on disk; exporting
+    //    `fresh_montreal_0r` into `na_canada_east` MUST return 409 and preserve Nuuk's file!
+    let legacy_nuuk_scs = ws_root
+        .join("atlas19/parts")
+        .join("wf_earth19_p0r_na_canada_east_gl_ets2.scs");
+    std::fs::write(&legacy_nuuk_scs, b"LEGACY_NUUK_SENTINEL_BYTES").unwrap();
+    let mut reg_p102: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&reg_path).unwrap()).unwrap();
+    reg_p102["parts"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|p| p["part_tag"] != "0r" && p["project_id"] != "v015_nuuk_greenland");
+    reg_p102["parts"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({
+            "part_tag": "0r",
+            "project_id": "v015_nuuk_greenland",
+            "slug": "na_canada_east_gl",
+            "label": "Greenland v0.15",
+            "continent": "North America",
+            "catalog_slug": "na_canada_east_gl",
+            "game_target": "ets2",
+            "archive_name": "wf_earth19_p0r_na_canada_east_gl_ets2.scs",
+            "archive_path": legacy_nuuk_scs.to_string_lossy(),
+            "archive_sha256": "",
+            "archive_bytes": 26,
+            "package_version": "0.15.0",
+            "sector_offset_x": -72,
+            "sector_offset_z": -56,
+            "local_tile_bounds": [0, 0, 0, 0],
+            "padded_sector_box": [-73, -71, -57, -55],
+            "emitted_sectors": [[-72, -56]],
+            "gateway_ferry_token": "p0r_gw",
+            "gateway_ferry_name": "Nuuk Port",
+            "origin_lat": 64.2,
+            "origin_lon": -51.7,
+            "bounds_min_x": -292000.0,
+            "bounds_max_x": -284000.0,
+            "bounds_min_z": -228000.0,
+            "bounds_max_z": -220000.0,
+            "spawn_position": [-288000.0, 10.0, -224000.0],
+            "spawn_rotation": [0.0, 0.0, 0.0, 1.0],
+            "road_count": 10,
+            "building_count": 5,
+            "enabled": true,
+            "updated_at_unix": 1700000000
+        }));
+    std::fs::write(&reg_path, serde_json::to_string_pretty(&reg_p102).unwrap()).unwrap();
+    let collision_resp = client
+        .post(format!("http://{addr}/api/atlas19/export-part"))
+        .json(&serde_json::json!({
+            "project_id": "fresh_montreal_0r",
+            "game_target": "ets2",
+            "catalog_slug": "na_canada_east",
+            "rebuild_core": false,
+            "allow_synthetic_catalog": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        collision_resp.status(),
+        reqwest::StatusCode::CONFLICT,
+        "Exporting modern `na_canada_east` (`0r`) must return 409 while unmigrated legacy Nuuk occupies `0r` (Pass-6 P1-02)"
+    );
+    assert_eq!(
+        std::fs::read(&legacy_nuuk_scs).unwrap(),
+        b"LEGACY_NUUK_SENTINEL_BYTES",
+        "Rejected tag-collision export must leave legacy Nuuk archive byte-identical on disk"
+    );
+
+    // 2. P2-01 & Pass-7 P2-01: Fresh unregistered projects MUST be rejected with HTTP 409 for
+    //    BOTH modern narrowed slugs (`na_us_west`, `na_canada_east`) AND legacy aliases
+    //    (`na_alaska_hawaii`, `na_canada_east_gl`) when outside resolved modern bounds!
+    for (pid, slug_arg) in [
+        ("fresh_pacific_us_west", "na_us_west"),
+        ("fresh_pacific_us_west", "na_alaska_hawaii"),
+        ("fresh_nunavut_unreg", "na_canada_east_gl"),
+        ("fresh_nunavut_unreg", "na_canada_east"),
+    ] {
+        let fresh_resp = client
+            .post(format!("http://{addr}/api/atlas19/export-part"))
+            .json(&serde_json::json!({
+                "project_id": pid,
+                "game_target": "ets2",
+                "catalog_slug": slug_arg,
+                "rebuild_core": false,
+                "allow_synthetic_catalog": true
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            fresh_resp.status(),
+            reqwest::StatusCode::CONFLICT,
+            "Fresh unregistered `{pid}` with explicit `{slug_arg}` must fail against modern bbox (Pass-7 P2-01)"
+        );
+        let fresh_body = fresh_resp.text().await.unwrap();
+        assert!(
+            fresh_body.contains("lies outside curated region"),
+            "Expected modern bounding-box rejection (not unrelated tag collision) for `{pid}`/`{slug_arg}`, got: {fresh_body}"
+        );
+    }
+
+    // 3. P2-02 + Hawaii: Inject legacy records for Honolulu (`0n`/`na_us_west`), Siberia (`0c`/`as_siberia_far_east`),
+    //    and West Africa (`0k`/`af_west`) and verify TWO consecutive implicit exports pass for each!
+    let mut reg_p202: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&reg_path).unwrap()).unwrap();
+    reg_p202["parts"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|p| !matches!(p["part_tag"].as_str(), Some("0n" | "0z" | "0c" | "0k")));
+    for (tag, pid, slug, lat, lon) in [
+        ("0n", "v015_honolulu_us_west", "na_us_west", 21.3, -157.8),
+        ("0c", "v015_siberia_117", "as_siberia_far_east", 52.0, 117.0),
+        ("0k", "v015_af_west_23", "af_west", 23.0, 10.0),
+    ] {
+        reg_p202["parts"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "part_tag": tag,
+                "project_id": pid,
+                "slug": slug,
+                "label": pid,
+                "continent": "Legacy",
+                "catalog_slug": slug,
+                "game_target": "ets2",
+                "archive_name": format!("wf_earth19_p{tag}_{slug}_ets2.scs"),
+                "archive_path": "",
+                "archive_sha256": "",
+                "archive_bytes": 0,
+                "package_version": "0.15.0",
+                "sector_offset_x": 0,
+                "sector_offset_z": 0,
+                "local_tile_bounds": [0, 0, 0, 0],
+                "padded_sector_box": [-1, 1, -1, 1],
+                "emitted_sectors": [[0, 0]],
+                "gateway_ferry_token": format!("p{tag}_gw"),
+                "gateway_ferry_name": "Legacy Port",
+                "origin_lat": lat,
+                "origin_lon": lon,
+                "bounds_min_x": -4000.0,
+                "bounds_max_x": 4000.0,
+                "bounds_min_z": -4000.0,
+                "bounds_max_z": 4000.0,
+                "spawn_position": [0.0, 10.0, 0.0],
+                "spawn_rotation": [0.0, 0.0, 0.0, 1.0],
+                "road_count": 10,
+                "building_count": 5,
+                "enabled": true,
+                "updated_at_unix": 1700000000
+            }));
+    }
+    std::fs::write(&reg_path, serde_json::to_string_pretty(&reg_p202).unwrap()).unwrap();
+    for pid in [
+        "v015_honolulu_us_west",
+        "v015_siberia_117",
+        "v015_af_west_23",
+    ] {
+        for attempt in 1..=2 {
+            let resp = client
+                .post(format!("http://{addr}/api/atlas19/export-part"))
+                .json(&serde_json::json!({
+                    "project_id": pid,
+                    "game_target": "ets2",
+                    "rebuild_core": false,
+                    "allow_synthetic_catalog": true
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                reqwest::StatusCode::OK,
+                "Legacy v0.15 project `{pid}` consecutive implicit export #{attempt} must succeed (Pass-6 P2-02)"
+            );
+        }
+    }
+    let st_final_p6: serde_json::Value = client
+        .get(format!("http://{addr}/api/atlas19/status?game=ets2"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let hi_recs: Vec<&serde_json::Value> = st_final_p6["parts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|p| p["project_id"] == "v015_honolulu_us_west")
+        .collect();
+    assert_eq!(hi_recs.len(), 1);
+    assert_eq!(hi_recs[0]["part_tag"], "0z");
+    assert_eq!(hi_recs[0]["catalog_slug"], "na_hawaii");
 }
