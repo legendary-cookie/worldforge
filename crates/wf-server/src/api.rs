@@ -58,6 +58,11 @@ use wf_sources::osm::{
     read_pbf_cache_metadata, read_pbf_partial_progress, resolve_auto_pbf_streams,
     supported_geofabrik_countries,
 };
+use wf_sources::pbf_delta::{
+    PbfDeltaApplyResult, PbfDeltaCheckResult, apply_pbf_delta_updates, check_pbf_delta_update,
+    inspect_pbf_local_replication_info, is_pbf_delta_lock_conflict_error,
+    remove_pbf_delta_sidecars,
+};
 
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -365,6 +370,8 @@ pub struct ProjectSummary {
     #[serde(default)]
     pub pbf_path: Option<String>,
     #[serde(default)]
+    pub pbf_generation_key: Option<String>,
+    #[serde(default)]
     pub selection_bbox: Option<[f64; 4]>,
     #[serde(default)]
     pub selection_center: Option<[f64; 2]>,
@@ -461,6 +468,10 @@ pub struct BuildProjectResponse {
     pub has_non_commercial: bool,
     pub dem_resolution: u32,
     pub built_bbox: Option<[f64; 4]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pbf_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pbf_generation_key: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -631,6 +642,131 @@ pub struct AppUpdateInstallResponse {
 
 #[derive(Serialize)]
 pub struct PickPbfResponse {
+    pub path: Option<String>,
+}
+
+fn default_settings_version() -> u32 {
+    1
+}
+
+fn default_preferred_source_kind() -> String {
+    "live".to_string()
+}
+
+fn default_theme() -> String {
+    "dark".to_string()
+}
+
+fn default_atlas19_auto_install_map() -> HashMap<String, bool> {
+    HashMap::from([("ets2".to_string(), true), ("ats".to_string(), true)])
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppSettings {
+    #[serde(default = "default_settings_version")]
+    pub version: u32,
+    #[serde(default)]
+    pub revision: u64,
+    #[serde(default)]
+    pub default_pbf_path: Option<String>,
+    #[serde(default)]
+    pub saved_pbf_paths: Vec<String>,
+    #[serde(default = "default_preferred_source_kind")]
+    pub preferred_source_kind: String,
+    #[serde(default)]
+    pub pbf_streams: usize,
+    #[serde(default = "default_game_target")]
+    pub game_target: String,
+    #[serde(default = "default_theme")]
+    pub theme: String,
+    #[serde(default = "default_atlas19_auto_install_map")]
+    pub atlas19_auto_install_by_game: HashMap<String, bool>,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            version: default_settings_version(),
+            revision: 0,
+            default_pbf_path: None,
+            saved_pbf_paths: Vec::new(),
+            preferred_source_kind: default_preferred_source_kind(),
+            pbf_streams: 0,
+            game_target: default_game_target(),
+            theme: default_theme(),
+            atlas19_auto_install_by_game: default_atlas19_auto_install_map(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct UpdateAppSettingsRequest {
+    #[serde(default)]
+    pub expected_revision: Option<u64>,
+    #[serde(default)]
+    pub default_pbf_path: Option<String>,
+    #[serde(default)]
+    pub clear_default_pbf_path: Option<bool>,
+    #[serde(default)]
+    pub saved_pbf_paths: Option<Vec<String>>,
+    #[serde(default)]
+    pub remove_saved_pbf_path: Option<String>,
+    #[serde(default)]
+    pub preferred_source_kind: Option<String>,
+    #[serde(default)]
+    pub pbf_streams: Option<usize>,
+    #[serde(default)]
+    pub game_target: Option<String>,
+    #[serde(default)]
+    pub theme: Option<String>,
+    #[serde(default)]
+    pub atlas19_auto_install_by_game: Option<HashMap<String, bool>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CachedPbfEntry {
+    pub path: String,
+    pub filename: String,
+    pub bytes: u64,
+    pub exists: bool,
+    pub in_cache: bool,
+    pub base_timestamp_unix: Option<i64>,
+    pub replication_supported: bool,
+    pub cadence: String,
+    pub delta_active: bool,
+    pub delta_sequence: Option<u64>,
+    pub delta_timestamp_unix: Option<i64>,
+    pub delta_applied_diffs: u64,
+    pub delta_bytes: u64,
+    pub pbf_generation_key: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AppSettingsResponse {
+    pub settings: AppSettings,
+    pub effective_pbf_path: Option<String>,
+    pub saved_pbf_missing: bool,
+    pub case_insensitive_paths: bool,
+    pub cached_pbfs: Vec<CachedPbfEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PbfDeltaPathRequest {
+    pub path: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PbfDeltaApplyRequest {
+    pub path: String,
+    #[serde(default)]
+    pub op_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct PbfDeltaCancelRequest {
+    #[serde(default)]
+    pub op_id: Option<String>,
+    #[serde(default)]
     pub path: Option<String>,
 }
 
@@ -2827,32 +2963,66 @@ async fn list_supported_geofabrik() -> Json<Vec<&'static str>> {
     Json(supported_geofabrik_countries().to_vec())
 }
 
+/// Unified canonical-path operation registry serializing full downloads, partial discards,
+/// incremental delta applications, and delta resets on the exact same `.osm.pbf` file (P0-01).
 enum ActivePbfOp {
-    Download(Arc<AtomicBool>),
+    Download {
+        stem: String,
+        cancel: Arc<AtomicBool>,
+    },
     Discard(Arc<AtomicBool>),
+    DeltaApply {
+        op_id: String,
+        cancel: Arc<AtomicBool>,
+    },
+    DeltaDelete(Arc<AtomicBool>),
 }
 
 impl ActivePbfOp {
     fn same_token(&self, token: &Arc<AtomicBool>) -> bool {
         match self {
-            ActivePbfOp::Download(f) | ActivePbfOp::Discard(f) => Arc::ptr_eq(f, token),
+            ActivePbfOp::Download { cancel: f, .. }
+            | ActivePbfOp::Discard(f)
+            | ActivePbfOp::DeltaApply { cancel: f, .. }
+            | ActivePbfOp::DeltaDelete(f) => Arc::ptr_eq(f, token),
+        }
+    }
+
+    fn label(&self) -> &'static str {
+        match self {
+            ActivePbfOp::Download { .. } => "a full .osm.pbf download",
+            ActivePbfOp::Discard(_) => "a partial-download discard",
+            ActivePbfOp::DeltaApply { .. } => "an incremental delta update",
+            ActivePbfOp::DeltaDelete(_) => "a delta overlay reset",
         }
     }
 }
 
-fn active_pbf_downloads() -> &'static Mutex<HashMap<String, ActivePbfOp>> {
+fn active_pbf_ops() -> &'static Mutex<HashMap<String, ActivePbfOp>> {
     static MAP: OnceLock<Mutex<HashMap<String, ActivePbfOp>>> = OnceLock::new();
     MAP.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn canonical_pbf_op_key(pbf_path: &std::path::Path) -> String {
+    if let Ok(canon) = std::fs::canonicalize(pbf_path) {
+        return path_dedup_key(&strip_windows_verbatim_prefix(&canon));
+    }
+    if let (Some(parent), Some(fname)) = (pbf_path.parent(), pbf_path.file_name())
+        && let Ok(canon_parent) = std::fs::canonicalize(parent)
+    {
+        return path_dedup_key(&strip_windows_verbatim_prefix(&canon_parent.join(fname)));
+    }
+    path_dedup_key(&strip_windows_verbatim_prefix(pbf_path))
+}
+
 fn cancel_active_pbf_downloads_for(target: Option<&str>) -> usize {
     let mut cancelled_count = 0usize;
-    if let Ok(map) = active_pbf_downloads().lock() {
-        for (k, op) in map.iter() {
-            if target.is_none_or(|t| t == k)
-                && let ActivePbfOp::Download(flag) = op
+    if let Ok(map) = active_pbf_ops().lock() {
+        for op in map.values() {
+            if let ActivePbfOp::Download { stem, cancel } = op
+                && target.is_none_or(|t| t == stem)
             {
-                flag.store(true, Ordering::Relaxed);
+                cancel.store(true, Ordering::Relaxed);
                 cancelled_count += 1;
             }
         }
@@ -2874,10 +3044,27 @@ struct PbfDownloadLease {
 
 impl Drop for PbfDownloadLease {
     fn drop(&mut self) {
-        if let Ok(mut map) = active_pbf_downloads().lock()
+        if let Ok(mut map) = active_pbf_ops().lock()
             && map
                 .get(&self.key)
                 .is_some_and(|existing| existing.same_token(&self.cancel))
+        {
+            map.remove(&self.key);
+        }
+    }
+}
+
+struct PbfOpSentinelGuard {
+    key: String,
+    token: Arc<AtomicBool>,
+}
+
+impl Drop for PbfOpSentinelGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = active_pbf_ops().lock()
+            && map
+                .get(&self.key)
+                .is_some_and(|existing| existing.same_token(&self.token))
         {
             map.remove(&self.key);
         }
@@ -2924,9 +3111,11 @@ async fn list_geofabrik_catalog(State(state): State<AppState>) -> Json<Vec<PbfCa
                     browse_url: spec.browse_url,
                     approx_mb: spec.approx_mb,
                     scope: spec.scope,
-                    local_path: local_meta
-                        .as_ref()
-                        .map(|_| pbf_path.to_string_lossy().to_string()),
+                    local_path: local_meta.as_ref().map(|_| {
+                        let resolved =
+                            std::fs::canonicalize(&pbf_path).unwrap_or_else(|_| pbf_path.clone());
+                        strip_windows_verbatim_prefix(&resolved)
+                    }),
                     local_bytes: local_meta.map(|m| m.len()),
                     partial_bytes: partial.map(|(d, _)| d),
                     partial_total_bytes: partial.map(|(_, t)| t),
@@ -2947,6 +3136,10 @@ pub fn build_router(state: AppState) -> Router {
     let has_ui_error = state.ui_error_html.is_some();
     let mut router = Router::new()
         .route("/api/health", get(health))
+        .route(
+            "/api/app/settings",
+            get(get_app_settings).put(put_app_settings),
+        )
         .route("/api/app/update-check", get(app_update_check))
         .route("/api/app/update-install", post(app_update_install))
         .route("/api/atlas/search", get(atlas_search))
@@ -2984,6 +3177,10 @@ pub fn build_router(state: AppState) -> Router {
             "/api/sources/geofabrik/discard-partial",
             post(discard_geofabrik_partial),
         )
+        .route("/api/sources/pbf/delta-check", post(pbf_delta_check))
+        .route("/api/sources/pbf/delta-apply", post(pbf_delta_apply))
+        .route("/api/sources/pbf/delta-cancel", post(pbf_delta_cancel))
+        .route("/api/sources/pbf/delta", delete(pbf_delta_delete))
         .route("/api/dialog/pick-pbf", post(pick_pbf_dialog))
         .route("/api/plugins", get(list_plugins))
         .route("/api/plugins/{id}/probe", post(probe_plugin))
@@ -4023,25 +4220,36 @@ async fn fetch_geofabrik(
             )
         })?;
 
-    let lock_key = pbf_canonical_stem(spec);
+    let dest_dir = state.workspace_root.join("pbf_cache");
+    let _ = std::fs::create_dir_all(&dest_dir);
+    let (target_pbf_path, _) = pbf_cache_paths(spec, &dest_dir);
+    let op_key = canonical_pbf_op_key(&target_pbf_path);
+    let stem = pbf_canonical_stem(spec);
     let cancel = Arc::new(AtomicBool::new(false));
     {
-        let mut map = active_pbf_downloads()
+        let mut map = active_pbf_ops()
             .lock()
-            .map_err(|_| json_err(StatusCode::INTERNAL_SERVER_ERROR, "Download lock poisoned"))?;
-        if map.contains_key(&lock_key) {
+            .map_err(|_| json_err(StatusCode::INTERNAL_SERVER_ERROR, "PBF op lock poisoned"))?;
+        if let Some(existing) = map.get(&op_key) {
             return Err(json_err(
                 StatusCode::CONFLICT,
                 format!(
-                    "Download for {} (.osm.pbf) is already in progress",
-                    spec.label
+                    "Cannot start download for {} (.osm.pbf) while {} is already active on this file",
+                    spec.label,
+                    existing.label()
                 ),
             ));
         }
-        map.insert(lock_key.clone(), ActivePbfOp::Download(cancel.clone()));
+        map.insert(
+            op_key.clone(),
+            ActivePbfOp::Download {
+                stem,
+                cancel: cancel.clone(),
+            },
+        );
     }
     let lease = Arc::new(PbfDownloadLease {
-        key: lock_key,
+        key: op_key,
         cancel: cancel.clone(),
         _global_permit: global_permit,
     });
@@ -4049,8 +4257,6 @@ async fn fetch_geofabrik(
         cancel: cancel.clone(),
         completed: false,
     };
-
-    let dest_dir = state.workspace_root.join("pbf_cache");
     let requested_streams = req
         .streams
         .filter(|&n| n >= 1)
@@ -4194,8 +4400,15 @@ async fn fetch_geofabrik(
             target_streams: res.streams_used,
         },
     );
+    let resolved_res_path = std::fs::canonicalize(&res.path).unwrap_or_else(|_| res.path.clone());
+    let display_path = strip_windows_verbatim_prefix(&resolved_res_path);
+    {
+        let ws = state.workspace_root.clone();
+        let dp = display_path.clone();
+        let _ = tokio::task::spawn_blocking(move || remember_pbf_in_settings(&ws, &dp)).await;
+    }
     Ok(Json(GeofabrikResponse {
-        path: res.path.to_string_lossy().to_string(),
+        path: display_path,
         bytes: res.bytes,
         cached: res.cached,
         verified_online: res.verified_online,
@@ -4218,46 +4431,31 @@ async fn discard_geofabrik_partial(
             format!("Unknown .osm.pbf extract key '{trimmed}'"),
         ));
     };
-    let lock_key = pbf_canonical_stem(spec);
+    let pbf_dir = state.workspace_root.join("pbf_cache");
+    let (target_pbf_path, _) = pbf_cache_paths(spec, &pbf_dir);
+    let op_key = canonical_pbf_op_key(&target_pbf_path);
     let sentinel = Arc::new(AtomicBool::new(false));
     {
-        let mut map = active_pbf_downloads()
+        let mut map = active_pbf_ops()
             .lock()
-            .map_err(|_| json_err(StatusCode::INTERNAL_SERVER_ERROR, "Download lock poisoned"))?;
-        if map.contains_key(&lock_key) {
+            .map_err(|_| json_err(StatusCode::INTERNAL_SERVER_ERROR, "PBF op lock poisoned"))?;
+        if let Some(existing) = map.get(&op_key) {
             return Err(json_err(
                 StatusCode::CONFLICT,
                 format!(
-                    "Cannot discard partial download for {} while it is actively downloading; pause/cancel it first",
-                    spec.label
+                    "Cannot discard partial download for {} while {} is active on this file",
+                    spec.label,
+                    existing.label()
                 ),
             ));
         }
-        // Hold per-extract in-process Discard reservation across async discard so no download can
-        // race in, while keeping cancel_geofabrik_download from counting discards as downloads (P1-5 / P2-3)
-        map.insert(lock_key.clone(), ActivePbfOp::Discard(sentinel.clone()));
+        map.insert(op_key.clone(), ActivePbfOp::Discard(sentinel.clone()));
     }
-    struct DiscardSentinelGuard {
-        key: String,
-        sentinel: Arc<AtomicBool>,
-    }
-    impl Drop for DiscardSentinelGuard {
-        fn drop(&mut self) {
-            if let Ok(mut map) = active_pbf_downloads().lock()
-                && map
-                    .get(&self.key)
-                    .is_some_and(|existing| existing.same_token(&self.sentinel))
-            {
-                map.remove(&self.key);
-            }
-        }
-    }
-    let _guard = DiscardSentinelGuard {
-        key: lock_key,
-        sentinel,
+    let _guard = PbfOpSentinelGuard {
+        key: op_key,
+        token: sentinel,
     };
 
-    let pbf_dir = state.workspace_root.join("pbf_cache");
     let res = tokio::task::spawn_blocking(move || discard_pbf_partial(spec, &pbf_dir))
         .await
         .map_err(|e| {
@@ -4964,25 +5162,770 @@ async fn cancel_geofabrik_download(
     }))
 }
 
-async fn pick_pbf_dialog() -> Json<PickPbfResponse> {
+// =========================================================================
+// Persistent App Preferences (`settings.json`) & Incremental `.osc.gz` Delta API
+// =========================================================================
+
+const ALLOWED_PBF_STREAMS: &[usize] = &[0, 4, 8, 16, 32, 64, 100];
+const MAX_SAVED_PBF_PATHS: usize = 12;
+
+fn app_settings_mutex() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn strip_windows_verbatim_prefix(p: &std::path::Path) -> String {
+    let raw = p.to_string_lossy().to_string();
+    #[cfg(windows)]
+    {
+        if let Some(rest) = raw.strip_prefix(r"\\?\") {
+            let bytes = rest.as_bytes();
+            if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+                return rest.to_string();
+            }
+        }
+    }
+    raw
+}
+
+fn path_dedup_key(raw: &str) -> String {
+    #[cfg(windows)]
+    {
+        raw.trim().replace('/', "\\").to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        raw.trim().to_string()
+    }
+}
+
+fn prepend_saved_pbf(list: &mut Vec<String>, path: &str) {
+    let key = path_dedup_key(path);
+    list.retain(|existing| path_dedup_key(existing) != key);
+    list.insert(0, path.to_string());
+    if list.len() > MAX_SAVED_PBF_PATHS {
+        list.truncate(MAX_SAVED_PBF_PATHS);
+    }
+}
+
+fn read_app_settings_unlocked(workspace_root: &std::path::Path) -> AppSettings {
+    let path = workspace_root.join("settings.json");
+    if let Ok(meta) = std::fs::symlink_metadata(&path)
+        && (meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 256 * 1024)
+    {
+        return AppSettings::default();
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if let Ok(meta) = std::fs::symlink_metadata(&path)
+            && (meta.file_attributes() & 0x0400) != 0
+        {
+            return AppSettings::default();
+        }
+    }
+    let Ok(bytes) = std::fs::read(&path) else {
+        return AppSettings::default();
+    };
+    let mut parsed: AppSettings = serde_json::from_slice(&bytes).unwrap_or_default();
+    if !matches!(
+        parsed.preferred_source_kind.as_str(),
+        "live" | "pbf" | "demo"
+    ) {
+        parsed.preferred_source_kind = default_preferred_source_kind();
+    }
+    if !ALLOWED_PBF_STREAMS.contains(&parsed.pbf_streams) {
+        parsed.pbf_streams = 0;
+    }
+    if !matches!(parsed.game_target.as_str(), "ets2" | "ats") {
+        parsed.game_target = default_game_target();
+    }
+    if !matches!(parsed.theme.as_str(), "dark" | "light") {
+        parsed.theme = default_theme();
+    }
+    parsed.saved_pbf_paths.truncate(MAX_SAVED_PBF_PATHS);
+    parsed
+}
+
+fn save_app_settings_unlocked(
+    workspace_root: &std::path::Path,
+    settings: &AppSettings,
+) -> Result<(), (StatusCode, Json<PluginEvent>)> {
+    use std::io::Write;
+    ensure_dir_chain_no_reparse(workspace_root, workspace_root)?;
+    std::fs::create_dir_all(workspace_root).map_err(|e| {
+        json_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Failed to ensure workspace directory: {e}"),
+        )
+    })?;
+    let dst = workspace_root.join("settings.json");
+    if dst.exists() {
+        ensure_not_symlink_or_reparse_strict(&dst, false)?;
+    }
+    let mut rb = [0u8; 8];
+    let _ = getrandom::fill(&mut rb);
+    let suffix = hex::encode(rb);
+    let tmp = workspace_root.join(format!("settings.json.tmp.{suffix}"));
+    let payload = serde_json::to_vec_pretty(settings).map_err(|e| {
+        json_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Failed to serialize app settings: {e}"),
+        )
+    })?;
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&tmp)
+            .map_err(|e| {
+                json_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Failed to create temporary settings file: {e}"),
+                )
+            })?;
+        f.write_all(&payload).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            json_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to write settings file: {e}"),
+            )
+        })?;
+        f.sync_all().map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            json_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to flush settings file: {e}"),
+            )
+        })?;
+    }
+    #[cfg(windows)]
+    {
+        let bak = workspace_root.join(format!("settings.json.bak.{suffix}"));
+        let had = dst.exists();
+        if had && let Err(e) = std::fs::rename(&dst, &bak) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(json_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to stage previous settings.json: {e}"),
+            ));
+        }
+        if let Err(e) = std::fs::rename(&tmp, &dst) {
+            let _ = std::fs::remove_file(&tmp);
+            if had {
+                let _ = std::fs::rename(&bak, &dst);
+            }
+            return Err(json_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to commit settings.json: {e}"),
+            ));
+        }
+        if had {
+            let _ = std::fs::remove_file(&bak);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Err(e) = std::fs::rename(&tmp, &dst) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(json_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to commit settings.json: {e}"),
+            ));
+        }
+        if let Ok(dir_f) = std::fs::File::open(workspace_root) {
+            let _ = dir_f.sync_all();
+        }
+    }
+    Ok(())
+}
+
+fn remember_pbf_in_settings(workspace_root: &std::path::Path, display_path: &str) {
+    let Ok(_guard) = app_settings_mutex().lock() else {
+        return;
+    };
+    let clean_path = validate_pbf_path(display_path)
+        .map(|c| strip_windows_verbatim_prefix(&c))
+        .unwrap_or_else(|_| display_path.to_string());
+    let mut settings = read_app_settings_unlocked(workspace_root);
+    settings.default_pbf_path = Some(clean_path.clone());
+    settings.preferred_source_kind = "pbf".to_string();
+    prepend_saved_pbf(&mut settings.saved_pbf_paths, &clean_path);
+    settings.revision = settings.revision.saturating_add(1);
+    let _ = save_app_settings_unlocked(workspace_root, &settings);
+}
+
+fn build_cached_pbf_entry(p: &std::path::Path, in_cache: bool) -> CachedPbfEntry {
+    let display = strip_windows_verbatim_prefix(p);
+    let filename = p
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("local.osm.pbf")
+        .to_string();
+    let meta_opt = std::fs::metadata(p).ok().filter(|m| m.is_file());
+    let exists = meta_opt.is_some();
+    let bytes = meta_opt.map_or(0, |m| m.len());
+    let info = if exists && bytes > 64 {
+        inspect_pbf_local_replication_info(p).ok()
+    } else {
+        None
+    };
+    CachedPbfEntry {
+        path: display,
+        filename,
+        bytes,
+        exists,
+        in_cache,
+        base_timestamp_unix: info.as_ref().and_then(|i| i.base_timestamp_unix),
+        replication_supported: info
+            .as_ref()
+            .is_some_and(|i| i.replication_base_url.is_some()),
+        cadence: info
+            .as_ref()
+            .map_or_else(|| "day".to_string(), |i| i.cadence.clone()),
+        delta_active: info.as_ref().is_some_and(|i| i.delta_active),
+        delta_sequence: info.as_ref().and_then(|i| i.delta_sequence),
+        delta_timestamp_unix: info.as_ref().and_then(|i| i.delta_timestamp_unix),
+        delta_applied_diffs: info.as_ref().map_or(0, |i| i.applied_diffs),
+        delta_bytes: info.as_ref().map_or(0, |i| i.delta_bytes),
+        pbf_generation_key: info.as_ref().map(|i| i.pbf_generation_key.clone()),
+    }
+}
+
+fn build_app_settings_response(
+    workspace_root: &std::path::Path,
+    settings: AppSettings,
+) -> AppSettingsResponse {
+    let pbf_cache_dir = workspace_root.join("pbf_cache");
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut cached_pbfs: Vec<CachedPbfEntry> = Vec::new();
+
+    if let Ok(rd) = std::fs::read_dir(&pbf_cache_dir) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() || !ft.is_file() {
+                continue;
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                if let Ok(sm) = std::fs::symlink_metadata(&p)
+                    && (sm.file_attributes() & 0x0400) != 0
+                {
+                    continue;
+                }
+            }
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if !has_pbf_ext(name) {
+                continue;
+            }
+            if let Ok(m) = entry.metadata()
+                && m.len() <= 1024
+            {
+                continue;
+            }
+            let resolved = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+            let disp = strip_windows_verbatim_prefix(&resolved);
+            if seen.insert(path_dedup_key(&disp)) {
+                cached_pbfs.push(build_cached_pbf_entry(&resolved, true));
+            }
+        }
+    }
+
+    let mut extra_paths: Vec<&str> = Vec::new();
+    if let Some(ref dp) = settings.default_pbf_path {
+        extra_paths.push(dp.as_str());
+    }
+    for sp in &settings.saved_pbf_paths {
+        extra_paths.push(sp.as_str());
+    }
+    for raw in extra_paths {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || is_unc_or_device_path(trimmed)
+            || trimmed.starts_with(r"\\?\")
+            || !has_pbf_ext(trimmed)
+        {
+            continue;
+        }
+        let resolved_opt = validate_pbf_path(trimmed).ok();
+        let effective = resolved_opt
+            .as_deref()
+            .unwrap_or_else(|| std::path::Path::new(trimmed));
+        let disp = strip_windows_verbatim_prefix(effective);
+        let key = path_dedup_key(&disp);
+        if seen.insert(key) {
+            cached_pbfs.push(build_cached_pbf_entry(effective, false));
+        }
+    }
+
+    // Sort: planet-latest.osm.pbf first, then largest existing files first
+    cached_pbfs.sort_by(|a, b| {
+        let a_planet = a.filename.eq_ignore_ascii_case("planet-latest.osm.pbf");
+        let b_planet = b.filename.eq_ignore_ascii_case("planet-latest.osm.pbf");
+        b_planet
+            .cmp(&a_planet)
+            .then_with(|| b.exists.cmp(&a.exists))
+            .then_with(|| b.bytes.cmp(&a.bytes))
+            .then_with(|| a.filename.cmp(&b.filename))
+    });
+
+    let mut saved_pbf_missing = false;
+    let effective_pbf_path = if let Some(ref saved) = settings.default_pbf_path {
+        if let Ok(canon) = validate_pbf_path(saved) {
+            Some(strip_windows_verbatim_prefix(&canon))
+        } else {
+            saved_pbf_missing = true;
+            cached_pbfs
+                .iter()
+                .find(|c| c.exists)
+                .map(|c| c.path.clone())
+        }
+    } else {
+        cached_pbfs
+            .iter()
+            .find(|c| c.exists && c.in_cache)
+            .or_else(|| cached_pbfs.iter().find(|c| c.exists))
+            .map(|c| c.path.clone())
+    };
+
+    AppSettingsResponse {
+        settings,
+        effective_pbf_path,
+        saved_pbf_missing,
+        case_insensitive_paths: cfg!(windows),
+        cached_pbfs,
+    }
+}
+
+async fn get_app_settings(
+    State(state): State<AppState>,
+) -> Result<Json<AppSettingsResponse>, (StatusCode, Json<PluginEvent>)> {
+    let ws = state.workspace_root.clone();
+    let resp = tokio::task::spawn_blocking(move || {
+        let _guard = app_settings_mutex().lock().ok();
+        let settings = read_app_settings_unlocked(&ws);
+        build_app_settings_response(&ws, settings)
+    })
+    .await
+    .map_err(|e| {
+        json_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Task error: {e}"),
+        )
+    })?;
+    Ok(Json(resp))
+}
+
+async fn put_app_settings(
+    State(state): State<AppState>,
+    Json(req): Json<UpdateAppSettingsRequest>,
+) -> Result<Json<AppSettingsResponse>, (StatusCode, Json<PluginEvent>)> {
+    if let Some(ref kind) = req.preferred_source_kind
+        && !matches!(kind.as_str(), "live" | "pbf" | "demo")
+    {
+        return Err(json_err(
+            StatusCode::BAD_REQUEST,
+            "preferred_source_kind must be 'live', 'pbf', or 'demo'",
+        ));
+    }
+    if let Some(streams) = req.pbf_streams
+        && !ALLOWED_PBF_STREAMS.contains(&streams)
+    {
+        return Err(json_err(
+            StatusCode::BAD_REQUEST,
+            "pbf_streams must be one of 0, 4, 8, 16, 32, 64, 100",
+        ));
+    }
+    if let Some(ref g) = req.game_target
+        && !matches!(g.as_str(), "ets2" | "ats")
+    {
+        return Err(json_err(
+            StatusCode::BAD_REQUEST,
+            "game_target must be 'ets2' or 'ats'",
+        ));
+    }
+    if let Some(ref th) = req.theme
+        && !matches!(th.as_str(), "dark" | "light")
+    {
+        return Err(json_err(
+            StatusCode::BAD_REQUEST,
+            "theme must be 'dark' or 'light'",
+        ));
+    }
+    if let Some(ref auto_map) = req.atlas19_auto_install_by_game {
+        for k in auto_map.keys() {
+            if !matches!(k.as_str(), "ets2" | "ats") {
+                return Err(json_err(
+                    StatusCode::BAD_REQUEST,
+                    format!("Unsupported game key '{k}' in atlas19_auto_install_by_game"),
+                ));
+            }
+        }
+    }
+    let validated_default_pbf = match req.default_pbf_path.as_deref() {
+        Some(raw) if raw.trim().is_empty() => Some(None),
+        Some(raw) => {
+            let canon = validate_pbf_path(raw)?;
+            Some(Some(strip_windows_verbatim_prefix(&canon)))
+        }
+        None => None,
+    };
+    let validated_saved_list = if let Some(ref list) = req.saved_pbf_paths {
+        let mut clean = Vec::new();
+        for raw in list.iter().take(MAX_SAVED_PBF_PATHS) {
+            let t = raw.trim();
+            if t.is_empty() {
+                continue;
+            }
+            if is_unc_or_device_path(t) || t.starts_with(r"\\?\") || !has_pbf_ext(t) {
+                return Err(json_err(
+                    StatusCode::BAD_REQUEST,
+                    format!("Invalid saved PBF path '{t}'"),
+                ));
+            }
+            let key = path_dedup_key(t);
+            if !clean.iter().any(|c: &String| path_dedup_key(c) == key) {
+                clean.push(t.to_string());
+            }
+        }
+        Some(clean)
+    } else {
+        None
+    };
+
+    let ws = state.workspace_root.clone();
+    let resp = tokio::task::spawn_blocking(
+        move || -> Result<AppSettingsResponse, (StatusCode, Json<PluginEvent>)> {
+            let _guard = app_settings_mutex().lock().map_err(|_| {
+                json_err(StatusCode::INTERNAL_SERVER_ERROR, "Settings lock poisoned")
+            })?;
+            let mut settings = read_app_settings_unlocked(&ws);
+            if let Some(expected_rev) = req.expected_revision
+                && settings.revision != expected_rev
+            {
+                return Err((
+                    StatusCode::CONFLICT,
+                    Json(PluginEvent {
+                        status: "error".to_string(),
+                        message: format!(
+                            "Settings revision mismatch (expected {expected_rev}, current {})",
+                            settings.revision
+                        ),
+                        data: Some(serde_json::json!({
+                            "current_revision": settings.revision
+                        })),
+                    }),
+                ));
+            }
+            if req.clear_default_pbf_path == Some(true) {
+                settings.default_pbf_path = None;
+            }
+            if let Some(new_default) = validated_default_pbf {
+                settings.default_pbf_path = new_default.clone();
+                if let Some(ref dp) = new_default {
+                    prepend_saved_pbf(&mut settings.saved_pbf_paths, dp);
+                }
+            }
+            if let Some(list) = validated_saved_list {
+                settings.saved_pbf_paths = list;
+                if let Some(ref dp) = settings.default_pbf_path {
+                    prepend_saved_pbf(&mut settings.saved_pbf_paths, dp);
+                }
+            }
+            if let Some(ref rem) = req.remove_saved_pbf_path {
+                let rk = path_dedup_key(rem);
+                settings.saved_pbf_paths.retain(|s| path_dedup_key(s) != rk);
+                if settings
+                    .default_pbf_path
+                    .as_deref()
+                    .is_some_and(|dp| path_dedup_key(dp) == rk)
+                {
+                    settings.default_pbf_path = None;
+                }
+            }
+            if let Some(kind) = req.preferred_source_kind {
+                settings.preferred_source_kind = kind;
+            }
+            if let Some(streams) = req.pbf_streams {
+                settings.pbf_streams = streams;
+            }
+            if let Some(g) = req.game_target {
+                settings.game_target = g;
+            }
+            if let Some(th) = req.theme {
+                settings.theme = th;
+            }
+            if let Some(auto_map) = req.atlas19_auto_install_by_game {
+                for (k, v) in auto_map {
+                    settings.atlas19_auto_install_by_game.insert(k, v);
+                }
+            }
+            settings.revision = settings.revision.saturating_add(1);
+            save_app_settings_unlocked(&ws, &settings)?;
+            Ok(build_app_settings_response(&ws, settings))
+        },
+    )
+    .await
+    .map_err(|e| {
+        json_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Task error: {e}"),
+        )
+    })??;
+
+    Ok(Json(resp))
+}
+
+async fn pbf_delta_check(
+    Json(req): Json<PbfDeltaPathRequest>,
+) -> Result<Json<PbfDeltaCheckResult>, (StatusCode, Json<PluginEvent>)> {
+    let canon = validate_pbf_path(&req.path)?;
+    let display = strip_windows_verbatim_prefix(&canon);
+    let mut res = check_pbf_delta_update(&canon, None).await.map_err(|e| {
+        json_err(
+            StatusCode::BAD_GATEWAY,
+            format!("Failed to check incremental OSM updates: {e}"),
+        )
+    })?;
+    res.path = display;
+    Ok(Json(res))
+}
+
+async fn pbf_delta_apply(
+    State(state): State<AppState>,
+    Json(req): Json<PbfDeltaApplyRequest>,
+) -> Result<Json<PbfDeltaApplyResult>, (StatusCode, Json<PluginEvent>)> {
+    let canon = validate_pbf_path(&req.path)?;
+    let display = strip_windows_verbatim_prefix(&canon);
+    let op_key = canonical_pbf_op_key(&canon);
+    let op_id = req
+        .op_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| {
+            !s.is_empty()
+                && s.len() <= 64
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        })
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            let mut rb = [0u8; 8];
+            let _ = getrandom::fill(&mut rb);
+            format!("delta_{}", hex::encode(rb))
+        });
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    {
+        let mut map = active_pbf_ops()
+            .lock()
+            .map_err(|_| json_err(StatusCode::INTERNAL_SERVER_ERROR, "PBF op lock poisoned"))?;
+        if let Some(existing) = map.get(&op_key) {
+            return Err(json_err(
+                StatusCode::CONFLICT,
+                format!(
+                    "Cannot start incremental delta update while {} is already active on this .osm.pbf",
+                    existing.label()
+                ),
+            ));
+        }
+        map.insert(
+            op_key.clone(),
+            ActivePbfOp::DeltaApply {
+                op_id: op_id.clone(),
+                cancel: cancel.clone(),
+            },
+        );
+    }
+    let _lease = PbfOpSentinelGuard {
+        key: op_key,
+        token: cancel.clone(),
+    };
+    let mut disconnect_guard = PbfDisconnectCancel {
+        cancel: cancel.clone(),
+        completed: false,
+    };
+
+    let filename = canon
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("local.osm.pbf")
+        .to_string();
+    let progress_id = format!("pbf_delta:{op_id}");
+    emit_progress(
+        &state.progress_tx,
+        &progress_id,
+        "pbf_delta",
+        0,
+        100,
+        &format!("Checking incremental OSM diffs for {filename}..."),
+    );
+
+    let tx_prog = state.progress_tx.clone();
+    let pid_prog = progress_id.clone();
+    let apply_res = apply_pbf_delta_updates(&canon, Some(cancel), move |p| {
+        let total = p.total_diffs.max(1) as usize;
+        let cur = p.current_diff.min(p.total_diffs) as usize;
+        let pct = (cur * 95 / total).min(95);
+        emit_progress(&tx_prog, &pid_prog, "pbf_delta", pct, 100, &p.stage);
+    })
+    .await;
+    disconnect_guard.completed = true;
+
+    let mut res = apply_res.map_err(|e| {
+        let status = if is_pbf_delta_lock_conflict_error(&e)
+            || e.to_string().to_ascii_lowercase().contains("cancelled")
+        {
+            StatusCode::CONFLICT
+        } else {
+            StatusCode::BAD_GATEWAY
+        };
+        json_err(status, format!("Incremental delta update failed: {e}"))
+    })?;
+    res.path = display.clone();
+    res.status.path = display;
+    emit_progress(
+        &state.progress_tx,
+        &progress_id,
+        "pbf_delta",
+        100,
+        100,
+        &format!(
+            "Delta overlay up to date for {filename} (+{} diff{} applied, {:.1} MB downloaded)",
+            res.applied_now,
+            if res.applied_now == 1 { "" } else { "s" },
+            res.downloaded_bytes as f64 / (1024.0 * 1024.0),
+        ),
+    );
+    Ok(Json(res))
+}
+
+async fn pbf_delta_cancel(
+    Json(req): Json<PbfDeltaCancelRequest>,
+) -> Result<Json<PluginEvent>, (StatusCode, Json<PluginEvent>)> {
+    let target_op_id = req
+        .op_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let target_key = req.path.as_deref().and_then(|raw| {
+        let t = raw.trim();
+        if t.is_empty() {
+            return None;
+        }
+        let resolved = validate_pbf_path(t)
+            .map(|c| canonical_pbf_op_key(&c))
+            .unwrap_or_else(|_| path_dedup_key(t));
+        Some(resolved)
+    });
+    if target_op_id.is_none() && target_key.is_none() {
+        return Err(json_err(
+            StatusCode::BAD_REQUEST,
+            "Delta cancellation requires an explicit op_id or target path",
+        ));
+    }
+    let mut cancelled = 0usize;
+    if let Ok(map) = active_pbf_ops().lock() {
+        for (k, op) in map.iter() {
+            if let ActivePbfOp::DeltaApply { op_id, cancel } = op {
+                let matches = match (&target_op_id, &target_key) {
+                    (Some(req_id), _) => req_id == op_id,
+                    (None, Some(req_k)) => req_k == k,
+                    (None, None) => false,
+                };
+                if matches {
+                    cancel.store(true, Ordering::Relaxed);
+                    cancelled += 1;
+                }
+            }
+        }
+    }
+    Ok(Json(PluginEvent {
+        status: "ok".to_string(),
+        message: if cancelled > 0 {
+            format!("Cancelled {cancelled} active delta update(s)")
+        } else {
+            "No matching active delta update to cancel".to_string()
+        },
+        data: Some(serde_json::json!({ "cancelled_count": cancelled })),
+    }))
+}
+
+async fn pbf_delta_delete(
+    Json(req): Json<PbfDeltaPathRequest>,
+) -> Result<Json<PluginEvent>, (StatusCode, Json<PluginEvent>)> {
+    let canon = validate_pbf_path(&req.path)?;
+    let display = strip_windows_verbatim_prefix(&canon);
+    let op_key = canonical_pbf_op_key(&canon);
+    let sentinel = Arc::new(AtomicBool::new(false));
+    {
+        let mut map = active_pbf_ops()
+            .lock()
+            .map_err(|_| json_err(StatusCode::INTERNAL_SERVER_ERROR, "PBF op lock poisoned"))?;
+        if let Some(existing) = map.get(&op_key) {
+            return Err(json_err(
+                StatusCode::CONFLICT,
+                format!(
+                    "Cannot reset delta overlay while {} is active on this .osm.pbf",
+                    existing.label()
+                ),
+            ));
+        }
+        map.insert(op_key.clone(), ActivePbfOp::DeltaDelete(sentinel.clone()));
+    }
+    let _guard = PbfOpSentinelGuard {
+        key: op_key,
+        token: sentinel,
+    };
+    let canon_clone = canon.clone();
+    tokio::task::spawn_blocking(move || remove_pbf_delta_sidecars(&canon_clone))
+        .await
+        .map_err(|e| {
+            json_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Task error: {e}"),
+            )
+        })?
+        .map_err(|e| {
+            let status = if is_pbf_delta_lock_conflict_error(&e) {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            json_err(status, format!("Failed to remove delta overlay: {e}"))
+        })?;
+    Ok(Json(PluginEvent {
+        status: "ok".to_string(),
+        message: "Removed incremental delta overlay (base .osm.pbf untouched)".to_string(),
+        data: Some(serde_json::json!({ "path": display })),
+    }))
+}
+
+async fn pick_pbf_dialog(State(state): State<AppState>) -> Json<PickPbfResponse> {
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
-        let out = tokio::task::spawn_blocking(|| {
-            std::process::Command::new("powershell")
-                .creation_flags(CREATE_NO_WINDOW)
-                .args([
-                    "-NoProfile",
-                    "-STA",
-                    "-Command",
-                    "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Filter = 'OSM PBF (*.osm.pbf)|*.osm.pbf|All files (*.*)|*.*'; if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }",
-                ])
-                .output()
-                .ok()
-                .and_then(|o| {
-                    let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
-                    if s.is_empty() { None } else { Some(s) }
-                })
+        let init_dir = state.workspace_root.join("pbf_cache");
+        let out = tokio::task::spawn_blocking(move || {
+            let mut cmd = std::process::Command::new("powershell");
+            cmd.creation_flags(CREATE_NO_WINDOW).args([
+                "-NoProfile",
+                "-STA",
+                "-Command",
+                "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Filter = 'OSM PBF (*.osm.pbf)|*.osm.pbf|All files (*.*)|*.*'; if ($env:WF_PBF_INIT_DIR -and (Test-Path -LiteralPath $env:WF_PBF_INIT_DIR)) { $d.InitialDirectory = $env:WF_PBF_INIT_DIR }; if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }",
+            ]);
+            if init_dir.is_dir() {
+                cmd.env("WF_PBF_INIT_DIR", &init_dir);
+            }
+            cmd.output().ok().and_then(|o| {
+                let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                if s.is_empty() { None } else { Some(s) }
+            })
         })
         .await
         .ok()
@@ -4991,6 +5934,7 @@ async fn pick_pbf_dialog() -> Json<PickPbfResponse> {
     }
     #[cfg(not(target_os = "windows"))]
     {
+        let _ = state;
         Json(PickPbfResponse { path: None })
     }
 }
@@ -5151,6 +6095,11 @@ async fn list_projects(State(state): State<AppState>) -> Json<Vec<ProjectSummary
             .and_then(|m| m.get("pbf_path").and_then(|v| v.as_str()))
             .filter(|s| !s.trim().is_empty())
             .map(str::to_string);
+        let pbf_generation_key = meta
+            .as_ref()
+            .and_then(|m| m.get("pbf_generation_key").and_then(|v| v.as_str()))
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string);
         let selection_bbox = meta.as_ref().and_then(|m| {
             let arr = m.get("selection_bbox")?.as_array()?;
             if arr.len() == 4 {
@@ -5196,6 +6145,7 @@ async fn list_projects(State(state): State<AppState>) -> Json<Vec<ProjectSummary
             clip_to_boundary,
             offline_demo,
             pbf_path,
+            pbf_generation_key,
             selection_bbox,
             selection_center,
         });
@@ -5741,6 +6691,8 @@ async fn build_project(
     };
 
     let mut used_live_osm = false;
+    let mut built_pbf_generation_key: Option<String> = None;
+    let mut built_pbf_canonical_path: Option<String> = None;
     let mut used_live_terrarium = false;
     let mut used_live_copernicus = false;
     let mut used_osm_landcover = false;
@@ -5839,6 +6791,7 @@ async fn build_project(
         let (mut raw_vectors, mut raw_landcover_polys): (TileVectors, Vec<LandcoverPolygon>) =
             if let Some(pbf_str) = req.pbf_path.as_deref().filter(|s| !s.trim().is_empty()) {
                 let pbf_file = validate_pbf_path(pbf_str)?;
+                built_pbf_canonical_path = Some(strip_windows_verbatim_prefix(&pbf_file));
                 let proj_copy = proj;
                 let boxes_for_pbf = query_bboxes.clone();
                 let scale_div = req.scale.divisor();
@@ -5936,6 +6889,7 @@ async fn build_project(
                             ));
                         }
                         used_live_osm = true;
+                        built_pbf_generation_key = ext.pbf_generation_key;
                         (ext.vectors, ext.landcover_polygons)
                     }
                     Err(e) => {
@@ -6953,12 +7907,17 @@ async fn build_project(
     let offline_demo_meta = req.offline_demo;
     let selection_bbox_meta = req.bbox;
     let selection_center_meta = [req.origin_lat, req.origin_lon];
-    let pbf_path_meta = req
-        .pbf_path
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
+    let pbf_path_for_resp = built_pbf_canonical_path.clone();
+    let pbf_path_meta = built_pbf_canonical_path.or_else(|| {
+        req.pbf_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    });
+    let pbf_path_for_settings = pbf_path_meta.clone();
+    let pbf_generation_key_meta = built_pbf_generation_key.clone();
+    let ws_for_settings = state.workspace_root.clone();
     let lease_compile = build_lease;
     let compile_summary = tokio::task::spawn_blocking(move || {
         // Retain shared BuildSlotLease inside the final blocking worker so client disconnect cannot release locks early (P0-C)
@@ -7004,6 +7963,7 @@ async fn build_project(
                 "clip_to_boundary": clip_to_boundary_meta,
                 "offline_demo": offline_demo_meta,
                 "pbf_path": pbf_path_meta,
+                "pbf_generation_key": pbf_generation_key_meta,
             })
             .to_string(),
         )
@@ -7038,6 +7998,17 @@ async fn build_project(
     // Return POST-COMPILE road/building counts so UI telemetry matches compiled reality
     let road_count = compile_summary.total_roads;
     let building_count = compile_summary.total_buildings;
+    if !req.offline_demo
+        && built_pbf_generation_key.is_some()
+        && let Some(ref pbf_used) = pbf_path_for_settings
+    {
+        let ws_rem = ws_for_settings.clone();
+        let pbf_rem = pbf_used.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            remember_pbf_in_settings(&ws_rem, &pbf_rem);
+        })
+        .await;
+    }
 
     emit_progress(
         &state.progress_tx,
@@ -7071,6 +8042,8 @@ async fn build_project(
             dem_res
         },
         built_bbox,
+        pbf_path: pbf_path_for_resp,
+        pbf_generation_key: built_pbf_generation_key,
     }))
 }
 
@@ -12590,7 +13563,7 @@ fn commit_atlas19_profile_sync_inner(
         );
         let marker_json = serde_json::json!({
             "managed_by": "WorldForge",
-            "version": "0.16.0",
+            "version": "0.17.0",
             "atlas_world": DEFAULT_ATLAS_WORLD,
             "game": game,
             "profile_name": profile_name,
@@ -14214,18 +15187,21 @@ mod tests {
         ));
         // Pass-3 P2-3: Cancel ignores Discard reservations and only counts/cancels real Downloads
         {
-            use super::{ActivePbfOp, active_pbf_downloads, cancel_active_pbf_downloads_for};
+            use super::{ActivePbfOp, active_pbf_ops, cancel_active_pbf_downloads_for};
             let discard_tok = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let dl_tok = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             {
-                let mut map = active_pbf_downloads().lock().unwrap();
+                let mut map = active_pbf_ops().lock().unwrap();
                 map.insert(
                     "__test_discard_only".to_string(),
                     ActivePbfOp::Discard(discard_tok.clone()),
                 );
                 map.insert(
                     "__test_real_dl".to_string(),
-                    ActivePbfOp::Download(dl_tok.clone()),
+                    ActivePbfOp::Download {
+                        stem: "__test_real_dl".to_string(),
+                        cancel: dl_tok.clone(),
+                    },
                 );
             }
             assert_eq!(
@@ -14235,7 +15211,7 @@ mod tests {
             assert!(!discard_tok.load(std::sync::atomic::Ordering::Relaxed));
             assert_eq!(cancel_active_pbf_downloads_for(Some("__test_real_dl")), 1);
             assert!(dl_tok.load(std::sync::atomic::Ordering::Relaxed));
-            let mut map = active_pbf_downloads().lock().unwrap();
+            let mut map = active_pbf_ops().lock().unwrap();
             map.remove("__test_discard_only");
             map.remove("__test_real_dl");
         }

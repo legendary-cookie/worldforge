@@ -63,6 +63,8 @@ export interface BuildProjectResponse {
   has_non_commercial: boolean;
   dem_resolution?: number;
   built_bbox?: [number, number, number, number] | null;
+  pbf_path?: string | null;
+  pbf_generation_key?: string | null;
 }
 
 export interface ValidationLevelResult {
@@ -110,6 +112,7 @@ export interface ProjectSummary {
   clip_to_boundary?: boolean | null;
   offline_demo?: boolean | null;
   pbf_path?: string | null;
+  pbf_generation_key?: string | null;
   selection_bbox?: [number, number, number, number] | null;
   selection_center?: [number, number] | null;
 }
@@ -743,6 +746,179 @@ export async function pickPbfFile(): Promise<{ path: string | null }> {
     headers: authHeaders(),
   });
   if (!res.ok) return { path: null };
+  return res.json();
+}
+
+// ── Persistent App Settings (`settings.json`) & Incremental `.osc.gz` Delta Updates ───────────
+
+export interface AppSettings {
+  version: number;
+  revision: number;
+  default_pbf_path: string | null;
+  saved_pbf_paths: string[];
+  preferred_source_kind: "live" | "pbf" | "demo";
+  pbf_streams: number;
+  game_target: "ets2" | "ats";
+  theme: "dark" | "light";
+  atlas19_auto_install_by_game: Record<string, boolean>;
+}
+
+export interface CachedPbfEntry {
+  path: string;
+  filename: string;
+  bytes: number;
+  exists: boolean;
+  in_cache: boolean;
+  base_timestamp_unix: number | null;
+  replication_supported: boolean;
+  cadence: "day" | "hour" | "minute" | string;
+  delta_active: boolean;
+  delta_sequence: number | null;
+  delta_timestamp_unix: number | null;
+  delta_applied_diffs: number;
+  delta_bytes: number;
+  pbf_generation_key?: string | null;
+}
+
+export interface AppSettingsResponse {
+  settings: AppSettings;
+  effective_pbf_path: string | null;
+  saved_pbf_missing: boolean;
+  case_insensitive_paths: boolean;
+  cached_pbfs: CachedPbfEntry[];
+}
+
+export interface UpdateAppSettingsRequest {
+  expected_revision?: number;
+  default_pbf_path?: string;
+  clear_default_pbf_path?: boolean;
+  saved_pbf_paths?: string[];
+  remove_saved_pbf_path?: string;
+  preferred_source_kind?: "live" | "pbf" | "demo";
+  pbf_streams?: number;
+  game_target?: "ets2" | "ats";
+  theme?: "dark" | "light";
+  atlas19_auto_install_by_game?: Record<string, boolean>;
+}
+
+export interface PbfDeltaCheckResult {
+  path: string;
+  supported: boolean;
+  reason?: string | null;
+  replication_base_url?: string | null;
+  cadence: "day" | "hour" | "minute" | string;
+  base_bytes: number;
+  base_timestamp_unix?: number | null;
+  local_sequence?: number | null;
+  local_timestamp_unix?: number | null;
+  remote_sequence?: number | null;
+  remote_timestamp_unix?: number | null;
+  pending_diffs: number;
+  behind_hours?: number | null;
+  outdated_summary?: string | null;
+  est_download_mb: number;
+  delta_active: boolean;
+  delta_bytes: number;
+  applied_diffs_total: number;
+  recommend_full_refresh: boolean;
+  pbf_generation_key?: string | null;
+}
+
+export interface PbfDeltaApplyResult {
+  path: string;
+  applied_now: number;
+  downloaded_bytes: number;
+  updated_nodes: number;
+  updated_ways: number;
+  updated_rels: number;
+  deleted_elements: number;
+  status: PbfDeltaCheckResult;
+}
+
+export async function getAppSettings(signal?: AbortSignal): Promise<AppSettingsResponse | null> {
+  try {
+    const res = await fetch("/api/app/settings", { signal });
+    if (!res.ok) return null;
+    return res.json();
+  } catch {
+    return null;
+  }
+}
+
+export async function updateAppSettings(
+  payload: UpdateAppSettingsRequest
+): Promise<AppSettingsResponse | null> {
+  const res = await fetch("/api/app/settings", {
+    method: "PUT",
+    headers: authHeaders({ "Content-Type": "application/json" }),
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    throw new Error(await readApiError(res, "Failed to save Studio settings"));
+  }
+  return res.json();
+}
+
+export async function checkPbfDelta(
+  path: string,
+  signal?: AbortSignal
+): Promise<PbfDeltaCheckResult> {
+  const res = await fetch("/api/sources/pbf/delta-check", {
+    method: "POST",
+    headers: authHeaders({ "Content-Type": "application/json" }),
+    body: JSON.stringify({ path }),
+    signal,
+  });
+  if (!res.ok) {
+    throw new Error(await readApiError(res, "Incremental OSM diff check failed"));
+  }
+  return res.json();
+}
+
+export async function applyPbfDelta(
+  path: string,
+  opId?: string,
+  signal?: AbortSignal
+): Promise<PbfDeltaApplyResult> {
+  const res = await fetch("/api/sources/pbf/delta-apply", {
+    method: "POST",
+    headers: authHeaders({ "Content-Type": "application/json" }),
+    body: JSON.stringify(opId ? { path, op_id: opId } : { path }),
+    signal,
+  });
+  if (!res.ok) {
+    throw new Error(await readApiError(res, "Incremental OSM delta update failed"));
+  }
+  return res.json();
+}
+
+export async function cancelPbfDelta(opts: {
+  opId?: string;
+  path?: string;
+}): Promise<PluginEvent> {
+  const body: Record<string, string> = {};
+  if (opts.opId) body.op_id = opts.opId;
+  if (opts.path) body.path = opts.path;
+  const res = await fetch("/api/sources/pbf/delta-cancel", {
+    method: "POST",
+    headers: authHeaders({ "Content-Type": "application/json" }),
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) {
+    throw new Error(await readApiError(res, "Failed to cancel delta update"));
+  }
+  return res.json();
+}
+
+export async function deletePbfDelta(path: string): Promise<PluginEvent> {
+  const res = await fetch("/api/sources/pbf/delta", {
+    method: "DELETE",
+    headers: authHeaders({ "Content-Type": "application/json" }),
+    body: JSON.stringify({ path }),
+  });
+  if (!res.ok) {
+    throw new Error(await readApiError(res, "Failed to remove delta overlay"));
+  }
   return res.json();
 }
 

@@ -2990,3 +2990,235 @@ async fn v0150_atlas19_multipart_status_export_verify_and_install() {
     assert_eq!(hi_recs[0]["part_tag"], "0z");
     assert_eq!(hi_recs[0]["catalog_slug"], "na_hawaii");
 }
+
+#[tokio::test]
+async fn v0170_persistent_settings_and_pbf_delta_endpoints_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws_root = dir.path().join("ws");
+    let pbf_cache = ws_root.join("pbf_cache");
+    std::fs::create_dir_all(&pbf_cache).unwrap();
+
+    // Seed two cached PBFs (planet-latest.osm.pbf + a smaller custom extract outside pbf_cache)
+    let planet_pbf = pbf_cache.join("planet-latest.osm.pbf");
+    std::fs::write(&planet_pbf, vec![0u8; 4096]).unwrap();
+    let custom_dir = dir.path().join("custom_maps");
+    std::fs::create_dir_all(&custom_dir).unwrap();
+    let custom_pbf = custom_dir.join("my-custom.osm.pbf");
+    std::fs::write(&custom_pbf, vec![0u8; 2048]).unwrap();
+
+    let (tx, _rx) = broadcast::channel::<String>(64);
+    let token = "wf_v0170_test_token";
+    let state = AppState {
+        workspace_root: ws_root.clone(),
+        ui_dist_dir: dir.path().join("no_ui"),
+        registry: Arc::new(PluginRegistry::default()),
+        progress_tx: tx,
+        auth_token: Some(token.to_string()),
+        allowed_origin: None,
+        ui_error_html: None,
+        active_builds: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        documents_dir_override: Some(dir.path().join("docs")),
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = build_router(state);
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let client = reqwest::Client::new();
+
+    // 1. Fresh launch with no settings.json auto-detects cached planet-latest.osm.pbf!
+    let s0: serde_json::Value = client
+        .get(format!("http://{addr}/api/app/settings"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(s0["saved_pbf_missing"], false);
+    assert!(
+        s0["effective_pbf_path"]
+            .as_str()
+            .unwrap_or("")
+            .ends_with("planet-latest.osm.pbf"),
+        "Fresh launch must auto-detect cached planet-latest.osm.pbf: {s0}"
+    );
+    assert_eq!(s0["cached_pbfs"].as_array().unwrap().len(), 1);
+
+    // 2. Unauthenticated PUT /api/app/settings and delta endpoints MUST be rejected (401)
+    let unauth_put = client
+        .put(format!("http://{addr}/api/app/settings"))
+        .json(&serde_json::json!({ "theme": "light" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth_put.status(), reqwest::StatusCode::UNAUTHORIZED);
+    let unauth_del = client
+        .delete(format!("http://{addr}/api/sources/pbf/delta"))
+        .json(&serde_json::json!({ "path": custom_pbf.to_string_lossy() }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth_del.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // 3. Authenticated PUT saves custom PBF + streams + theme; subsequent partial PUT preserves PBF!
+    let put1: serde_json::Value = client
+        .put(format!("http://{addr}/api/app/settings"))
+        .header("X-WF-Token", token)
+        .json(&serde_json::json!({
+            "default_pbf_path": custom_pbf.to_string_lossy(),
+            "preferred_source_kind": "pbf",
+            "pbf_streams": 32,
+            "game_target": "ats",
+            "theme": "light"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        put1["settings"]["default_pbf_path"]
+            .as_str()
+            .unwrap_or("")
+            .ends_with("my-custom.osm.pbf")
+    );
+    assert_eq!(put1["settings"]["pbf_streams"], 32);
+    assert_eq!(put1["settings"]["game_target"], "ats");
+
+    // Partial update of theme MUST NOT clobber default_pbf_path or pbf_streams!
+    let put2: serde_json::Value = client
+        .put(format!("http://{addr}/api/app/settings"))
+        .header("X-WF-Token", token)
+        .json(&serde_json::json!({ "theme": "dark" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(put2["settings"]["theme"], "dark");
+    assert_eq!(put2["settings"]["pbf_streams"], 32);
+    assert!(
+        put2["settings"]["default_pbf_path"]
+            .as_str()
+            .unwrap_or("")
+            .ends_with("my-custom.osm.pbf"),
+        "Partial PUT must preserve saved default_pbf_path"
+    );
+    assert!(ws_root.join("settings.json").is_file());
+
+    // 4. Invalid inputs MUST return 400 Bad Request
+    for bad_body in [
+        serde_json::json!({ "pbf_streams": 999 }),
+        serde_json::json!({ "preferred_source_kind": "ftp" }),
+        serde_json::json!({ "default_pbf_path": "\\\\evil\\share\\a.osm.pbf" }),
+        serde_json::json!({ "default_pbf_path": custom_dir.join("missing.osm.pbf").to_string_lossy() }),
+    ] {
+        let r = client
+            .put(format!("http://{addr}/api/app/settings"))
+            .header("X-WF-Token", token)
+            .json(&bad_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            r.status(),
+            reqwest::StatusCode::BAD_REQUEST,
+            "Invalid settings payload must return 400: {bad_body}"
+        );
+    }
+
+    // 5. Delta check on custom PBF with no replication header returns supported=false cleanly,
+    //    and DELETE /api/sources/pbf/delta removes sidecar files while leaving base PBF intact!
+    let sidecar_bin = custom_dir.join("my-custom.osm.pbf.wfdelta.bin");
+    let sidecar_meta = custom_dir.join("my-custom.osm.pbf.wfdelta.meta.json");
+    std::fs::write(&sidecar_bin, b"dummy").unwrap();
+    std::fs::write(&sidecar_meta, b"{}").unwrap();
+    let del_res = client
+        .delete(format!("http://{addr}/api/sources/pbf/delta"))
+        .header("X-WF-Token", token)
+        .json(&serde_json::json!({ "path": custom_pbf.to_string_lossy() }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_res.status(), reqwest::StatusCode::OK);
+    assert!(!sidecar_bin.exists());
+    assert!(!sidecar_meta.exists());
+    assert!(
+        custom_pbf.exists(),
+        "Base PBF MUST stay untouched on delta delete"
+    );
+
+    // 6. Empty delta-cancel MUST return 400 Bad Request (P1-06); explicit op_id / path returns 200 OK
+    let bad_cancel = client
+        .post(format!("http://{addr}/api/sources/pbf/delta-cancel"))
+        .header("X-WF-Token", token)
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_cancel.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let cancel_res: serde_json::Value = client
+        .post(format!("http://{addr}/api/sources/pbf/delta-cancel"))
+        .header("X-WF-Token", token)
+        .json(&serde_json::json!({ "op_id": "op_nonexistent_123" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cancel_res["data"]["cancelled_count"], 0);
+
+    // 7. Settings revision concurrency control rejects stale expected_revision with 409 Conflict (P1-07)
+    assert_eq!(put2["case_insensitive_paths"], cfg!(windows));
+    let cur_rev = put2["settings"]["revision"].as_u64().unwrap();
+    assert!(cur_rev >= 2);
+    let stale_put = client
+        .put(format!("http://{addr}/api/app/settings"))
+        .header("X-WF-Token", token)
+        .json(&serde_json::json!({
+            "expected_revision": cur_rev - 1,
+            "theme": "light"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stale_put.status(), reqwest::StatusCode::CONFLICT);
+    let ok_rev_put = client
+        .put(format!("http://{addr}/api/app/settings"))
+        .header("X-WF-Token", token)
+        .json(&serde_json::json!({
+            "expected_revision": cur_rev,
+            "theme": "light"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_rev_put.status(), reqwest::StatusCode::OK);
+
+    // 8. Shared <pbf>.lock conflict blocks delta delete with 409 Conflict (P0-01)
+    let shared_lock_path = custom_dir.join("my-custom.osm.pbf.lock");
+    let held_lock = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&shared_lock_path)
+        .unwrap();
+    held_lock.try_lock().unwrap();
+    let conflict_del = client
+        .delete(format!("http://{addr}/api/sources/pbf/delta"))
+        .header("X-WF-Token", token)
+        .json(&serde_json::json!({ "path": custom_pbf.to_string_lossy() }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(conflict_del.status(), reqwest::StatusCode::CONFLICT);
+    let _ = held_lock.unlock();
+}

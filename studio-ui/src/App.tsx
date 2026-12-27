@@ -38,19 +38,27 @@ import {
   Atlas19StatusResponse,
   AtlasPlanSectorsResponse,
   AttributionEntry,
+  CachedPbfEntry,
   DataPreset,
   PbfCatalogEntry,
+  PbfDeltaCheckResult,
   PluginEvent,
   PluginManifest,
   ProgressFrame,
   ProjectSummary,
   ScaleMode,
+  AppSettingsResponse,
+  UpdateAppSettingsRequest,
   ValidationReport,
+  applyPbfDelta,
   buildProject,
   cancelBuild,
   cancelGeofabrikDownload,
+  cancelPbfDelta,
   checkAppUpdate,
+  checkPbfDelta,
   createEts2Profile,
+  deletePbfDelta,
   deleteProject,
   discardGeofabrikPartial,
   downloadGeofabrikPbf,
@@ -58,6 +66,7 @@ import {
   exportHaulpackManifest,
   exportProject,
   fetchAtlasBoundary,
+  getAppSettings,
   getAtlas19Status,
   getGeofabrikCatalog,
   getJobWsUrl,
@@ -80,6 +89,7 @@ import {
   removeAtlas19Part,
   searchAtlas,
   toggleAtlas19Part,
+  updateAppSettings,
   validateAtlas19Editor,
   validateEts2EditorOneShot,
   verifyAtlas19Combo,
@@ -106,7 +116,6 @@ import {
   getCountryBoundaryById,
   parseBoundaryPolygons,
   pointInParsedPolygons,
-  recommendFullCoverageScale,
 } from "./data/worldBoundaries";
 import MapPicker from "./components/MapPicker";
 import {
@@ -115,6 +124,9 @@ import {
   computeAtlas19BatchTileBudget,
   computeCatalogRegionFocusTransition,
   computeDataSourceChangeTransition,
+  computePbfGenerationKey,
+  reconcileDeltaCheckWithCachedPbfs,
+  shouldAcceptDeltaCheckCompletion,
   defaultBuildingBudgetForTier,
   estimateBuildingRetention,
   estimateWorldOutputSizes,
@@ -127,8 +139,11 @@ import {
   formatCustomPlaceName,
   formatEta,
   formatEtaClock,
+  formatReplicationCadence,
   formatScale,
   formatTransferSpeed,
+  formatUnixDateShort,
+  isSameLocalPath,
   nextProgressLogDecision,
   parseValidationReport,
   parseWsMessage,
@@ -136,7 +151,9 @@ import {
   projectAtlas19PanelView,
   reconcileCuratedProjectIdentity,
   resolveAtlas19QuickIntent,
+  resolveDeltaStatusBadge,
   resolvePreferredPbfExtract,
+  resolveStartupPbfHydration,
   scaleAwareClickBbox,
   shortHash,
   slugify,
@@ -152,16 +169,6 @@ const SCOPE_TABS: { id: AtlasScope; label: string }[] = [
   { id: "country", label: "Countries" },
   { id: "region", label: "Regions" },
   { id: "city", label: "Cities" },
-];
-
-const SCALE_OPTIONS: { id: ScaleMode; ratio: string; tag: string }[] = [
-  { id: "OneToOne", ratio: "1:1", tag: "City" },
-  { id: "OneToFive", ratio: "1:5", tag: "Region" },
-  { id: "OneToTen", ratio: "1:10", tag: "Country" },
-  { id: "OneToNineteen", ratio: "1:19", tag: "ETS2" },
-  { id: "OneToFifty", ratio: "1:50", tag: "Cont." },
-  { id: "OneToOneHundred", ratio: "1:100", tag: "Hemi" },
-  { id: "OneToTwoHundredFifty", ratio: "1:250", tag: "Earth" },
 ];
 
 const PRESET_OPTIONS: { id: DataPreset; label: string; spec: string }[] = [
@@ -227,7 +234,8 @@ function makeBuildKey(
   hasBoundary = false,
   clipToBoundary = true,
   boundaryFp = "none",
-  anchor: [number, number] | null = null
+  anchor: [number, number] | null = null,
+  pbfGenKey = "none"
 ): string {
   return JSON.stringify([
     projectId,
@@ -238,6 +246,7 @@ function makeBuildKey(
     maxTiles,
     offlineDemo,
     effectivePbfPath,
+    pbfGenKey,
     homePin ? [homePin.lat, homePin.lon, homePin.label] : null,
     routePoints && routePoints.length >= 2
       ? shortHash(
@@ -320,10 +329,7 @@ export default function App() {
           ? mergedSelection.countryCodes[0]
           : undefined,
       areaKm2: hydratedSelectedPlaces.reduce((acc, p) => acc + p.areaKm2, 0),
-      recommendedScale:
-        hydratedSelectedPlaces.length > 1
-          ? "OneToTen"
-          : (hydratedSelectedPlaces[0]?.recommendedScale ?? "OneToOne"),
+      recommendedScale: "OneToNineteen",
       bbox: mergedSelection.bbox,
       center: mergedSelection.center,
       // Always use mergedSelection.geojson so unresolved places in mixed multi-selections are preserved via fallback rectangles (P1-05)
@@ -332,7 +338,7 @@ export default function App() {
     [hydratedSelectedPlaces, mergedSelection]
   );
 
-  const [scale, setScale] = useState<ScaleMode>(selectedPlace.recommendedScale);
+  const [scale, setScale] = useState<ScaleMode>("OneToNineteen");
   const [preset, setPreset] = useState<DataPreset>("Balanced");
   const [offlineDemo, setOfflineDemo] = useState(false);
   const [pbfPath, setPbfPath] = useState("");
@@ -365,16 +371,31 @@ export default function App() {
 
   const [supportedGeofabrik, setSupportedGeofabrik] = useState<string[]>([]);
   const [pbfCatalog, setPbfCatalog] = useState<PbfCatalogEntry[]>([]);
+  const [savedPbfEntries, setSavedPbfEntries] = useState<CachedPbfEntry[]>([]);
+  const savedPbfEntriesRef = useRef<CachedPbfEntry[]>([]);
+  const [savedPbfMissing, setSavedPbfMissing] = useState(false);
+  const [caseInsensitivePaths, setCaseInsensitivePaths] = useState(true);
+  const caseInsensitivePathsRef = useRef(true);
+  caseInsensitivePathsRef.current = caseInsensitivePaths;
+  const dirtySettingsFieldsRef = useRef<Set<string>>(new Set());
+  const settingsRevisionRef = useRef<number | null>(null);
+  const settingsEpochRef = useRef(0);
+  const settingsOpSeqRef = useRef(0);
+  const minAuthoritativeSettingsOpSeqRef = useRef(0);
+  const startupPreferencesHydratedRef = useRef(false);
+  const settingsQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const [deltaCheckResult, setDeltaCheckResult] = useState<PbfDeltaCheckResult | null>(null);
+  const [checkingDelta, setCheckingDelta] = useState(false);
+  const deltaCheckSeqRef = useRef(0);
+  const deltaCheckAbortRef = useRef<AbortController | null>(null);
+  const [applyingDelta, setApplyingDelta] = useState(false);
+  const activeDeltaOpRef = useRef<{ opId: string; path: string; filename: string } | null>(null);
+  const pbfDeltaAbortRef = useRef<AbortController | null>(null);
+  const pbfDeltaCancelTimerRef = useRef<number | null>(null);
   const [downloadingPbfKey, setDownloadingPbfKey] = useState<string | null>(null);
   const downloadingPbfKeyRef = useRef<string | null>(null);
   const [confirmLargePbfKey, setConfirmLargePbfKey] = useState<string | null>(null);
-  const [pbfStreams, setPbfStreams] = useState<number>(() => {
-    try {
-      const saved = Number(window.localStorage.getItem("wf-pbf-streams"));
-      if ([0, 4, 8, 16, 32, 64, 100].includes(saved)) return saved;
-    } catch {}
-    return 0; // 0 = Auto (24 streams on Planet/S3, 4 on Geofabrik)
-  });
+  const [pbfStreams, setPbfStreams] = useState<number>(0);
   const pbfDownloadAbortRef = useRef<AbortController | null>(null);
   const pbfCancelFallbackTimerRef = useRef<number | null>(null);
   const [appUpdate, setAppUpdate] = useState<AppUpdateInfo | null>(null);
@@ -414,7 +435,7 @@ export default function App() {
   const [statusLine, setStatusLine] = useState("WorldForge Studio ready.");
   const [logOpen, setLogOpen] = useState(false);
   const [activityLog, setActivityLog] = useState<LogEntry[]>([
-    { ts: formatNow(), message: "WorldForge Studio v0.16.0 ready." },
+    { ts: formatNow(), message: "WorldForge Studio v0.17.0 ready." },
   ]);
   const [atlas19Status, setAtlas19Status] = useState<Atlas19StatusResponse | null>(null);
   const [loadingAtlas19, setLoadingAtlas19] = useState(false);
@@ -666,10 +687,14 @@ export default function App() {
       inflight.clear();
       projectBoundaryAbortRef.current?.abort();
       pbfDownloadAbortRef.current?.abort();
+      deltaCheckAbortRef.current?.abort();
+      pbfDeltaAbortRef.current?.abort();
     };
   }, []);
 
   const effectivePbfPath = sourceKind === "pbf" ? pbfPath.trim() : "";
+  const effectivePbfPathRef = useRef(effectivePbfPath);
+  effectivePbfPathRef.current = effectivePbfPath;
   const missingPbfPath = sourceKind === "pbf" && effectivePbfPath.length === 0;
 
   const projectId = useMemo(
@@ -847,16 +872,24 @@ export default function App() {
       serverPreviewFeatures,
     ]
   );
-  const fullScaleRecommendation = useMemo(
+  const activeCachedPbfEntry = useMemo(
     () =>
-      recommendFullCoverageScale(
-        selectedPlace.geojson,
-        selectedPlace.bbox,
-        sectorAnchor,
-        MAX_SECTOR_BUDGET
-      ),
-    [selectedPlace.geojson, selectedPlace.bbox, sectorAnchor]
+      effectivePbfPath
+        ? (savedPbfEntries.find((e) =>
+            isSameLocalPath(e.path, effectivePbfPath, caseInsensitivePaths)
+          ) ?? null)
+        : null,
+    [savedPbfEntries, effectivePbfPath, caseInsensitivePaths]
   );
+
+  const activePbfGenerationKey = useMemo(
+    () =>
+      sourceKind === "pbf" && effectivePbfPath
+        ? computePbfGenerationKey(activeCachedPbfEntry, deltaCheckResult)
+        : "none",
+    [sourceKind, effectivePbfPath, activeCachedPbfEntry, deltaCheckResult]
+  );
+
   const hasRealBoundary = Boolean(selectedPlace.geojson);
   const desiredBuildKey = useMemo(
     () =>
@@ -873,7 +906,8 @@ export default function App() {
         hasRealBoundary,
         clipToBoundary,
         activeBoundaryFp,
-        selectedPlace.center
+        selectedPlace.center,
+        activePbfGenerationKey
       ),
     [
       projectId,
@@ -884,6 +918,7 @@ export default function App() {
       effectiveMaxTiles,
       offlineDemo,
       effectivePbfPath,
+      activePbfGenerationKey,
       homePin,
       activeRoute,
       hasRealBoundary,
@@ -1051,7 +1086,214 @@ export default function App() {
     setPbfCatalog(items);
   }, []);
 
+  // P5-02 & P6-02: Single FIFO queue serializing ALL settings reads (startup hydration, refresh)
+  // AND writes with monotonic operation sequence IDs so settings ops predating a newer generation
+  // discovery can NEVER regress cached PBF metadata or restore stale export freshness!
+  const enqueueSettingsOp = useCallback(
+    <T,>(op: (opSeq: number) => Promise<T>): Promise<T> => {
+      const opSeq = ++settingsOpSeqRef.current;
+      const next = settingsQueueRef.current.then(() => op(opSeq));
+      settingsQueueRef.current = next.then(
+        () => undefined,
+        () => undefined
+      );
+      return next;
+    },
+    []
+  );
+
+  // P5-01, P5-02 & P6-02: Central monotonic settings snapshot applier; refuses to regress cached
+  // PBF metadata or clobber delta checks when `opSeq` predates an accepted generation discovery,
+  // and immediately invalidates in-flight checks if the active PBF's generation changed on disk!
+  const applySettingsSnapshot = useCallback(
+    (res: AppSettingsResponse, opSeq: number): boolean => {
+      if (
+        settingsRevisionRef.current !== null &&
+        res.settings.revision < settingsRevisionRef.current
+      ) {
+        return false;
+      }
+      // Always advance revision monotonically so subsequent writes avoid unnecessary 409s
+      settingsRevisionRef.current = res.settings.revision;
+      // P6-02: If a newer generation discovery/build occurred AFTER this settings op was enqueued,
+      // do NOT overwrite `savedPbfEntries` or clear the newer `deltaCheckResult` with older cache state!
+      if (opSeq <= minAuthoritativeSettingsOpSeqRef.current) {
+        return false;
+      }
+      const activePath = effectivePbfPathRef.current;
+      const prevActive = activePath
+        ? savedPbfEntriesRef.current.find((e) =>
+            isSameLocalPath(e.path, activePath, caseInsensitivePathsRef.current)
+          ) ?? null
+        : null;
+      const nextActive = activePath
+        ? res.cached_pbfs.find((e) =>
+            isSameLocalPath(e.path, activePath, res.case_insensitive_paths)
+          ) ?? null
+        : null;
+      // P7-03: Normalize BOTH previous and next missing entries identically to "none" so an
+      // unchanged missing->missing snapshot never spuriously aborts an in-flight recovery check!
+      const prevKey =
+        prevActive && prevActive.exists
+          ? computePbfGenerationKey(prevActive, null)
+          : "none";
+      const nextKey =
+        nextActive && nextActive.exists ? computePbfGenerationKey(nextActive, null) : "none";
+
+      settingsEpochRef.current += 1;
+      savedPbfEntriesRef.current = res.cached_pbfs;
+      caseInsensitivePathsRef.current = res.case_insensitive_paths;
+      setCaseInsensitivePaths(res.case_insensitive_paths);
+      setSavedPbfEntries(res.cached_pbfs);
+      setSavedPbfMissing(res.saved_pbf_missing);
+
+      // P4-03: Discard any delta check superseded by a newer on-disk generation!
+      setDeltaCheckResult((prev) =>
+        reconcileDeltaCheckWithCachedPbfs(
+          prev,
+          res.cached_pbfs,
+          res.case_insensitive_paths
+        )
+      );
+      // P5-01: Abort any in-flight delta check computed against a superseded generation!
+      if (activePath && prevKey !== nextKey && (prevKey !== "none" || nextKey !== "none")) {
+        deltaCheckSeqRef.current += 1;
+        deltaCheckAbortRef.current?.abort();
+        deltaCheckAbortRef.current = null;
+        setCheckingDelta(false);
+      }
+      return true;
+    },
+    []
+  );
+
+  const refreshAppSettings = useCallback(() => {
+    return enqueueSettingsOp(async (opSeq) => {
+      const res = await getAppSettings();
+      if (!res) return null;
+      applySettingsSnapshot(res, opSeq);
+      return res;
+    });
+  }, [enqueueSettingsOp, applySettingsSnapshot]);
+
+  const persistSettings = useCallback(
+    (patch: UpdateAppSettingsRequest, opts?: { silent?: boolean }) => {
+      // Serialize settings writes strictly in FIFO order alongside reads with revision checks (P1-07/P5-02)
+      void enqueueSettingsOp(async (opSeq) => {
+        const tryPut = async () => {
+          const payload: UpdateAppSettingsRequest = {
+            ...patch,
+            ...(settingsRevisionRef.current !== null
+              ? { expected_revision: settingsRevisionRef.current }
+              : {}),
+          };
+          const res = await updateAppSettings(payload);
+          if (res) {
+            applySettingsSnapshot(res, opSeq);
+            if (
+              patch.default_pbf_path &&
+              res.settings.default_pbf_path &&
+              effectivePbfPathRef.current === patch.default_pbf_path &&
+              res.settings.default_pbf_path !== patch.default_pbf_path
+            ) {
+              effectivePbfPathRef.current = res.settings.default_pbf_path;
+              setPbfPath(res.settings.default_pbf_path);
+            }
+          }
+        };
+        try {
+          await tryPut();
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          // Re-sync revision once on 409 conflict (e.g. concurrent PBF download updated settings.json)
+          if (msg.includes("revision mismatch") || msg.includes("409")) {
+            const fresh = await getAppSettings();
+            if (fresh) {
+              applySettingsSnapshot(fresh, opSeq);
+              try {
+                await tryPut();
+                return;
+              } catch (retryErr) {
+                if (!opts?.silent) {
+                  reportStatus(
+                    `Could not save Studio preference: ${retryErr instanceof Error ? retryErr.message : String(retryErr)}`
+                  );
+                }
+                return;
+              }
+            }
+          }
+          if (!opts?.silent) {
+            reportStatus(`Could not save Studio preference: ${msg}`);
+          }
+        }
+      });
+    },
+    [enqueueSettingsOp, applySettingsSnapshot, reportStatus]
+  );
+
+  // P1-05: Abort any in-flight delta check and clear stale results whenever the selected PBF changes!
   useEffect(() => {
+    deltaCheckSeqRef.current += 1;
+    deltaCheckAbortRef.current?.abort();
+    deltaCheckAbortRef.current = null;
+    setCheckingDelta(false);
+    setDeltaCheckResult((prev) =>
+      prev && isSameLocalPath(prev.path, effectivePbfPath, caseInsensitivePaths)
+        ? prev
+        : null
+    );
+  }, [effectivePbfPath, caseInsensitivePaths]);
+
+  const deltaStatusBadge = useMemo(
+    () => resolveDeltaStatusBadge(activeCachedPbfEntry, deltaCheckResult),
+    [activeCachedPbfEntry, deltaCheckResult]
+  );
+
+  useEffect(() => {
+    let settingsCancelled = false;
+    void enqueueSettingsOp(async (opSeq) => {
+      const res = await getAppSettings();
+      if (settingsCancelled || !res) return;
+      const cacheApplied = applySettingsSnapshot(res, opSeq);
+      // P7-04: Always hydrate untouched startup preferences (theme, gameTarget, streams, autoInstall)
+      // even if an intervening PBF op fenced cache metadata, while preserving dirty-field protection!
+      if (startupPreferencesHydratedRef.current) return;
+      startupPreferencesHydratedRef.current = true;
+      const hydrated = resolveStartupPbfHydration(res);
+      const dirty = dirtySettingsFieldsRef.current;
+      if (cacheApplied && !dirty.has("pbfPath")) setPbfPath(hydrated.pbfPath);
+      if (cacheApplied && !dirty.has("sourceKind")) {
+        setSourceKind(hydrated.sourceKind);
+        setOfflineDemo(hydrated.offlineDemo);
+      }
+      if (!dirty.has("pbfStreams")) setPbfStreams(hydrated.pbfStreams);
+      if (!dirty.has("gameTarget")) setGameTarget(hydrated.gameTarget);
+      if (!dirty.has("theme")) setTheme(hydrated.theme);
+      if (!dirty.has("atlas19AutoInstall")) {
+        setAtlas19AutoInstallByGame(hydrated.atlas19AutoInstallByGame);
+      }
+      if (cacheApplied && hydrated.notice && !dirty.has("pbfPath") && !dirty.has("sourceKind")) {
+        reportStatus(hydrated.notice);
+      }
+      // Persist auto-detected cached PBF so subsequent launches keep it immediately
+      if (
+        cacheApplied &&
+        !res.settings.default_pbf_path &&
+        hydrated.pbfPath &&
+        !dirty.has("pbfPath") &&
+        !dirty.has("sourceKind")
+      ) {
+        persistSettings(
+          {
+            default_pbf_path: hydrated.pbfPath,
+            preferred_source_kind: hydrated.sourceKind,
+          },
+          { silent: true }
+        );
+      }
+    });
+
     listPlugins()
       .then((list) => {
         setPlugins(list);
@@ -1093,7 +1335,8 @@ export default function App() {
             pid,
             activeBuildProjectIdRef.current,
             downloadingPbfKeyRef.current,
-            updatingAppRef.current
+            updatingAppRef.current,
+            activeDeltaOpRef.current?.opId ?? null
           );
           if (!matchesActive) {
             return;
@@ -1130,11 +1373,12 @@ export default function App() {
     connect();
 
     return () => {
+      settingsCancelled = true;
       disposed = true;
       if (retryTimer) clearTimeout(retryTimer);
       if (ws) ws.close();
     };
-  }, [refreshProjects, reportStatus]);
+  }, [persistSettings, refreshPbfCatalog, refreshProjects, reportStatus]);
 
   useEffect(() => {
     const q = searchQuery.trim();
@@ -1156,14 +1400,7 @@ export default function App() {
               scope: item.scope,
               countryCode: item.country_code?.toUpperCase(),
               areaKm2: 0,
-              recommendedScale:
-                item.scope === "continent"
-                  ? "OneToOneHundred"
-                  : item.scope === "country"
-                    ? "OneToNineteen"
-                    : item.scope === "region"
-                      ? "OneToFive"
-                      : "OneToOne",
+              recommendedScale: "OneToNineteen",
               bbox: item.bbox,
               center: item.center,
               geojson: item.geojson,
@@ -1239,16 +1476,14 @@ export default function App() {
     setActiveCatalogName(null);
     setSelectedPlaces([place]);
     if (!preserveScale) {
-      setScale(place.recommendedScale);
+      setScale("OneToNineteen");
     }
-    setPbfPath("");
-    if (sourceKind === "pbf") setSourceKind("live");
     setLastExportedScsKey(null);
     setScsValidation(null);
     setDriveDeliveryConfirmed(false);
     setSaveReloadConfirmed(false);
     setPartialCoverageWarning(null);
-    const activeScale = preserveScale ? scale : place.recommendedScale;
+    const activeScale = preserveScale ? scale : "OneToNineteen";
     reportStatus(
       `Selected ${place.name} (${place.scope}) · ${formatScale(activeScale)}`
     );
@@ -1265,8 +1500,7 @@ export default function App() {
     setActiveCatalogSlug(null);
     setActiveCatalogPbfKey(null);
     setActiveCatalogName(null);
-    setPbfPath("");
-    if (sourceKind === "pbf") setSourceKind("live");
+    setScale("OneToNineteen");
     setLastExportedScsKey(null);
     setScsValidation(null);
     setDriveDeliveryConfirmed(false);
@@ -1282,11 +1516,14 @@ export default function App() {
   };
 
   const handleSourceChange = (next: DataSourceKind) => {
+    if (applyingDelta) return;
+    dirtySettingsFieldsRef.current.add("sourceKind");
     const tr = computeDataSourceChangeTransition(next, curatedLookupProjectId);
     setOpenedProjectId(tr.openedProjectId);
     setCuratedLookupProjectId(tr.curatedLookupProjectId);
     setSourceKind(tr.sourceKind);
     setOfflineDemo(tr.offlineDemo);
+    persistSettings({ preferred_source_kind: next });
   };
 
   const applyHomePin = (lat: number, lon: number, label: string) => {
@@ -1302,18 +1539,18 @@ export default function App() {
         ? pointInParsedPolygons(lon, lat, parsedPolys)
         : lat >= south && lat <= north && lon >= west && lon <= east;
     if (!insideCurrent) {
-      const bbox = scaleAwareClickBbox(lat, lon, "OneToOne");
+      const bbox = scaleAwareClickBbox(lat, lon, "OneToNineteen");
       const custom: AtlasPlace = {
         id: `home_${lat.toFixed(4)}_${lon.toFixed(4)}`,
         // Privacy (P0-02): keep public project/export name neutral rather than embedding street-level lat/lon!
         name: cleanLabel,
         scope: "city",
-        areaKm2: 16,
-        recommendedScale: "OneToOne",
+        areaKm2: 76 * 76,
+        recommendedScale: "OneToNineteen",
         bbox,
         center: [lat, lon],
       };
-      setScale("OneToOne");
+      setScale("OneToNineteen");
       selectPlace(custom, true, true);
     }
     reportStatus(
@@ -1393,16 +1630,6 @@ export default function App() {
     const widthKm =
       Math.abs(e - w) * 111.32 * Math.max(Math.cos((((s + n) * 0.5) * Math.PI) / 180), 0.15);
     const approxArea = Math.max(10, Math.round(widthKm * heightKm * 0.55));
-    const recScale: ScaleMode =
-      approxArea > 1_500_000
-        ? "OneToFifty"
-        : approxArea > 180_000
-          ? "OneToNineteen"
-          : approxArea > 35_000
-            ? "OneToTen"
-            : approxArea > 2_000
-              ? "OneToFive"
-              : "OneToOne";
     const place: AtlasPlace = {
       id: `country_${boundary.boundaryId.toLowerCase()}`,
       name: boundary.name || name,
@@ -1410,21 +1637,12 @@ export default function App() {
       scope: "country",
       countryCode: upperIso,
       areaKm2: approxArea,
-      recommendedScale: recScale,
+      recommendedScale: "OneToNineteen",
       bbox: boundary.bbox,
       center: [(s + n) * 0.5, (w + e) * 0.5],
       geojson: boundary.geom,
     };
     selectPlace(place);
-  };
-
-  const handleAutoFitScale = () => {
-    setScale(fullScaleRecommendation.scale);
-    setFullCoverageMode(true);
-    setMaxTiles(fullScaleRecommendation.sectors);
-    reportStatus(
-      `Auto-fitted to finest 100% scale: ${formatScale(fullScaleRecommendation.scale)} (${fullScaleRecommendation.sectors.toLocaleString()} exact land sectors).`
-    );
   };
 
   const handleCoverFullSelection = () => {
@@ -1435,24 +1653,25 @@ export default function App() {
         `Full 100% coverage enabled (${gridStats.totalSectors.toLocaleString()} exact land sectors at ${formatScale(scale)}).`
       );
     } else {
-      handleAutoFitScale();
+      void handleOpenAtlas19FromBanner();
     }
   };
 
   const handleMapClick = (lat: number, lon: number) => {
-    const bbox = scaleAwareClickBbox(lat, lon, scale);
-    const sideKm = 4 * scaleDivisor(scale);
+    // P2-03: New custom map clicks always start at standard ETS2/ATS 1:19 scale (never inherit a legacy project scale).
+    const bbox = scaleAwareClickBbox(lat, lon, "OneToNineteen");
+    const sideKm = 4 * scaleDivisor("OneToNineteen");
     const label = formatCustomPlaceName(lat, lon);
     const custom: AtlasPlace = {
       id: `custom_${lat.toFixed(4)}_${lon.toFixed(4)}`,
       name: label,
       scope: sideKm >= 40 ? "region" : "city",
       areaKm2: Math.round(sideKm * sideKm),
-      recommendedScale: scale,
+      recommendedScale: "OneToNineteen",
       bbox,
       center: [lat, lon],
     };
-    selectPlace(custom, true);
+    selectPlace(custom, false);
   };
 
   const handleDrawBbox = (bbox: [number, number, number, number]) => {
@@ -1468,13 +1687,13 @@ export default function App() {
       name: `Custom Box ${centerLat.toFixed(2)}°${centerLat >= 0 ? "N" : "S"}`,
       scope: areaKm2 > 5000 ? "region" : "city",
       areaKm2,
-      recommendedScale: scale,
+      recommendedScale: "OneToNineteen",
       bbox,
       center: [centerLat, centerLon],
     };
-    selectPlace(custom, true);
+    selectPlace(custom, false);
     reportStatus(
-      `Custom box selected (${widthKm.toFixed(1)} × ${heightKm.toFixed(1)} km · ${areaKm2.toLocaleString()} km²)`
+      `Custom box selected (${widthKm.toFixed(1)} × ${heightKm.toFixed(1)} km · ${areaKm2.toLocaleString()} km² · 1:19)`
     );
   };
 
@@ -1661,6 +1880,9 @@ export default function App() {
     setFullCoverageMode(false);
     setMaxTiles(nextMaxTiles);
     setClipToBoundary(restoredClip);
+    // P2-01: Mark source/path fields dirty so delayed startup hydration never clobbers reopened project state!
+    dirtySettingsFieldsRef.current.add("pbfPath");
+    dirtySettingsFieldsRef.current.add("sourceKind");
     setOfflineDemo(restoredOfflineDemo);
     setSourceKind(restoredSourceKind);
     setPbfPath(restoredPbfPath);
@@ -1673,6 +1895,13 @@ export default function App() {
     setSaveReloadConfirmed(false);
     setActiveTile(proj.tiles.length > 1 ? ALL_SECTORS_TILE_ID : (proj.tiles[0] ?? "t+0000+0000"));
     setGlbVersion(Date.now());
+
+    // P1-04: ONLY bind reopened PBF project freshness to the EXACT generation key recorded when that
+    // project was built (`proj.pbf_generation_key`), NEVER to the currently cached PBF generation!
+    const pbfGenKeyKnown =
+      restoredSourceKind !== "pbf" || Boolean(proj.pbf_generation_key);
+    const restoredPbfGenKey =
+      restoredSourceKind === "pbf" ? (proj.pbf_generation_key ?? "") : "none";
 
     // Never mark a reopened project fresh unless its full geometry, anchor & source state are restored (P1-06/P1-G)!
     if (boundaryMissing) {
@@ -1688,7 +1917,7 @@ export default function App() {
         if (ctrl.signal.aborted || !geom) return;
         const restoredWithGeom: AtlasPlace = { ...restoredPlace, geojson: geom };
         setSelectedPlaces([restoredWithGeom]);
-        if (hasCompleteMetadata) {
+        if (hasCompleteMetadata && pbfGenKeyKnown) {
           setLastBuildKey(
             makeBuildKey(
               proj.id,
@@ -1703,12 +1932,13 @@ export default function App() {
               true,
               restoredClip,
               boundaryFingerprint(geom),
-              center
+              center,
+              restoredPbfGenKey
             )
           );
         }
       });
-    } else if (hasCompleteMetadata) {
+    } else if (hasCompleteMetadata && pbfGenKeyKnown) {
       setLastBuildKey(
         makeBuildKey(
           proj.id,
@@ -1723,7 +1953,8 @@ export default function App() {
           false,
           false,
           "none",
-          center
+          center,
+          restoredPbfGenKey
         )
       );
     } else {
@@ -1836,7 +2067,70 @@ export default function App() {
         res.tiles.length > 1 ? ALL_SECTORS_TILE_ID : (res.tiles[0] ?? "t+0000+0000")
       );
       setGlbVersion(Date.now());
-      setLastBuildKey(buildKeySnapshot);
+      const canonicalBuiltPbfPath = res.pbf_path?.trim() || effectivePbfPath;
+      if (
+        res.pbf_path &&
+        effectivePbfPath &&
+        effectivePbfPathRef.current === effectivePbfPath &&
+        canonicalBuiltPbfPath !== effectivePbfPath
+      ) {
+        // P8-01, P9-01 & P9-02: Adopt exact server-confirmed canonical PBF path (including case/slash
+        // normalization for makeBuildKey parity) ONLY if the user has not edited the path mid-build!
+        dirtySettingsFieldsRef.current.add("pbfPath");
+        effectivePbfPathRef.current = canonicalBuiltPbfPath;
+        setPbfPath(canonicalBuiltPbfPath);
+      }
+      const resolvedBuiltKey =
+        res.pbf_generation_key && canonicalBuiltPbfPath
+          ? makeBuildKey(
+              buildTargetId,
+              selectedPlace.bbox,
+              scale,
+              preset,
+              effectiveMaxTiles,
+              offlineDemo,
+              canonicalBuiltPbfPath,
+              homePin,
+              activeRoute?.points ?? null,
+              hasRealBoundary,
+              clipToBoundary,
+              activeBoundaryFp,
+              selectedPlace.center,
+              res.pbf_generation_key
+            )
+          : buildKeySnapshot;
+      if (canonicalBuiltPbfPath) {
+        // P7-01 & P8-01: Clear freshness first, fence earlier settings ops, reconcile authoritatively,
+        // and ONLY publish the new build key once refreshed on-disk metadata confirms the exact generation!
+        setLastBuildKey(null);
+        setLastExportedScsKey(null);
+        setScsValidation(null);
+        minAuthoritativeSettingsOpSeqRef.current = settingsOpSeqRef.current;
+        deltaCheckSeqRef.current += 1;
+        deltaCheckAbortRef.current?.abort();
+        deltaCheckAbortRef.current = null;
+        setCheckingDelta(false);
+        setDeltaCheckResult((prev) =>
+          res.pbf_generation_key &&
+          prev?.pbf_generation_key &&
+          prev.pbf_generation_key === res.pbf_generation_key
+            ? prev
+            : null
+        );
+        const refreshed = await refreshAppSettings();
+        const confirmed = refreshed?.cached_pbfs.find((e) =>
+          isSameLocalPath(e.path, canonicalBuiltPbfPath, refreshed.case_insensitive_paths)
+        );
+        if (
+          res.pbf_generation_key &&
+          confirmed?.exists &&
+          confirmed.pbf_generation_key === res.pbf_generation_key
+        ) {
+          setLastBuildKey(resolvedBuiltKey);
+        }
+      } else {
+        setLastBuildKey(buildKeySnapshot);
+      }
       setLastExportedScsKey(null);
       setDriveDeliveryConfirmed(false);
       setSaveReloadConfirmed(false);
@@ -1869,6 +2163,20 @@ export default function App() {
       );
       void refreshProjects();
     } catch (err) {
+      if (effectivePbfPath) {
+        // P7-01: On PBF build failure, fence earlier settings ops, invalidate stale freshness/check
+        // state, and reconcile on-disk PBF metadata so failed rebuilds never leave stale exports live!
+        minAuthoritativeSettingsOpSeqRef.current = settingsOpSeqRef.current;
+        deltaCheckSeqRef.current += 1;
+        deltaCheckAbortRef.current?.abort();
+        deltaCheckAbortRef.current = null;
+        setCheckingDelta(false);
+        setDeltaCheckResult(null);
+        setLastBuildKey(null);
+        setLastExportedScsKey(null);
+        setScsValidation(null);
+        void refreshAppSettings();
+      }
       reportStatus(`Build error: ${String(err)}`);
     } finally {
       activeBuildProjectIdRef.current = null;
@@ -2084,10 +2392,269 @@ export default function App() {
   };
 
   const handlePbfStreamsChange = (streams: number) => {
+    dirtySettingsFieldsRef.current.add("pbfStreams");
     setPbfStreams(streams);
+    persistSettings({ pbf_streams: streams });
+  };
+
+  const handleSelectSavedPbf = (targetPath: string) => {
+    if (applyingDelta) return;
+    const clean = targetPath.trim();
+    if (!clean) return;
+    dirtySettingsFieldsRef.current.add("pbfPath");
+    dirtySettingsFieldsRef.current.add("sourceKind");
+    setPbfPath(clean);
+    setSourceKind("pbf");
+    setOfflineDemo(false);
+    setDeltaCheckResult(null);
+    persistSettings({ default_pbf_path: clean, preferred_source_kind: "pbf" });
+    const fname = clean.replace(/\\/g, "/").split("/").pop() ?? clean;
+    reportStatus(`Selected saved Local .osm.pbf: ${fname}`);
+  };
+
+  const handleCommitManualPbfPath = (raw: string) => {
+    if (applyingDelta) return;
+    const clean = raw.trim();
+    dirtySettingsFieldsRef.current.add("pbfPath");
+    if (!clean) {
+      // P2-02: Surface validation/storage failures explicitly for user-initiated manual edits!
+      persistSettings({ clear_default_pbf_path: true });
+      return;
+    }
+    if (clean.toLowerCase().endsWith(".pbf")) {
+      dirtySettingsFieldsRef.current.add("sourceKind");
+      persistSettings({ default_pbf_path: clean, preferred_source_kind: "pbf" });
+    } else {
+      reportStatus("Local extract path must end with .osm.pbf or .pbf to be saved.");
+    }
+  };
+
+  const handleRemoveSavedPbf = (targetPath: string) => {
+    if (applyingDelta) return;
+    dirtySettingsFieldsRef.current.add("pbfPath");
+    persistSettings({ remove_saved_pbf_path: targetPath });
+    if (isSameLocalPath(pbfPath, targetPath, caseInsensitivePaths)) {
+      setPbfPath("");
+    }
+  };
+
+  const handleCheckPbfDelta = async () => {
+    if (busy || applyingDelta || !effectivePbfPath) return;
+    const targetPath = effectivePbfPath;
+    const checkStartSettingsEpoch = settingsEpochRef.current;
+    const seq = ++deltaCheckSeqRef.current;
+    deltaCheckAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    deltaCheckAbortRef.current = ctrl;
+    setCheckingDelta(true);
     try {
-      window.localStorage.setItem("wf-pbf-streams", String(streams));
-    } catch {}
+      const res = await checkPbfDelta(targetPath, ctrl.signal);
+      // P1-05: Discard stale completions if user switched PBF or started another check/apply!
+      if (
+        seq !== deltaCheckSeqRef.current ||
+        ctrl.signal.aborted ||
+        !isSameLocalPath(
+          res.path,
+          effectivePbfPathRef.current,
+          caseInsensitivePathsRef.current
+        )
+      ) {
+        return;
+      }
+      // P5-01, P6-01, P6-02 & P6-03: Validate late check completion against LIVE cached entries &
+      // settings epoch; block stale freshness on any mismatch/recovery, fence earlier settings ops,
+      // and reconcile authoritatively via refreshAppSettings()!
+      const verdict = shouldAcceptDeltaCheckCompletion(
+        res,
+        savedPbfEntriesRef.current,
+        caseInsensitivePathsRef.current,
+        checkStartSettingsEpoch,
+        settingsEpochRef.current
+      );
+      if (verdict.invalidateFreshness) {
+        setLastBuildKey(null);
+        setLastExportedScsKey(null);
+        setScsValidation(null);
+      }
+      if (verdict.needsSettingsRefresh) {
+        minAuthoritativeSettingsOpSeqRef.current = settingsOpSeqRef.current;
+        void refreshAppSettings();
+      }
+      if (!verdict.accept) {
+        return;
+      }
+      setDeltaCheckResult(res);
+      const noun = formatReplicationCadence(res.cadence);
+      if (!res.supported) {
+        reportStatus(
+          res.reason ?? "This custom .osm.pbf does not advertise upstream replication diffs."
+        );
+      } else if (res.recommend_full_refresh) {
+        reportStatus(
+          res.outdated_summary ??
+            res.reason ??
+            `${res.pending_diffs} ${noun} diffs behind — run Full Redownload instead.`
+        );
+      } else if (res.pending_diffs > 0) {
+        reportStatus(
+          `${res.outdated_summary ?? `${res.pending_diffs} ${noun} OSM diffs available`} (~${Math.max(1, res.est_download_mb)} MB vs ${formatBytes(res.base_bytes)} full file). Click Delta Update (.osc.gz) to apply.`
+        );
+      } else {
+        reportStatus(
+          res.outdated_summary ??
+            "Local .osm.pbf is already up to date with upstream OSM replication."
+        );
+      }
+    } catch (err) {
+      if (seq !== deltaCheckSeqRef.current || ctrl.signal.aborted) return;
+      reportStatus(`Diff check error: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      if (seq === deltaCheckSeqRef.current) {
+        deltaCheckAbortRef.current = null;
+        setCheckingDelta(false);
+      }
+    }
+  };
+
+  const handleApplyPbfDelta = () => {
+    if (busy || applyingDelta || !effectivePbfPath) return;
+    const targetPath = effectivePbfPath;
+    const fname = targetPath.replace(/\\/g, "/").split("/").pop() ?? "local.osm.pbf";
+    const opId = `delta_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+    // Cancel any stale check first so its result cannot race with apply (P1-05)
+    deltaCheckSeqRef.current += 1;
+    deltaCheckAbortRef.current?.abort();
+    deltaCheckAbortRef.current = null;
+    setCheckingDelta(false);
+
+    if (pbfDeltaCancelTimerRef.current !== null) {
+      window.clearTimeout(pbfDeltaCancelTimerRef.current);
+      pbfDeltaCancelTimerRef.current = null;
+    }
+    pbfDeltaAbortRef.current?.abort();
+    const controller = new AbortController();
+    pbfDeltaAbortRef.current = controller;
+    activeDeltaOpRef.current = { opId, path: targetPath, filename: fname };
+    lastLoggedProgressKeyRef.current = null;
+    lastLoggedCompletedKeyRef.current = null;
+    setApplyingDelta(true);
+    setBusy(true);
+    setBusyLabel(`Applying incremental OSM diffs (.osc.gz) to ${fname}...`);
+    applyPbfDelta(targetPath, opId, controller.signal)
+      .then((res) => {
+        if (pbfDeltaAbortRef.current !== controller) return;
+        setDeltaCheckResult(res.status);
+        if (res.applied_now > 0) {
+          // P1-04: Invalidate previous build & export freshness whenever the active PBF overlay advances!
+          setLastBuildKey(null);
+          setLastExportedScsKey(null);
+          setScsValidation(null);
+          const noun = formatReplicationCadence(res.status.cadence);
+          reportStatus(
+            `Incremental delta updated ${fname}: +${res.applied_now} ${noun} diff${res.applied_now === 1 ? "" : "s"} (${formatBytes(res.downloaded_bytes)} downloaded · ${res.updated_nodes.toLocaleString()} nodes, ${res.updated_ways.toLocaleString()} ways, ${res.deleted_elements.toLocaleString()} removals; base .osm.pbf untouched).`
+          );
+        } else {
+          reportStatus(`${fname} is already up to date (0 pending diffs).`);
+        }
+        minAuthoritativeSettingsOpSeqRef.current = settingsOpSeqRef.current;
+        void refreshAppSettings();
+      })
+      .catch((err) => {
+        if (pbfDeltaAbortRef.current === controller) {
+          // P3-04: Commit status may be uncertain (e.g. post-rename fsync error or late abort) —
+          // clear stale delta check & invalidate build/export freshness so stale exports stay blocked!
+          deltaCheckSeqRef.current += 1;
+          deltaCheckAbortRef.current?.abort();
+          deltaCheckAbortRef.current = null;
+          setCheckingDelta(false);
+          setDeltaCheckResult(null);
+          setLastBuildKey(null);
+          setLastExportedScsKey(null);
+          setScsValidation(null);
+          if (controller.signal.aborted) {
+            reportStatus("Incremental delta update aborted.");
+          } else {
+            reportStatus(err instanceof Error ? err.message : String(err));
+          }
+        }
+        minAuthoritativeSettingsOpSeqRef.current = settingsOpSeqRef.current;
+        void refreshAppSettings();
+      })
+      .finally(() => {
+        if (pbfDeltaAbortRef.current === controller) {
+          if (pbfDeltaCancelTimerRef.current !== null) {
+            window.clearTimeout(pbfDeltaCancelTimerRef.current);
+            pbfDeltaCancelTimerRef.current = null;
+          }
+          pbfDeltaAbortRef.current = null;
+          activeDeltaOpRef.current = null;
+          lastLoggedProgressKeyRef.current = null;
+          lastLoggedCompletedKeyRef.current = null;
+          setApplyingDelta(false);
+          setBusy(false);
+          setProgress((prev) =>
+            prev?.project_id?.startsWith("pbf_delta") ? null : prev
+          );
+        }
+      });
+  };
+
+  const handleCancelPbfDelta = () => {
+    // P1-06: Always cancel the exact immutable opId + target path captured when Apply started!
+    const activeOp = activeDeltaOpRef.current;
+    const activeCtrl = pbfDeltaAbortRef.current;
+    if (!activeOp) return;
+    setBusyLabel(`Stopping incremental delta update for ${activeOp.filename}...`);
+    void cancelPbfDelta({ opId: activeOp.opId, path: activeOp.path })
+      .then(() => {
+        if (activeCtrl && pbfDeltaAbortRef.current === activeCtrl) {
+          if (pbfDeltaCancelTimerRef.current !== null) {
+            window.clearTimeout(pbfDeltaCancelTimerRef.current);
+          }
+          pbfDeltaCancelTimerRef.current = window.setTimeout(() => {
+            if (pbfDeltaAbortRef.current === activeCtrl) {
+              activeCtrl.abort();
+            }
+          }, 8_000);
+        }
+      })
+      .catch((err) => {
+        reportStatus(`Delta cancel error: ${err instanceof Error ? err.message : String(err)}`);
+      });
+  };
+
+  const handleResetPbfDelta = async () => {
+    if (busy || applyingDelta || !effectivePbfPath) return;
+    const targetPath = effectivePbfPath;
+    deltaCheckSeqRef.current += 1;
+    deltaCheckAbortRef.current?.abort();
+    deltaCheckAbortRef.current = null;
+    setCheckingDelta(false);
+    try {
+      const ev = await deletePbfDelta(targetPath);
+      setDeltaCheckResult(null);
+      // P1-04: Invalidate previous build & export freshness when resetting the active PBF delta overlay!
+      setLastBuildKey(null);
+      setLastExportedScsKey(null);
+      setScsValidation(null);
+      reportStatus(ev.message);
+      minAuthoritativeSettingsOpSeqRef.current = settingsOpSeqRef.current;
+      void refreshAppSettings();
+    } catch (err) {
+      // P4-02: Reset may have already unlinked/deactivated the overlay before encountering an error —
+      // conservatively clear stale delta check & build/export freshness and refresh settings!
+      deltaCheckSeqRef.current += 1;
+      (deltaCheckAbortRef.current as AbortController | null)?.abort();
+      deltaCheckAbortRef.current = null;
+      setCheckingDelta(false);
+      setDeltaCheckResult(null);
+      setLastBuildKey(null);
+      setLastExportedScsKey(null);
+      setScsValidation(null);
+      reportStatus(`Reset delta error: ${err instanceof Error ? err.message : String(err)}`);
+      minAuthoritativeSettingsOpSeqRef.current = settingsOpSeqRef.current;
+      void refreshAppSettings();
+    }
   };
 
   const handleCopyPbfUrl = async (url: string, label: string) => {
@@ -2139,6 +2706,8 @@ export default function App() {
     }
 
     setConfirmLargePbfKey(null);
+    dirtySettingsFieldsRef.current.add("pbfPath");
+    dirtySettingsFieldsRef.current.add("sourceKind");
     if (pbfCancelFallbackTimerRef.current !== null) {
       window.clearTimeout(pbfCancelFallbackTimerRef.current);
       pbfCancelFallbackTimerRef.current = null;
@@ -2168,6 +2737,20 @@ export default function App() {
     )
       .then((r) => {
         if (pbfDownloadAbortRef.current !== controller) return;
+        dirtySettingsFieldsRef.current.add("pbfPath");
+        dirtySettingsFieldsRef.current.add("sourceKind");
+        // P1-05: Always abort in-flight delta checks and clear stale check/build/export state on
+        // same-path full redownload so refreshed base snapshots never inherit old delta freshness!
+        deltaCheckSeqRef.current += 1;
+        deltaCheckAbortRef.current?.abort();
+        deltaCheckAbortRef.current = null;
+        setCheckingDelta(false);
+        setDeltaCheckResult(null);
+        if (!r.cached) {
+          setLastBuildKey(null);
+          setLastExportedScsKey(null);
+          setScsValidation(null);
+        }
         setPbfPath(r.path);
         setSourceKind("pbf");
         setOfflineDemo(false);
@@ -2183,10 +2766,22 @@ export default function App() {
           `${r.label} .osm.pbf ready (${formatBytes(r.bytes)}, ${freshness}${dateNote})`
         );
         void refreshPbfCatalog();
+        minAuthoritativeSettingsOpSeqRef.current = settingsOpSeqRef.current;
+        void refreshAppSettings();
         void refreshAtlas19(gameTarget);
       })
       .catch((err) => {
         if (pbfDownloadAbortRef.current === controller) {
+          // P7-02: Download outcome on disk may be uncertain (e.g. same-path replacement finished
+          // just before connection/response error) -> invalidate freshness & delta state conservatively!
+          deltaCheckSeqRef.current += 1;
+          deltaCheckAbortRef.current?.abort();
+          deltaCheckAbortRef.current = null;
+          setCheckingDelta(false);
+          setDeltaCheckResult(null);
+          setLastBuildKey(null);
+          setLastExportedScsKey(null);
+          setScsValidation(null);
           if (controller.signal.aborted) {
             reportStatus("Download connection aborted locally.");
           } else {
@@ -2195,6 +2790,8 @@ export default function App() {
           }
         }
         void refreshPbfCatalog();
+        minAuthoritativeSettingsOpSeqRef.current = settingsOpSeqRef.current;
+        void refreshAppSettings();
         void refreshAtlas19(gameTarget);
       })
       .finally(() => {
@@ -2281,6 +2878,8 @@ export default function App() {
     setActiveCatalogSlug(next.activeCatalogSlug);
     setActiveCatalogPbfKey(reg.pbf_key);
     setActiveCatalogName(reg.name);
+    dirtySettingsFieldsRef.current.add("pbfPath");
+    dirtySettingsFieldsRef.current.add("sourceKind");
     setPbfPath(next.pbfPath);
     setSourceKind(next.sourceKind);
     setOfflineDemo(next.offlineDemo);
@@ -2823,7 +3422,7 @@ export default function App() {
               disabled={checkingUpdate}
               title="Click to check for WorldForge Studio updates (in-place upgrade — no uninstall needed)"
             >
-              {checkingUpdate ? "Checking..." : "v0.16.0"}
+              {checkingUpdate ? "Checking..." : "v0.17.0"}
             </button>
             {appUpdate?.update_available && appUpdate.latest_version && (
               <button
@@ -2942,7 +3541,12 @@ export default function App() {
           <button
             type="button"
             className="icon-btn"
-            onClick={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
+            onClick={() => {
+              dirtySettingsFieldsRef.current.add("theme");
+              const nextTheme = theme === "dark" ? "light" : "dark";
+              setTheme(nextTheme);
+              persistSettings({ theme: nextTheme });
+            }}
             title={theme === "dark" ? "Switch to Daylight Atlas" : "Switch to Dark Observatory"}
             aria-label={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
           >
@@ -3146,9 +3750,11 @@ export default function App() {
               onChangeSelectedSlugs={(slugs) =>
                 setAtlas19SelectedByGame((prev) => ({ ...prev, [gameTarget]: slugs }))
               }
-              onChangeAutoInstall={(en) =>
-                setAtlas19AutoInstallByGame((prev) => ({ ...prev, [gameTarget]: en }))
-              }
+              onChangeAutoInstall={(en) => {
+                dirtySettingsFieldsRef.current.add("atlas19AutoInstall");
+                setAtlas19AutoInstallByGame((prev) => ({ ...prev, [gameTarget]: en }));
+                persistSettings({ atlas19_auto_install_by_game: { [gameTarget]: en } });
+              }}
               onConsumePulseNonce={setAtlas19ConsumedPulseNonce}
               onRefresh={() => void refreshAtlas19(gameTarget)}
               onAddCurrentProject={(slug, title) => void handleAddBuiltToAtlas19(slug, title)}
@@ -3495,31 +4101,39 @@ export default function App() {
               <div className="field-group">
                 <div className="field-head">
                   <span>Map Scale</span>
-                  <span className="field-hint">{formatScale(scale)}</span>
+                  <span className="field-hint">ETS2 / ATS Standard</span>
                 </div>
-                <div className="scale-grid">
-                  {SCALE_OPTIONS.map((opt) => (
+                <div className="scale-locked-card" aria-label="Map scale locked to 1:19">
+                  <div className="scale-locked-main">
+                    <span className="scale-locked-ratio">{formatScale(scale)}</span>
+                    <span className="scale-locked-desc">
+                      {scale === "OneToNineteen"
+                        ? "Real-World Truck Sim Scale"
+                        : "Legacy Saved Project"}
+                    </span>
+                  </div>
+                  <span className="scale-locked-meta">
+                    {4 * scaleDivisor(scale)} × {4 * scaleDivisor(scale)} km / sector
+                  </span>
+                </div>
+                {scale !== "OneToNineteen" && (
+                  <div className="banner warn" style={{ marginTop: 6 }}>
+                    <WarningCircle size={14} weight="fill" />
+                    <span>
+                      Opened legacy {formatScale(scale)} project.
+                    </span>
                     <button
-                      key={opt.id}
                       type="button"
-                      aria-pressed={scale === opt.id}
-                      className={`scale-option ${scale === opt.id ? "active" : ""}`}
-                      onClick={() => setScale(opt.id)}
+                      className="banner-action"
+                      onClick={() => {
+                        setScale("OneToNineteen");
+                        reportStatus("Switched project scale to standard 1:19.");
+                      }}
                     >
-                      <span className="scale-option-ratio">{opt.ratio}</span>
-                      <span className="scale-option-tag">{opt.tag}</span>
+                      Use 1:19
                     </button>
-                  ))}
-                  <button
-                    type="button"
-                    className={`scale-option ${fullCoverageMode && gridStats.isExact && scale === fullScaleRecommendation.scale ? "active" : ""}`}
-                    title={`Auto-pick finest exact scale for 100% full coverage (${formatScale(fullScaleRecommendation.scale)} · ${fullScaleRecommendation.sectors.toLocaleString()} land sectors)`}
-                    onClick={handleAutoFitScale}
-                  >
-                    <span className="scale-option-ratio">100%</span>
-                    <span className="scale-option-tag">Auto Fit</span>
-                  </button>
-                </div>
+                  </div>
+                )}
               </div>
 
               <div className="field-group">
@@ -3624,6 +4238,7 @@ export default function App() {
                 <div className="segmented-track cols-3">
                   <button
                     type="button"
+                    disabled={applyingDelta}
                     aria-pressed={sourceKind === "live"}
                     className={`segmented-btn ${sourceKind === "live" ? "active" : ""}`}
                     onClick={() => handleSourceChange("live")}
@@ -3632,6 +4247,7 @@ export default function App() {
                   </button>
                   <button
                     type="button"
+                    disabled={applyingDelta}
                     aria-pressed={sourceKind === "pbf"}
                     className={`segmented-btn ${sourceKind === "pbf" ? "active" : ""}`}
                     onClick={() => handleSourceChange("pbf")}
@@ -3640,6 +4256,7 @@ export default function App() {
                   </button>
                   <button
                     type="button"
+                    disabled={applyingDelta}
                     aria-pressed={sourceKind === "demo"}
                     className={`segmented-btn ${sourceKind === "demo" ? "active" : ""}`}
                     onClick={() => handleSourceChange("demo")}
@@ -3654,23 +4271,189 @@ export default function App() {
                       <input
                         type="text"
                         className="text-input mono"
+                        disabled={applyingDelta}
                         placeholder="C:\maps\region-latest.osm.pbf"
                         value={pbfPath}
-                        onChange={(e) => setPbfPath(e.target.value)}
+                        onChange={(e) => {
+                          dirtySettingsFieldsRef.current.add("pbfPath");
+                          setPbfPath(e.target.value);
+                        }}
+                        onBlur={(e) => handleCommitManualPbfPath(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") {
+                            handleCommitManualPbfPath(pbfPath);
+                          }
+                        }}
                       />
                       <button
                         type="button"
                         className="btn secondary compact"
-                        disabled={busy}
+                        disabled={busy || applyingDelta}
                         onClick={() =>
                           pickPbfFile().then((r) => {
-                            if (r.path) setPbfPath(r.path);
+                            if (r.path) handleSelectSavedPbf(r.path);
                           })
                         }
                       >
                         Browse
                       </button>
                     </div>
+
+                    {savedPbfMissing && (
+                      <div className="banner warn" style={{ marginTop: 6 }}>
+                        <WarningCircle size={14} weight="fill" />
+                        <span>
+                          Your previous saved <code className="mono">.osm.pbf</code> path was not found on disk. Pick another file below or download the latest snapshot.
+                        </span>
+                      </div>
+                    )}
+
+                    {savedPbfEntries.length > 0 && (
+                      <div className="saved-pbf-section" aria-label="Saved local PBF extracts">
+                        <div className="field-head">
+                          <span>Remembered Local Extracts</span>
+                          <span className="field-hint">Persists across updates</span>
+                        </div>
+                        <div className="saved-pbf-chips">
+                          {savedPbfEntries.map((entry) => {
+                            const isActive = isSameLocalPath(
+                              entry.path,
+                              effectivePbfPath,
+                              caseInsensitivePaths
+                            );
+                            return (
+                              <div
+                                key={entry.path}
+                                className={`saved-pbf-chip ${isActive ? "active" : ""} ${!entry.exists ? "missing" : ""}`}
+                                aria-disabled={busy || applyingDelta || !entry.exists}
+                                title={`${entry.path}${entry.base_timestamp_unix ? ` · Snapshot ${formatUnixDateShort(entry.base_timestamp_unix)}` : ""}`}
+                                onClick={() => {
+                                  if (!busy && !applyingDelta && entry.exists) {
+                                    handleSelectSavedPbf(entry.path);
+                                  }
+                                }}
+                                role="button"
+                                tabIndex={0}
+                                onKeyDown={(e) => {
+                                  if (
+                                    (e.key === "Enter" || e.key === " ") &&
+                                    !busy &&
+                                    !applyingDelta &&
+                                    entry.exists
+                                  ) {
+                                    e.preventDefault();
+                                    handleSelectSavedPbf(entry.path);
+                                  }
+                                }}
+                              >
+                                <span className="saved-pbf-name">{entry.filename}</span>
+                                <span className="saved-pbf-size">
+                                  {entry.exists ? formatBytes(entry.bytes) : "Missing"}
+                                </span>
+                                {entry.delta_active && entry.delta_applied_diffs > 0 && (
+                                  <span className="saved-pbf-delta-pill">
+                                    +{entry.delta_applied_diffs}
+                                    {entry.cadence === "hour"
+                                      ? "h"
+                                      : entry.cadence === "minute"
+                                        ? "m"
+                                        : "d"}
+                                  </span>
+                                )}
+                                {!entry.in_cache && (
+                                  <button
+                                    type="button"
+                                    disabled={busy || applyingDelta}
+                                    className="saved-pbf-remove"
+                                    aria-label={`Forget ${entry.filename}`}
+                                    title="Remove from remembered list"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      handleRemoveSavedPbf(entry.path);
+                                    }}
+                                  >
+                                    ×
+                                  </button>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+
+                    {effectivePbfPath && (
+                      <div className={`pbf-delta-card tone-${deltaStatusBadge.tone}`}>
+                        <div className="pbf-delta-head">
+                          <span>{deltaStatusBadge.headline}</span>
+                          {activeCachedPbfEntry?.base_timestamp_unix && (
+                            <span className="field-hint mono">
+                              Base {formatUnixDateShort(activeCachedPbfEntry.base_timestamp_unix)}
+                            </span>
+                          )}
+                        </div>
+                        <p className="pbf-delta-detail">{deltaStatusBadge.detail}</p>
+                        <div className="pbf-delta-actions">
+                          {applyingDelta ? (
+                            <button
+                              type="button"
+                              className="btn danger compact"
+                              onClick={handleCancelPbfDelta}
+                            >
+                              <Stop size={12} weight="fill" />
+                              Cancel Delta
+                            </button>
+                          ) : (
+                            <>
+                              <button
+                                type="button"
+                                className="btn secondary compact"
+                                disabled={busy || checkingDelta}
+                                onClick={() => void handleCheckPbfDelta()}
+                                title="Check upstream OpenStreetMap daily/hourly replication diffs without downloading"
+                              >
+                                {checkingDelta ? (
+                                  <SpinnerGap size={12} className="spin" />
+                                ) : (
+                                  <ArrowsClockwise size={12} />
+                                )}
+                                Check Diffs
+                              </button>
+                              <button
+                                type="button"
+                                className="btn primary compact"
+                                disabled={
+                                  busy ||
+                                  checkingDelta ||
+                                  (deltaCheckResult !== null &&
+                                    (!deltaCheckResult.supported ||
+                                      deltaCheckResult.recommend_full_refresh ||
+                                      deltaCheckResult.pending_diffs === 0))
+                                }
+                                onClick={handleApplyPbfDelta}
+                                title="Download and merge only recent .osc.gz diffs into a sidecar overlay (base .osm.pbf stays untouched)"
+                              >
+                                <DownloadSimple size={12} weight="bold" />
+                                Delta Update (.osc.gz)
+                              </button>
+                              {(activeCachedPbfEntry?.delta_active ||
+                                deltaCheckResult?.delta_active) && (
+                                <button
+                                  type="button"
+                                  className="btn secondary compact"
+                                  disabled={busy || checkingDelta}
+                                  onClick={() => void handleResetPbfDelta()}
+                                  title="Remove incremental .wfdelta sidecar overlay (base .osm.pbf stays untouched)"
+                                >
+                                  <Trash size={12} />
+                                  Reset Delta
+                                </button>
+                              )}
+                            </>
+                          )}
+                        </div>
+                      </div>
+                    )}
 
                     {preBuildPbfCoverageWarning && (
                       <div className="banner warn" style={{ marginTop: 6 }}>
@@ -3769,12 +4552,18 @@ export default function App() {
                               </button>
                             )}
                           {recommendedPbfExtract.local_path &&
-                            pbfPath !== recommendedPbfExtract.local_path && (
+                            !isSameLocalPath(
+                              pbfPath,
+                              recommendedPbfExtract.local_path,
+                              caseInsensitivePaths
+                            ) && (
                               <button
                                 type="button"
                                 className="btn secondary compact"
                                 disabled={busy}
-                                onClick={() => setPbfPath(recommendedPbfExtract.local_path!)}
+                                onClick={() =>
+                                  handleSelectSavedPbf(recommendedPbfExtract.local_path!)
+                                }
                               >
                                 Use Saved
                               </button>
@@ -4025,13 +4814,6 @@ export default function App() {
                   <div className="banner-actions-row">
                     <button
                       type="button"
-                      className="banner-action"
-                      onClick={handleAutoFitScale}
-                    >
-                      Auto Fit
-                    </button>
-                    <button
-                      type="button"
                       className="banner-action primary"
                       onClick={() => void handleOpenAtlas19FromBanner()}
                       title="Open the 1-Click 1:19 Multi-Part Builder pre-selected for this region"
@@ -4046,10 +4828,9 @@ export default function App() {
                     <WarningCircle size={15} weight="fill" />
                     <span>
                       Estimate: ~{gridStats.totalSectors.toLocaleString()} land sectors at{" "}
-                      {formatScale(scale)} (too large for one single build). Keep full{" "}
-                      <strong>1:19 quality</strong> via modular Multi-Part Earth, or Auto Fit to{" "}
-                      {formatScale(fullScaleRecommendation.scale)} (
-                      {fullScaleRecommendation.sectors.toLocaleString()} sectors).
+                      {formatScale(scale)} (exceeds single-archive cap of{" "}
+                      {MAX_SECTOR_BUDGET.toLocaleString()}). Build at full{" "}
+                      <strong>1:19 quality</strong> via modular Multi-Part Earth with zero scale reduction.
                     </span>
                   </div>
                   <div className="banner-actions-row">
@@ -4060,13 +4841,6 @@ export default function App() {
                       title="Open the 1-Click 1:19 Multi-Part Builder pre-selected for this region with zero quality reduction"
                     >
                       Keep 1:19 (Multi-Part)
-                    </button>
-                    <button
-                      type="button"
-                      className="banner-action"
-                      onClick={handleAutoFitScale}
-                    >
-                      Auto Fit ({formatScale(fullScaleRecommendation.scale)})
                     </button>
                   </div>
                 </div>
@@ -4084,12 +4858,12 @@ export default function App() {
                       {" · "}~{Math.round(gridStats.coveredKmW).toLocaleString()} ×{" "}
                       {Math.round(gridStats.coveredKmH).toLocaleString()} km).{" "}
                       {gridStats.totalSectors <= MAX_SECTOR_BUDGET
-                        ? "Click Cover 100% to build the entire selection."
-                        : `Use 1:19 Multi-Part Builder for full quality, or switch to ${formatScale(fullScaleRecommendation.scale)} (${fullScaleRecommendation.sectors.toLocaleString()} sectors).`}
+                        ? "Click Cover 100% to build the entire selection at 1:19."
+                        : "Use 1:19 Multi-Part Builder to cover this full region with zero quality reduction."}
                     </span>
                   </div>
                   <div className="banner-actions-row">
-                    {gridStats.totalSectors > MAX_SECTOR_BUDGET && (
+                    {gridStats.totalSectors > MAX_SECTOR_BUDGET ? (
                       <button
                         type="button"
                         className="banner-action primary"
@@ -4097,14 +4871,15 @@ export default function App() {
                       >
                         Keep 1:19 (Multi-Part)
                       </button>
+                    ) : (
+                      <button
+                        type="button"
+                        className="banner-action"
+                        onClick={handleCoverFullSelection}
+                      >
+                        Cover 100%
+                      </button>
                     )}
-                    <button
-                      type="button"
-                      className="banner-action"
-                      onClick={handleCoverFullSelection}
-                    >
-                      Cover 100%
-                    </button>
                   </div>
                 </div>
               ) : (
@@ -4311,7 +5086,9 @@ export default function App() {
                         aria-pressed={gameTarget === "ets2"}
                         className={`segmented-btn ${gameTarget === "ets2" ? "active-accent" : ""}`}
                         onClick={() => {
+                          dirtySettingsFieldsRef.current.add("gameTarget");
                           setGameTarget("ets2");
+                          persistSettings({ game_target: "ets2" });
                           setScsValidation(null);
                           setDriveDeliveryConfirmed(false);
                           setSaveReloadConfirmed(false);
@@ -4325,7 +5102,9 @@ export default function App() {
                         aria-pressed={gameTarget === "ats"}
                         className={`segmented-btn ${gameTarget === "ats" ? "active-accent" : ""}`}
                         onClick={() => {
+                          dirtySettingsFieldsRef.current.add("gameTarget");
                           setGameTarget("ats");
+                          persistSettings({ game_target: "ats" });
                           setScsValidation(null);
                           setDriveDeliveryConfirmed(false);
                           setSaveReloadConfirmed(false);

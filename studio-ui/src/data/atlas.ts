@@ -104,8 +104,10 @@ const RAW_ATLAS_PLACES: AtlasPlace[] = [
   { id: "hong_kong", name: "Hong Kong", parent: "China", scope: "city", countryCode: "HK", areaKm2: 1114, recommendedScale: "OneToOne", bbox: [22.19, 113.84, 22.56, 114.34], center: [22.3193, 114.1694] },
 ];
 
-/** Hydrate built-in continents & countries immediately with real offline Natural Earth GeoJSON polygons! */
-export const ATLAS_PLACES: AtlasPlace[] = RAW_ATLAS_PLACES.map((p) => {
+/** Hydrate built-in continents & countries immediately with real offline Natural Earth GeoJSON polygons,
+ *  and standardize every preset to ETS2/ATS 1:19 real-world scale (`OneToNineteen`). */
+export const ATLAS_PLACES: AtlasPlace[] = RAW_ATLAS_PLACES.map((raw) => {
+  const p: AtlasPlace = { ...raw, recommendedScale: "OneToNineteen" };
   if (p.scope === "continent") {
     const cb = getContinentBoundary(p.id);
     if (cb) {

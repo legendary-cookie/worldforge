@@ -2,6 +2,7 @@ pub mod cache;
 pub mod elevation;
 pub mod enrichers;
 pub mod osm;
+pub mod pbf_delta;
 
 #[cfg(test)]
 mod tests {

@@ -18,6 +18,8 @@ hex.workspace = true
 getrandom.workspace = true
 png.workspace = true
 tiff.workspace = true
+flate2.workspace = true
+quick-xml.workspace = true
+tempfile = "3.15"
 
 [dev-dependencies]
-tempfile = "3.15"

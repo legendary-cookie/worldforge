@@ -802,13 +802,20 @@ export function progressFrameMatchesActive(
   pid: string | undefined,
   activeBuildProjectId: string | null,
   downloadingPbfKey: string | null,
-  updatingApp: boolean
+  updatingApp: boolean,
+  activeDeltaFilename: string | null = null
 ): boolean {
   if (!pid) return true;
   if (pid === activeBuildProjectId) return true;
   if (
     downloadingPbfKey !== null &&
     (pid === `pbf_download:${downloadingPbfKey}` || pid === "pbf_download")
+  ) {
+    return true;
+  }
+  if (
+    activeDeltaFilename !== null &&
+    (pid === `pbf_delta:${activeDeltaFilename}` || pid === "pbf_delta")
   ) {
     return true;
   }
@@ -1506,5 +1513,361 @@ export function computeAtlas19BatchSummary(
     totalSectors,
     totalArchiveBytes,
     usesPlanetPbf,
+  };
+}
+
+/** Platform-aware local PBF path comparator (case-insensitive on Windows, case-sensitive on POSIX, P2-04). */
+export function isSameLocalPath(
+  a: string | null | undefined,
+  b: string | null | undefined,
+  caseInsensitive = true
+): boolean {
+  const ta = (a ?? "").trim();
+  const tb = (b ?? "").trim();
+  if (!ta || !tb) return false;
+  if (caseInsensitive) {
+    return ta.replace(/\\/g, "/").toLowerCase() === tb.replace(/\\/g, "/").toLowerCase();
+  }
+  return ta === tb;
+}
+
+/** Formats a replication cadence identifier (`day` | `hour` | `minute`) as an adjective (P2-05). */
+export function formatReplicationCadence(cadence?: string | null): string {
+  switch ((cadence ?? "").toLowerCase()) {
+    case "minute":
+      return "minutely";
+    case "hour":
+      return "hourly";
+    default:
+      return "daily";
+  }
+}
+
+/**
+ * Computes a canonical generation token binding build/export freshness to the active base PBF +
+ * delta overlay (P1-04 / P2-03). Prefers the server-computed cryptographic `pbf_generation_key`
+ * (identical across settings cache, delta checks, and saved builds), and falls back consistently
+ * without including base sequence numbers when no overlay is active.
+ */
+export function computePbfGenerationKey(
+  cached: {
+    bytes: number;
+    base_timestamp_unix: number | null;
+    delta_active: boolean;
+    delta_sequence: number | null;
+    delta_bytes: number;
+    pbf_generation_key?: string | null;
+  } | null,
+  check: {
+    base_bytes: number;
+    base_timestamp_unix?: number | null;
+    delta_active: boolean;
+    local_sequence?: number | null;
+    delta_bytes: number;
+    pbf_generation_key?: string | null;
+  } | null
+): string {
+  const serverKey = check?.pbf_generation_key ?? cached?.pbf_generation_key;
+  if (serverKey) return serverKey;
+  if (check) {
+    const overlaySeq = check.delta_active ? (check.local_sequence ?? 0) : 0;
+    const overlayBytes = check.delta_active ? check.delta_bytes : 0;
+    return `${check.base_bytes}:${check.base_timestamp_unix ?? 0}:${check.delta_active ? 1 : 0}:${overlaySeq}:${overlayBytes}`;
+  }
+  if (cached) {
+    const overlaySeq = cached.delta_active ? (cached.delta_sequence ?? 0) : 0;
+    const overlayBytes = cached.delta_active ? cached.delta_bytes : 0;
+    return `${cached.bytes}:${cached.base_timestamp_unix ?? 0}:${cached.delta_active ? 1 : 0}:${overlaySeq}:${overlayBytes}`;
+  }
+  return "none";
+}
+
+/**
+ * Reconciles an existing `deltaCheckResult` against freshly loaded `cached_pbfs` metadata (P4-03):
+ * discards any superseded delta check whenever the on-disk file is missing or its generation key
+ * changed (e.g. modified/updated by another process or a fresh build), preventing stale check data
+ * from overriding refreshed cache metadata.
+ */
+export function reconcileDeltaCheckWithCachedPbfs<
+  TCached extends {
+    path: string;
+    exists: boolean;
+    bytes: number;
+    base_timestamp_unix: number | null;
+    delta_active: boolean;
+    delta_sequence: number | null;
+    delta_bytes: number;
+    pbf_generation_key?: string | null;
+  },
+  TCheck extends {
+    path: string;
+    base_bytes: number;
+    base_timestamp_unix?: number | null;
+    delta_active: boolean;
+    local_sequence?: number | null;
+    delta_bytes: number;
+    pbf_generation_key?: string | null;
+  },
+>(
+  prevCheck: TCheck | null,
+  cachedPbfs: TCached[],
+  caseInsensitive: boolean
+): TCheck | null {
+  if (!prevCheck) return null;
+  const matched = cachedPbfs.find((e) =>
+    isSameLocalPath(e.path, prevCheck.path, caseInsensitive)
+  );
+  if (!matched) return prevCheck;
+  if (!matched.exists) return null;
+  const cachedKey = computePbfGenerationKey(matched, null);
+  const checkKey = computePbfGenerationKey(null, prevCheck);
+  if (cachedKey !== "none" && checkKey !== "none" && cachedKey !== checkKey) {
+    return null;
+  }
+  return prevCheck;
+}
+
+/**
+ * Guards async `checkPbfDelta` completions against racing with fresher settings/cache updates
+ * (P5-01 / P6-01 / P6-03):
+ * - If a cached entry was previously `exists: false` and the check succeeded on disk, accept it,
+ *   invalidate stale freshness, and refresh settings so `exists` recovers to `true` (P6-03).
+ * - If the check generation disagrees with live cached metadata, ALWAYS invalidate build/export
+ *   freshness AND trigger authoritative settings reconciliation (rejecting ambiguous completions
+ *   when settings refreshed during the check, or accepting when the check discovered an external
+ *   change within the same epoch) (P6-01).
+ */
+export function shouldAcceptDeltaCheckCompletion<
+  TCached extends {
+    path: string;
+    exists: boolean;
+    bytes: number;
+    base_timestamp_unix: number | null;
+    delta_active: boolean;
+    delta_sequence: number | null;
+    delta_bytes: number;
+    pbf_generation_key?: string | null;
+  },
+  TCheck extends {
+    path: string;
+    base_bytes: number;
+    base_timestamp_unix?: number | null;
+    delta_active: boolean;
+    local_sequence?: number | null;
+    delta_bytes: number;
+    pbf_generation_key?: string | null;
+  },
+>(
+  check: TCheck,
+  liveCachedPbfs: TCached[],
+  caseInsensitive: boolean,
+  checkStartSettingsEpoch: number,
+  currentSettingsEpoch: number
+): { accept: boolean; invalidateFreshness: boolean; needsSettingsRefresh: boolean } {
+  const liveEntry = liveCachedPbfs.find((e) =>
+    isSameLocalPath(e.path, check.path, caseInsensitive)
+  );
+  if (!liveEntry) {
+    return { accept: true, invalidateFreshness: false, needsSettingsRefresh: true };
+  }
+  if (!liveEntry.exists) {
+    // P6-03: File was restored externally after previously being marked missing -> recover via refresh!
+    return { accept: true, invalidateFreshness: true, needsSettingsRefresh: true };
+  }
+  const liveKey = computePbfGenerationKey(liveEntry, null);
+  const checkKey = computePbfGenerationKey(null, check);
+  if (liveKey !== "none" && checkKey !== "none" && liveKey !== checkKey) {
+    if (currentSettingsEpoch > checkStartSettingsEpoch) {
+      // P6-01: Ambiguous mismatch (settings snapshot arrived mid-check — may have been unchanged A
+      // while check discovered B, or check was stale A while settings observed B). Reject check,
+      // block stale freshness immediately, and reconcile authoritatively!
+      return { accept: false, invalidateFreshness: true, needsSettingsRefresh: true };
+    }
+    return { accept: true, invalidateFreshness: true, needsSettingsRefresh: true };
+  }
+  return { accept: true, invalidateFreshness: false, needsSettingsRefresh: false };
+}
+
+/** Formats a Unix timestamp (seconds) as a compact UTC date string (`YYYY-MM-DD`). */
+export function formatUnixDateShort(unixSec?: number | null): string | null {
+  if (typeof unixSec !== "number" || !Number.isFinite(unixSec) || unixSec <= 0) return null;
+  const d = new Date(unixSec * 1000);
+  if (Number.isNaN(d.getTime())) return null;
+  return d.toISOString().slice(0, 10);
+}
+
+/**
+ * Pure startup hydration resolver for `GET /api/app/settings` (v0.17.0):
+ * restores the user's saved Local `.osm.pbf` path, auto-detects cached `pbf_cache/*.osm.pbf`
+ * (including `planet-latest.osm.pbf`) after an upgrade or fresh install, and preserves
+ * explicit Demo/Live preferences without losing the remembered PBF path.
+ */
+export function resolveStartupPbfHydration(resp: {
+  settings: {
+    default_pbf_path: string | null;
+    preferred_source_kind: "live" | "pbf" | "demo";
+    pbf_streams: number;
+    game_target: "ets2" | "ats";
+    theme: "dark" | "light";
+    atlas19_auto_install_by_game: Record<string, boolean>;
+  };
+  effective_pbf_path: string | null;
+  saved_pbf_missing: boolean;
+}): {
+  pbfPath: string;
+  sourceKind: "live" | "pbf" | "demo";
+  offlineDemo: boolean;
+  pbfStreams: number;
+  gameTarget: "ets2" | "ats";
+  theme: "dark" | "light";
+  atlas19AutoInstallByGame: Record<"ets2" | "ats", boolean>;
+  notice: string | null;
+} {
+  const eff = resp.effective_pbf_path?.trim() ?? "";
+  let sourceKind: "live" | "pbf" | "demo" = resp.settings.preferred_source_kind;
+  if (sourceKind === "pbf" && !eff) {
+    sourceKind = "live";
+  } else if (
+    sourceKind === "live" &&
+    !resp.settings.default_pbf_path &&
+    eff.length > 0
+  ) {
+    sourceKind = "pbf";
+  }
+  const fname = eff ? (eff.replace(/\\/g, "/").split("/").pop() ?? eff) : "";
+  let notice: string | null = null;
+  if (resp.saved_pbf_missing && eff) {
+    notice = `Previous saved .osm.pbf was not found; auto-switched to cached ${fname}.`;
+  } else if (resp.saved_pbf_missing && !eff) {
+    notice = "Previous saved .osm.pbf was moved or deleted — pick a file or click 1-Click Latest.";
+  } else if (!resp.settings.default_pbf_path && eff) {
+    notice = `Auto-detected local .osm.pbf: ${fname}`;
+  }
+  return {
+    pbfPath: eff,
+    sourceKind,
+    offlineDemo: sourceKind === "demo",
+    pbfStreams: [0, 4, 8, 16, 32, 64, 100].includes(resp.settings.pbf_streams)
+      ? resp.settings.pbf_streams
+      : 0,
+    gameTarget: resp.settings.game_target === "ats" ? "ats" : "ets2",
+    theme: resp.settings.theme === "light" ? "light" : "dark",
+    atlas19AutoInstallByGame: {
+      ets2: resp.settings.atlas19_auto_install_by_game?.ets2 ?? true,
+      ats: resp.settings.atlas19_auto_install_by_game?.ats ?? true,
+    },
+    notice,
+  };
+}
+
+/** Formats concise status summary, lag breakdown, and what is outdated for the Local PBF Delta card (P2-05). */
+export function resolveDeltaStatusBadge(
+  cached: {
+    base_timestamp_unix: number | null;
+    replication_supported: boolean;
+    cadence?: string | null;
+    delta_active: boolean;
+    delta_timestamp_unix: number | null;
+    delta_applied_diffs: number;
+    delta_bytes: number;
+  } | null,
+  check: {
+    supported: boolean;
+    reason?: string | null;
+    cadence?: string | null;
+    base_bytes?: number;
+    pending_diffs: number;
+    behind_hours?: number | null;
+    outdated_summary?: string | null;
+    est_download_mb: number;
+    delta_active: boolean;
+    delta_bytes: number;
+    applied_diffs_total: number;
+    recommend_full_refresh: boolean;
+    local_timestamp_unix?: number | null;
+    remote_timestamp_unix?: number | null;
+  } | null
+): {
+  tone: "ok" | "accent" | "warn" | "muted";
+  headline: string;
+  detail: string;
+} {
+  if (check) {
+    const noun = formatReplicationCadence(check.cadence);
+    if (!check.supported) {
+      return {
+        tone: "muted",
+        headline: "Incremental diffs unavailable",
+        detail:
+          check.outdated_summary ??
+          check.reason ??
+          "Use Planet or Geofabrik extracts for 1-click incremental .osc.gz updates.",
+      };
+    }
+    if (check.recommend_full_refresh) {
+      return {
+        tone: "warn",
+        headline: `${check.pending_diffs} ${noun} diffs behind — Full Redownload recommended`,
+        detail:
+          check.outdated_summary ??
+          check.reason ??
+          "Too many diffs accumulated; refresh the base .osm.pbf snapshot.",
+      };
+    }
+    if (check.pending_diffs > 0) {
+      const mb = Math.max(1, check.est_download_mb);
+      const baseNote =
+        typeof check.base_bytes === "number" && check.base_bytes > 0
+          ? ` vs ${formatBytes(check.base_bytes)} full`
+          : "";
+      const lagTag =
+        typeof check.behind_hours === "number" && check.behind_hours >= 24
+          ? `${Math.floor(check.behind_hours / 24)}d behind · `
+          : typeof check.behind_hours === "number" && check.behind_hours >= 1
+            ? `${check.behind_hours}h behind · `
+            : "";
+      return {
+        tone: "accent",
+        headline: `${lagTag}${check.pending_diffs} ${noun} diff${check.pending_diffs === 1 ? "" : "s"} (~${mb} MB${baseNote})`,
+        detail:
+          check.outdated_summary ??
+          `Incremental .osc.gz overlay keeps your base .osm.pbf untouched (skip full redownload).`,
+      };
+    }
+    const syncedDate = formatUnixDateShort(check.local_timestamp_unix);
+    return {
+      tone: "ok",
+      headline: check.delta_active
+        ? `Up to date (+${check.applied_diffs_total} ${noun} diff${check.applied_diffs_total === 1 ? "" : "s"})`
+        : "Base .osm.pbf is up to date",
+      detail:
+        check.outdated_summary ??
+        (syncedDate ? `Synced through ${syncedDate}` : "No pending OSM diffs upstream."),
+    };
+  }
+  if (cached?.delta_active) {
+    const noun = formatReplicationCadence(cached.cadence);
+    const dt = formatUnixDateShort(cached.delta_timestamp_unix);
+    return {
+      tone: "ok",
+      headline: `Delta active (+${cached.delta_applied_diffs} ${noun} diff${cached.delta_applied_diffs === 1 ? "" : "s"})`,
+      detail: dt
+        ? `Synced through ${dt} · ${formatBytes(cached.delta_bytes)} verified overlay`
+        : `${formatBytes(cached.delta_bytes)} verified overlay`,
+    };
+  }
+  if (cached && cached.replication_supported) {
+    const noun = formatReplicationCadence(cached.cadence);
+    const baseDt = formatUnixDateShort(cached.base_timestamp_unix);
+    return {
+      tone: "muted",
+      headline: baseDt ? `Base snapshot: ${baseDt}` : `Incremental ${noun} diffs ready`,
+      detail: `Click Check Diffs to see how many ${noun} OSM updates (roads, buildings, places) are missing.`,
+    };
+  }
+  return {
+    tone: "muted",
+    headline: "Incremental OSM Delta (.osc.gz)",
+    detail: "Pull recent OSM road, building & place changes without re-downloading the full .osm.pbf.",
   };
 }

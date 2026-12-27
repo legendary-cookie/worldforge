@@ -1488,3 +1488,284 @@ test("v0.16.0: Keep 1:19 quick-intent maps Earth/continent/country/bbox cleanly,
   });
   assert.ok(partialConfirmedStop.message.includes("shared Core confirmed ready"));
 });
+
+test("v0.17.0: Pure 1:19 presets, startup PBF hydration, delta WS matching, and delta status badges", async () => {
+  const {
+    formatUnixDateShort,
+    isSameLocalPath,
+    progressFrameMatchesActive,
+    resolveDeltaStatusBadge,
+    resolveStartupPbfHydration,
+  } = await import("../src/utils.ts");
+
+  // 1. Every built-in Atlas place defaults to ETS2/ATS 1:19 scale (`OneToNineteen`)
+  assert.ok(
+    ATLAS_PLACES.every((p) => p.recommendedScale === "OneToNineteen"),
+    "All ATLAS_PLACES must use pure 1:19 scale in v0.17.0"
+  );
+
+  // 2. Startup hydration auto-detects cached planet-latest.osm.pbf on upgrade from <= v0.16.0
+  const upgraded = resolveStartupPbfHydration({
+    settings: {
+      default_pbf_path: null,
+      preferred_source_kind: "live",
+      pbf_streams: 0,
+      game_target: "ets2",
+      theme: "dark",
+      atlas19_auto_install_by_game: { ets2: true, ats: true },
+    },
+    effective_pbf_path: "C:\\Users\\Test\\pbf_cache\\planet-latest.osm.pbf",
+    saved_pbf_missing: false,
+  });
+  assert.equal(upgraded.sourceKind, "pbf");
+  assert.equal(upgraded.pbfPath, "C:\\Users\\Test\\pbf_cache\\planet-latest.osm.pbf");
+  assert.ok(upgraded.notice?.includes("Auto-detected local .osm.pbf"));
+
+  // 3. Startup hydration handles missing saved PBF gracefully with fallback cached file
+  const missingWithFallback = resolveStartupPbfHydration({
+    settings: {
+      default_pbf_path: "D:\\old\\missing.osm.pbf",
+      preferred_source_kind: "pbf",
+      pbf_streams: 32,
+      game_target: "ats",
+      theme: "light",
+      atlas19_auto_install_by_game: { ets2: false, ats: true },
+    },
+    effective_pbf_path: "C:\\cache\\germany-latest.osm.pbf",
+    saved_pbf_missing: true,
+  });
+  assert.equal(missingWithFallback.sourceKind, "pbf");
+  assert.equal(missingWithFallback.pbfPath, "C:\\cache\\germany-latest.osm.pbf");
+  assert.equal(missingWithFallback.pbfStreams, 32);
+  assert.equal(missingWithFallback.gameTarget, "ats");
+  assert.equal(missingWithFallback.theme, "light");
+  assert.ok(missingWithFallback.notice?.includes("auto-switched"));
+
+  // 4. Explicit Demo preference stays Demo while keeping saved PBF remembered
+  const explicitDemo = resolveStartupPbfHydration({
+    settings: {
+      default_pbf_path: "C:\\cache\\planet-latest.osm.pbf",
+      preferred_source_kind: "demo",
+      pbf_streams: 16,
+      game_target: "ets2",
+      theme: "dark",
+      atlas19_auto_install_by_game: {},
+    },
+    effective_pbf_path: "C:\\cache\\planet-latest.osm.pbf",
+    saved_pbf_missing: false,
+  });
+  assert.equal(explicitDemo.sourceKind, "demo");
+  assert.equal(explicitDemo.offlineDemo, true);
+  assert.equal(explicitDemo.pbfPath, "C:\\cache\\planet-latest.osm.pbf");
+
+  // 5. Delta WS progress frames match active delta filename strictly
+  assert.equal(
+    progressFrameMatchesActive("pbf_delta:planet-latest.osm.pbf", null, null, false, "planet-latest.osm.pbf"),
+    true
+  );
+  assert.equal(
+    progressFrameMatchesActive("pbf_delta:other.osm.pbf", null, null, false, "planet-latest.osm.pbf"),
+    false
+  );
+  assert.equal(
+    isSameLocalPath("C:\\Maps\\Planet-Latest.osm.pbf", "c:/maps/planet-latest.osm.pbf"),
+    true
+  );
+  assert.equal(formatUnixDateShort(1798329600), "2026-12-27");
+
+  // 6. Delta status badge formatting across states
+  const pending = resolveDeltaStatusBadge(null, {
+    supported: true,
+    pending_diffs: 3,
+    est_download_mb: 285,
+    delta_active: false,
+    delta_bytes: 0,
+    applied_diffs_total: 0,
+    recommend_full_refresh: false,
+  });
+  assert.equal(pending.tone, "accent");
+  assert.ok(pending.headline.includes("3 daily diffs"));
+
+  const synced = resolveDeltaStatusBadge(null, {
+    supported: true,
+    pending_diffs: 0,
+    est_download_mb: 0,
+    delta_active: true,
+    delta_bytes: 42_000_000,
+    applied_diffs_total: 3,
+    recommend_full_refresh: false,
+    local_timestamp_unix: 1798329600,
+  });
+  assert.equal(synced.tone, "ok");
+  assert.ok(synced.headline.includes("+3 daily diffs"));
+  assert.ok(synced.detail.includes("2026-12-27"));
+
+  const stale = resolveDeltaStatusBadge(null, {
+    supported: true,
+    cadence: "day",
+    pending_diffs: 60,
+    est_download_mb: 5700,
+    delta_active: false,
+    delta_bytes: 0,
+    applied_diffs_total: 0,
+    recommend_full_refresh: true,
+  });
+  assert.equal(stale.tone, "warn");
+  assert.ok(stale.headline.includes("Full Redownload"));
+
+  // 7. Pass-1 regressions: POSIX case-sensitive path compare (P2-04), hourly/minutely cadence (P2-05),
+  //    outdated/lag headline + detail, and PBF generation key invalidating build freshness (P1-04)!
+  const { computePbfGenerationKey, formatReplicationCadence } = await import("../src/utils.ts");
+  assert.equal(isSameLocalPath("/data/Map.osm.pbf", "/data/map.osm.pbf", false), false);
+  assert.equal(isSameLocalPath("/data/Map.osm.pbf", "/data/Map.osm.pbf", false), true);
+  assert.equal(formatReplicationCadence("hour"), "hourly");
+  assert.equal(formatReplicationCadence("minute"), "minutely");
+  assert.equal(formatReplicationCadence("day"), "daily");
+
+  const hourlyPending = resolveDeltaStatusBadge(null, {
+    supported: true,
+    cadence: "hour",
+    base_bytes: 96_568_245_666,
+    pending_diffs: 5,
+    behind_hours: 5,
+    outdated_summary: "5 hours behind: missing 5 hourly OSM updates covering roads & buildings.",
+    est_download_mb: 20,
+    delta_active: false,
+    delta_bytes: 0,
+    applied_diffs_total: 0,
+    recommend_full_refresh: false,
+  });
+  assert.equal(hourlyPending.tone, "accent");
+  assert.ok(hourlyPending.headline.includes("5h behind"));
+  assert.ok(hourlyPending.headline.includes("5 hourly diffs"));
+  assert.ok(hourlyPending.detail.includes("5 hourly OSM updates"));
+
+  const genBefore = computePbfGenerationKey(
+    {
+      bytes: 1000,
+      base_timestamp_unix: 1700000000,
+      delta_active: false,
+      delta_sequence: null,
+      delta_bytes: 0,
+    },
+    null
+  );
+  // P2-03: Checking updates on an unchanged base MUST NOT spuriously mutate the generation key!
+  const genAfterUnchangedCheck = computePbfGenerationKey(
+    {
+      bytes: 1000,
+      base_timestamp_unix: 1700000000,
+      delta_active: false,
+      delta_sequence: null,
+      delta_bytes: 0,
+    },
+    {
+      base_bytes: 1000,
+      base_timestamp_unix: 1700000000,
+      delta_active: false,
+      local_sequence: 5213,
+      delta_bytes: 0,
+    }
+  );
+  assert.equal(
+    genBefore,
+    genAfterUnchangedCheck,
+    "Checking updates on an unchanged base without an active overlay MUST preserve the generation key (P2-03)"
+  );
+  const genServer = computePbfGenerationKey(
+    {
+      bytes: 1000,
+      base_timestamp_unix: 1700000000,
+      delta_active: false,
+      delta_sequence: null,
+      delta_bytes: 0,
+      pbf_generation_key: "v2:1000:abcdef0123456789:0:0:-:0",
+    },
+    {
+      base_bytes: 1000,
+      base_timestamp_unix: 1700000000,
+      delta_active: false,
+      local_sequence: 5213,
+      delta_bytes: 0,
+      pbf_generation_key: "v2:1000:abcdef0123456789:0:0:-:0",
+    }
+  );
+  assert.equal(genServer, "v2:1000:abcdef0123456789:0:0:-:0");
+  const genAfter = computePbfGenerationKey(
+    {
+      bytes: 1000,
+      base_timestamp_unix: 1700000000,
+      delta_active: true,
+      delta_sequence: 5219,
+      delta_bytes: 4096,
+    },
+    null
+  );
+  assert.notEqual(
+    genBefore,
+    genAfter,
+    "Applying or resetting a delta overlay MUST change the PBF generation key (P1-04)"
+  );
+
+  // P4-03: Reconciling stale deltaCheckResult against refreshed cached_pbfs discards superseded checks!
+  const { reconcileDeltaCheckWithCachedPbfs } = await import("../src/utils.ts");
+  const staleCheck = {
+    path: "C:\\cache\\planet-latest.osm.pbf",
+    base_bytes: 1000,
+    base_timestamp_unix: 1700000000,
+    delta_active: false,
+    local_sequence: 5213,
+    delta_bytes: 0,
+    pbf_generation_key: "v2:1000:aaaa:0:0:-:0",
+  };
+  const sameCached = [
+    {
+      path: "c:/cache/planet-latest.osm.pbf",
+      exists: true,
+      bytes: 1000,
+      base_timestamp_unix: 1700000000,
+      delta_active: false,
+      delta_sequence: null,
+      delta_bytes: 0,
+      pbf_generation_key: "v2:1000:aaaa:0:0:-:0",
+    },
+  ];
+  assert.equal(
+    reconcileDeltaCheckWithCachedPbfs(staleCheck, sameCached, true),
+    staleCheck,
+    "Matching refreshed generation keeps the active delta check"
+  );
+  const newerCached = [
+    {
+      ...sameCached[0],
+      delta_active: true,
+      delta_sequence: 5219,
+      delta_bytes: 4096,
+      pbf_generation_key: "v2:1000:aaaa:1:5219:bbbb:4096",
+    },
+  ];
+  assert.equal(
+    reconcileDeltaCheckWithCachedPbfs(staleCheck, newerCached, true),
+    null,
+    "Newer on-disk generation MUST discard stale delta check result (P4-03)"
+  );
+
+  // P5-01, P6-01 & P6-03: Late/ambiguous mismatch invalidates freshness & reconciles; restored missing file recovers!
+  const { shouldAcceptDeltaCheckCompletion } = await import("../src/utils.ts");
+  assert.deepEqual(
+    shouldAcceptDeltaCheckCompletion(staleCheck, newerCached, true, 1, 2),
+    { accept: false, invalidateFreshness: true, needsSettingsRefresh: true },
+    "Ambiguous mid-check mismatch rejects check, blocks stale freshness, and triggers authoritative refresh (P5-01/P6-01)"
+  );
+  assert.deepEqual(
+    shouldAcceptDeltaCheckCompletion(staleCheck, newerCached, true, 2, 2),
+    { accept: true, invalidateFreshness: true, needsSettingsRefresh: true },
+    "Check discovering a newer external generation within the same epoch invalidates freshness and triggers settings refresh (P6-01/P6-02)"
+  );
+  const missingCached = [{ ...sameCached[0], exists: false }];
+  assert.deepEqual(
+    shouldAcceptDeltaCheckCompletion(staleCheck, missingCached, true, 1, 2),
+    { accept: true, invalidateFreshness: true, needsSettingsRefresh: true },
+    "Successful check on a previously missing file recovers via settings refresh and invalidates stale freshness (P6-03)"
+  );
+});

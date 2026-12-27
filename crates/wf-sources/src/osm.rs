@@ -26,6 +26,8 @@ pub struct LandcoverPolygon {
 pub struct OsmExtract {
     pub vectors: TileVectors,
     pub landcover_polygons: Vec<LandcoverPolygon>,
+    /// Canonical base+delta generation key captured atomically from the same snapshot used for PBF extraction (P3-03).
+    pub pbf_generation_key: Option<String>,
 }
 
 /// Returns `true` only for motor-vehicle-drivable highway classes.
@@ -1422,7 +1424,29 @@ pub fn parse_overpass_json_full(raw: &str, proj: &LocalProjector) -> Result<OsmE
     Ok(OsmExtract {
         vectors,
         landcover_polygons,
+        pbf_generation_key: None,
     })
+}
+
+#[inline]
+pub(crate) fn is_relevant_pbf_node_tag_key(k: &str) -> bool {
+    matches!(
+        k,
+        "place"
+            | "name"
+            | "name:en"
+            | "int_name"
+            | "name:latin"
+            | "addr:country"
+            | "is_in:country_code"
+            | "amenity"
+            | "highway"
+            | "crossing"
+            | "historic"
+            | "tourism"
+            | "leisure"
+            | "shop"
+    )
 }
 
 fn record_pbf_node_features<'a>(
@@ -2099,6 +2123,7 @@ pub fn read_osm_pbf_bboxes_bounded(
     Ok(OsmExtract {
         vectors,
         landcover_polygons,
+        pbf_generation_key: None,
     })
 }
 
@@ -2776,13 +2801,13 @@ const MAX_PBF_HEADER_BYTES: usize = 64 * 1024;
 const MAX_COMPRESSED_BLOB_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
-struct ValidatedPbfHeader {
-    offset: u64,
-    header_len: usize,
-    raw_header_bytes: Vec<u8>,
-    blob_type: String,
-    datasize: u64,
-    next_offset: u64,
+pub(crate) struct ValidatedPbfHeader {
+    pub(crate) offset: u64,
+    pub(crate) header_len: usize,
+    pub(crate) raw_header_bytes: Vec<u8>,
+    pub(crate) blob_type: String,
+    pub(crate) datasize: u64,
+    pub(crate) next_offset: u64,
 }
 
 fn read_pb_varint(buf: &[u8], pos: &mut usize) -> Result<u64> {
@@ -2809,7 +2834,7 @@ fn read_pb_varint(buf: &[u8], pos: &mut usize) -> Result<u64> {
 /// Reads and strictly validates one PBF `BlobHeader` (header length `1..=64 KiB`, strictly positive
 /// raw `u64` `datasize <= 64 MiB` with zero integer narrowing, checked forward offset within
 /// `file_len`, and premature-EOF detection before `file_len`) BEFORE any payload allocation (P2-01).
-fn read_validated_pbf_header<R: Read>(
+pub(crate) fn read_validated_pbf_header<R: Read>(
     reader: &mut R,
     cur_offset: u64,
     file_len: u64,
@@ -2921,7 +2946,7 @@ fn read_validated_pbf_header<R: Read>(
     }))
 }
 
-fn read_validated_blob_from_header<R: Read>(
+pub(crate) fn read_validated_blob_from_header<R: Read>(
     reader: &mut R,
     hdr: &ValidatedPbfHeader,
 ) -> Result<osmpbf::Blob> {
@@ -2992,15 +3017,16 @@ fn classify_pbf_blob_kind(blob: &osmpbf::Blob) -> Result<Option<u8>> {
 /// `Sort.Type_then_ID` (standard Planet/Geofabrik PBFs). Returns `Ok(None)` for custom/unsorted
 /// PBFs so callers automatically run full-file unrestricted passes (P1-06, P1-07).
 fn locate_pbf_sections(
-    path: &Path,
+    pinned_file: &std::fs::File,
     cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<Option<PbfSectionIndex>> {
     use std::sync::atomic::Ordering;
-    let file_len = std::fs::metadata(path)?.len();
+    let file_len = pinned_file.metadata()?.len();
     if file_len == 0 {
         return Ok(None);
     }
-    let f = std::fs::File::open(path)?;
+    let mut f = pinned_file.try_clone()?;
+    f.seek(SeekFrom::Start(0))?;
     let mut reader = BufReader::with_capacity(64, f);
     let mut header_offsets: Vec<u64> = Vec::new();
     let mut data_offsets: Vec<ByteOffset> = Vec::new();
@@ -3024,8 +3050,8 @@ fn locate_pbf_sections(
         return Ok(None);
     }
 
-    // P1-06: Only enable restricted section passes when the PBF declares `Sort.Type_then_ID`!
-    let mut probe_file = std::fs::File::open(path)?;
+    // P1-06 & P4-01: Reuse the exact pinned file handle (never reopen path) to verify `Sort.Type_then_ID`!
+    let mut probe_file = reader.into_inner();
     let mut has_sorted_type_then_id = false;
     for &hoff in &header_offsets {
         let blob = read_validated_blob_at_offset(&mut probe_file, hoff, file_len)?;
@@ -3130,7 +3156,7 @@ fn locate_pbf_sections(
 /// 2-batch channel (~16 MiB peak in-flight compressed blobs). Strictly validates every PBF blob
 /// header & datasize before allocation (P1-07) and checks cancellation on every blob (P2-09).
 fn stream_pbf_blob_batches<F>(
-    path: &Path,
+    pinned_file: &std::fs::File,
     start_offset: Option<ByteOffset>,
     end_offset: Option<u64>,
     batch_size: usize,
@@ -3143,12 +3169,11 @@ where
 {
     use std::sync::atomic::Ordering;
     let batch_size = batch_size.max(1);
-    let file_len = std::fs::metadata(path)?.len();
+    let file_len = pinned_file.metadata()?.len();
     std::thread::scope(|scope| {
         let (tx, rx) = std::sync::mpsc::sync_channel::<Result<Vec<(u64, osmpbf::Blob)>>>(2);
         let producer = scope.spawn(move || -> Result<()> {
-            let f = std::fs::File::open(path)?;
-            let mut reader = BufReader::with_capacity(4 * 1024 * 1024, f);
+            let mut f = pinned_file.try_clone()?;
             let mut cur_offset = if let Some(off) = start_offset {
                 if off.0 > file_len {
                     let _ = tx.send(Err(anyhow::anyhow!(
@@ -3157,11 +3182,12 @@ where
                     )));
                     return Ok(());
                 }
-                reader.seek(SeekFrom::Start(off.0))?;
                 off.0
             } else {
                 0u64
             };
+            f.seek(SeekFrom::Start(cur_offset))?;
+            let mut reader = BufReader::with_capacity(4 * 1024 * 1024, f);
             let mut done = false;
             while !done {
                 let mut batch = Vec::with_capacity(batch_size);
@@ -3363,12 +3389,12 @@ impl std::fmt::Display for PbfSectionViolation {
 
 impl std::error::Error for PbfSectionViolation {}
 
-const MAX_STREAMING_RAW_WAY_REFS: usize = 4_096;
-const MAX_REL_OUTER_WAYS: usize = 256;
-const MAX_REL_MEMBERS_INSPECTED: usize = 16_384;
+pub(crate) const MAX_STREAMING_RAW_WAY_REFS: usize = 4_096;
+pub(crate) const MAX_REL_OUTER_WAYS: usize = 256;
+pub(crate) const MAX_REL_MEMBERS_INSPECTED: usize = 16_384;
 const ID_SET_PAGE_ENTRIES: usize = 4_096;
 const MAX_MERGE_FAN_IN: usize = 32;
-const MAX_TAG_VALUE_BYTES: usize = 4_096;
+pub(crate) const MAX_TAG_VALUE_BYTES: usize = 4_096;
 const MAX_BATCH_TAG_BYTES: usize = 16 * 1024 * 1024;
 const MAX_TOTAL_RETAINED_REL_TAG_BYTES: usize = 32 * 1024 * 1024;
 
@@ -3409,7 +3435,7 @@ fn admin_metadata_bytes(a: &EconomyAdminFeature) -> usize {
 }
 
 #[inline]
-fn is_relevant_regional_tag_key(k: &str) -> bool {
+pub(crate) fn is_relevant_regional_tag_key(k: &str) -> bool {
     matches!(
         k,
         "area"
@@ -4565,13 +4591,14 @@ where
 /// - Resolves continuity BEFORE simplification, honors `max_way_vertices_single`, reverses
 ///   `oneway=-1`, splits roads across unresolved gaps, and validates closed polygons (P1-03, P2-08, P2-09).
 fn read_osm_pbf_macro_two_pass(
-    path: &Path,
+    pinned_file: &std::fs::File,
     proj: &LocalProjector,
     padded_boxes: &[[f64; 4]],
     opts: &PbfStreamOptions<'_>,
+    delta: Option<&crate::pbf_delta::PbfDeltaOverlay>,
 ) -> Result<OsmExtract> {
     use std::sync::atomic::Ordering;
-    let file_size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(1).max(1);
+    let file_size = pinned_file.metadata().map(|m| m.len()).unwrap_or(1).max(1);
     let in_any_bbox = |lat: f64, lon: f64| -> bool {
         padded_boxes
             .iter()
@@ -4580,7 +4607,7 @@ fn read_osm_pbf_macro_two_pass(
     if let Some(cb) = opts.progress {
         cb(0, file_size, "Indexing PBF sections for macro streaming...");
     }
-    let mut sections = locate_pbf_sections(path, opts.cancel)?;
+    let mut sections = locate_pbf_sections(pinned_file, opts.cancel)?;
     let scale_max_verts = if opts.scale_divisor >= 200.0 {
         12
     } else if opts.scale_divisor >= 100.0 {
@@ -4617,7 +4644,7 @@ fn read_osm_pbf_macro_two_pass(
             let strict_sections = sections.is_some();
 
             stream_pbf_blob_batches(
-                path,
+                pinned_file,
                 way_start_bo,
                 None, // P1-04: Always scan through EOF so the relation tail is strictly verified!
                 64,
@@ -4654,6 +4681,10 @@ fn read_osm_pbf_macro_two_pass(
                                         continue;
                                     }
                                     for w in group.ways() {
+                                        if delta.is_some_and(|d| d.is_way_overridden(w.id() as u64))
+                                        {
+                                            continue;
+                                        }
                                         if let Some((prio, kind)) =
                                             classify_macro_way(w.tags(), scale_div)
                                         {
@@ -4721,6 +4752,34 @@ fn read_osm_pbf_macro_two_pass(
             return Err(err);
         }
 
+        // Inject delta created/modified macro ways before finalizing `needed_id_set` (v0.17.0)!
+        if let Some(d) = delta
+            && max_way_verts >= 2
+        {
+            for dw in &d.upsert_ways {
+                if let Some((prio, kind)) = classify_macro_way(
+                    dw.tags.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+                    opts.scale_divisor,
+                ) {
+                    let is_poly = matches!(
+                        kind,
+                        MacroWayKind::Water { is_polygon: true } | MacroWayKind::Landmark
+                    );
+                    if is_poly && (max_way_verts < 4 || dw.refs.len() < 4) {
+                        continue;
+                    }
+                    needed_id_set.push_slice(&dw.refs, opts.cancel)?;
+                    macro_way_store.push(CompactMacroWay {
+                        id: dw.id,
+                        priority: prio,
+                        was_pre_sampled: false,
+                        kind,
+                        refs: dw.refs.clone(),
+                    })?;
+                }
+            }
+        }
+
         needed_id_set.finalize(opts.cancel)?;
         if opts.cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             anyhow::bail!("Build cancelled by user during PBF Pass 2");
@@ -4744,7 +4803,7 @@ fn read_osm_pbf_macro_two_pass(
             let id_set_ref = &needed_id_set;
 
             stream_pbf_blob_batches(
-                path,
+                pinned_file,
                 None,
                 node_end_off,
                 64,
@@ -4790,6 +4849,9 @@ fn read_osm_pbf_macro_two_pass(
                                         }
                                         for n in group.nodes() {
                                             let nid = n.id();
+                                            if delta.is_some_and(|d| d.is_node_overridden(nid)) {
+                                                continue;
+                                            }
                                             let need_coord = cursor.contains(nid)?;
                                             let has_poi = poi_ids.any_possible
                                                 && n.raw_tags().any(|(k, v)| {
@@ -4821,6 +4883,9 @@ fn read_osm_pbf_macro_two_pass(
 
                                         for n in group.dense_nodes() {
                                             let nid = n.id();
+                                            if delta.is_some_and(|d| d.is_node_overridden(nid)) {
+                                                continue;
+                                            }
                                             let need_coord = cursor.contains(nid)?;
                                             let has_poi = poi_ids.any_possible
                                                 && n.raw_tags().any(|(k, v)| {
@@ -4907,6 +4972,58 @@ fn read_osm_pbf_macro_two_pass(
                 continue;
             }
             return Err(err);
+        }
+
+        // Overlay delta in-bbox nodes (created/modified coordinates + macro POIs) (v0.17.0)!
+        if let Some(d) = delta {
+            let mut cur = needed_id_set.new_cursor()?;
+            let mut d_admin = Vec::new();
+            let mut d_props = Vec::new();
+            for dn in &d.in_bbox_nodes {
+                let lat = (dn.lat_nano as f64) * 1e-9;
+                let lon = (dn.lon_nano as f64) * 1e-9;
+                if !in_any_bbox(lat, lon) {
+                    continue;
+                }
+                let (x, y) = proj.project(lat, lon);
+                if cur.contains(dn.id)? {
+                    resolved_nodes.push_cancellable(NodeEntry { id: dn.id, x, y }, opts.cancel)?;
+                }
+                if !dn.tags.is_empty() {
+                    record_pbf_node_features(
+                        dn.id as u64,
+                        x,
+                        y,
+                        dn.tags.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+                        &mut d_admin,
+                        &mut d_props,
+                    );
+                }
+            }
+            for a in d_admin {
+                if economy_admin.len() >= max_props {
+                    break;
+                }
+                if try_reserve_vertices(
+                    &mut pass2_meta_bytes,
+                    opts.max_total_metadata_bytes,
+                    admin_metadata_bytes(&a),
+                ) {
+                    economy_admin.push(a);
+                }
+            }
+            for p in d_props {
+                if props.len() >= max_props {
+                    break;
+                }
+                if try_reserve_vertices(
+                    &mut pass2_meta_bytes,
+                    opts.max_total_metadata_bytes,
+                    prop_metadata_bytes(&p),
+                ) {
+                    props.push(p);
+                }
+            }
         }
         break (
             macro_way_store,
@@ -5151,6 +5268,7 @@ fn read_osm_pbf_macro_two_pass(
     Ok(OsmExtract {
         vectors,
         landcover_polygons: Vec::new(),
+        pbf_generation_key: None,
     })
 }
 
@@ -5177,6 +5295,7 @@ struct DecodedRegionalBlob {
     rels: Vec<ParsedRegionalRel>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn decode_regional_relations_from_group(
     group: &osmpbf::PrimitiveGroup<'_>,
     continental_scale: bool,
@@ -5184,6 +5303,7 @@ fn decode_regional_relations_from_group(
     cancel: Option<&std::sync::atomic::AtomicBool>,
     batch_tag_bytes: &std::sync::atomic::AtomicUsize,
     max_batch_tag_bytes: usize,
+    delta: Option<&crate::pbf_delta::PbfDeltaOverlay>,
     out_rels: &mut Vec<ParsedRegionalRel>,
 ) -> Result<()> {
     use std::sync::atomic::Ordering;
@@ -5191,47 +5311,10 @@ fn decode_regional_relations_from_group(
         return Ok(());
     }
     for rel in group.relations() {
-        let mut is_interesting = false;
-        for (k, v) in rel.tags() {
-            if (k == "natural" && v == "water")
-                || k == "waterway"
-                || landcover_code_from_tag(k, v).is_some()
-                || (!continental_scale
-                    && (k == "building"
-                        || (k == "building:part" && !matches!(v, "" | "no" | "false"))
-                        || (k == "leisure"
-                            && matches!(
-                                v,
-                                "park"
-                                    | "garden"
-                                    | "playground"
-                                    | "pitch"
-                                    | "recreation_ground"
-                                    | "nature_reserve"
-                            ))
-                        || (k == "amenity"
-                            && matches!(v, "parking" | "university" | "college" | "school"))
-                        || (k == "landuse"
-                            && matches!(
-                                v,
-                                "industrial"
-                                    | "commercial"
-                                    | "retail"
-                                    | "railway"
-                                    | "meadow"
-                                    | "grass"
-                                    | "village_green"
-                                    | "forest"
-                                    | "cemetery"
-                            ))
-                        || (k == "natural" && matches!(v, "beach" | "sand" | "wood"))
-                        || (k == "place" && v == "square")))
-            {
-                is_interesting = true;
-                break;
-            }
+        if delta.is_some_and(|d| d.is_rel_overridden(rel.id() as u64)) {
+            continue;
         }
-        if !is_interesting {
+        if !is_regional_rel_interesting(rel.tags(), continental_scale) {
             continue;
         }
         let mut seen_outer: HashSet<u64> = HashSet::new();
@@ -5272,6 +5355,441 @@ fn decode_regional_relations_from_group(
         });
     }
     Ok(())
+}
+
+fn is_regional_rel_interesting<'a, I>(tags: I, continental_scale: bool) -> bool
+where
+    I: IntoIterator<Item = (&'a str, &'a str)>,
+{
+    for (k, v) in tags {
+        if (k == "natural" && v == "water")
+            || k == "waterway"
+            || landcover_code_from_tag(k, v).is_some()
+            || (!continental_scale
+                && (k == "building"
+                    || (k == "building:part" && !matches!(v, "" | "no" | "false"))
+                    || (k == "leisure"
+                        && matches!(
+                            v,
+                            "park"
+                                | "garden"
+                                | "playground"
+                                | "pitch"
+                                | "recreation_ground"
+                                | "nature_reserve"
+                        ))
+                    || (k == "amenity"
+                        && matches!(v, "parking" | "university" | "college" | "school"))
+                    || (k == "landuse"
+                        && matches!(
+                            v,
+                            "industrial"
+                                | "commercial"
+                                | "retail"
+                                | "railway"
+                                | "meadow"
+                                | "grass"
+                                | "village_green"
+                                | "forest"
+                                | "cemetery"
+                        ))
+                    || (k == "natural" && matches!(v, "beach" | "sand" | "wood"))
+                    || (k == "place" && v == "square")))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+struct RegionalWayIngestCtx<'a> {
+    node_store: &'a mut PagedSortedNodeStore,
+    opts: &'a PbfStreamOptions<'a>,
+    max_single_verts: usize,
+    max_props: usize,
+    sector_cell_m: f64,
+    per_cell_building_cap: u32,
+    ways_by_id: &'a mut HashMap<u64, Vec<[f64; 2]>>,
+    retained_rel_vertices: &'a mut usize,
+    vectors: &'a mut TileVectors,
+    props: &'a mut Vec<PropFeature>,
+    landcover_polygons: &'a mut Vec<LandcoverPolygon>,
+    buildings_per_cell: &'a mut HashMap<(i32, i32), u32>,
+    other_way_count: &'a mut usize,
+    emitted_vertices: &'a mut usize,
+    emitted_metadata_bytes: &'a mut usize,
+}
+
+fn ingest_regional_way(ctx: &mut RegionalWayIngestCtx<'_>, pw: ParsedRegionalWay) -> Result<bool> {
+    if ctx.max_single_verts < 2
+        || !pw
+            .refs
+            .iter()
+            .any(|&nid| ctx.node_store.might_contain_id(nid))
+    {
+        return Ok(false);
+    }
+    let mut runs: Vec<Vec<[f64; 2]>> = Vec::new();
+    let mut cur_run: Vec<[f64; 2]> = Vec::new();
+    let mut had_missing_ref = false;
+    for &nid in &pw.refs {
+        if let Some((x, y)) = ctx.node_store.get(nid)? {
+            cur_run.push([x, y]);
+        } else {
+            had_missing_ref = true;
+            if cur_run.len() >= 2 {
+                runs.push(std::mem::take(&mut cur_run));
+            } else {
+                cur_run.clear();
+            }
+        }
+    }
+    if cur_run.len() >= 2 {
+        runs.push(cur_run);
+    }
+    let way_complete = !had_missing_ref && runs.len() == 1;
+    let mut inserted_rel_way = false;
+    if pw.keep_for_rel && way_complete {
+        let rel_pts = decimate_points_xy(runs[0].clone(), ctx.max_single_verts);
+        if rel_pts.len() >= 2
+            && ctx.ways_by_id.len() < ctx.opts.max_other_ways
+            && ctx.retained_rel_vertices.saturating_add(rel_pts.len())
+                <= ctx.opts.max_relation_way_vertices
+        {
+            *ctx.retained_rel_vertices += rel_pts.len();
+            ctx.ways_by_id.insert(pw.id, rel_pts);
+            inserted_rel_way = true;
+        }
+    }
+    if !pw.admit_way || runs.is_empty() {
+        return Ok(inserted_rel_way);
+    }
+    let tags = pw.tags;
+    let id = pw.id;
+    if let Some(highway) = tags.get("highway") {
+        let is_walk_or_svc =
+            is_decorative_service_way(highway, &tags) || is_walkway_highway(highway);
+        for (run_idx, run) in runs.into_iter().enumerate() {
+            let pts_xy = decimate_points_xy(run, ctx.max_single_verts);
+            if pts_xy.len() < 2 {
+                continue;
+            }
+            let seg_id = if run_idx == 0 {
+                id
+            } else {
+                id.wrapping_mul(1_000_003).wrapping_add(run_idx as u64)
+            };
+            if is_walk_or_svc {
+                let pts_len = pts_xy.len();
+                if *ctx.other_way_count < ctx.opts.max_other_ways
+                    && ctx.props.len() < ctx.max_props
+                    && ctx.emitted_vertices.saturating_add(pts_len) <= ctx.opts.max_total_vertices
+                {
+                    let mut tmp_props = Vec::with_capacity(1);
+                    if push_walkway_or_area_prop(
+                        &mut tmp_props,
+                        PROP_ID_WAY | (seg_id & 0x0FFF_FFFF_FFFF_FFFF),
+                        &tags,
+                        pts_xy,
+                    ) {
+                        for p in tmp_props {
+                            let pm = prop_metadata_bytes(&p);
+                            let pv = p.points_xy.len();
+                            if ctx.emitted_vertices.saturating_add(pv)
+                                <= ctx.opts.max_total_vertices
+                                && ctx.emitted_metadata_bytes.saturating_add(pm)
+                                    <= ctx.opts.max_total_metadata_bytes
+                            {
+                                *ctx.emitted_vertices += pv;
+                                *ctx.emitted_metadata_bytes += pm;
+                                *ctx.other_way_count += 1;
+                                ctx.props.push(p);
+                            }
+                        }
+                    }
+                }
+            } else if is_drivable_highway(highway)
+                && ctx.vectors.roads.len() < ctx.opts.max_roads
+                && ctx.emitted_vertices.saturating_add(pts_xy.len()) <= ctx.opts.max_total_vertices
+            {
+                // Pass-4 P1-01: Enforce cumulative emitted metadata ceiling
+                // on EVERY road (including every split run) BEFORE retaining!
+                let mut tmp_roads = Vec::with_capacity(1);
+                let mut sign_props = Vec::new();
+                push_road_from_tags(
+                    &mut tmp_roads,
+                    &mut sign_props,
+                    seg_id,
+                    highway,
+                    &tags,
+                    pts_xy,
+                );
+                let mut road_admitted = false;
+                for r in tmp_roads {
+                    let rm = road_metadata_bytes(&r);
+                    let rv = r.points_xyz.len();
+                    if ctx.emitted_vertices.saturating_add(rv) <= ctx.opts.max_total_vertices
+                        && ctx.emitted_metadata_bytes.saturating_add(rm)
+                            <= ctx.opts.max_total_metadata_bytes
+                    {
+                        *ctx.emitted_vertices += rv;
+                        *ctx.emitted_metadata_bytes += rm;
+                        ctx.vectors.roads.push(r);
+                        road_admitted = true;
+                    }
+                }
+                if road_admitted {
+                    for sp in sign_props {
+                        let sm = prop_metadata_bytes(&sp);
+                        let sv = sp.points_xy.len();
+                        if ctx.props.len() < ctx.max_props
+                            && ctx.emitted_vertices.saturating_add(sv)
+                                <= ctx.opts.max_total_vertices
+                            && ctx.emitted_metadata_bytes.saturating_add(sm)
+                                <= ctx.opts.max_total_metadata_bytes
+                        {
+                            *ctx.emitted_vertices += sv;
+                            *ctx.emitted_metadata_bytes += sm;
+                            ctx.props.push(sp);
+                        }
+                    }
+                }
+            }
+        }
+    } else if tags.contains_key("building") || is_active_building_part(&tags) {
+        if !way_complete || ctx.max_single_verts < 4 {
+            return Ok(inserted_rel_way);
+        }
+        let pts_xy = decimate_points_xy(runs.remove(0), ctx.max_single_verts);
+        if !is_closed_ring_xy(&pts_xy) {
+            return Ok(inserted_rel_way);
+        }
+        if ctx.vectors.buildings.len() >= ctx.opts.max_buildings
+            || ctx.emitted_vertices.saturating_add(pts_xy.len()) > ctx.opts.max_total_vertices
+        {
+            return Ok(inserted_rel_way);
+        }
+        let is_part = !tags.contains_key("building") && is_active_building_part(&tags);
+        let bid = if is_part {
+            BUILDING_PART_ID_BIT | (id & 0x1FFF_FFFF_FFFF_FFFF)
+        } else {
+            id
+        };
+        let bf = make_building_from_tags(bid, &tags, pts_xy);
+        let bm = building_metadata_bytes(&bf);
+        if ctx.emitted_metadata_bytes.saturating_add(bm) > ctx.opts.max_total_metadata_bytes {
+            return Ok(inserted_rel_way);
+        }
+        if !admit_sector_building(
+            &bf.footprint_xy,
+            &tags,
+            ctx.sector_cell_m,
+            ctx.per_cell_building_cap,
+            ctx.buildings_per_cell,
+        ) {
+            return Ok(inserted_rel_way);
+        }
+        let (cx, cy, _) = centroid_and_heading(&bf.footprint_xy);
+        if ctx.props.len() < ctx.max_props {
+            let mut tmp_shop = Vec::with_capacity(1);
+            push_shop_sign_prop(&mut tmp_shop, id, cx, cy, &tags);
+            for sp in tmp_shop {
+                let sm = prop_metadata_bytes(&sp);
+                if ctx
+                    .emitted_metadata_bytes
+                    .saturating_add(bm)
+                    .saturating_add(sm)
+                    <= ctx.opts.max_total_metadata_bytes
+                {
+                    *ctx.emitted_metadata_bytes += sm;
+                    ctx.props.push(sp);
+                }
+            }
+        }
+        *ctx.emitted_vertices += bf.footprint_xy.len();
+        *ctx.emitted_metadata_bytes += bm;
+        ctx.vectors.buildings.push(bf);
+    } else if tags.contains_key("railway") {
+        for (run_idx, run) in runs.into_iter().enumerate() {
+            let pts_xy = decimate_points_xy(run, ctx.max_single_verts);
+            if pts_xy.len() < 2 {
+                continue;
+            }
+            if *ctx.other_way_count < ctx.opts.max_other_ways
+                && try_reserve_vertices(
+                    ctx.emitted_vertices,
+                    ctx.opts.max_total_vertices,
+                    pts_xy.len(),
+                )
+            {
+                *ctx.other_way_count += 1;
+                let seg_id = if run_idx == 0 {
+                    id
+                } else {
+                    id.wrapping_mul(1_000_003).wrapping_add(run_idx as u64)
+                };
+                ctx.vectors.rails.push(RailFeature {
+                    id: seg_id,
+                    electrified: tags.get("electrified").map(|v| v != "no").unwrap_or(false),
+                    z_layer: tags
+                        .get("layer")
+                        .and_then(|v| v.parse::<i8>().ok())
+                        .unwrap_or(0),
+                    points_xyz: pts_xy.into_iter().map(|[x, y]| [x, 0.0, y]).collect(),
+                });
+            }
+        }
+    } else if tags.contains_key("waterway")
+        || tags.get("natural").map(|v| v == "water").unwrap_or(false)
+    {
+        let is_poly = tags.get("natural").map(|v| v == "water").unwrap_or(false);
+        if is_poly {
+            if !way_complete || ctx.max_single_verts < 4 {
+                return Ok(inserted_rel_way);
+            }
+            let pts_xy = decimate_points_xy(runs.remove(0), ctx.max_single_verts);
+            if !is_closed_ring_xy(&pts_xy) {
+                return Ok(inserted_rel_way);
+            }
+            if *ctx.other_way_count < ctx.opts.max_other_ways
+                && try_reserve_vertices(
+                    ctx.emitted_vertices,
+                    ctx.opts.max_total_vertices,
+                    pts_xy.len(),
+                )
+            {
+                *ctx.other_way_count += 1;
+                ctx.vectors.water.push(WaterFeature {
+                    id,
+                    is_polygon: true,
+                    width_m: tags
+                        .get("width")
+                        .and_then(|v| v.parse::<f32>().ok())
+                        .unwrap_or(10.0),
+                    points_xy: pts_xy,
+                });
+            }
+        } else {
+            for (run_idx, run) in runs.into_iter().enumerate() {
+                let pts_xy = decimate_points_xy(run, ctx.max_single_verts);
+                if pts_xy.len() < 2 {
+                    continue;
+                }
+                if *ctx.other_way_count < ctx.opts.max_other_ways
+                    && try_reserve_vertices(
+                        ctx.emitted_vertices,
+                        ctx.opts.max_total_vertices,
+                        pts_xy.len(),
+                    )
+                {
+                    *ctx.other_way_count += 1;
+                    let seg_id = if run_idx == 0 {
+                        id
+                    } else {
+                        id.wrapping_mul(1_000_003).wrapping_add(run_idx as u64)
+                    };
+                    ctx.vectors.water.push(WaterFeature {
+                        id: seg_id,
+                        is_polygon: false,
+                        width_m: tags
+                            .get("width")
+                            .and_then(|v| v.parse::<f32>().ok())
+                            .unwrap_or(10.0),
+                        points_xy: pts_xy,
+                    });
+                }
+            }
+        }
+    } else if tags.contains_key("barrier") && landcover_code_from_tags(&tags).is_none() {
+        for (run_idx, run) in runs.into_iter().enumerate() {
+            let pts_xy = decimate_points_xy(run, ctx.max_single_verts);
+            if pts_xy.len() < 2 {
+                continue;
+            }
+            let pts_len = pts_xy.len();
+            let seg_id = if run_idx == 0 {
+                id
+            } else {
+                id.wrapping_mul(1_000_003).wrapping_add(run_idx as u64)
+            };
+            if *ctx.other_way_count < ctx.opts.max_other_ways
+                && ctx.props.len() < ctx.max_props
+                && ctx.emitted_vertices.saturating_add(pts_len) <= ctx.opts.max_total_vertices
+            {
+                let mut tmp_props = Vec::with_capacity(1);
+                if push_walkway_or_area_prop(
+                    &mut tmp_props,
+                    PROP_ID_WAY | (seg_id & 0x0FFF_FFFF_FFFF_FFFF),
+                    &tags,
+                    pts_xy,
+                ) {
+                    for p in tmp_props {
+                        let pm = prop_metadata_bytes(&p);
+                        let pv = p.points_xy.len();
+                        if ctx.emitted_vertices.saturating_add(pv) <= ctx.opts.max_total_vertices
+                            && ctx.emitted_metadata_bytes.saturating_add(pm)
+                                <= ctx.opts.max_total_metadata_bytes
+                        {
+                            *ctx.emitted_vertices += pv;
+                            *ctx.emitted_metadata_bytes += pm;
+                            *ctx.other_way_count += 1;
+                            ctx.props.push(p);
+                        }
+                    }
+                }
+            }
+        }
+    } else if *ctx.other_way_count < ctx.opts.max_other_ways {
+        if !way_complete || ctx.max_single_verts < 4 {
+            return Ok(inserted_rel_way);
+        }
+        let pts_xy = decimate_points_xy(runs.remove(0), ctx.max_single_verts);
+        if !is_closed_ring_xy(&pts_xy) {
+            return Ok(inserted_rel_way);
+        }
+        // P1-03 & Pass-4 P1-01: Reserve cumulative vertex AND metadata
+        // budgets INDEPENDENTLY for EVERY retained buffer!
+        let mut emitted_any = false;
+        let pts_len = pts_xy.len();
+        if let Some(code) = landcover_code_from_tags(&tags)
+            && try_reserve_vertices(ctx.emitted_vertices, ctx.opts.max_total_vertices, pts_len)
+        {
+            ctx.landcover_polygons.push(LandcoverPolygon {
+                code,
+                points_xy: pts_xy.clone(),
+            });
+            emitted_any = true;
+        }
+        if ctx.props.len() < ctx.max_props
+            && ctx.emitted_vertices.saturating_add(pts_len) <= ctx.opts.max_total_vertices
+        {
+            let mut tmp_props = Vec::with_capacity(1);
+            if push_walkway_or_area_prop(
+                &mut tmp_props,
+                PROP_ID_WAY | (id & 0x0FFF_FFFF_FFFF_FFFF),
+                &tags,
+                pts_xy,
+            ) {
+                for p in tmp_props {
+                    let pm = prop_metadata_bytes(&p);
+                    let pv = p.points_xy.len();
+                    if ctx.emitted_vertices.saturating_add(pv) <= ctx.opts.max_total_vertices
+                        && ctx.emitted_metadata_bytes.saturating_add(pm)
+                            <= ctx.opts.max_total_metadata_bytes
+                    {
+                        *ctx.emitted_vertices += pv;
+                        *ctx.emitted_metadata_bytes += pm;
+                        ctx.props.push(p);
+                        emitted_any = true;
+                    }
+                }
+            }
+        }
+        if emitted_any {
+            *ctx.other_way_count += 1;
+        }
+    }
+    Ok(inserted_rel_way)
 }
 
 fn is_regional_way_relevant_for_scale<'a, I>(tags: I, scale_divisor: f64) -> bool
@@ -5365,33 +5883,71 @@ pub fn read_osm_pbf_streaming(
         .iter()
         .map(|&[s, w, n, e]| [s - 0.02, w - 0.02, n + 0.02, e + 0.02])
         .collect();
+    // P4-01: Open ONE pinned OS file handle used across header inspection, overlay snapshot binding,
+    // section indexing, and every streaming pass so different passes can never read different files!
+    let pinned_file = std::fs::File::open(path)?;
+    let snap = crate::pbf_delta::PbfDeltaOverlay::load_snapshot_from_file(
+        &pinned_file,
+        path,
+        &padded_boxes,
+        opts.cancel,
+    )?;
     let total_area_deg2: f64 = bboxes
         .iter()
         .map(|&[s, w, n, e]| (n - s).abs() * (e - w).abs())
         .sum();
-    if opts.force_macro_two_pass || (opts.scale_divisor >= 50.0 && total_area_deg2 >= 35_000.0) {
-        return read_osm_pbf_macro_two_pass(path, proj, &padded_boxes, opts);
-    }
-
-    match read_osm_pbf_regional_pass(path, proj, &padded_boxes, opts, false)? {
-        Some(ext) => Ok(ext),
-        None => {
-            // Unordered/mixed PBF detected (late nodes after ways): run lossless 2-pass Node-First!
-            read_osm_pbf_regional_pass(path, proj, &padded_boxes, opts, true)?
-                .ok_or_else(|| anyhow::anyhow!("Regional 2-pass PBF fallback unexpectedly aborted"))
+    let mut ext = if opts.force_macro_two_pass
+        || (opts.scale_divisor >= 50.0 && total_area_deg2 >= 35_000.0)
+    {
+        read_osm_pbf_macro_two_pass(
+            &pinned_file,
+            proj,
+            &padded_boxes,
+            opts,
+            snap.overlay.as_ref(),
+        )?
+    } else {
+        match read_osm_pbf_regional_pass(
+            &pinned_file,
+            proj,
+            &padded_boxes,
+            opts,
+            false,
+            snap.overlay.as_ref(),
+        )? {
+            Some(ext) => ext,
+            None => {
+                // Unordered/mixed PBF detected (late nodes after ways): run lossless 2-pass Node-First!
+                read_osm_pbf_regional_pass(
+                    &pinned_file,
+                    proj,
+                    &padded_boxes,
+                    opts,
+                    true,
+                    snap.overlay.as_ref(),
+                )?
+                .ok_or_else(|| {
+                    anyhow::anyhow!("Regional 2-pass PBF fallback unexpectedly aborted")
+                })?
+            }
         }
-    }
+    };
+    // P3-03 & P4-01: Verify OS file identity (handle + path inode/ctime/mtime/len) AND base fingerprint!
+    crate::pbf_delta::PbfDeltaOverlay::verify_file_snapshot_unchanged(&pinned_file, path, &snap)?;
+    ext.pbf_generation_key = Some(snap.pbf_generation_key);
+    Ok(ext)
 }
 
 fn read_osm_pbf_regional_pass(
-    path: &Path,
+    pinned_file: &std::fs::File,
     proj: &LocalProjector,
     padded_boxes: &[[f64; 4]],
     opts: &PbfStreamOptions<'_>,
     two_pass_node_first: bool,
+    delta: Option<&crate::pbf_delta::PbfDeltaOverlay>,
 ) -> Result<Option<OsmExtract>> {
     use std::sync::atomic::Ordering;
-    let file_size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(1).max(1);
+    let file_size = pinned_file.metadata().map(|m| m.len()).unwrap_or(1).max(1);
     let force_bloom = file_size >= 64 * 1024 * 1024;
     let padded_nano_boxes: Vec<[i64; 4]> = padded_boxes
         .iter()
@@ -5444,11 +6000,72 @@ fn read_osm_pbf_regional_pass(
     let max_single_verts = opts.max_way_vertices_single;
     let scale_div = opts.scale_divisor;
     let continental_scale = scale_div >= 50.0;
+    let mut delta_nodes_injected = false;
+
+    let inject_delta_nodes = |node_store: &mut PagedSortedNodeStore,
+                              economy_admin: &mut Vec<EconomyAdminFeature>,
+                              props: &mut Vec<PropFeature>,
+                              emitted_metadata_bytes: &mut usize,
+                              injected: &mut bool|
+     -> Result<()> {
+        if *injected {
+            return Ok(());
+        }
+        *injected = true;
+        if let Some(d) = delta {
+            let mut d_admin = Vec::new();
+            let mut d_props = Vec::new();
+            for dn in &d.in_bbox_nodes {
+                if !in_any_nano_bbox(dn.lat_nano, dn.lon_nano) {
+                    continue;
+                }
+                let lat = (dn.lat_nano as f64) * 1e-9;
+                let lon = (dn.lon_nano as f64) * 1e-9;
+                let (x, y) = proj.project(lat, lon);
+                node_store.push_cancellable(NodeEntry { id: dn.id, x, y }, opts.cancel)?;
+                if !dn.tags.is_empty() {
+                    record_pbf_node_features(
+                        dn.id as u64,
+                        x,
+                        y,
+                        dn.tags.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+                        &mut d_admin,
+                        &mut d_props,
+                    );
+                }
+            }
+            for a in d_admin {
+                if economy_admin.len() >= max_props {
+                    break;
+                }
+                if try_reserve_vertices(
+                    emitted_metadata_bytes,
+                    opts.max_total_metadata_bytes,
+                    admin_metadata_bytes(&a),
+                ) {
+                    economy_admin.push(a);
+                }
+            }
+            for p in d_props {
+                if props.len() >= max_props {
+                    break;
+                }
+                if try_reserve_vertices(
+                    emitted_metadata_bytes,
+                    opts.max_total_metadata_bytes,
+                    prop_metadata_bytes(&p),
+                ) {
+                    props.push(p);
+                }
+            }
+        }
+        Ok(())
+    };
 
     // Pass A (only when two_pass_node_first == true): scan ALL nodes across the entire file FIRST!
     if two_pass_node_first {
         stream_pbf_blob_batches(
-            path,
+            pinned_file,
             None,
             None,
             64,
@@ -5466,7 +6083,9 @@ fn read_osm_pbf_regional_pass(
                         if let BlobDecode::OsmData(block) = blob.decode()? {
                             for group in block.groups() {
                                 for n in group.nodes() {
-                                    if !in_any_nano_bbox(n.nano_lat(), n.nano_lon()) {
+                                    if delta.is_some_and(|d| d.is_node_overridden(n.id()))
+                                        || !in_any_nano_bbox(n.nano_lat(), n.nano_lon())
+                                    {
                                         continue;
                                     }
                                     let (x, y) = proj.project(n.lat(), n.lon());
@@ -5481,7 +6100,9 @@ fn read_osm_pbf_regional_pass(
                                     );
                                 }
                                 for n in group.dense_nodes() {
-                                    if !in_any_nano_bbox(n.nano_lat(), n.nano_lon()) {
+                                    if delta.is_some_and(|d| d.is_node_overridden(n.id()))
+                                        || !in_any_nano_bbox(n.nano_lat(), n.nano_lon())
+                                    {
                                         continue;
                                     }
                                     let (x, y) = proj.project(n.lat(), n.lon());
@@ -5539,6 +6160,13 @@ fn read_osm_pbf_regional_pass(
                 Ok(())
             },
         )?;
+        inject_delta_nodes(
+            &mut node_store,
+            &mut economy_admin,
+            &mut props,
+            &mut emitted_metadata_bytes,
+            &mut delta_nodes_injected,
+        )?;
         node_store.finalize_for_reads(force_bloom, opts.cancel)?;
     }
 
@@ -5546,7 +6174,7 @@ fn read_osm_pbf_regional_pass(
     let mut saw_any_relation = false;
     let mut saw_way_after_relation = false;
     stream_pbf_blob_batches(
-        path,
+        pinned_file,
         None,
         None,
         64,
@@ -5585,7 +6213,9 @@ fn read_osm_pbf_regional_pass(
                                 if !two_pass_node_first {
                                     for n in group.nodes() {
                                         blob_has_nodes = true;
-                                        if !in_any_nano_bbox(n.nano_lat(), n.nano_lon()) {
+                                        if delta.is_some_and(|d| d.is_node_overridden(n.id()))
+                                            || !in_any_nano_bbox(n.nano_lat(), n.nano_lon())
+                                        {
                                             continue;
                                         }
                                         let (x, y) = proj.project(n.lat(), n.lon());
@@ -5601,7 +6231,9 @@ fn read_osm_pbf_regional_pass(
                                     }
                                     for n in group.dense_nodes() {
                                         blob_has_nodes = true;
-                                        if !in_any_nano_bbox(n.nano_lat(), n.nano_lon()) {
+                                        if delta.is_some_and(|d| d.is_node_overridden(n.id()))
+                                            || !in_any_nano_bbox(n.nano_lat(), n.nano_lon())
+                                        {
                                             continue;
                                         }
                                         let (x, y) = proj.project(n.lat(), n.lon());
@@ -5617,7 +6249,9 @@ fn read_osm_pbf_regional_pass(
                                     }
                                 }
                                 for w in group.ways() {
-                                    if max_single_verts < 2 {
+                                    if max_single_verts < 2
+                                        || delta.is_some_and(|d| d.is_way_overridden(w.id() as u64))
+                                    {
                                         continue;
                                     }
                                     if !blob_has_nodes
@@ -5670,6 +6304,7 @@ fn read_osm_pbf_regional_pass(
                                     opts.cancel,
                                     &batch_tag_bytes,
                                     max_batch_tag_bytes,
+                                    delta,
                                     &mut out.rels,
                                 )?;
                             }
@@ -5733,6 +6368,13 @@ fn read_osm_pbf_regional_pass(
                             saw_way_after_relation = true;
                         }
                         if !two_pass_node_first {
+                            inject_delta_nodes(
+                                &mut node_store,
+                                &mut economy_admin,
+                                &mut props,
+                                &mut emitted_metadata_bytes,
+                                &mut delta_nodes_injected,
+                            )?;
                             node_store.finalize_for_reads(force_bloom, opts.cancel)?;
                         }
                         for (w_idx, pw) in chunk.ways.into_iter().enumerate() {
@@ -5741,396 +6383,24 @@ fn read_osm_pbf_regional_pass(
                             {
                                 anyhow::bail!("Build cancelled by user during PBF way resolution");
                             }
-                            if max_single_verts < 2
-                                || !pw.refs.iter().any(|&nid| node_store.might_contain_id(nid))
-                            {
-                                continue;
-                            }
-                            let mut runs: Vec<Vec<[f64; 2]>> = Vec::new();
-                            let mut cur_run: Vec<[f64; 2]> = Vec::new();
-                            let mut had_missing_ref = false;
-                            for &nid in &pw.refs {
-                                if let Some((x, y)) = node_store.get(nid)? {
-                                    cur_run.push([x, y]);
-                                } else {
-                                    had_missing_ref = true;
-                                    if cur_run.len() >= 2 {
-                                        runs.push(std::mem::take(&mut cur_run));
-                                    } else {
-                                        cur_run.clear();
-                                    }
-                                }
-                            }
-                            if cur_run.len() >= 2 {
-                                runs.push(cur_run);
-                            }
-                            let way_complete = !had_missing_ref && runs.len() == 1;
-                            if pw.keep_for_rel && way_complete {
-                                let rel_pts = decimate_points_xy(runs[0].clone(), max_single_verts);
-                                if rel_pts.len() >= 2
-                                    && ways_by_id.len() < opts.max_other_ways
-                                    && retained_rel_vertices.saturating_add(rel_pts.len())
-                                        <= opts.max_relation_way_vertices
-                                {
-                                    retained_rel_vertices += rel_pts.len();
-                                    ways_by_id.insert(pw.id, rel_pts);
-                                }
-                            }
-                            if !pw.admit_way || runs.is_empty() {
-                                continue;
-                            }
-                            let tags = pw.tags;
-                            let id = pw.id;
-                            if let Some(highway) = tags.get("highway") {
-                                let is_walk_or_svc = is_decorative_service_way(highway, &tags)
-                                    || is_walkway_highway(highway);
-                                for (run_idx, run) in runs.into_iter().enumerate() {
-                                    let pts_xy = decimate_points_xy(run, max_single_verts);
-                                    if pts_xy.len() < 2 {
-                                        continue;
-                                    }
-                                    let seg_id = if run_idx == 0 {
-                                        id
-                                    } else {
-                                        id.wrapping_mul(1_000_003).wrapping_add(run_idx as u64)
-                                    };
-                                    if is_walk_or_svc {
-                                        let pts_len = pts_xy.len();
-                                        if other_way_count < opts.max_other_ways
-                                            && props.len() < max_props
-                                            && emitted_vertices.saturating_add(pts_len)
-                                                <= opts.max_total_vertices
-                                        {
-                                            let mut tmp_props = Vec::with_capacity(1);
-                                            if push_walkway_or_area_prop(
-                                                &mut tmp_props,
-                                                PROP_ID_WAY | (seg_id & 0x0FFF_FFFF_FFFF_FFFF),
-                                                &tags,
-                                                pts_xy,
-                                            ) {
-                                                for p in tmp_props {
-                                                    let pm = prop_metadata_bytes(&p);
-                                                    let pv = p.points_xy.len();
-                                                    if emitted_vertices.saturating_add(pv)
-                                                        <= opts.max_total_vertices
-                                                        && emitted_metadata_bytes.saturating_add(pm)
-                                                            <= opts.max_total_metadata_bytes
-                                                    {
-                                                        emitted_vertices += pv;
-                                                        emitted_metadata_bytes += pm;
-                                                        other_way_count += 1;
-                                                        props.push(p);
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    } else if is_drivable_highway(highway)
-                                        && vectors.roads.len() < opts.max_roads
-                                        && emitted_vertices.saturating_add(pts_xy.len())
-                                            <= opts.max_total_vertices
-                                    {
-                                        // Pass-4 P1-01: Enforce cumulative emitted metadata ceiling
-                                        // on EVERY road (including every split run) BEFORE retaining!
-                                        let mut tmp_roads = Vec::with_capacity(1);
-                                        let mut sign_props = Vec::new();
-                                        push_road_from_tags(
-                                            &mut tmp_roads,
-                                            &mut sign_props,
-                                            seg_id,
-                                            highway,
-                                            &tags,
-                                            pts_xy,
-                                        );
-                                        let mut road_admitted = false;
-                                        for r in tmp_roads {
-                                            let rm = road_metadata_bytes(&r);
-                                            let rv = r.points_xyz.len();
-                                            if emitted_vertices.saturating_add(rv)
-                                                <= opts.max_total_vertices
-                                                && emitted_metadata_bytes.saturating_add(rm)
-                                                    <= opts.max_total_metadata_bytes
-                                            {
-                                                emitted_vertices += rv;
-                                                emitted_metadata_bytes += rm;
-                                                vectors.roads.push(r);
-                                                road_admitted = true;
-                                            }
-                                        }
-                                        if road_admitted {
-                                            for sp in sign_props {
-                                                let sm = prop_metadata_bytes(&sp);
-                                                let sv = sp.points_xy.len();
-                                                if props.len() < max_props
-                                                    && emitted_vertices.saturating_add(sv)
-                                                        <= opts.max_total_vertices
-                                                    && emitted_metadata_bytes.saturating_add(sm)
-                                                        <= opts.max_total_metadata_bytes
-                                                {
-                                                    emitted_vertices += sv;
-                                                    emitted_metadata_bytes += sm;
-                                                    props.push(sp);
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            } else if tags.contains_key("building")
-                                || is_active_building_part(&tags)
-                            {
-                                if !way_complete || max_single_verts < 4 {
-                                    continue;
-                                }
-                                let pts_xy = decimate_points_xy(runs.remove(0), max_single_verts);
-                                if !is_closed_ring_xy(&pts_xy) {
-                                    continue;
-                                }
-                                if vectors.buildings.len() >= opts.max_buildings
-                                    || emitted_vertices.saturating_add(pts_xy.len())
-                                        > opts.max_total_vertices
-                                {
-                                    continue;
-                                }
-                                let is_part = !tags.contains_key("building")
-                                    && is_active_building_part(&tags);
-                                let bid = if is_part {
-                                    BUILDING_PART_ID_BIT | (id & 0x1FFF_FFFF_FFFF_FFFF)
-                                } else {
-                                    id
-                                };
-                                let bf = make_building_from_tags(bid, &tags, pts_xy);
-                                let bm = building_metadata_bytes(&bf);
-                                if emitted_metadata_bytes.saturating_add(bm)
-                                    > opts.max_total_metadata_bytes
-                                {
-                                    continue;
-                                }
-                                if !admit_sector_building(
-                                    &bf.footprint_xy,
-                                    &tags,
-                                    sector_cell_m,
-                                    per_cell_building_cap,
-                                    &mut buildings_per_cell,
-                                ) {
-                                    continue;
-                                }
-                                let (cx, cy, _) = centroid_and_heading(&bf.footprint_xy);
-                                if props.len() < max_props {
-                                    let mut tmp_shop = Vec::with_capacity(1);
-                                    push_shop_sign_prop(&mut tmp_shop, id, cx, cy, &tags);
-                                    for sp in tmp_shop {
-                                        let sm = prop_metadata_bytes(&sp);
-                                        if emitted_metadata_bytes
-                                            .saturating_add(bm)
-                                            .saturating_add(sm)
-                                            <= opts.max_total_metadata_bytes
-                                        {
-                                            emitted_metadata_bytes += sm;
-                                            props.push(sp);
-                                        }
-                                    }
-                                }
-                                emitted_vertices += bf.footprint_xy.len();
-                                emitted_metadata_bytes += bm;
-                                vectors.buildings.push(bf);
-                            } else if tags.contains_key("railway") {
-                                for (run_idx, run) in runs.into_iter().enumerate() {
-                                    let pts_xy = decimate_points_xy(run, max_single_verts);
-                                    if pts_xy.len() < 2 {
-                                        continue;
-                                    }
-                                    if other_way_count < opts.max_other_ways
-                                        && try_reserve_vertices(
-                                            &mut emitted_vertices,
-                                            opts.max_total_vertices,
-                                            pts_xy.len(),
-                                        )
-                                    {
-                                        other_way_count += 1;
-                                        let seg_id = if run_idx == 0 {
-                                            id
-                                        } else {
-                                            id.wrapping_mul(1_000_003).wrapping_add(run_idx as u64)
-                                        };
-                                        vectors.rails.push(RailFeature {
-                                            id: seg_id,
-                                            electrified: tags
-                                                .get("electrified")
-                                                .map(|v| v != "no")
-                                                .unwrap_or(false),
-                                            z_layer: tags
-                                                .get("layer")
-                                                .and_then(|v| v.parse::<i8>().ok())
-                                                .unwrap_or(0),
-                                            points_xyz: pts_xy
-                                                .into_iter()
-                                                .map(|[x, y]| [x, 0.0, y])
-                                                .collect(),
-                                        });
-                                    }
-                                }
-                            } else if tags.contains_key("waterway")
-                                || tags.get("natural").map(|v| v == "water").unwrap_or(false)
-                            {
-                                let is_poly =
-                                    tags.get("natural").map(|v| v == "water").unwrap_or(false);
-                                if is_poly {
-                                    if !way_complete || max_single_verts < 4 {
-                                        continue;
-                                    }
-                                    let pts_xy =
-                                        decimate_points_xy(runs.remove(0), max_single_verts);
-                                    if !is_closed_ring_xy(&pts_xy) {
-                                        continue;
-                                    }
-                                    if other_way_count < opts.max_other_ways
-                                        && try_reserve_vertices(
-                                            &mut emitted_vertices,
-                                            opts.max_total_vertices,
-                                            pts_xy.len(),
-                                        )
-                                    {
-                                        other_way_count += 1;
-                                        vectors.water.push(WaterFeature {
-                                            id,
-                                            is_polygon: true,
-                                            width_m: tags
-                                                .get("width")
-                                                .and_then(|v| v.parse::<f32>().ok())
-                                                .unwrap_or(10.0),
-                                            points_xy: pts_xy,
-                                        });
-                                    }
-                                } else {
-                                    for (run_idx, run) in runs.into_iter().enumerate() {
-                                        let pts_xy = decimate_points_xy(run, max_single_verts);
-                                        if pts_xy.len() < 2 {
-                                            continue;
-                                        }
-                                        if other_way_count < opts.max_other_ways
-                                            && try_reserve_vertices(
-                                                &mut emitted_vertices,
-                                                opts.max_total_vertices,
-                                                pts_xy.len(),
-                                            )
-                                        {
-                                            other_way_count += 1;
-                                            let seg_id = if run_idx == 0 {
-                                                id
-                                            } else {
-                                                id.wrapping_mul(1_000_003)
-                                                    .wrapping_add(run_idx as u64)
-                                            };
-                                            vectors.water.push(WaterFeature {
-                                                id: seg_id,
-                                                is_polygon: false,
-                                                width_m: tags
-                                                    .get("width")
-                                                    .and_then(|v| v.parse::<f32>().ok())
-                                                    .unwrap_or(10.0),
-                                                points_xy: pts_xy,
-                                            });
-                                        }
-                                    }
-                                }
-                            } else if tags.contains_key("barrier")
-                                && landcover_code_from_tags(&tags).is_none()
-                            {
-                                for (run_idx, run) in runs.into_iter().enumerate() {
-                                    let pts_xy = decimate_points_xy(run, max_single_verts);
-                                    if pts_xy.len() < 2 {
-                                        continue;
-                                    }
-                                    let pts_len = pts_xy.len();
-                                    let seg_id = if run_idx == 0 {
-                                        id
-                                    } else {
-                                        id.wrapping_mul(1_000_003).wrapping_add(run_idx as u64)
-                                    };
-                                    if other_way_count < opts.max_other_ways
-                                        && props.len() < max_props
-                                        && emitted_vertices.saturating_add(pts_len)
-                                            <= opts.max_total_vertices
-                                    {
-                                        let mut tmp_props = Vec::with_capacity(1);
-                                        if push_walkway_or_area_prop(
-                                            &mut tmp_props,
-                                            PROP_ID_WAY | (seg_id & 0x0FFF_FFFF_FFFF_FFFF),
-                                            &tags,
-                                            pts_xy,
-                                        ) {
-                                            for p in tmp_props {
-                                                let pm = prop_metadata_bytes(&p);
-                                                let pv = p.points_xy.len();
-                                                if emitted_vertices.saturating_add(pv)
-                                                    <= opts.max_total_vertices
-                                                    && emitted_metadata_bytes.saturating_add(pm)
-                                                        <= opts.max_total_metadata_bytes
-                                                {
-                                                    emitted_vertices += pv;
-                                                    emitted_metadata_bytes += pm;
-                                                    other_way_count += 1;
-                                                    props.push(p);
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            } else if other_way_count < opts.max_other_ways {
-                                if !way_complete || max_single_verts < 4 {
-                                    continue;
-                                }
-                                let pts_xy = decimate_points_xy(runs.remove(0), max_single_verts);
-                                if !is_closed_ring_xy(&pts_xy) {
-                                    continue;
-                                }
-                                // P1-03 & Pass-4 P1-01: Reserve cumulative vertex AND metadata
-                                // budgets INDEPENDENTLY for EVERY retained buffer!
-                                let mut emitted_any = false;
-                                let pts_len = pts_xy.len();
-                                if let Some(code) = landcover_code_from_tags(&tags)
-                                    && try_reserve_vertices(
-                                        &mut emitted_vertices,
-                                        opts.max_total_vertices,
-                                        pts_len,
-                                    )
-                                {
-                                    landcover_polygons.push(LandcoverPolygon {
-                                        code,
-                                        points_xy: pts_xy.clone(),
-                                    });
-                                    emitted_any = true;
-                                }
-                                if props.len() < max_props
-                                    && emitted_vertices.saturating_add(pts_len)
-                                        <= opts.max_total_vertices
-                                {
-                                    let mut tmp_props = Vec::with_capacity(1);
-                                    if push_walkway_or_area_prop(
-                                        &mut tmp_props,
-                                        PROP_ID_WAY | (id & 0x0FFF_FFFF_FFFF_FFFF),
-                                        &tags,
-                                        pts_xy,
-                                    ) {
-                                        for p in tmp_props {
-                                            let pm = prop_metadata_bytes(&p);
-                                            let pv = p.points_xy.len();
-                                            if emitted_vertices.saturating_add(pv)
-                                                <= opts.max_total_vertices
-                                                && emitted_metadata_bytes.saturating_add(pm)
-                                                    <= opts.max_total_metadata_bytes
-                                            {
-                                                emitted_vertices += pv;
-                                                emitted_metadata_bytes += pm;
-                                                props.push(p);
-                                                emitted_any = true;
-                                            }
-                                        }
-                                    }
-                                }
-                                if emitted_any {
-                                    other_way_count += 1;
-                                }
-                            }
+                            let mut way_ctx = RegionalWayIngestCtx {
+                                node_store: &mut node_store,
+                                opts,
+                                max_single_verts,
+                                max_props,
+                                sector_cell_m,
+                                per_cell_building_cap,
+                                ways_by_id: &mut ways_by_id,
+                                retained_rel_vertices: &mut retained_rel_vertices,
+                                vectors: &mut vectors,
+                                props: &mut props,
+                                landcover_polygons: &mut landcover_polygons,
+                                buildings_per_cell: &mut buildings_per_cell,
+                                other_way_count: &mut other_way_count,
+                                emitted_vertices: &mut emitted_vertices,
+                                emitted_metadata_bytes: &mut emitted_metadata_bytes,
+                            };
+                            ingest_regional_way(&mut way_ctx, pw)?;
                         }
                     }
                     if !chunk.rels.is_empty() {
@@ -6190,6 +6460,77 @@ fn read_osm_pbf_regional_pass(
         return Ok(None);
     }
 
+    // Ensure delta nodes + delta ways are merged even when the base PBF contained zero ways!
+    if let Some(d) = delta {
+        inject_delta_nodes(
+            &mut node_store,
+            &mut economy_admin,
+            &mut props,
+            &mut emitted_metadata_bytes,
+            &mut delta_nodes_injected,
+        )?;
+        node_store.finalize_for_reads(force_bloom, opts.cancel)?;
+        let mut inserted_any_delta_rel_way = false;
+        for (w_idx, dw) in d.upsert_ways.iter().enumerate() {
+            if w_idx.is_multiple_of(4096) && opts.cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+            {
+                anyhow::bail!("Build cancelled by user during delta way resolution");
+            }
+            if max_single_verts < 2 || !dw.refs.iter().any(|&nid| node_store.might_contain_id(nid))
+            {
+                continue;
+            }
+            let is_untagged = dw.tags.is_empty();
+            if !is_untagged
+                && !is_regional_way_relevant_for_scale(
+                    dw.tags.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+                    scale_div,
+                )
+            {
+                continue;
+            }
+            let (keep_for_rel, admit_way) =
+                classify_pbf_way_tags(dw.tags.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+            if !keep_for_rel && !admit_way {
+                continue;
+            }
+            let pw = ParsedRegionalWay {
+                id: dw.id,
+                refs: dw.refs.clone(),
+                keep_for_rel,
+                admit_way,
+                tags: if admit_way {
+                    dw.tags.clone()
+                } else {
+                    HashMap::new()
+                },
+            };
+            let mut way_ctx = RegionalWayIngestCtx {
+                node_store: &mut node_store,
+                opts,
+                max_single_verts,
+                max_props,
+                sector_cell_m,
+                per_cell_building_cap,
+                ways_by_id: &mut ways_by_id,
+                retained_rel_vertices: &mut retained_rel_vertices,
+                vectors: &mut vectors,
+                props: &mut props,
+                landcover_polygons: &mut landcover_polygons,
+                buildings_per_cell: &mut buildings_per_cell,
+                other_way_count: &mut other_way_count,
+                emitted_vertices: &mut emitted_vertices,
+                emitted_metadata_bytes: &mut emitted_metadata_bytes,
+            };
+            if ingest_regional_way(&mut way_ctx, pw)? {
+                inserted_any_delta_rel_way = true;
+            }
+        }
+        if inserted_any_delta_rel_way && saw_any_relation {
+            saw_way_after_relation = true;
+        }
+    }
+
     drop(node_store);
 
     // Pass-6 P2-03: In unordered PBFs where one or more relation blobs arrived BEFORE referenced
@@ -6201,7 +6542,7 @@ fn read_osm_pbf_regional_pass(
         rel_way_refs.clear();
         retained_rel_tag_bytes = 0;
         stream_pbf_blob_batches(
-            path,
+            pinned_file,
             None,
             None,
             64,
@@ -6224,6 +6565,7 @@ fn read_osm_pbf_regional_pass(
                                         opts.cancel,
                                         &batch_tag_bytes,
                                         max_batch_tag_bytes,
+                                        delta,
                                         &mut rels,
                                     )?;
                                 }
@@ -6272,6 +6614,42 @@ fn read_osm_pbf_regional_pass(
                 Ok(())
             },
         )?;
+    }
+
+    if let Some(d) = delta
+        && max_single_verts >= 4
+        && !ways_by_id.is_empty()
+    {
+        for dr in &d.upsert_rels {
+            if raw_relations.len() >= max_relations {
+                break;
+            }
+            if dr.outer_ids.is_empty()
+                || !dr.outer_ids.iter().all(|wid| ways_by_id.contains_key(wid))
+            {
+                continue;
+            }
+            if !is_regional_rel_interesting(
+                dr.tags.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+                continental_scale,
+            ) {
+                continue;
+            }
+            let tag_bytes: usize = dr.tags.iter().map(|(k, v)| k.len() + v.len()).sum();
+            if retained_rel_tag_bytes.saturating_add(tag_bytes) > MAX_TOTAL_RETAINED_REL_TAG_BYTES {
+                continue;
+            }
+            retained_rel_tag_bytes += tag_bytes;
+            for &wid in &dr.outer_ids {
+                rel_way_refs.insert(wid);
+            }
+            raw_relations.push(ParsedRegionalRel {
+                id: dr.id,
+                outer_ids: dr.outer_ids.clone(),
+                tags: dr.tags.clone(),
+                tag_bytes,
+            });
+        }
     }
 
     ways_by_id.retain(|wid, _| rel_way_refs.contains(wid));
@@ -6455,6 +6833,7 @@ fn read_osm_pbf_regional_pass(
     Ok(Some(OsmExtract {
         vectors,
         landcover_polygons,
+        pbf_generation_key: None,
     }))
 }
 
@@ -7590,24 +7969,63 @@ pub fn pbf_lock_path(dest_dir: &Path, stem: &str) -> std::path::PathBuf {
     dest_dir.join(format!("{stem}-latest.osm.pbf.lock"))
 }
 
-/// Cross-process exclusive filesystem lease for a single canonical `.osm.pbf` extract stem.
-/// Serializes downloads, partial-file discards, and finalization across concurrent tasks and
-/// separate app instances (P1-5). Shared via `Arc` into every blocking write/checkpoint task so
-/// the lock is never released while any mutating I/O remains in flight (P1-5 / P1-7).
-struct PbfExtractFileLock {
+pub(crate) fn pbf_lock_path_for_file(pbf_path: &Path) -> std::path::PathBuf {
+    let mut os = pbf_path.as_os_str().to_os_string();
+    os.push(".lock");
+    std::path::PathBuf::from(os)
+}
+
+/// Cross-process exclusive filesystem lease for a single `.osm.pbf` path.
+/// Serializes full downloads, partial-file discards, delta apply, delta reset, and finalization
+/// across concurrent tasks and separate app instances (P0-01). Shared via `Arc` into every
+/// blocking write/checkpoint task so the lock is never released while mutating I/O is in flight.
+pub(crate) struct PbfExtractFileLock {
     file: std::fs::File,
 }
 
 impl PbfExtractFileLock {
-    fn try_acquire(dest_dir: &Path, stem: &str) -> Result<Self> {
+    pub(crate) fn try_acquire(dest_dir: &Path, stem: &str) -> Result<Self> {
         std::fs::create_dir_all(dest_dir)?;
         let lock_path = pbf_lock_path(dest_dir, stem);
+        Self::try_acquire_lock_file(&lock_path, stem)
+    }
+
+    pub(crate) fn try_acquire_for_pbf(pbf_path: &Path) -> Result<Self> {
+        if let Some(parent) = pbf_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let lock_path = pbf_lock_path_for_file(pbf_path);
+        let label = pbf_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("local.osm.pbf");
+        Self::try_acquire_lock_file(&lock_path, label)
+    }
+
+    fn try_acquire_lock_file(lock_path: &Path, label: &str) -> Result<Self> {
+        if let Ok(sm) = std::fs::symlink_metadata(lock_path) {
+            if sm.file_type().is_symlink() {
+                anyhow::bail!("Refusing symlink PBF lock file: {}", lock_path.display());
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                if (sm.file_attributes() & 0x0400) != 0 {
+                    anyhow::bail!(
+                        "Refusing reparse-point PBF lock file: {}",
+                        lock_path.display()
+                    );
+                }
+            }
+        }
         let file = std::fs::OpenOptions::new()
             .create(true)
             .read(true)
             .write(true)
             .truncate(false)
-            .open(&lock_path)
+            .open(lock_path)
             .map_err(|e| {
                 anyhow::anyhow!("Failed to open PBF lock file {}: {e}", lock_path.display())
             })?;
@@ -7615,11 +8033,11 @@ impl PbfExtractFileLock {
             Ok(()) => Ok(Self { file }),
             Err(std::fs::TryLockError::WouldBlock) => {
                 Err(anyhow::Error::new(PbfLockConflictError(format!(
-                    "Another download or partial-cleanup operation is already active for '{stem}'"
+                    "Another download, partial-cleanup, or delta update operation is already active for '{label}'"
                 ))))
             }
             Err(std::fs::TryLockError::Error(e)) => anyhow::bail!(
-                "Failed to acquire exclusive lock for '{stem}' ({}): {e}",
+                "Failed to acquire exclusive lock for '{label}' ({}): {e}",
                 lock_path.display()
             ),
         }
@@ -9374,7 +9792,11 @@ async fn download_pbf_target_with_progress(
     tokio::task::spawn_blocking(move || -> std::io::Result<()> {
         let _hold = lock_finalize;
         #[cfg(test)]
-        if TEST_BLOCK_FINALIZE_ARMED.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        if out_finalize
+            .file_name()
+            .is_some_and(|n| n == "dropfin-latest.osm.pbf")
+            && TEST_BLOCK_FINALIZE_ARMED.swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
             TEST_BLOCK_FINALIZE_ENTERED.store(true, std::sync::atomic::Ordering::SeqCst);
             while !TEST_BLOCK_FINALIZE_RELEASE.load(std::sync::atomic::Ordering::SeqCst) {
                 std::thread::sleep(std::time::Duration::from_millis(10));
@@ -9393,6 +9815,9 @@ async fn download_pbf_target_with_progress(
         if had_existing {
             let _ = remove_file_if_exists(&backup_path);
         }
+        // Replacing the base `.osm.pbf` invalidates any previous incremental delta overlay sidecars
+        // while holding `PbfExtractFileLock` (`<pbf>.lock`) exclusively (P0-01).
+        crate::pbf_delta::remove_pbf_delta_sidecars_while_locked(&out_finalize);
         let _ = remove_file_if_exists(&state_finalize);
         if staging_finalize != part_finalize {
             // Single-stream succeeded: remove any now-obsolete segmented partial file
@@ -11955,9 +12380,10 @@ mod tests {
             }
             let cpath = tmp.path().join("chan_err.osm.pbf");
             std::fs::write(&cpath, &big).unwrap();
+            let cfile = std::fs::File::open(&cpath).unwrap();
             let mut batches = 0usize;
             let err = stream_pbf_blob_batches(
-                &cpath,
+                &cfile,
                 None,
                 None,
                 1, // 1 blob/batch -> producer fills 2-slot sync_channel immediately!
@@ -11974,7 +12400,7 @@ mod tests {
             // Also check AtomicBool cancellation in stream_pbf_blob_batches
             let cancel = AtomicBool::new(true);
             let cerr = stream_pbf_blob_batches(
-                &cpath,
+                &cfile,
                 None,
                 None,
                 1,
