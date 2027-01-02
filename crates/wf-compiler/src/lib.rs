@@ -195,6 +195,7 @@ mod tests {
             tile_size_m: 4000.0,
             tiles: vec!["t+0000+0000".to_string()],
             attribution: vec![],
+            build_generation_id: None,
         };
         let inputs = vec![TileInput {
             tile_id: "t+0000+0000".to_string(),
@@ -230,6 +231,7 @@ mod tests {
             tile_size_m: 4000.0,
             tiles: vec!["t+0000+0000".to_string()],
             attribution: vec![],
+            build_generation_id: None,
         };
         let make_input = |height_m: f32, mid_x: f64| {
             vec![TileInput {
@@ -311,6 +313,7 @@ mod tests {
                 electrified: true,
                 z_layer: 0,
                 points_xyz: vec![[1000.0, 5.0, 2000.0], [3000.0, 5.0, 4000.0]],
+                is_tram: false,
             }],
             ..Default::default()
         };
@@ -335,6 +338,7 @@ mod tests {
             tile_size_m: 4000.0,
             tiles: vec!["t+0000+0000".to_string()],
             attribution: vec![],
+            build_generation_id: None,
         };
         let make_input = |prop_x: f64| {
             vec![TileInput {
@@ -403,6 +407,7 @@ mod tests {
             tile_size_m: 4000.0,
             tiles: vec!["t+0000+0000".to_string()],
             attribution: vec![],
+            build_generation_id: None,
         };
         // Simulate Liechtenstein Alpine relief: 2,122m elevation jump across a 4km compressed tile
         let w = 64u32;
@@ -663,6 +668,7 @@ mod tests {
             tile_size_m: 4000.0,
             tiles: vec!["t+0000+0000".to_string(), "t+0001+0000".to_string()],
             attribution: vec![],
+            build_generation_id: None,
         };
         let inputs = vec![
             TileInput {
@@ -841,6 +847,7 @@ mod tests {
             tile_size_m: 4000.0,
             tiles: vec!["t+0000+0000".to_string()],
             attribution: vec![],
+            build_generation_id: None,
         };
         let inputs = vec![TileInput {
             tile_id: "t+0000+0000".to_string(),
@@ -874,5 +881,132 @@ mod tests {
             leftover_stages.is_empty(),
             "cancelled compile must remove .staging_batch directory"
         );
+    }
+
+    #[test]
+    fn cache_invalidates_on_v0180_destination_turn_lanes_and_is_tram() {
+        use super::pipeline::compute_tile_input_hash;
+        let base_input = TileInput {
+            tile_id: "t+0000+0000".to_string(),
+            rasters: TileRasters {
+                width: 4,
+                height: 4,
+                elevation_m: vec![10.0; 16],
+                landcover: vec![1; 16],
+                canopy_m: vec![0; 16],
+                environment_rgba: vec![128; 64],
+            },
+            vectors: TileVectors {
+                roads: vec![RoadFeature {
+                    id: 1,
+                    class: "motorway".to_string(),
+                    lanes: 2,
+                    width_m: 10.0,
+                    surface: "asphalt".to_string(),
+                    speed_kph: 100,
+                    z_layer: 0,
+                    oneway: true,
+                    points_xyz: vec![[0.0, 10.0, 0.0], [100.0, 10.0, 0.0]],
+                    destination: "Berlin".to_string(),
+                    turn_lanes: "left|through".to_string(),
+                    ..Default::default()
+                }],
+                rails: vec![wf_ir::schema::RailFeature {
+                    id: 2,
+                    electrified: true,
+                    z_layer: 0,
+                    points_xyz: vec![[0.0, 10.0, 20.0], [100.0, 10.0, 20.0]],
+                    is_tram: false,
+                }],
+                ..Default::default()
+            },
+        };
+        let manifest = WorldManifest {
+            schema_version: "1.0.0".to_string(),
+            origin_lat: 52.52,
+            origin_lon: 13.405,
+            origin_sw_lat: None,
+            origin_sw_lon: None,
+            projection_span_lon_deg: None,
+            scale: ScaleMode::OneToOne,
+            preset: DataPreset::Balanced,
+            tile_size_m: 4000.0,
+            tiles: vec!["t+0000+0000".to_string()],
+            attribution: vec![],
+            build_generation_id: None,
+        };
+        let h0 = compute_tile_input_hash(&manifest, &base_input);
+
+        let mut mod_dest = base_input.clone();
+        mod_dest.vectors.roads[0].destination = "Munich".to_string();
+        assert_ne!(h0, compute_tile_input_hash(&manifest, &mod_dest));
+
+        let mut mod_turns = base_input.clone();
+        mod_turns.vectors.roads[0].turn_lanes = "left|through|right".to_string();
+        assert_ne!(h0, compute_tile_input_hash(&manifest, &mod_turns));
+
+        let mut mod_tram = base_input.clone();
+        mod_tram.vectors.rails[0].is_tram = true;
+        assert_ne!(h0, compute_tile_input_hash(&manifest, &mod_tram));
+    }
+
+    #[test]
+    fn preexisting_publish_marker_survives_failed_rebuild_and_forces_clean_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let ir_root = dir.path().join("ir/v1");
+        let manifest = WorldManifest {
+            schema_version: "1.0.0".to_string(),
+            origin_lat: 52.52,
+            origin_lon: 13.405,
+            origin_sw_lat: None,
+            origin_sw_lon: None,
+            projection_span_lon_deg: None,
+            scale: ScaleMode::OneToOne,
+            preset: DataPreset::Fast,
+            tile_size_m: 4000.0,
+            tiles: vec!["t+0000+0000".to_string()],
+            attribution: vec![],
+            build_generation_id: Some("gen_clean".to_string()),
+        };
+        let make_inputs = || {
+            vec![TileInput {
+                tile_id: "t+0000+0000".to_string(),
+                rasters: TileRasters {
+                    width: 4,
+                    height: 4,
+                    elevation_m: vec![10.0; 16],
+                    landcover: vec![1; 16],
+                    canopy_m: vec![0; 16],
+                    environment_rgba: vec![128; 64],
+                },
+                vectors: TileVectors::default(),
+            }]
+        };
+        // 1. Clean initial publish creates & clears `.publish_in_progress`
+        let s1 = compile_tiles_parallel(&ir_root, &manifest, make_inputs()).unwrap();
+        assert_eq!(s1.compiled_count, 1);
+        let marker = ir_root.join(crate::pipeline::PUBLISH_IN_PROGRESS_MARKER);
+        assert!(!marker.exists());
+
+        // 2. Simulate a pre-existing crash marker, then run a rebuild that fails during manifest
+        //    swap (by placing a directory at manifest.json) — marker MUST survive rollback!
+        std::fs::write(&marker, "nonce=prior_crash\n").unwrap();
+        let manifest_path = ir_root.join("manifest.json");
+        std::fs::remove_file(&manifest_path).unwrap();
+        std::fs::create_dir(&manifest_path).unwrap();
+        let failed = compile_tiles_parallel(&ir_root, &manifest, make_inputs());
+        assert!(failed.is_err());
+        assert!(
+            marker.exists(),
+            "Pre-existing interruption marker MUST survive a failed rebuild rollback (Pass-6 P1-02)"
+        );
+
+        // 3. Remove the blocking directory and run a clean rebuild -> forces recompilation (0 skipped!)
+        //    and removes `.publish_in_progress` only after full clean publication!
+        std::fs::remove_dir(&manifest_path).unwrap();
+        let s2 = compile_tiles_parallel(&ir_root, &manifest, make_inputs()).unwrap();
+        assert_eq!(s2.compiled_count, 1);
+        assert_eq!(s2.skipped_count, 0);
+        assert!(!marker.exists());
     }
 }

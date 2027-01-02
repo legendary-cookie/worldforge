@@ -630,7 +630,11 @@ fn push_shop_sign_prop(
     let Some(cat) = classify_shop_or_poi_category(tags) else {
         return;
     };
-    let Some(name) = pick_display_name(tags) else {
+    let Some(name) = pick_display_name(tags).or_else(|| {
+        tags.get("brand")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }) else {
         return;
     };
     let clean: String = name.replace('|', " ").trim().chars().take(22).collect();
@@ -1001,6 +1005,25 @@ fn push_road_from_tags(
                 })
         })
         .unwrap_or_default();
+    let destination: String = tags
+        .get("destination:en")
+        .or_else(|| tags.get("destination"))
+        .or_else(|| tags.get("destination:ref"))
+        .map(|s| {
+            s.split(';')
+                .next()
+                .unwrap_or(s)
+                .trim()
+                .chars()
+                .take(48)
+                .collect()
+        })
+        .unwrap_or_default();
+    let turn_lanes: String = tags
+        .get("turn:lanes")
+        .or_else(|| tags.get("turn:lanes:forward"))
+        .map(|s| s.trim().to_ascii_lowercase().chars().take(96).collect())
+        .unwrap_or_default();
     let mut points_xyz: Vec<[f64; 3]> = pts_xy.into_iter().map(|[x, y]| [x, 0.0, y]).collect();
     if oneway_tag == "-1" {
         points_xyz.reverse();
@@ -1018,6 +1041,8 @@ fn push_road_from_tags(
         name,
         route_ref,
         bridge_structure,
+        destination,
+        turn_lanes,
     });
 }
 
@@ -1285,14 +1310,19 @@ pub fn parse_overpass_json_full(raw: &str, proj: &LocalProjector) -> Result<OsmE
                         .buildings
                         .push(make_building_from_tags(bid, &tags, pts_xy));
                 } else if tags.contains_key("railway") {
+                    let is_tram = matches!(
+                        tags.get("railway").map(String::as_str),
+                        Some("tram" | "light_rail")
+                    );
                     vectors.rails.push(RailFeature {
                         id,
-                        electrified: tags.get("electrified").map(|v| v != "no").unwrap_or(false),
-                        z_layer: tags
-                            .get("layer")
-                            .and_then(|v| v.parse::<i8>().ok())
-                            .unwrap_or(0),
+                        electrified: tags
+                            .get("electrified")
+                            .map(|v| v != "no")
+                            .unwrap_or(is_tram),
+                        z_layer: infer_z_layer(&tags),
                         points_xyz: pts_xy.into_iter().map(|[x, y]| [x, 0.0, y]).collect(),
+                        is_tram,
                     });
                 } else if tags.contains_key("waterway")
                     || tags.get("natural").map(|v| v == "water").unwrap_or(false)
@@ -1446,6 +1476,7 @@ pub(crate) fn is_relevant_pbf_node_tag_key(k: &str) -> bool {
             | "tourism"
             | "leisure"
             | "shop"
+            | "brand"
     )
 }
 
@@ -1459,6 +1490,7 @@ fn record_pbf_node_features<'a>(
 ) {
     let mut place_kind = None;
     let mut place_name: Option<String> = None;
+    let mut place_name_rank: u8 = 0; // Deterministic precedence: name:en(4) > int_name(3) > name(2) > brand(1)
     let mut country_code = String::new();
     let mut poi_kind: Option<(&'static str, String)> = None;
     let mut shop_cat: Option<&'static str> = None;
@@ -1472,13 +1504,23 @@ fn record_pbf_node_features<'a>(
             )
         {
             place_kind = Some(v.to_string());
-        } else if (k == "name:en" || ((k == "int_name" || k == "name") && place_name.is_none()))
-            && !v.trim().is_empty()
-        {
-            // Bound copied node metadata strings so shared giant PBF string-table values cannot
-            // amplify memory across thousands of POI/place nodes (Pass-3 P1-01)!
-            place_name = Some(v.trim().chars().take(128).collect());
-        } else if (k == "addr:country" || k == "is_in:country_code") && country_code.is_empty() {
+        } else {
+            let rank = match k {
+                "name:en" => 4,
+                "int_name" => 3,
+                "name" => 2,
+                "brand" => 1,
+                _ => 0,
+            };
+            if rank > place_name_rank && !v.trim().is_empty() {
+                // Bound copied node metadata strings so shared giant PBF string-table values cannot
+                // amplify memory across thousands of POI/place nodes (Pass-3 P1-01)!
+                place_name = Some(v.trim().chars().take(128).collect());
+                place_name_rank = rank;
+                continue;
+            }
+        }
+        if (k == "addr:country" || k == "is_in:country_code") && country_code.is_empty() {
             country_code = v.trim().chars().take(16).collect();
         } else if k == "amenity" && v == "fuel" {
             poi_kind = Some(("fuel", String::new()));
@@ -1994,14 +2036,19 @@ pub fn read_osm_pbf_bboxes_bounded(
                 .buildings
                 .push(make_building_from_tags(bid, &tags, pts_xy));
         } else if tags.contains_key("railway") {
+            let is_tram = matches!(
+                tags.get("railway").map(String::as_str),
+                Some("tram" | "light_rail")
+            );
             vectors.rails.push(RailFeature {
                 id,
-                electrified: tags.get("electrified").map(|v| v != "no").unwrap_or(false),
-                z_layer: tags
-                    .get("layer")
-                    .and_then(|v| v.parse::<i8>().ok())
-                    .unwrap_or(0),
+                electrified: tags
+                    .get("electrified")
+                    .map(|v| v != "no")
+                    .unwrap_or(is_tram),
+                z_layer: infer_z_layer(&tags),
                 points_xyz: pts_xy.into_iter().map(|[x, y]| [x, 0.0, y]).collect(),
+                is_tram,
             });
         } else if tags.contains_key("waterway")
             || tags.get("natural").map(|v| v == "water").unwrap_or(false)
@@ -3411,7 +3458,13 @@ impl std::error::Error for BatchTagBudgetExceeded {}
 
 #[inline]
 fn road_metadata_bytes(r: &RoadFeature) -> usize {
-    r.class.len() + r.surface.len() + r.name.len() + r.route_ref.len() + r.bridge_structure.len()
+    r.class.len()
+        + r.surface.len()
+        + r.name.len()
+        + r.route_ref.len()
+        + r.bridge_structure.len()
+        + r.destination.len()
+        + r.turn_lanes.len()
 }
 
 #[inline]
@@ -3452,6 +3505,11 @@ pub(crate) fn is_relevant_regional_tag_key(k: &str) -> bool {
             | "service"
             | "ref"
             | "destination"
+            | "destination:en"
+            | "destination:ref"
+            | "turn:lanes"
+            | "turn:lanes:forward"
+            | "brand"
             | "name"
             | "name:en"
             | "int_name"
@@ -5168,6 +5226,7 @@ fn read_osm_pbf_macro_two_pass(
                         electrified: false,
                         z_layer: 0,
                         points_xyz: pts_xy.into_iter().map(|[x, y]| [x, 0.0, y]).collect(),
+                        is_tram: false,
                     });
                 }
             }
@@ -5357,7 +5416,7 @@ fn decode_regional_relations_from_group(
     Ok(())
 }
 
-fn is_regional_rel_interesting<'a, I>(tags: I, continental_scale: bool) -> bool
+pub(crate) fn is_regional_rel_interesting<'a, I>(tags: I, continental_scale: bool) -> bool
 where
     I: IntoIterator<Item = (&'a str, &'a str)>,
 {
@@ -5628,14 +5687,19 @@ fn ingest_regional_way(ctx: &mut RegionalWayIngestCtx<'_>, pw: ParsedRegionalWay
                 } else {
                     id.wrapping_mul(1_000_003).wrapping_add(run_idx as u64)
                 };
+                let is_tram = matches!(
+                    tags.get("railway").map(String::as_str),
+                    Some("tram" | "light_rail")
+                );
                 ctx.vectors.rails.push(RailFeature {
                     id: seg_id,
-                    electrified: tags.get("electrified").map(|v| v != "no").unwrap_or(false),
-                    z_layer: tags
-                        .get("layer")
-                        .and_then(|v| v.parse::<i8>().ok())
-                        .unwrap_or(0),
+                    electrified: tags
+                        .get("electrified")
+                        .map(|v| v != "no")
+                        .unwrap_or(is_tram),
+                    z_layer: infer_z_layer(&tags),
                     points_xyz: pts_xy.into_iter().map(|[x, y]| [x, 0.0, y]).collect(),
+                    is_tram,
                 });
             }
         }
@@ -7054,7 +7118,7 @@ pub async fn fetch_osm_bbox_full(
         )
     } else {
         format!(
-            "[out:json][timeout:35];(way[\"highway\"~\"motorway|motorway_link|trunk|trunk_link|primary|primary_link|secondary|secondary_link|tertiary|tertiary_link|residential|unclassified|living_street|service|pedestrian|footway|cycleway|steps\"]({south},{west},{north},{east});way[\"building\"]({south},{west},{north},{east});way[\"building:part\"]({south},{west},{north},{east});relation[\"building\"]({south},{west},{north},{east});relation[\"building:part\"]({south},{west},{north},{east});way[\"railway\"]({south},{west},{north},{east});way[\"waterway\"]({south},{west},{north},{east});way[\"natural\"~\"water|wood|scrub|heath|bare_rock|sand|beach|glacier|wetland|grassland\"]({south},{west},{north},{east});relation[\"natural\"~\"water|wood|beach|sand\"]({south},{west},{north},{east});way[\"landuse\"~\"forest|farmland|residential|industrial|commercial|retail|railway|meadow|grass|village_green|recreation_ground|cemetery|quarry|vineyard|orchard\"]({south},{west},{north},{east});relation[\"landuse\"~\"forest|industrial|commercial|retail|railway|meadow|grass|village_green|cemetery\"]({south},{west},{north},{east});way[\"leisure\"~\"park|garden|playground|pitch|recreation_ground|nature_reserve|stadium\"]({south},{west},{north},{east});relation[\"leisure\"~\"park|garden|playground|pitch|recreation_ground|nature_reserve|stadium\"]({south},{west},{north},{east});way[\"barrier\"~\"hedge|fence|wall\"]({south},{west},{north},{east});way[\"amenity\"~\"parking|university|college|school\"]({south},{west},{north},{east});relation[\"amenity\"~\"parking|university|college|school\"]({south},{west},{north},{east});way[\"place\"=\"square\"]({south},{west},{north},{east});relation[\"place\"=\"square\"]({south},{west},{north},{east});node[\"place\"~\"city|town|village|suburb|quarter|neighbourhood|hamlet\"]({south},{west},{north},{east});node[\"amenity\"~\"fuel|ferry_terminal|fountain|cafe|bicycle_parking|restaurant|bank|pharmacy|cinema|hospital|school|university|theatre|pub\"]({south},{west},{north},{east});node[\"highway\"~\"services|rest_area|bus_stop|crossing\"]({south},{west},{north},{east});node[\"historic\"~\"monument|memorial\"]({south},{west},{north},{east});node[\"tourism\"~\"monument|artwork|hotel|museum\"]({south},{west},{north},{east});node[\"leisure\"=\"playground\"]({south},{west},{north},{east});node[\"shop\"][\"name\"]({south},{west},{north},{east});node[\"shop\"=\"kiosk\"]({south},{west},{north},{east}););(._;>;);out body;"
+            "[out:json][timeout:35];(way[\"highway\"~\"motorway|motorway_link|trunk|trunk_link|primary|primary_link|secondary|secondary_link|tertiary|tertiary_link|residential|unclassified|living_street|service|pedestrian|footway|cycleway|steps\"]({south},{west},{north},{east});way[\"building\"]({south},{west},{north},{east});way[\"building:part\"]({south},{west},{north},{east});relation[\"building\"]({south},{west},{north},{east});relation[\"building:part\"]({south},{west},{north},{east});way[\"railway\"]({south},{west},{north},{east});way[\"waterway\"]({south},{west},{north},{east});way[\"natural\"~\"water|wood|scrub|heath|bare_rock|sand|beach|glacier|wetland|grassland\"]({south},{west},{north},{east});relation[\"natural\"~\"water|wood|beach|sand\"]({south},{west},{north},{east});way[\"landuse\"~\"forest|farmland|residential|industrial|commercial|retail|railway|meadow|grass|village_green|recreation_ground|cemetery|quarry|vineyard|orchard\"]({south},{west},{north},{east});relation[\"landuse\"~\"forest|industrial|commercial|retail|railway|meadow|grass|village_green|cemetery\"]({south},{west},{north},{east});way[\"leisure\"~\"park|garden|playground|pitch|recreation_ground|nature_reserve|stadium\"]({south},{west},{north},{east});relation[\"leisure\"~\"park|garden|playground|pitch|recreation_ground|nature_reserve|stadium\"]({south},{west},{north},{east});way[\"barrier\"~\"hedge|fence|wall\"]({south},{west},{north},{east});way[\"amenity\"~\"parking|university|college|school\"]({south},{west},{north},{east});relation[\"amenity\"~\"parking|university|college|school\"]({south},{west},{north},{east});way[\"place\"=\"square\"]({south},{west},{north},{east});relation[\"place\"=\"square\"]({south},{west},{north},{east});node[\"place\"~\"city|town|village|suburb|quarter|neighbourhood|hamlet\"]({south},{west},{north},{east});node[\"amenity\"~\"fuel|ferry_terminal|fountain|cafe|bicycle_parking|restaurant|bank|pharmacy|cinema|hospital|school|university|theatre|pub\"]({south},{west},{north},{east});node[\"highway\"~\"services|rest_area|bus_stop|crossing\"]({south},{west},{north},{east});node[\"historic\"~\"monument|memorial\"]({south},{west},{north},{east});node[\"tourism\"~\"monument|artwork|hotel|museum\"]({south},{west},{north},{east});node[\"leisure\"=\"playground\"]({south},{west},{north},{east});node[\"shop\"][\"name\"]({south},{west},{north},{east});node[\"shop\"][\"brand\"]({south},{west},{north},{east});node[\"shop\"=\"kiosk\"]({south},{west},{north},{east}););(._;>;);out body;"
         )
     };
     let client = reqwest::Client::builder()

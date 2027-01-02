@@ -1,4 +1,4 @@
-import type { ProgressFrame, ScaleMode, ValidationReport } from "./api";
+import type { DataPreset, ProgressFrame, ScaleMode, ValidationReport } from "./api";
 
 /** Short deterministic FNV-1a 32-bit hex hash to prevent project slug collisions. */
 export function shortHash(input: string): string {
@@ -766,12 +766,59 @@ export function summarizeValidationMetrics(
     });
   }
 
-  const gantries = num("highway_gantry_count");
+  const gantries = num("named_gantry_count") ?? num("highway_gantry_count");
   if (gantries !== null && gantries > 0) {
+    const isNamed = (num("named_gantry_count") ?? 0) > 0;
     pills.push({
-      label: "Gantries",
+      label: isNamed ? "Named Gantries" : "Gantries",
       value: `${gantries} portals`,
       tone: "ok",
+    });
+  }
+
+  const aerialTiles = num("aerial_ground_tiles");
+  const aerialQuads = num("aerial_ground_quads");
+  if (aerialTiles !== null && aerialTiles > 0) {
+    pills.push({
+      label: "Satellite Ground",
+      value: `${aerialTiles} tile${aerialTiles === 1 ? "" : "s"}${aerialQuads ? ` · ${aerialQuads.toLocaleString()} quads` : ""}`,
+      tone: "ok",
+    });
+  }
+
+  const fascias = num("storefront_fascia_count");
+  if (fascias !== null && fascias > 0) {
+    pills.push({
+      label: "Storefront Signs",
+      value: `${fascias} lit`,
+      tone: "ok",
+    });
+  }
+
+  const turnArrows = num("turn_lane_arrow_count");
+  if (turnArrows !== null && turnArrows > 0) {
+    pills.push({
+      label: "Turn Lanes",
+      value: `${turnArrows} arrows`,
+      tone: "ok",
+    });
+  }
+
+  const tramSegs = num("tram_track_segments");
+  if (tramSegs !== null && tramSegs > 0) {
+    pills.push({
+      label: "Tram Tracks",
+      value: `${tramSegs} segs`,
+      tone: "ok",
+    });
+  }
+
+  const maxGrade = num("max_road_grade_pct");
+  if (maxGrade !== null && maxGrade > 0) {
+    pills.push({
+      label: "Max Grade",
+      value: `${maxGrade.toFixed(1)}%`,
+      tone: maxGrade <= 14 ? "ok" : maxGrade <= 20 ? "warn" : "bad",
     });
   }
 
@@ -1870,4 +1917,43 @@ export function resolveDeltaStatusBadge(
     headline: "Incremental OSM Delta (.osc.gz)",
     detail: "Pull recent OSM road, building & place changes without re-downloading the full .osm.pbf.",
   };
+}
+
+/** Deterministic build-freshness fingerprint covering region, source, generation, and non-commercial imagery consent (P1-01). */
+export function makeBuildKey(
+  projectId: string,
+  bbox: [number, number, number, number],
+  scale: ScaleMode,
+  preset: DataPreset,
+  maxTiles: number,
+  offlineDemo: boolean,
+  effectivePbfPath: string,
+  homePin: { lat: number; lon: number; label: string } | null,
+  routePoints: [number, number][] | null = null,
+  hasBoundary = false,
+  clipToBoundary = true,
+  boundaryFp = "none",
+  anchor: [number, number] | null = null,
+  pbfGenKey = "none",
+  includeNonCommercial = false
+): string {
+  return JSON.stringify([
+    projectId,
+    bbox,
+    anchor ? [Number(anchor[0].toFixed(4)), Number(anchor[1].toFixed(4))] : null,
+    scale,
+    preset,
+    maxTiles,
+    offlineDemo,
+    effectivePbfPath,
+    pbfGenKey,
+    homePin ? [homePin.lat, homePin.lon, homePin.label] : null,
+    routePoints && routePoints.length >= 2
+      ? shortHash(
+          routePoints.map(([a, b]) => `${a.toFixed(5)},${b.toFixed(5)}`).join(";")
+        )
+      : null,
+    hasBoundary ? (clipToBoundary ? `clip:${boundaryFp}` : `noclip:${boundaryFp}`) : "box",
+    Boolean(includeNonCommercial),
+  ]);
 }

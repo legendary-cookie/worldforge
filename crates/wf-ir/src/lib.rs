@@ -87,6 +87,7 @@ mod tests {
                 license: "ODbL".to_string(),
                 non_commercial: false,
             }],
+            build_generation_id: None,
         };
         write_manifest(&ir_root, &manifest).unwrap();
         let loaded_manifest = read_manifest(&ir_root).unwrap();

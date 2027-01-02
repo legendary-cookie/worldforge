@@ -94,7 +94,19 @@ pub fn build_terrain_mesh_with_colors_and_uvs(
             let elev = rasters.elevation_m.get(idx).copied().unwrap_or(0.0);
             let lc = rasters.landcover.get(idx).copied().unwrap_or(1);
             positions.push([x as f32, elev, z as f32]);
-            colors.push(biome_vertex_color(lc, elev, min_e, max_e));
+            let env_base = idx * 4;
+            let vert_col = if env_base + 3 < rasters.environment_rgba.len()
+                && rasters.environment_rgba[env_base + 3] == 255
+            {
+                let to_lin = |v: u8| ((f32::from(v) / 255.0).powf(2.2) * 1.12).clamp(0.02, 0.96);
+                let sr = to_lin(rasters.environment_rgba[env_base]);
+                let sg = to_lin(rasters.environment_rgba[env_base + 1]);
+                let sb = to_lin(rasters.environment_rgba[env_base + 2]);
+                [sr, sg, sb, 1.0]
+            } else {
+                biome_vertex_color(lc, elev, min_e, max_e)
+            };
+            colors.push(vert_col);
             uvs.push([(x / 32.0) as f32, (z / 32.0) as f32]);
         }
     }
@@ -110,4 +122,32 @@ pub fn build_terrain_mesh_with_colors_and_uvs(
     }
 
     (positions, colors, uvs, indices)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terrain_mesh_uses_live_aerial_rgb_when_environment_alpha_is_255() {
+        let mut env = vec![0u8; 4 * 4 * 4];
+        for px in env.chunks_exact_mut(4) {
+            px.copy_from_slice(&[220, 64, 32, 255]);
+        }
+        let rasters = TileRasters {
+            width: 4,
+            height: 4,
+            elevation_m: vec![0.0; 16],
+            landcover: vec![1; 16],
+            canopy_m: vec![0; 16],
+            environment_rgba: env,
+        };
+        let (_pos, colors, _idx) = build_terrain_mesh_with_colors(&rasters, 4000.0, LodLevel::Lod0);
+        assert_eq!(colors.len(), 16);
+        assert!(
+            colors[0][0] > colors[0][1] * 2.0 && colors[0][0] > 0.5,
+            "live aerial terracotta red must override green biome fallback, got {:?}",
+            colors[0]
+        );
+    }
 }

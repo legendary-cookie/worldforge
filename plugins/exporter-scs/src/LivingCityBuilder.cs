@@ -19,7 +19,7 @@ public sealed record LivingCityMetrics(
     int StreetFurnitureCount = 0,
     int TunnelPortalCount = 0);
 
-public sealed record RoadClearanceSeg(Vector2 A, Vector2 B, bool IsMajor, float HalfWidthM);
+public sealed record RoadClearanceSeg(Vector2 A, Vector2 B, bool IsMajor, float HalfWidthM, sbyte ZLayer = 0);
 
 /// <summary>
 /// Builds v0.7.0 Living City details inside ETS2/ATS maps using 100% archive-verified base assets:
@@ -76,6 +76,50 @@ internal static class LivingCityBuilder
                     if (!_grid.TryGetValue((cx + dx, cz + dz), out var list)) continue;
                     foreach (var s in list)
                     {
+                        var ab = s.B - s.A;
+                        var lsq = ab.LengthSquared();
+                        if (lsq < 1e-4f) continue;
+                        var t = Math.Clamp(Vector2.Dot(pt - s.A, ab) / lsq, 0f, 1f);
+                        var proj = s.A + ab * t;
+                        var d = Vector2.Distance(pt, proj);
+                        var allowance = d - (s.HalfWidthM + 3.5f);
+                        if (allowance < minAllowance) minAllowance = allowance;
+                        if (d < bestDist)
+                        {
+                            bestDist = d;
+                            bestDir = ab / MathF.Sqrt(lsq);
+                            bestProj = proj;
+                            bestHalfW = s.HalfWidthM;
+                        }
+                    }
+                }
+            }
+            return (bestDist, minAllowance, bestDir, bestProj, bestHalfW);
+        }
+
+        /// <summary>
+        /// Queries strictly surface-level (ZLayer == 0) road segments so ground crosswalks and bus bays
+        /// never snap to elevated viaducts or underground tunnels (P2-03).
+        /// </summary>
+        public (float MinDist, float MaxAllowedModelRadius, Vector2 NearestDir, Vector2 NearestPoint, float NearestHalfWidth) QuerySurface(Vector2 pt, float searchRadiusM = 70f)
+        {
+            var cx = (int)MathF.Floor(pt.X / CellSize);
+            var cz = (int)MathF.Floor(pt.Y / CellSize);
+            var cellSpan = Math.Clamp((int)MathF.Ceiling(Math.Max(searchRadiusM, CellSize) / CellSize), 1, 4);
+            var bestDist = float.MaxValue;
+            var minAllowance = float.MaxValue;
+            var bestDir = Vector2.UnitX;
+            var bestProj = pt;
+            var bestHalfW = 4.95f;
+
+            for (var dz = -cellSpan; dz <= cellSpan; dz++)
+            {
+                for (var dx = -cellSpan; dx <= cellSpan; dx++)
+                {
+                    if (!_grid.TryGetValue((cx + dx, cz + dz), out var list)) continue;
+                    foreach (var s in list)
+                    {
+                        if (s.ZLayer != 0) continue;
                         var ab = s.B - s.A;
                         var lsq = ab.LengthSquared();
                         if (lsq < 1e-4f) continue;

@@ -20,7 +20,11 @@ public sealed record CityGroundMetrics(
     int ParkLawnCount = 0,
     int SeawallSegmentCount = 0,
     int UrbanBlockTileCount = 0,
-    int BusBayCount = 0);
+    int BusBayCount = 0,
+    int AerialGroundQuads = 0,
+    bool HasAerialOrthophoto = false,
+    int TurnLaneArrowCount = 0,
+    int TramTrackSegments = 0);
 
 /// <summary>
 /// v0.11.0 "Photoreal Living Metropolis Ground &amp; Waterfront" Builder:
@@ -45,13 +49,14 @@ internal static class CityGroundDecalBuilder
         ("wf_gnd_plaza", 0, 0.74f),
         ("wf_gnd_parking", 0, 0.72f),
         ("wf_gnd_court", 0, 0.76f),
-        ("wf_gnd_park_lawn", 0, 0.78f),
+        ("wf_gnd_park_lawn", 0, 0.68f),
         ("wf_gnd_beach", 0, 0.78f),
         ("wf_gnd_industrial_yard", 0, 0.70f),
         ("wf_gnd_curb_slate", 1, 0.66f),
         ("wf_gnd_walkway", 1, 0.74f),
         ("wf_gnd_cycleway", 1, 0.76f),
         ("wf_gnd_bus_bay", 1, 0.78f),
+        ("wf_gnd_tram", 1, 0.74f),
         ("wf_gnd_manhole", 1, 0.72f),
         ("wf_gnd_zebra", 2, 0.84f),
     ];
@@ -72,9 +77,11 @@ internal static class CityGroundDecalBuilder
             BaseY = baseY;
         }
 
-        public Piece GetPiece(string matName)
+        public Piece GetPiece(string matNameOrPath)
         {
-            var matPath = $"/model/wf_custom/{matName}.mat";
+            var matPath = matNameOrPath.StartsWith('/')
+                ? matNameOrPath
+                : $"/model/wf_custom/{matNameOrPath}.mat";
             if (!_matToIdx.TryGetValue(matPath, out var idx))
             {
                 idx = _materials.Count;
@@ -136,7 +143,8 @@ internal static class CityGroundDecalBuilder
         Directory.CreateDirectory(dir);
         if (File.Exists(Path.Combine(dir, "wf_gnd_city_block.mat"))
             && File.Exists(Path.Combine(dir, "wf_seawall.mat"))
-            && File.Exists(Path.Combine(dir, "wf_gnd_bus_bay.mat")))
+            && File.Exists(Path.Combine(dir, "wf_gnd_bus_bay.mat"))
+            && File.Exists(Path.Combine(dir, "wf_gnd_tram.mat")))
             return;
 
         Parallel.ForEach(GroundMaterials, item =>
@@ -155,6 +163,7 @@ internal static class CityGroundDecalBuilder
         Map map,
         ProceduralBuildingGenerator.CustomAssetRegistry registry,
         TileVectorsDto tile,
+        int tileIndex,
         float offX,
         float offZ,
         LivingCityBuilder.RoadSpatialIndex roadIndex,
@@ -163,7 +172,9 @@ internal static class CityGroundDecalBuilder
         Vector2 spawnPos2D,
         Func<float, float, float>? sampleConformedSurfaceY,
         HashSet<string> outUniqueModels,
-        HashSet<string> outUniqueLookVariants)
+        HashSet<string> outUniqueLookVariants,
+        bool isLeftHandTraffic = false,
+        IReadOnlyDictionary<ulong, sbyte>? roadZLayerByUid = null)
     {
         EnsureGroundMaterialsWritten(registry);
 
@@ -206,14 +217,15 @@ internal static class CityGroundDecalBuilder
             return list[^1];
         }
 
-        void AddDrapedRibbon(Vector2 p0, Vector2 p1, float halfWidth, string matName, float yLift, float uvScaleU, float uvScaleV, bool clipRoads)
+        bool AddDrapedRibbon(Vector2 p0, Vector2 p1, float halfWidth, string matName, float yLift, float uvScaleU, float uvScaleV, bool clipRoads)
         {
             var len = Vector2.Distance(p0, p1);
-            if (len < 1.2f) return;
+            if (len < 1.2f) return false;
             var steps = Math.Clamp((int)MathF.Ceiling(len / 8.0f), 1, 24);
             var dir = (p1 - p0) / len;
             var perp = new Vector2(-dir.Y, dir.X);
             var vAccum = 0f;
+            var emittedAny = false;
 
             for (var s = 0; s < steps; s++)
             {
@@ -247,7 +259,9 @@ internal static class CityGroundDecalBuilder
                     new Vector2(0f, v0), new Vector2(uSpan, v0), new Vector2(uSpan, v1), new Vector2(0f, v1),
                     NeutralCol);
                 blk.FeatureCount++;
+                emittedAny = true;
             }
+            return emittedAny;
         }
 
         void AddDrapedPolygon(Vector2 center, List<Vector2> localPoly, string matName, float yLift, float uvScale, bool clipRoadVerts)
@@ -378,9 +392,20 @@ internal static class CityGroundDecalBuilder
             rd.Left.Railings.Models.Any(m => m.Model.ToString() is "37" or "28" or "36" or "74" or "145")
             || rd.Right.Railings.Models.Any(m => m.Model.ToString() is "13" or "37" or "28");
 
+        sbyte ResolveRoadZLayer(Road rd)
+        {
+            if (roadZLayerByUid is not null && roadZLayerByUid.TryGetValue(rd.Uid, out var z))
+                return z;
+            if (rd.Left.Railings.Models.Any(m => m.Model.ToString() is "37" or "28" or "36" or "74" or "145"))
+                return -1;
+            if (rd.Right.Railings.Models.Any(m => m.Model.ToString() is "13" or "37" or "28"))
+                return 1;
+            return 0;
+        }
+
         var tileRoads = map.MapItems.Values.OfType<Road>().Where(rd =>
         {
-            if (IsBridgeOrTunnelRoad(rd)) return false;
+            if (ResolveRoadZLayer(rd) != 0 || IsBridgeOrTunnelRoad(rd)) return false;
             var mid = (rd.Node.Position + rd.ForwardNode.Position) * 0.5f;
             return mid.X >= offX && mid.X <= offX + 4000f && mid.Z >= offZ && mid.Z <= offZ + 4000f;
         }).ToList();
@@ -622,14 +647,148 @@ internal static class CityGroundDecalBuilder
             else plazaCount++;
         }
 
-        // 4. PAINTED WHITE ZEBRA CROSSWALKS, STOP BARS, LANE ARROWS & STREET MANHOLE COVERS!
+        // 4. PAINTED WHITE ZEBRA CROSSWALKS, STOP BARS, REAL OSM TURN:LANES ARROWS & STREET MANHOLE COVERS!
         var zebraCount = 0;
         var roadMarkingCount = 0;
+        var turnLaneArrowCount = 0;
         var placedZebras = new List<Vector2>();
+
+        // Index OSM roads carrying real turn:lanes tags with heading & z-layer for directional matching (P1-07)!
+        var osmTurnLaneSegs = new List<(Vector2 A, Vector2 B, Vector2 Dir, sbyte ZLayer, bool Oneway, string[] Lanes)>();
+        foreach (var rdto in tile.Roads)
+        {
+            if (string.IsNullOrWhiteSpace(rdto.TurnLanes) || rdto.PointsXyz.Count < 2) continue;
+            var laneTokens = rdto.TurnLanes
+                .Split('|', StringSplitOptions.None)
+                .Select(t => t.Trim().ToLowerInvariant())
+                .Take(6)
+                .ToArray();
+            if (laneTokens.Length == 0) continue;
+            for (var pi = 0; pi < rdto.PointsXyz.Count - 1; pi++)
+            {
+                var pA = rdto.PointsXyz[pi];
+                var pB = rdto.PointsXyz[pi + 1];
+                if (pA.Length < 3 || pB.Length < 3) continue;
+                var a2 = new Vector2((float)pA[0] + offX, (float)pA[2] + offZ);
+                var b2 = new Vector2((float)pB[0] + offX, (float)pB[2] + offZ);
+                var delta = b2 - a2;
+                if (delta.LengthSquared() < 1.0f) continue;
+                osmTurnLaneSegs.Add((a2, b2, Vector2.Normalize(delta), rdto.ZLayer, rdto.Oneway, laneTokens));
+            }
+        }
+
+        string[]? MatchTurnLanesNear(Vector2 pt, Vector2 travelDir, sbyte roadZLayer)
+        {
+            if (osmTurnLaneSegs.Count == 0 || travelDir.LengthSquared() < 1e-4f) return null;
+            var dirNorm = Vector2.Normalize(travelDir);
+            var bestD2 = 24f * 24f;
+            string[]? best = null;
+            foreach (var (a, b, segDir, zLayer, _, lanes) in osmTurnLaneSegs)
+            {
+                // Require same grade-separation layer & compatible forward travel heading (rejects crossing streets & opposing carriageways!)
+                if (zLayer != roadZLayer) continue;
+                if (Vector2.Dot(dirNorm, segDir) < 0.65f) continue;
+                var ab = b - a;
+                var l2 = ab.LengthSquared();
+                var t = l2 > 1e-4f ? Math.Clamp(Vector2.Dot(pt - a, ab) / l2, 0f, 1f) : 0f;
+                var proj = a + ab * t;
+                var d2 = Vector2.DistanceSquared(pt, proj);
+                if (d2 < bestD2)
+                {
+                    bestD2 = d2;
+                    best = lanes;
+                }
+            }
+            return best;
+        }
+
+        static bool TryEmitThermoplasticArrow(
+            Piece ap, Func<Vector2, Vector3> toLocal,
+            Vector2 center, Vector2 fwd, Vector2 right,
+            string laneSpec)
+        {
+            if (string.IsNullOrWhiteSpace(laneSpec)) return false;
+            var hasLeft = false;
+            var hasRight = false;
+            var hasThrough = false;
+            foreach (var rawPart in laneSpec.Split(';', StringSplitOptions.RemoveEmptyEntries))
+            {
+                switch (rawPart.Trim().ToLowerInvariant())
+                {
+                    case "through":
+                        hasThrough = true;
+                        break;
+                    case "left":
+                    case "slight_left":
+                    case "sharp_left":
+                    case "merge_to_left":
+                        hasLeft = true;
+                        break;
+                    case "right":
+                    case "slight_right":
+                    case "sharp_right":
+                    case "merge_to_right":
+                        hasRight = true;
+                        break;
+                    // Explicitly skip "none", "reverse", empty, and unsupported lane tokens (P2-02)!
+                    default:
+                        break;
+                }
+            }
+            if (!hasLeft && !hasRight && !hasThrough) return false;
+
+            // Base vertical shaft
+            var s0 = center - fwd * 1.80f - right * 0.15f;
+            var s1 = center - fwd * 1.80f + right * 0.15f;
+            var s2 = center + fwd * (hasThrough ? 0.40f : 0.10f) + right * 0.15f;
+            var s3 = center + fwd * (hasThrough ? 0.40f : 0.10f) - right * 0.15f;
+            ProceduralBuildingGenerator.AddQuadCw(ap, toLocal(s0), toLocal(s1), toLocal(s2), toLocal(s3), Vector3.UnitY,
+                new(0, 0), new(1, 0), new(1, 1), new(0, 1), NeutralCol);
+
+            if (hasThrough)
+            {
+                var hL = center + fwd * 0.30f - right * 0.54f;
+                var hR = center + fwd * 0.30f + right * 0.54f;
+                var hTip = center + fwd * 1.85f;
+                ProceduralBuildingGenerator.AddTriCw(ap, toLocal(hL), toLocal(hR), toLocal(hTip), Vector3.UnitY,
+                    new(0, 0), new(1, 0), new(0.5f, 1), NeutralCol);
+            }
+            if (hasLeft)
+            {
+                var b0 = center - fwd * 0.25f - right * 0.12f;
+                var b1 = center + fwd * 0.08f - right * 0.12f;
+                var b2 = center + fwd * 0.08f - right * 0.85f;
+                var b3 = center - fwd * 0.25f - right * 0.85f;
+                ProceduralBuildingGenerator.AddQuadCw(ap, toLocal(b0), toLocal(b1), toLocal(b2), toLocal(b3), Vector3.UnitY,
+                    new(0, 0), new(1, 0), new(1, 1), new(0, 1), NeutralCol);
+                var tA = center + fwd * 0.36f - right * 0.78f;
+                var tB = center - fwd * 0.52f - right * 0.78f;
+                var tTip = center - fwd * 0.08f - right * 1.52f;
+                ProceduralBuildingGenerator.AddTriCw(ap, toLocal(tA), toLocal(tB), toLocal(tTip), Vector3.UnitY,
+                    new(0, 0), new(1, 0), new(0.5f, 1), NeutralCol);
+            }
+            if (hasRight)
+            {
+                var b0 = center - fwd * 0.25f + right * 0.12f;
+                var b1 = center + fwd * 0.08f + right * 0.12f;
+                var b2 = center + fwd * 0.08f + right * 0.85f;
+                var b3 = center - fwd * 0.25f + right * 0.85f;
+                ProceduralBuildingGenerator.AddQuadCw(ap, toLocal(b0), toLocal(b1), toLocal(b2), toLocal(b3), Vector3.UnitY,
+                    new(0, 0), new(1, 0), new(1, 1), new(0, 1), NeutralCol);
+                var tA = center - fwd * 0.52f + right * 0.78f;
+                var tB = center + fwd * 0.36f + right * 0.78f;
+                var tTip = center - fwd * 0.08f + right * 1.52f;
+                ProceduralBuildingGenerator.AddTriCw(ap, toLocal(tA), toLocal(tB), toLocal(tTip), Vector3.UnitY,
+                    new(0, 0), new(1, 0), new(0.5f, 1), NeutralCol);
+            }
+            return true;
+        }
 
         void EmitStopBarAndArrow(Road rd, bool atStart, float segLen, float roadHalfW)
         {
             if (segLen < 16f) return;
+            var roadZLayer = ResolveRoadZLayer(rd);
+            if (roadZLayer != 0) return;
             // Approach direction points TOWARD the junction node
             var stopDist = MathF.Min(7.6f, segLen * 0.38f);
             var stopT = atStart ? (stopDist / segLen) : (1f - stopDist / segLen);
@@ -654,7 +813,7 @@ internal static class CityGroundDecalBuilder
                 new(0, 0), new(1, 0), new(1, 1), new(0, 1), NeutralCol);
             roadMarkingCount++;
 
-            // Painted white lane direction arrows 4.5m behind the stop bar in BOTH lanes!
+            // Painted white per-lane directional arrows (using real OSM turn:lanes when present!) 4.5m behind stop bar!
             if (segLen >= 22f)
             {
                 var arrDist = MathF.Min(12.2f, segLen * 0.55f);
@@ -664,27 +823,46 @@ internal static class CityGroundDecalBuilder
                 if (IsInsideTile(aPt2) && !IsWater(aPt2) && aRawDir.LengthSquared() > 1e-4f)
                 {
                     var aDir = Vector2.Normalize(atStart ? -aRawDir : aRawDir);
-                    var aPerp = new Vector2(-aDir.Y, aDir.X);
-                    var aBlk = GetBlock(aPt2, 12);
+                    // Right-hand side of travel direction: Cross(aDir, Up) = (-aDir.Y, aDir.X) in XZ
+                    var aRight = new Vector2(-aDir.Y, aDir.X);
+                    var aBlk = GetBlock(aPt2, 36);
                     var ap = aBlk.GetPiece("wf_gnd_zebra");
                     var ay = aPos3.Y - aBlk.BaseY + 0.068f;
                     Vector3 AL(Vector2 wp) => new(wp.X - aBlk.Anchor2D.X, ay, wp.Y - aBlk.Anchor2D.Y);
-                    var laneOff = Math.Clamp(roadHalfW * 0.48f, 1.75f, 3.2f);
-                    var ac = aPt2 + aPerp * laneOff;
-                    // Pure vector thermoplastic arrow geometry (zero dark rectangular backdrop!)
-                    var s0 = ac - aDir * 1.85f - aPerp * 0.16f;
-                    var s1 = ac - aDir * 1.85f + aPerp * 0.16f;
-                    var s2 = ac + aDir * 0.35f + aPerp * 0.16f;
-                    var s3 = ac + aDir * 0.35f - aPerp * 0.16f;
-                    ProceduralBuildingGenerator.AddQuadCw(ap, AL(s0), AL(s1), AL(s2), AL(s3), Vector3.UnitY,
-                        new(0, 0), new(1, 0), new(1, 1), new(0, 1), NeutralCol);
-                    var hL = ac + aDir * 0.25f - aPerp * 0.56f;
-                    var hR = ac + aDir * 0.25f + aPerp * 0.56f;
-                    var hTip = ac + aDir * 1.85f;
-                    ProceduralBuildingGenerator.AddTriCw(ap, AL(hL), AL(hR), AL(hTip), Vector3.UnitY,
-                        new(0, 0), new(1, 0), new(0.5f, 1), NeutralCol);
-                    aBlk.FeatureCount++;
-                    roadMarkingCount++;
+
+                    var matchedLanes = MatchTurnLanesNear(aPt2, aDir, roadZLayer);
+                    var travelSideSign = isLeftHandTraffic ? -1f : 1f;
+                    if (matchedLanes is { Length: >= 2 } && roadHalfW >= 5.2f)
+                    {
+                        var maxLanes = roadHalfW >= 6.5f ? 4 : 3;
+                        var lanesToDraw = Math.Min(matchedLanes.Length, maxLanes);
+                        var bandHalf = Math.Clamp(roadHalfW * 0.42f, 2.0f, 4.4f);
+                        var bandCenter = aPt2 + aRight * (travelSideSign * Math.Clamp(roadHalfW * 0.46f, 1.8f, 3.8f));
+                        var emittedAny = false;
+                        for (var li = 0; li < lanesToDraw; li++)
+                        {
+                            var frac = lanesToDraw == 1 ? 0f : ((li / (float)(lanesToDraw - 1)) * 2f - 1f);
+                            var lc = bandCenter + aRight * (frac * bandHalf * 0.48f);
+                            if (TryEmitThermoplasticArrow(ap, AL, lc, aDir, aRight, matchedLanes[li]))
+                            {
+                                turnLaneArrowCount++;
+                                roadMarkingCount++;
+                                emittedAny = true;
+                            }
+                        }
+                        if (emittedAny) aBlk.FeatureCount++;
+                    }
+                    else
+                    {
+                        var laneOff = travelSideSign * Math.Clamp(roadHalfW * 0.48f, 1.75f, 3.2f);
+                        var spec = matchedLanes is { Length: >= 1 } ? matchedLanes[0] : "through";
+                        if (TryEmitThermoplasticArrow(ap, AL, aPt2 + aRight * laneOff, aDir, aRight, spec))
+                        {
+                            if (matchedLanes is not null) turnLaneArrowCount++;
+                            roadMarkingCount++;
+                            aBlk.FeatureCount++;
+                        }
+                    }
                 }
             }
             blk.FeatureCount++;
@@ -738,7 +916,7 @@ internal static class CityGroundDecalBuilder
                 foreach (var item in new[] { n.ForwardItem, n.BackwardItem })
                 {
                     if (item is not Road rd) continue;
-                    if (IsBridgeOrTunnelRoad(rd)) continue;
+                    if (ResolveRoadZLayer(rd) != 0 || IsBridgeOrTunnelRoad(rd)) continue;
                     var len = Vector2.Distance(
                         new Vector2(rd.Node.Position.X, rd.Node.Position.Z),
                         new Vector2(rd.ForwardNode.Position.X, rd.ForwardNode.Position.Z));
@@ -750,6 +928,67 @@ internal static class CityGroundDecalBuilder
                     var rhw = ScsMapBuilder.GetRoadHalfWidthM(rd.RoadType.ToString());
                     EmitZebraAtRoadPose(pos3, dir2, rhw);
                     EmitStopBarAndArrow(rd, atStart, len, rhw);
+                }
+            }
+        }
+
+        // 4a-ii. Paint authentic OSM turn:lanes arrows directly on arterial road segments carrying real tags!
+        if (osmTurnLaneSegs.Count > 0)
+        {
+            var placedTurnArrowPts = new List<Vector2>();
+            var travelSideSign = isLeftHandTraffic ? -1f : 1f;
+            foreach (var rd in tileRoads)
+            {
+                if (turnLaneArrowCount >= 120) break;
+                var roadZLayer = ResolveRoadZLayer(rd);
+                if (roadZLayer != 0 || IsBridgeOrTunnelRoad(rd)) continue;
+                var segLen = Vector2.Distance(
+                    new Vector2(rd.Node.Position.X, rd.Node.Position.Z),
+                    new Vector2(rd.ForwardNode.Position.X, rd.ForwardNode.Position.Z));
+                if (segLen < 20f) continue;
+                var (aPos3, aRawDir, _) = ScsMapBuilder.EvaluateRoadSpline(rd, 0.5f);
+                var aPt2 = new Vector2(aPos3.X, aPos3.Z);
+                if (!IsInsideTile(aPt2) || IsWater(aPt2) || aRawDir.LengthSquared() < 1e-4f) continue;
+                if (placedTurnArrowPts.Any(p => Vector2.DistanceSquared(p, aPt2) < 42f * 42f)) continue;
+                var aDir = Vector2.Normalize(aRawDir);
+                var matchedLanes = MatchTurnLanesNear(aPt2, aDir, roadZLayer);
+                if (matchedLanes is null || matchedLanes.Length == 0) continue;
+
+                var aRight = new Vector2(-aDir.Y, aDir.X);
+                var rhw = ScsMapBuilder.GetRoadHalfWidthM(rd.RoadType.ToString());
+                var aBlk = GetBlock(aPt2, 36);
+                var ap = aBlk.GetPiece("wf_gnd_zebra");
+                var ay = aPos3.Y - aBlk.BaseY + 0.068f;
+                Vector3 AL(Vector2 wp) => new(wp.X - aBlk.Anchor2D.X, ay, wp.Y - aBlk.Anchor2D.Y);
+                var emittedAny = false;
+                if (matchedLanes.Length >= 2 && rhw >= 4.4f)
+                {
+                    var maxLanes = rhw >= 6.5f ? 4 : 3;
+                    var lanesToDraw = Math.Min(matchedLanes.Length, maxLanes);
+                    var bandHalf = Math.Clamp(rhw * 0.42f, 1.8f, 4.4f);
+                    var bandCenter = aPt2 + aRight * (travelSideSign * Math.Clamp(rhw * 0.44f, 1.6f, 3.8f));
+                    for (var li = 0; li < lanesToDraw; li++)
+                    {
+                        var frac = lanesToDraw == 1 ? 0f : ((li / (float)(lanesToDraw - 1)) * 2f - 1f);
+                        var lc = bandCenter + aRight * (frac * bandHalf * 0.48f);
+                        if (TryEmitThermoplasticArrow(ap, AL, lc, aDir, aRight, matchedLanes[li]))
+                        {
+                            turnLaneArrowCount++;
+                            roadMarkingCount++;
+                            emittedAny = true;
+                        }
+                    }
+                }
+                else if (TryEmitThermoplasticArrow(ap, AL, aPt2 + aRight * (travelSideSign * Math.Clamp(rhw * 0.48f, 1.75f, 3.2f)), aDir, aRight, matchedLanes[0]))
+                {
+                    turnLaneArrowCount++;
+                    roadMarkingCount++;
+                    emittedAny = true;
+                }
+                if (emittedAny)
+                {
+                    aBlk.FeatureCount++;
+                    placedTurnArrowPts.Add(aPt2);
                 }
             }
         }
@@ -795,14 +1034,14 @@ internal static class CityGroundDecalBuilder
             roadMarkingCount++;
         }
 
-        // 4b. Paint zebra crosswalks at every explicit OSM highway=crossing node (snapped to exact road Y!)
+        // 4b. Paint zebra crosswalks at every explicit OSM highway=crossing node (strictly surface roads ZLayer == 0 — P2-03!)
         foreach (var cw in tile.Props.Where(p => p.Kind == "crosswalk").Take(240))
         {
             var pt = new Vector2((float)cw.X + offX, (float)cw.Z + offZ);
             if (!IsInsideTile(pt) || IsWater(pt)) continue;
             if (placedZebras.Any(z => Vector2.DistanceSquared(z, pt) < 22f * 22f)) continue;
 
-            var (rDist, _, roadDir, roadProj, roadHalfW) = roadIndex.Query(pt, 35f);
+            var (rDist, _, roadDir, roadProj, roadHalfW) = roadIndex.QuerySurface(pt, 35f);
             if (rDist > 16f || roadDir.LengthSquared() < 0.25f) continue;
 
             // Sample exact 3D road elevation if matching road exists, else fallback to conformed terrain
@@ -849,19 +1088,34 @@ internal static class CityGroundDecalBuilder
             roadMarkingCount++;
         }
 
-        // Real OSM bus_stop props snap directly to the adjacent urban road curb
+        // Real OSM bus_stop props snap strictly to adjacent surface-level (ZLayer == 0) road curbs (P2-03!)
         foreach (var pr in tile.Props.Where(p => p.Kind == "bus_stop"))
         {
             if (busBayCount >= 45) break;
             var rawPt = new Vector2((float)pr.X + offX, (float)pr.Z + offZ);
             if (!IsInsideTile(rawPt) || IsWater(rawPt)) continue;
-            var (rDist, _, rDir, rProj, rHalfW) = roadIndex.Query(rawPt, 24f);
+            var (rDist, _, rDir, rProj, rHalfW) = roadIndex.QuerySurface(rawPt, 24f);
             if (rDist > 18f || rDir.LengthSquared() < 0.25f) continue;
             if (NearAnyPrefabNode(rProj, 16f)) continue;
             var d = Vector2.Normalize(rDir);
             var perp = new Vector2(-d.Y, d.X);
             var side = Vector2.Dot(rawPt - rProj, perp) >= 0f ? 1f : -1f;
             var exactY = SampleY(rProj.X, rProj.Y);
+            foreach (var rd in tileRoads)
+            {
+                var a2 = new Vector2(rd.Node.Position.X, rd.Node.Position.Z);
+                var b2 = new Vector2(rd.ForwardNode.Position.X, rd.ForwardNode.Position.Z);
+                var ab = b2 - a2;
+                var l2 = ab.LengthSquared();
+                if (l2 < 4f) continue;
+                var t = Math.Clamp(Vector2.Dot(rProj - a2, ab) / l2, 0f, 1f);
+                var proj = a2 + ab * t;
+                if (Vector2.DistanceSquared(proj, rProj) < 4.0f)
+                {
+                    exactY = ScsMapBuilder.EvaluateRoadSpline(rd, t).Pos.Y;
+                    break;
+                }
+            }
             EmitBusBayAt(new Vector3(rProj.X, exactY, rProj.Y), d, rHalfW, side);
         }
 
@@ -978,6 +1232,165 @@ internal static class CityGroundDecalBuilder
             }
         }
 
+        // 4f. v0.18.0 EMBEDDED URBAN TRAM / STREETCAR TRACKS (surface-level ZLayer == 0 only, Collision = false! P2-05)
+        var tramTrackSegs = 0;
+        if (tile.Rails is { Count: > 0 })
+        {
+            foreach (var tr in tile.Rails.Where(r => r.IsTram && r.ZLayer == 0 && r.PointsXyz is { Count: >= 2 }).Take(400))
+            {
+                if (tramTrackSegs >= 1200) break;
+                for (var pi = 0; pi < tr.PointsXyz.Count - 1 && tramTrackSegs < 1200; pi++)
+                {
+                    var p0 = tr.PointsXyz[pi];
+                    var p1 = tr.PointsXyz[pi + 1];
+                    if (p0.Length < 3 || p1.Length < 3) continue;
+                    var a = new Vector2((float)p0[0] + offX, (float)p0[2] + offZ);
+                    var b = new Vector2((float)p1[0] + offX, (float)p1[2] + offZ);
+                    // Trams often run right down city avenues, so clipRoads = false and sit flush at yLift = 0.064m!
+                    if (AddDrapedRibbon(a, b, halfWidth: 1.15f, "wf_gnd_tram", yLift: 0.064f, uvScaleU: 2.3f, uvScaleV: 4.0f, clipRoads: false))
+                    {
+                        tramTrackSegs++;
+                    }
+                }
+            }
+        }
+
+        // 4g. v0.18.0 REAL OPEN-DATA SENTINEL-2 AERIAL ORTHOPHOTO GROUND BLANKET!
+        //     Drapes real satellite ground colors across open terrain, suburbs, farms, hills, plazas & courtyards
+        //     (strictly clearing roads, water & prefab yards, sitting BELOW urban paving/sidewalks/crosswalks!).
+        var aerialQuads = 0;
+        var hasAerial = false;
+        if (tile.Aerial is { HasRealAerial: true } aerial)
+        {
+            var aerialTexBase = $"wf_aerial_t{tileIndex}";
+            var aerialMatPath = $"{registry.PartModelUrlPrefix}/{aerialTexBase}.mat";
+
+            const float cellM = 32f;
+            const int cellsPerAxis = 125; // 125 * 32 = 4000m exact tile span!
+            const float blockSpanM = 500f;
+            var aerialBlocks = new Dictionary<(int Bx, int Bz), GroundBlockAcc>();
+
+            bool SampleAerialCellHasLivePixels(float lx, float lz)
+            {
+                var px = Math.Clamp((int)MathF.Round((lx / 4000f) * (aerial.Width - 1)), 0, aerial.Width - 1);
+                var pz = Math.Clamp((int)MathF.Round((lz / 4000f) * (aerial.Height - 1)), 0, aerial.Height - 1);
+                return aerial.Rgba[(pz * aerial.Width + px) * 4 + 3] >= 128;
+            }
+
+            static bool RectIntersectsCircle(float minX, float minZ, float maxX, float maxZ, Vector2 center, float radius)
+            {
+                var cx = Math.Clamp(center.X, minX, maxX);
+                var cz = Math.Clamp(center.Y, minZ, maxZ);
+                var dx = center.X - cx;
+                var dz = center.Y - cz;
+                return dx * dx + dz * dz < radius * radius;
+            }
+
+            for (var gz = 0; gz < cellsPerAxis; gz++)
+            {
+                var lz0 = gz * cellM;
+                var lz1 = lz0 + cellM;
+                var wz0 = offZ + lz0;
+                var wz1 = offZ + lz1;
+                var v0 = Math.Clamp(lz0 / 4000f, 0.002f, 0.998f);
+                var v1 = Math.Clamp(lz1 / 4000f, 0.002f, 0.998f);
+
+                for (var gx = 0; gx < cellsPerAxis; gx++)
+                {
+                    var lx0 = gx * cellM;
+                    var lx1 = lx0 + cellM;
+                    var wx0 = offX + lx0;
+                    var wx1 = offX + lx1;
+                    var mid = new Vector2((wx0 + wx1) * 0.5f, (wz0 + wz1) * 0.5f);
+                    if (!IsInsideTile(mid) || IsWater(mid)) continue;
+                    // Skip cells lacking live satellite alpha so partial imagery never renders gray patches (P1-05)
+                    if (!SampleAerialCellHasLivePixels((lx0 + lx1) * 0.5f, (lz0 + lz1) * 0.5f)) continue;
+                    if (IsWater(new Vector2(wx0, wz0)) || IsWater(new Vector2(wx1, wz0))
+                        || IsWater(new Vector2(wx1, wz1)) || IsWater(new Vector2(wx0, wz1)))
+                        continue;
+                    if (reservedZones.Any(z => RectIntersectsCircle(wx0, wz0, wx1, wz1, z.Center, z.Radius + 2.0f)))
+                        continue;
+                    if (roadIndex.IntersectsRect(wx0, wz0, wx1, wz1, 1.4f))
+                        continue;
+
+                    var abx = (int)MathF.Floor(lx0 / blockSpanM);
+                    var abz = (int)MathF.Floor(lz0 / blockSpanM);
+                    if (!aerialBlocks.TryGetValue((abx, abz), out var ablk))
+                    {
+                        var anchor = new Vector2(offX + (abx + 0.5f) * blockSpanM, offZ + (abz + 0.5f) * blockSpanM);
+                        if (Vector2.Distance(anchor, spawnPos2D) < 16f)
+                            anchor += new Vector2(22f, 0f);
+                        ablk = new GroundBlockAcc(anchor, SampleY(anchor.X, anchor.Y));
+                        aerialBlocks[(abx, abz)] = ablk;
+                    }
+
+                    var y00 = SampleY(wx0, wz0);
+                    var y10 = SampleY(wx1, wz0);
+                    var y11 = SampleY(wx1, wz1);
+                    var y01 = SampleY(wx0, wz1);
+                    var yMid = SampleY(mid.X, mid.Y);
+                    var avgY = (y00 + y10 + y11 + y01) * 0.25f;
+                    // Adaptive convexity lift prevents hilltop terrain triangles from poking through the 32m aerial cell
+                    var lift = 0.032f + Math.Clamp(yMid - avgY, 0f, 0.14f);
+
+                    var u0 = Math.Clamp(lx0 / 4000f, 0.002f, 0.998f);
+                    var u1 = Math.Clamp(lx1 / 4000f, 0.002f, 0.998f);
+                    var apc = ablk.GetPiece(aerialMatPath);
+                    Vector3 ALoc(float wx, float wz, float wy) =>
+                        new(wx - ablk.Anchor2D.X, wy - ablk.BaseY + lift, wz - ablk.Anchor2D.Y);
+
+                    ProceduralBuildingGenerator.AddQuadCw(apc,
+                        ALoc(wx0, wz0, y00), ALoc(wx1, wz0, y10), ALoc(wx1, wz1, y11), ALoc(wx0, wz1, y01),
+                        Vector3.UnitY,
+                        new(u0, v0), new(u1, v0), new(u1, v1), new(u0, v1),
+                        NeutralCol);
+                    ablk.FeatureCount++;
+                    aerialQuads++;
+                }
+            }
+
+            if (aerialQuads > 0)
+            {
+                var registeredAerialBlocks = 0;
+                foreach (var kv in aerialBlocks.OrderBy(k => k.Key.Bz).ThenBy(k => k.Key.Bx))
+                {
+                    var ablk = kv.Value;
+                    if (ablk.FeatureCount == 0) continue;
+                    var pmd = ablk.Build();
+                    if (pmd is null) continue;
+                    var token = registry.RegisterModel("wfa", pmd);
+                    if (string.IsNullOrWhiteSpace(token)) continue;
+                    var md = ScsModel.Add(map, new Vector3(ablk.Anchor2D.X, ablk.BaseY, ablk.Anchor2D.Y), new Token(token), "default", "default");
+                    md.Node.Rotation = Quaternion.Identity;
+                    md.Collision = false;
+                    md.ViewDistance = 1500;
+                    outUniqueModels.Add(token);
+                    outUniqueLookVariants.Add($"{token}|default|default");
+                    registeredAerialBlocks++;
+                }
+                if (registeredAerialBlocks > 0)
+                {
+                    var upsampled = UpsampleAerialRgbaTo512(aerial, tile.Landcover);
+                    ProceduralBuildingGenerator.WriteDxt1DdsAndTobjAndMat(
+                        registry.PartModelDir,
+                        aerialTexBase,
+                        upsampled,
+                        512,
+                        512,
+                        shininess: 8f,
+                        spec: 0.04f,
+                        urlPrefix: registry.PartModelUrlPrefix,
+                        diffuse: 0.80f,
+                        clampEdge: true);
+                    hasAerial = true;
+                }
+                else
+                {
+                    aerialQuads = 0;
+                }
+            }
+        }
+
         // 5. Serialize all non-empty ground decal & waterfront seawall blocks as Collision = false wfg0001..wfg9999 models!
         var blockModels = 0;
         foreach (var kv in blocks.OrderBy(k => k.Key.Bz).ThenBy(k => k.Key.Bx))
@@ -1011,7 +1424,79 @@ internal static class CityGroundDecalBuilder
             ParkLawnCount: parkLawnCount,
             SeawallSegmentCount: seawallCount,
             UrbanBlockTileCount: urbanBlockTileCount,
-            BusBayCount: busBayCount);
+            BusBayCount: busBayCount,
+            AerialGroundQuads: aerialQuads,
+            HasAerialOrthophoto: hasAerial,
+            TurnLaneArrowCount: turnLaneArrowCount,
+            TramTrackSegments: tramTrackSegs);
+    }
+
+    private static byte[] UpsampleAerialRgbaTo512(AerialGridDto aerial, LandcoverGridDto? landcover)
+    {
+        const int OutW = 512, OutH = 512;
+        var outBuf = new byte[OutW * OutH * 4];
+        var sw = aerial.Width;
+        var sh = aerial.Height;
+        var src = aerial.Rgba;
+        for (var y = 0; y < OutH; y++)
+        {
+            var fy = (y / (float)(OutH - 1)) * (sh - 1);
+            var y0 = Math.Clamp((int)MathF.Floor(fy), 0, sh - 1);
+            var y1 = Math.Min(y0 + 1, sh - 1);
+            var ty = fy - y0;
+            for (var x = 0; x < OutW; x++)
+            {
+                var fx = (x / (float)(OutW - 1)) * (sw - 1);
+                var x0 = Math.Clamp((int)MathF.Floor(fx), 0, sw - 1);
+                var x1 = Math.Min(x0 + 1, sw - 1);
+                var tx = fx - x0;
+
+                var i00 = (y0 * sw + x0) * 4;
+                var i10 = (y0 * sw + x1) * 4;
+                var i01 = (y1 * sw + x0) * 4;
+                var i11 = (y1 * sw + x1) * 4;
+                var o = (y * OutW + x) * 4;
+
+                // Alpha-weighted bilinear interpolation so unavailable alpha=0 pixels NEVER bleed gray (P1-05)!
+                var w00 = src[i00 + 3] >= 128 ? (1f - tx) * (1f - ty) : 0f;
+                var w10 = src[i10 + 3] >= 128 ? tx * (1f - ty) : 0f;
+                var w01 = src[i01 + 3] >= 128 ? (1f - tx) * ty : 0f;
+                var w11 = src[i11 + 3] >= 128 ? tx * ty : 0f;
+                var wSum = w00 + w10 + w01 + w11;
+
+                // Subtle 3-pixel micro-grain so 10m satellite pixels feel crisp & natural up close in ETS2
+                var grain = (((x * 37 + y * 83) ^ ((x >> 2) * 19)) & 7) - 3;
+                if (wSum > 1e-4f)
+                {
+                    for (var ch = 0; ch < 3; ch++)
+                    {
+                        var blend = (src[i00 + ch] * w00 + src[i10 + ch] * w10 + src[i01 + ch] * w01 + src[i11 + ch] * w11) / wSum;
+                        var v = blend * 0.90f + grain;
+                        outBuf[o + ch] = (byte)Math.Clamp((int)MathF.Round(v), 12, 232);
+                    }
+                }
+                else
+                {
+                    // Fill border/unavailable texels from canonical IR landcover codes (P2-03: 1=Grass, 2=Forest, 3=Farmland, 4=Urban, 5=Water, 6=Alpine)!
+                    var lcCode = landcover?.Sample((x / (float)(OutW - 1)) * 4000f, (y / (float)(OutH - 1)) * 4000f, 4000f) ?? 1;
+                    var (fr, fg, fb) = lcCode switch
+                    {
+                        1 => (86, 108, 72),   // grass/open
+                        2 => (56, 84, 52),    // forest
+                        3 => (116, 128, 82),  // farmland
+                        4 => (108, 108, 104), // urban
+                        5 => (46, 76, 102),   // water
+                        6 => (126, 124, 122), // alpine rock
+                        _ => (86, 108, 72),   // default grass/open
+                    };
+                    outBuf[o] = (byte)Math.Clamp(fr + grain, 12, 232);
+                    outBuf[o + 1] = (byte)Math.Clamp(fg + grain, 12, 232);
+                    outBuf[o + 2] = (byte)Math.Clamp(fb + grain, 12, 232);
+                }
+                outBuf[o + 3] = 255;
+            }
+        }
+        return outBuf;
     }
 
     private static byte[] PaintGroundTexture512(string name)
@@ -1067,6 +1552,27 @@ internal static class CityGroundDecalBuilder
                     var cross = (y < 24 || y >= H - 24);
                     if (edge || cross) { r = 216; g = 166; b = 46; }
                     else { r = 98 + grain / 2; g = 78 + grain / 2; b = 52 + grain / 2; }
+                }
+                else if (name == "wf_gnd_tram")
+                {
+                    // Embedded urban streetcar track bed: granite cobble setts with twin gleaming steel groove rails!
+                    var inLeftRail = x >= 112 && x <= 136;
+                    var inRightRail = x >= W - 136 && x <= W - 112;
+                    var inGroove = (x >= 136 && x <= 148) || (x >= W - 148 && x <= W - 136);
+                    if (inLeftRail || inRightRail)
+                    {
+                        var sheen = Math.Abs((inLeftRail ? x - 124 : x - (W - 124))) < 5 ? 36 : 0;
+                        r = 148 + sheen + grain / 2; g = 152 + sheen + grain / 2; b = 158 + sheen + grain / 2;
+                    }
+                    else if (inGroove) { r = 34; g = 36; b = 40; }
+                    else
+                    {
+                        var row = y / 32;
+                        var off = (row % 2) * 24;
+                        var seam = (y % 32 < 3) || ((x + off) % 48 < 3);
+                        var v = (seam ? 58 : 88) + grain / 2 + blotch / 2;
+                        r = v; g = v + 1; b = v + 3;
+                    }
                 }
                 else if (name == "wf_seawall")
                 {
@@ -1136,11 +1642,11 @@ internal static class CityGroundDecalBuilder
                 }
                 else if (name == "wf_gnd_park_lawn")
                 {
-                    // Lush manicured urban park lawn with subtle turf mowing stripes & clover/grass grain
-                    var stripe = ((x / 64) % 2 == 0) ? 8 : -6;
-                    r = 66 + stripe / 2 + grain / 2 + blotch / 2;
-                    g = 114 + stripe + grain / 2 + blotch / 2;
-                    b = 56 + stripe / 3 + grain / 2;
+                    // Natural European/Manhattan manicured park turf with subtle mowing stripes (zero neon glare under ETS2 sun!)
+                    var stripe = ((x / 64) % 2 == 0) ? 5 : -4;
+                    r = 58 + stripe / 2 + grain / 2 + blotch / 2;
+                    g = 86 + stripe + grain / 2 + blotch / 2;
+                    b = 48 + stripe / 3 + grain / 2;
                 }
                 else if (name == "wf_gnd_court")
                 {

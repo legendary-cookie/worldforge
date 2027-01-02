@@ -3984,6 +3984,342 @@ public class ExporterScsTests(ITestOutputHelper output)
         }
     }
 
+    [Fact]
+    public void RealEts2_V0180_AerialOrthophoto_StorefrontFascia_NamedGantries_TurnLanes_TramTracks_AndGradeHardening()
+    {
+        var probe = GameProbe.Probe(null, "ets2");
+        if (!probe.Found) return;
+
+        var tmp = Path.Combine(Path.GetTempPath(), "wf_scs_v0180_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tmp);
+        try
+        {
+            const int rw = 32, rh = 32;
+            var elev = new float[rw * rh];
+            var lc = new byte[rw * rh];
+            var env = new byte[rw * rh * 4];
+            for (var y = 0; y < rh; y++)
+            {
+                for (var x = 0; x < rw; x++)
+                {
+                    var idx = y * rw + x;
+                    elev[idx] = 10f;
+                    lc[idx] = (x > 8 && x < 24 && y > 8 && y < 24) ? (byte)4 : (byte)1;
+                    env[idx * 4] = (byte)(70 + x * 3);
+                    env[idx * 4 + 1] = (byte)(100 + y * 2);
+                    env[idx * 4 + 2] = 68;
+                    env[idx * 4 + 3] = 255;
+                }
+            }
+
+            var manifest = new ManifestDto(
+                SchemaVersion: "1.0.0",
+                OriginLat: 52.52,
+                OriginLon: 13.405,
+                Scale: "OneToOne",
+                Preset: "Balanced",
+                TileSizeM: 4000.0,
+                Tiles: ["t+0000+0000"],
+                Attribution:
+                [
+                    new AttributionDto("OpenStreetMap", "ODbL", false),
+                    new AttributionDto("EOX Sentinel-2 Cloudless 2024 (ESA Copernicus)", "CC-BY 4.0", false),
+                ]);
+
+            var roads = new List<RoadDto>
+            {
+                new(101, "motorway", 4, 14.0f,
+                    [[400, 10, 2000], [900, 10, 2000], [1400, 10, 2000], [2000, 10, 2000], [2600, 10, 2000], [2700, 36, 2000], [3200, 10, 2000], [3600, 10, 2000]],
+                    Name: "Stadtautobahn", RouteRef: "A100", Destination: "Berlin Mitte", TurnLanes: "left|through|through;right"),
+                new(102, "primary", 4, 14.0f,
+                    [[2000, 10, 400], [2000, 10, 1200], [2000, 10, 2000], [2000, 10, 2800], [2000, 10, 3600]],
+                    Name: "Friedrichstrasse", RouteRef: "B96", Destination: "Potsdamer Platz", TurnLanes: "left|through;right"),
+                new(103, "secondary", 2, 8.0f,
+                    [[2000, 10, 2800], [2350, 10, 2800], [2700, 10, 2800], [3050, 10, 2800]],
+                    Name: "Leipziger Strasse"),
+            };
+
+            var rails = new List<RailDto>
+            {
+                new(501, true, 0, [[1700, 10, 2000], [2000, 10, 2000], [2300, 10, 2000]], IsTram: true),
+            };
+
+            var buildings = new List<BuildingDto>();
+            for (var i = 0; i < 16; i++)
+            {
+                var bx = 1750 + i * 34;
+                var bz = 1955;
+                buildings.Add(new BuildingDto(
+                    (ulong)(2000 + i),
+                    18f,
+                    [[bx - 11, bz - 10], [bx + 11, bz - 10], [bx + 11, bz + 10], [bx - 11, bz + 10]],
+                    UseKind: i % 2 == 0 ? "shop" : "commercial",
+                    GroundY: 10f,
+                    Landmark: false,
+                    RoofShape: "flat",
+                    RoofColor: "wall:#d8c8b0|roof:#484848",
+                    Material: "stone",
+                    Floors: 5,
+                    MinHeightM: 0f,
+                    Name: i == 0 ? "Blue Bottle Cafe" : (i == 1 ? "REWE City" : $"Mitte Haus {i}"),
+                    Address: $"{10 + i} Friedrichstrasse"));
+            }
+
+            var props = new List<PropDto>
+            {
+                new(7001, "shop_sign", 1750.0, 10.0, 1955.0, 0f, "Blue Bottle Cafe|cafe"),
+                new(7002, "shop_sign", 1784.0, 10.0, 1955.0, 0f, "REWE City|market"),
+                new(7003, "shop_sign", 1818.0, 10.0, 1955.0, 0f, "Apotheke Mitte|pharmacy"),
+            };
+
+            var ds = new IrDataset(manifest,
+            [
+                new TileVectorsDto(
+                    "t+0000+0000",
+                    roads,
+                    buildings,
+                    props,
+                    EconomyAdmin:
+                    [
+                        new EconomyAdminDto(1, "city", "Berlin", 2000.0, 2000.0),
+                        new EconomyAdminDto(2, "city", "Mitte", 2550.0, 2400.0),
+                    ],
+                    Elevation: new ElevationGridDto(rw, rh, elev),
+                    Junctions: [new JunctionDto(1, "FourWay", 2000.0, 10.0, 2000.0, [0.0, Math.PI / 2, Math.PI, -Math.PI / 2])],
+                    Water: [],
+                    Landcover: new LandcoverGridDto(rw, rh, lc),
+                    Rails: rails,
+                    Aerial: new AerialGridDto(rw, rh, env, HasRealAerial: true))
+            ]);
+
+            var export = ScsMapBuilder.Export(ds, tmp, "v0180_berlin", "base", "balanced", "ets2", null, true);
+            Assert.True(File.Exists(export.ScsArchivePath));
+
+            var verify = ModVerifier.Verify(tmp, "v0180_berlin", "ets2");
+            Assert.True(verify.Valid, $"v0.18.0 verification failed: {verify.Message}\nErrors: {string.Join("; ", verify.Validation?.Errors ?? [])}");
+            var m = verify.Validation!.Metrics;
+            Assert.True(Convert.ToInt32(m["aerial_ground_tiles"]) >= 1, "Expected Sentinel-2 aerial ground blanket tile");
+            Assert.True(Convert.ToInt32(m["aerial_ground_quads"]) > 100, "Expected Sentinel-2 aerial ground blanket quads");
+            Assert.True(Convert.ToInt32(m["storefront_fascia_count"]) >= 2, $"Expected >=2 illuminated OSM storefront fascia boards, got {m["storefront_fascia_count"]}");
+            Assert.True(Convert.ToInt32(m["named_gantry_count"]) >= 1, $"Expected >=1 real-text motorway destination gantry, got {m["named_gantry_count"]}");
+            Assert.True(Convert.ToInt32(m["turn_lane_arrow_count"]) >= 1, $"Expected >=1 real OSM turn:lanes arrow, got {m["turn_lane_arrow_count"]}");
+            Assert.True(Convert.ToInt32(m["tram_track_segments"]) >= 1, "Expected embedded urban tram track segments");
+            Assert.Equal(0, Convert.ToInt32(m["blocked_depot_entrances"]));
+            Assert.True(Convert.ToDouble(m["max_road_grade_pct"]) <= 15.0, $"Expected SmoothMapRoadVerticalGrades to clamp 26% kink <= 15%, got {m["max_road_grade_pct"]}%");
+
+            var ext = Path.Combine(tmp, "ext");
+            System.IO.Compression.ZipFile.ExtractToDirectory(export.ScsArchivePath, ext);
+            var customDir = Path.Combine(ext, "model", "wf_custom");
+            Assert.True(File.Exists(Path.Combine(customDir, "wf_aerial_t0.dds")));
+            Assert.Null(ModVerifier.ValidateDxt1DdsFile(Path.Combine(customDir, "wf_aerial_t0.dds")));
+            Assert.True(File.Exists(Path.Combine(customDir, "wf_fascia_t0_0.dds")));
+            Assert.True(File.Exists(Path.Combine(customDir, "wf_fascia_t0_0_n.dds")));
+            Assert.True(File.Exists(Path.Combine(customDir, "wf_gantry_atlas_0.dds")));
+            Assert.True(File.Exists(Path.Combine(customDir, "wf_gnd_tram.dds")));
+
+            // Verify multi-city overlapping CityArea near truck dealer emits vehicle_brands[] on BOTH cities when a dealer is placed!
+            if (Convert.ToInt32(m["dealer_count"]) >= 1)
+            {
+                var cityDir = Path.Combine(ext, "def", "city");
+                var citySuis = Directory.GetFiles(cityDir, "*.sui");
+                Assert.True(citySuis.Length >= 2, $"Expected >=2 city .sui definitions, got {citySuis.Length}");
+                foreach (var sui in citySuis)
+                {
+                    var content = File.ReadAllText(sui);
+                    Assert.Contains("vehicle_brands[]:", content);
+                }
+            }
+
+            // Verify non-mirrored left-to-right viewer UV orientation on storefront fascia & named gantry faces
+            var checkedOrientedQuads = 0;
+            foreach (var pmdPath in Directory.GetFiles(customDir, "wf*.pmd"))
+            {
+                var loaded = TruckLib.Models.Model.Open(pmdPath);
+                Assert.All(loaded.Parts[0].Pieces, pc => Assert.False(pc.UseTangents));
+                var mats = loaded.Looks[0].Materials;
+                foreach (var pc in loaded.Parts[0].Pieces)
+                {
+                    if (pc.Material >= mats.Count) continue;
+                    var matPath = mats[(int)pc.Material];
+                    if (!matPath.Contains("wf_fascia_", StringComparison.OrdinalIgnoreCase)
+                        && !matPath.Contains("wf_gantry_atlas_", StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    if (matPath.Contains("_n.mat", StringComparison.OrdinalIgnoreCase)) continue;
+                    foreach (var tri in pc.Triangles)
+                    {
+                        var verts = new[] { pc.Vertices[tri.A], pc.Vertices[tri.B], pc.Vertices[tri.C] };
+                        for (var ei = 0; ei < 3; ei++)
+                        {
+                            var v0 = verts[ei];
+                            var v1 = verts[(ei + 1) % 3];
+                            if (v0.TextureCoordinates.Count == 0 || v1.TextureCoordinates.Count == 0) continue;
+                            var du = v1.TextureCoordinates[0].X - v0.TextureCoordinates[0].X;
+                            var dv = v1.TextureCoordinates[0].Y - v0.TextureCoordinates[0].Y;
+                            var nrm = v0.Normal;
+                            if (MathF.Abs(du) < 0.02f || MathF.Abs(dv) > 1e-3f || MathF.Abs(nrm.Y) > 0.5f) continue;
+                            var viewerRight = System.Numerics.Vector3.Cross(System.Numerics.Vector3.UnitY, nrm);
+                            var deltaPos = v1.Position - v0.Position;
+                            // Increasing U must advance in the viewer's right-hand direction (never horizontally mirrored!)
+                            var alignment = System.Numerics.Vector3.Dot(viewerRight, deltaPos) * MathF.Sign(du);
+                            Assert.True(alignment > 0f,
+                                $"Horizontally mirrored sign UVs in {Path.GetFileName(pmdPath)} ({matPath}): alignment={alignment:F4}");
+                            checkedOrientedQuads++;
+                        }
+                    }
+                }
+            }
+            Assert.True(checkedOrientedQuads >= 2, $"Expected >=2 oriented fascia/gantry quads checked, got {checkedOrientedQuads}");
+
+            // Verify ETS2 1.62 career save-reload log with Profile type: PC_local & fresh-profile language notice passes cleanly
+            var pkgVer = Convert.ToString(m["package_version"])!;
+            var spawnArr = (double[])m["spawn_position"];
+            var careerLogPath = Path.Combine(tmp, "career_162.log.txt");
+            File.WriteAllText(careerLogPath, string.Join("\n",
+            [
+                "00:00:00.000 : [sys] Command line: eurotrucks2.exe -noworkshop -windowed",
+                "00:00:05.100 : Set profile finished: 'WF_v0180_berlin'",
+                "00:00:05.101 : Profile type: PC_local",
+                "00:00:05.102 : <ERROR> Wrong language setting detected defaulting to the autodetected one en_us",
+                "00:00:05.120 : New profile selected: 'WF_v0180_berlin'",
+                $"00:00:09.100 : [mod_package_manager] Mod \"WorldForge (ETS2): v0180_berlin\" has been mounted. (package_name: v0180_berlin_ets2, version: {pkgVer}, source: User mods)",
+                "00:00:10.100 : Map '/map/v0180_berlin.mbd' loading started ....",
+                "00:00:10.120 : Map base sectors successfully loaded.",
+                "00:00:10.121 : Map loaded",
+                "00:00:10.200 : Loading save. Type: 0, slot: 0, path: <MEMFILE><UFS>/home/profiles/TEST/save/autosave/game.sii",
+                "00:00:10.210 : Cached navigation loaded",
+                "00:00:10.300 : Garage update finished.",
+                $"00:00:10.400 : [actor] Initialized at [{spawnArr[0]:F1};{spawnArr[1]:F1};{spawnArr[2]:F1}]",
+                "00:00:12.000 : Game save completed",
+            ]));
+            var careerVerify = ModVerifier.VerifyGameLog(careerLogPath, tmp, "v0180_berlin", "ets2",
+                driveDeliveryPassed: false, saveReloadPassed: true);
+            Assert.True(careerVerify.Valid, $"ETS2 1.62 career log verification failed: {careerVerify.Message}");
+            Assert.Equal(0, Convert.ToInt32(careerVerify.Validation!.Metrics["ets2_mod_error_count"]));
+            Assert.Equal("passed", careerVerify.Validation.Levels.First(l => l.Id == "save_and_reload").Status);
+            Assert.Equal("passed", careerVerify.Validation.Levels.First(l => l.Id == "vehicle_spawn").Status);
+        }
+        finally
+        {
+            if (Directory.Exists(tmp)) Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void V0180_Pass2_Regressions_TurnLaneFiltering_And_SurfaceTramOnly()
+    {
+        var tmp = Path.Combine(Path.GetTempPath(), "wf_scs_v0180_p2_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tmp);
+        try
+        {
+            var missing = Path.Combine(tmp, "no_game");
+            var manifest = MakeSampleDataset(withElevation: false).Manifest;
+
+            // 1. Unmarked/unsupported turn:lanes ("none|reverse|") + elevated/underground trams MUST emit 0 arrows & 0 ground tram tracks!
+            var dirSkip = Path.Combine(tmp, "skip");
+            Directory.CreateDirectory(dirSkip);
+            var dsSkip = new IrDataset(manifest,
+            [
+                new TileVectorsDto(
+                    "t+0000+0000",
+                    [
+                        new RoadDto(1, "primary", 4, 14.0f, [[1200.0, 0.0, 1200.0], [1340.0, 0.0, 1200.0]], TurnLanes: "none|reverse|"),
+                    ],
+                    [],
+                    [],
+                    EconomyAdmin: [new EconomyAdminDto(1, "city", "Alpha", 1250.0, 1200.0)],
+                    Rails:
+                    [
+                        new RailDto(10, true, 1, [[1100.0, 6.0, 1260.0], [1400.0, 6.0, 1260.0]], IsTram: true),
+                        new RailDto(11, true, -1, [[1100.0, -6.0, 1300.0], [1400.0, -6.0, 1300.0]], IsTram: true),
+                    ])
+            ]);
+            ScsMapBuilder.Export(dsSkip, dirSkip, "p2_skip", "base", "balanced", "ets2", missing, false);
+            var verifySkip = ModVerifier.Verify(dirSkip, "p2_skip", "ets2");
+            Assert.Equal(0, Convert.ToInt32(verifySkip.Validation!.Metrics["turn_lane_arrow_count"]));
+            Assert.Equal(0, Convert.ToInt32(verifySkip.Validation!.Metrics["tram_track_segments"]));
+
+            // 2. Mixed valid + unmarked/unsupported turn:lanes ("left||reverse|right") + surface tram (ZLayer == 0)
+            //    MUST emit ONLY the 2 valid arrows per road (never fake straight arrows!) AND >= 1 ground tram segment!
+            var dirKeep = Path.Combine(tmp, "keep");
+            Directory.CreateDirectory(dirKeep);
+            var dsKeep = new IrDataset(manifest,
+            [
+                new TileVectorsDto(
+                    "t+0000+0000",
+                    [
+                        new RoadDto(1, "primary", 4, 14.0f, [[1200.0, 0.0, 1200.0], [1340.0, 0.0, 1200.0]], TurnLanes: "left||reverse|right"),
+                    ],
+                    [],
+                    [],
+                    EconomyAdmin: [new EconomyAdminDto(1, "city", "Beta", 1250.0, 1200.0)],
+                    Rails:
+                    [
+                        new RailDto(12, true, 0, [[1100.0, 0.0, 1260.0], [1400.0, 0.0, 1260.0]], IsTram: true),
+                    ])
+            ]);
+            ScsMapBuilder.Export(dsKeep, dirKeep, "p2_keep", "base", "balanced", "ets2", missing, false);
+            var verifyKeep = ModVerifier.Verify(dirKeep, "p2_keep", "ets2");
+            var keepArrows = Convert.ToInt32(verifyKeep.Validation!.Metrics["turn_lane_arrow_count"]);
+            var keepTrams = Convert.ToInt32(verifyKeep.Validation!.Metrics["tram_track_segments"]);
+            Assert.True(keepArrows >= 2 && keepArrows % 2 == 0,
+                $"Expected exact multiple of 2 valid arrows for 'left||reverse|right', got {keepArrows}");
+            Assert.True(keepTrams >= 1,
+                $"Expected >= 1 ground tram segment for ZLayer=0 tram, got {keepTrams}");
+
+            // 3. Pass-3 P2-03 regression: crosswalk & bus_stop POIs beneath an elevated viaduct (ZLayer=1)
+            //    with NO surface road nearby MUST NOT snap to the elevated bridge (0 zebras, 0 bus bays)!
+            var dirViaduct = Path.Combine(tmp, "viaduct");
+            Directory.CreateDirectory(dirViaduct);
+            var eoxManifest = new ManifestDto(
+                manifest.SchemaVersion, manifest.OriginLat, manifest.OriginLon,
+                manifest.Scale, manifest.Preset, manifest.TileSizeM, manifest.Tiles,
+                [
+                    new AttributionDto("OpenStreetMap", "ODbL 1.0", false),
+                    new AttributionDto(
+                        "Sentinel-2 cloudless - https://s2maps.eu by EOX IT Services GmbH (Contains modified Copernicus Sentinel data 2024) — Modified by WorldForge (cropped, resampled, color/brightness-adjusted, micro-grain filtered, and encoded into DXT1 ground textures or terrain vertex colors)",
+                        "CC BY-NC-SA 4.0 (https://creativecommons.org/licenses/by-nc-sa/4.0/) — Non-commercial use only; ShareAlike applies to adapted imagery",
+                        true),
+                ],
+                manifest.OriginSwLat, manifest.OriginSwLon, manifest.ProjectionSpanLonDeg);
+            var dsViaduct = new IrDataset(eoxManifest,
+            [
+                new TileVectorsDto(
+                    "t+0000+0000",
+                    [
+                        // Elevated viaduct at ZLayer=1 over (1500, 1500) + distant ground road at (2600, 2600)
+                        new RoadDto(1, "motorway", 4, 14.0f, [[1200.0, 9.0, 1500.0], [1800.0, 9.0, 1500.0]], ZLayer: 1),
+                        new RoadDto(2, "primary", 2, 7.5f, [[2500.0, 0.0, 2600.0], [2700.0, 0.0, 2600.0]], ZLayer: 0),
+                    ],
+                    [],
+                    [
+                        new PropDto(501, "crosswalk", 1500.0, 0.0, 1500.0, 0f, "crossing"),
+                        new PropDto(502, "bus_stop", 1520.0, 0.0, 1506.0, 0f, "bus_stop"),
+                    ],
+                    EconomyAdmin: [new EconomyAdminDto(1, "city", "ViaductTown", 2600.0, 2600.0)])
+            ]);
+            var resViaduct = ScsMapBuilder.Export(dsViaduct, dirViaduct, "p3_viaduct", "base", "balanced", "ets2", missing, false);
+            var verifyViaduct = ModVerifier.Verify(dirViaduct, "p3_viaduct", "ets2");
+            Assert.Equal(0, Convert.ToInt32(verifyViaduct.Validation!.Metrics["zebra_crosswalk_count"]));
+            Assert.Equal(0, Convert.ToInt32(verifyViaduct.Validation!.Metrics["bus_bay_count"]));
+
+            // 4. Pass-3 P1-02 regression: SCS archive ATTRIBUTION.txt MUST include EOX attribution,
+            //    CC BY-NC-SA 4.0 URL, explicit WorldForge transformation disclosure, and ShareAlike terms!
+            var extAttr = Path.Combine(tmp, "ext_attr");
+            System.IO.Compression.ZipFile.ExtractToDirectory(resViaduct.ScsArchivePath, extAttr);
+            var attrText = File.ReadAllText(Path.Combine(extAttr, "ATTRIBUTION.txt"));
+            Assert.Contains("https://s2maps.eu", attrText);
+            Assert.Contains("EOX IT Services GmbH", attrText);
+            Assert.Contains("https://creativecommons.org/licenses/by-nc-sa/4.0/", attrText);
+            Assert.Contains("Modifications by WorldForge", attrText);
+            Assert.Contains("ShareAlike", attrText);
+            Assert.Contains("NON-COMMERCIAL", attrText);
+        }
+        finally
+        {
+            if (Directory.Exists(tmp)) Directory.Delete(tmp, recursive: true);
+        }
+    }
+
     private static (bool HitAny, int MatchCount) CountReachableMatchingRoads(
         TruckLib.ScsMap.Prefab startPrefab,
         Predicate<TruckLib.ScsMap.Road> isMatch)

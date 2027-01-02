@@ -1,3 +1,4 @@
+pub mod aerial;
 pub mod cache;
 pub mod elevation;
 pub mod enrichers;
@@ -288,7 +289,19 @@ mod tests {
 
         let attr = AttributionCollector::for_actual_sources_detailed(true, true, true, true, false)
             .entries();
-        assert!(attr.iter().any(|a| a.dataset.contains("Copernicus")));
+        let cop = attr
+            .iter()
+            .find(|a| a.dataset.contains("Copernicus"))
+            .expect("Copernicus GLO-30 entry must be recorded");
+        assert_eq!(
+            cop.dataset,
+            "produced using Copernicus WorldDEM-30 © DLR e.V. 2010-2014 and © Airbus Defence and Space GmbH 2014-2018 provided under COPERNICUS by the European Union and ESA; all rights reserved."
+        );
+        assert_eq!(
+            cop.license,
+            "Copernicus DEM License (https://dataspace.copernicus.eu/explore-data/data-collections/copernicus-contributing-missions/collections-description/COP-DEM)"
+        );
+        assert!(!cop.non_commercial);
         assert!(attr.iter().any(|a| a.dataset.contains("Landuse")));
         assert!(attr.iter().any(|a| a.dataset.contains("Terrarium")));
         assert!(attr.iter().any(|a| a.dataset == "OpenStreetMap"));
@@ -464,5 +477,55 @@ mod tests {
         assert!(classify_pbf_way_tags([("landuse", "cemetery")]).1);
         assert!(classify_pbf_way_tags([("landuse", "retail")]).1);
         assert!(classify_pbf_way_tags([("natural", "beach")]).1);
+    }
+
+    #[test]
+    fn osm_extracts_v0180_destination_turn_lanes_brand_storefronts_and_tram_rails() {
+        use super::osm::{is_relevant_regional_tag_key, parse_overpass_json_full};
+
+        let sample = r#"{
+            "elements": [
+                {"type":"node","id":1,"lat":52.5200,"lon":13.4050},
+                {"type":"node","id":2,"lat":52.5220,"lon":13.4050},
+                {"type":"node","id":3,"lat":52.5210,"lon":13.4060,"tags":{"shop":"supermarket","brand":"REWE"}},
+                {"type":"way","id":10,"nodes":[1,2],"tags":{"highway":"motorway","ref":"A100","destination":"Berlin Mitte;Alexanderplatz","turn:lanes":"left|through|through;right","lanes":"3"}},
+                {"type":"way","id":11,"nodes":[1,2],"tags":{"railway":"tram"}},
+                {"type":"way","id":12,"nodes":[1,2],"tags":{"railway":"tram","bridge":"yes"}},
+                {"type":"way","id":13,"nodes":[1,2],"tags":{"railway":"light_rail","tunnel":"yes"}}
+            ]
+        }"#;
+        let proj = LocalProjector::new(52.5200, 13.4050);
+        let ext = parse_overpass_json_full(sample, &proj).unwrap();
+
+        assert_eq!(ext.vectors.roads.len(), 1);
+        assert_eq!(ext.vectors.roads[0].destination, "Berlin Mitte");
+        assert_eq!(
+            ext.vectors.roads[0].turn_lanes,
+            "left|through|through;right"
+        );
+        assert_eq!(ext.vectors.rails.len(), 3);
+        let surface_tram = ext.vectors.rails.iter().find(|r| r.id == 11).unwrap();
+        let bridge_tram = ext.vectors.rails.iter().find(|r| r.id == 12).unwrap();
+        let tunnel_lrt = ext.vectors.rails.iter().find(|r| r.id == 13).unwrap();
+        assert!(surface_tram.is_tram && surface_tram.electrified && surface_tram.z_layer == 0);
+        assert!(
+            bridge_tram.is_tram && bridge_tram.z_layer == 1,
+            "railway=tram + bridge=yes without explicit layer must infer z_layer=1 (P2-02)"
+        );
+        assert!(
+            tunnel_lrt.is_tram && tunnel_lrt.z_layer == -1,
+            "railway=light_rail + tunnel=yes without explicit layer must infer z_layer=-1 (P2-02)"
+        );
+        assert!(
+            ext.vectors
+                .props
+                .iter()
+                .any(|p| p.kind == "shop_sign" && p.subkind == "REWE|market"),
+            "brand tag must populate shop_sign when name is absent"
+        );
+        assert!(is_relevant_regional_tag_key("turn:lanes"));
+        assert!(is_relevant_regional_tag_key("destination:en"));
+        assert!(is_relevant_regional_tag_key("brand"));
+        assert!(super::osm::is_relevant_pbf_node_tag_key("brand"));
     }
 }

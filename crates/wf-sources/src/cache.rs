@@ -28,6 +28,24 @@ impl DiskCache {
         Ok(Some(fs::read(path)?))
     }
 
+    pub fn get_bytes_bounded(
+        &self,
+        namespace: &str,
+        key: &str,
+        max_bytes: u64,
+    ) -> Result<Option<Vec<u8>>> {
+        let path = self.key_path(namespace, key);
+        let meta = match fs::metadata(&path) {
+            Ok(m) if m.is_file() => m,
+            _ => return Ok(None),
+        };
+        if meta.len() > max_bytes {
+            let _ = fs::remove_file(&path);
+            return Ok(None);
+        }
+        Ok(Some(fs::read(path)?))
+    }
+
     pub fn put_bytes(&self, namespace: &str, key: &str, bytes: &[u8]) -> Result<()> {
         let path = self.key_path(namespace, key);
         if let Some(parent) = path.parent() {
@@ -39,9 +57,11 @@ impl DiskCache {
         let tmp_path = path.with_extension(format!("bin.{}.{nonce}.tmp", std::process::id()));
         fs::write(&tmp_path, bytes)?;
         fs::rename(&tmp_path, &path)?;
-        // Enforce bounded disk quotas for external geocoder/boundary caches (P1-10)
+        // Enforce bounded disk quotas for external geocoder/boundary/aerial caches (P1-10 / v0.18.0 P0-03)
         if matches!(namespace, "nominatim" | "nominatim_boundary" | "osrm") {
             let _ = self.evict_namespace_if_over_quota(namespace, 2_000, 64 * 1024 * 1024);
+        } else if namespace == "eox_s2_2024" {
+            let _ = self.evict_namespace_if_over_quota(namespace, 4_000, 128 * 1024 * 1024);
         }
         Ok(())
     }

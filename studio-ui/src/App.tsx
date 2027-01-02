@@ -144,6 +144,7 @@ import {
   formatTransferSpeed,
   formatUnixDateShort,
   isSameLocalPath,
+  makeBuildKey,
   nextProgressLogDecision,
   parseValidationReport,
   parseWsMessage,
@@ -155,7 +156,6 @@ import {
   resolvePreferredPbfExtract,
   resolveStartupPbfHydration,
   scaleAwareClickBbox,
-  shortHash,
   slugify,
   summarizeValidationMetrics,
 } from "./utils";
@@ -219,42 +219,6 @@ function shortExporterName(p: PluginManifest): string {
     default:
       return p.name;
   }
-}
-
-function makeBuildKey(
-  projectId: string,
-  bbox: [number, number, number, number],
-  scale: ScaleMode,
-  preset: DataPreset,
-  maxTiles: number,
-  offlineDemo: boolean,
-  effectivePbfPath: string,
-  homePin: { lat: number; lon: number; label: string } | null,
-  routePoints: [number, number][] | null = null,
-  hasBoundary = false,
-  clipToBoundary = true,
-  boundaryFp = "none",
-  anchor: [number, number] | null = null,
-  pbfGenKey = "none"
-): string {
-  return JSON.stringify([
-    projectId,
-    bbox,
-    anchor ? [Number(anchor[0].toFixed(4)), Number(anchor[1].toFixed(4))] : null,
-    scale,
-    preset,
-    maxTiles,
-    offlineDemo,
-    effectivePbfPath,
-    pbfGenKey,
-    homePin ? [homePin.lat, homePin.lon, homePin.label] : null,
-    routePoints && routePoints.length >= 2
-      ? shortHash(
-          routePoints.map(([a, b]) => `${a.toFixed(5)},${b.toFixed(5)}`).join(";")
-        )
-      : null,
-    hasBoundary ? (clipToBoundary ? `clip:${boundaryFp}` : `noclip:${boundaryFp}`) : "box",
-  ]);
 }
 
 function exporterExtension(id: string): string {
@@ -408,6 +372,7 @@ export default function App() {
   const [plugins, setPlugins] = useState<PluginManifest[]>([]);
   const [selectedPlugin, setSelectedPlugin] = useState("gltf");
   const [dlcMode, setDlcMode] = useState("base");
+  const [includeSatelliteAerial, setIncludeSatelliteAerial] = useState(false);
   const [perfTier, setPerfTier] = useState("balanced");
   const [buildingBudget, setBuildingBudget] = useState<number>(1800);
   const [gameTarget, setGameTarget] = useState<"ets2" | "ats">("ets2");
@@ -435,7 +400,7 @@ export default function App() {
   const [statusLine, setStatusLine] = useState("WorldForge Studio ready.");
   const [logOpen, setLogOpen] = useState(false);
   const [activityLog, setActivityLog] = useState<LogEntry[]>([
-    { ts: formatNow(), message: "WorldForge Studio v0.17.0 ready." },
+    { ts: formatNow(), message: "WorldForge Studio v0.18.0 ready." },
   ]);
   const [atlas19Status, setAtlas19Status] = useState<Atlas19StatusResponse | null>(null);
   const [loadingAtlas19, setLoadingAtlas19] = useState(false);
@@ -907,7 +872,8 @@ export default function App() {
         clipToBoundary,
         activeBoundaryFp,
         selectedPlace.center,
-        activePbfGenerationKey
+        activePbfGenerationKey,
+        includeSatelliteAerial
       ),
     [
       projectId,
@@ -924,6 +890,7 @@ export default function App() {
       hasRealBoundary,
       clipToBoundary,
       activeBoundaryFp,
+      includeSatelliteAerial,
     ]
   );
   const hasFreshBuild = lastBuildKey !== null && lastBuildKey === desiredBuildKey;
@@ -1478,11 +1445,14 @@ export default function App() {
     if (!preserveScale) {
       setScale("OneToNineteen");
     }
+    setLastBuildKey(null);
     setLastExportedScsKey(null);
     setScsValidation(null);
     setDriveDeliveryConfirmed(false);
     setSaveReloadConfirmed(false);
     setPartialCoverageWarning(null);
+    setAttribution([]);
+    setHasNc(false);
     const activeScale = preserveScale ? scale : "OneToNineteen";
     reportStatus(
       `Selected ${place.name} (${place.scope}) · ${formatScale(activeScale)}`
@@ -1501,11 +1471,14 @@ export default function App() {
     setActiveCatalogPbfKey(null);
     setActiveCatalogName(null);
     setScale("OneToNineteen");
+    setLastBuildKey(null);
     setLastExportedScsKey(null);
     setScsValidation(null);
     setDriveDeliveryConfirmed(false);
     setSaveReloadConfirmed(false);
     setPartialCoverageWarning(null);
+    setAttribution([]);
+    setHasNc(false);
     setSelectedPlaces((prev) => {
       const exists = prev.some((p) => p.id === place.id);
       const next = exists
@@ -1851,13 +1824,16 @@ export default function App() {
         ? "pbf"
         : "live";
     const restoredClip = proj.clip_to_boundary ?? true;
+    const restoredIncludeNonCommercial = proj.include_non_commercial === true;
     const expectsBoundary = Boolean(proj.has_boundary);
     const boundaryMissing = Boolean(proj.boundary_missing);
     const hasCompleteMetadata =
       !boundaryMissing &&
+      proj.metadata_consistent === true &&
       proj.selection_bbox != null &&
       proj.selection_center != null &&
-      typeof proj.offline_demo === "boolean";
+      typeof proj.offline_demo === "boolean" &&
+      typeof proj.include_non_commercial === "boolean";
 
     setOpenedProjectId(proj.id);
     setCuratedLookupProjectId(proj.id);
@@ -1880,6 +1856,7 @@ export default function App() {
     setFullCoverageMode(false);
     setMaxTiles(nextMaxTiles);
     setClipToBoundary(restoredClip);
+    setIncludeSatelliteAerial(restoredIncludeNonCommercial);
     // P2-01: Mark source/path fields dirty so delayed startup hydration never clobbers reopened project state!
     dirtySettingsFieldsRef.current.add("pbfPath");
     dirtySettingsFieldsRef.current.add("sourceKind");
@@ -1893,6 +1870,8 @@ export default function App() {
     setLastExportedScsKey(null);
     setDriveDeliveryConfirmed(false);
     setSaveReloadConfirmed(false);
+    setAttribution(proj.attribution ?? []);
+    setHasNc(Boolean(proj.has_non_commercial));
     setActiveTile(proj.tiles.length > 1 ? ALL_SECTORS_TILE_ID : (proj.tiles[0] ?? "t+0000+0000"));
     setGlbVersion(Date.now());
 
@@ -1933,7 +1912,8 @@ export default function App() {
               restoredClip,
               boundaryFingerprint(geom),
               center,
-              restoredPbfGenKey
+              restoredPbfGenKey,
+              restoredIncludeNonCommercial
             )
           );
         }
@@ -1954,7 +1934,8 @@ export default function App() {
           false,
           "none",
           center,
-          restoredPbfGenKey
+          restoredPbfGenKey,
+          restoredIncludeNonCommercial
         )
       );
     } else {
@@ -1982,6 +1963,8 @@ export default function App() {
         setBuiltTiles([]);
         setLastBuildKey(null);
         setGlbVersion(0);
+        setAttribution([]);
+        setHasNc(false);
       }
       if (openedProjectId === id) {
         setOpenedProjectId(null);
@@ -2040,12 +2023,13 @@ export default function App() {
     });
     try {
       const buildKeySnapshot = desiredBuildKey;
+      const builtIncludeNonCommercial = includeSatelliteAerial;
       const res = await buildProject(buildTargetId, {
         origin_lat: selectedPlace.center[0],
         origin_lon: selectedPlace.center[1],
         scale,
         preset,
-        include_non_commercial: false,
+        include_non_commercial: builtIncludeNonCommercial,
         offline_demo: offlineDemo,
         selection_name: selectedPlace.name,
         selection_scope: selectedPlace.scope,
@@ -2096,7 +2080,8 @@ export default function App() {
               clipToBoundary,
               activeBoundaryFp,
               selectedPlace.center,
-              res.pbf_generation_key
+              res.pbf_generation_key,
+              builtIncludeNonCommercial
             )
           : buildKeySnapshot;
       if (canonicalBuiltPbfPath) {
@@ -2163,20 +2148,22 @@ export default function App() {
       );
       void refreshProjects();
     } catch (err) {
+      // P1-01: Invalidate build & export freshness on EVERY failed rebuild (both PBF and non-PBF)
+      // so interrupted/failed builds can never leave stale freshness or consent metadata live!
+      setLastBuildKey(null);
+      setLastExportedScsKey(null);
+      setScsValidation(null);
       if (effectivePbfPath) {
-        // P7-01: On PBF build failure, fence earlier settings ops, invalidate stale freshness/check
-        // state, and reconcile on-disk PBF metadata so failed rebuilds never leave stale exports live!
+        // P7-01: On PBF build failure, fence earlier settings ops and reconcile on-disk PBF metadata!
         minAuthoritativeSettingsOpSeqRef.current = settingsOpSeqRef.current;
         deltaCheckSeqRef.current += 1;
         deltaCheckAbortRef.current?.abort();
         deltaCheckAbortRef.current = null;
         setCheckingDelta(false);
         setDeltaCheckResult(null);
-        setLastBuildKey(null);
-        setLastExportedScsKey(null);
-        setScsValidation(null);
         void refreshAppSettings();
       }
+      void refreshProjects();
       reportStatus(`Build error: ${String(err)}`);
     } finally {
       activeBuildProjectIdRef.current = null;
@@ -3041,12 +3028,21 @@ export default function App() {
         });
 
         try {
+          // P2-02: Invalidate active-project freshness & consent state BEFORE starting a matching
+          // batch rebuild so a failure after IR publication can never leave stale freshness live!
+          if (builtProjectId === pid || openedProjectId === pid) {
+            setLastBuildKey(null);
+            setLastExportedScsKey(null);
+            setScsValidation(null);
+            setAttribution([]);
+            setHasNc(false);
+          }
           const buildRes = await buildProject(pid, {
             origin_lat: reg.center[0],
             origin_lon: reg.center[1],
             scale: "OneToNineteen",
             preset,
-            include_non_commercial: false,
+            include_non_commercial: includeSatelliteAerial,
             offline_demo: false,
             selection_name: reg.name,
             selection_scope: "region",
@@ -3055,12 +3051,13 @@ export default function App() {
             pbf_path: reg.pbf_local_path ?? undefined,
             clip_to_boundary: false,
           });
-          // P1-09: If the user happens to have this batch project open in the workspace, invalidate stale UI freshness!
           if (builtProjectId === pid || openedProjectId === pid) {
             setBuiltTiles(buildRes.tiles);
             setLastBuildKey(null);
             setLastExportedScsKey(null);
             setScsValidation(null);
+            setAttribution(buildRes.attribution);
+            setHasNc(buildRes.has_non_commercial);
             setGlbVersion(Date.now());
           }
           // P1-01: Refuse silent partial geographic coverage!
@@ -3109,6 +3106,7 @@ export default function App() {
           const msg = err instanceof Error ? err.message : String(err);
           errors.push(`p${reg.part_tag} ${reg.name}: ${msg}`);
           reportStatus(`1:19 Batch part p${reg.part_tag} error: ${msg}`);
+          void refreshProjects();
           if (atlas19CancelNowRef.current) break;
         } finally {
           activeBuildProjectIdRef.current = null;
@@ -3422,7 +3420,7 @@ export default function App() {
               disabled={checkingUpdate}
               title="Click to check for WorldForge Studio updates (in-place upgrade — no uninstall needed)"
             >
-              {checkingUpdate ? "Checking..." : "v0.17.0"}
+              {checkingUpdate ? "Checking..." : "v0.18.0"}
             </button>
             {appUpdate?.update_available && appUpdate.latest_version && (
               <button
@@ -4230,6 +4228,20 @@ export default function App() {
                   </span>
                 </div>
               )}
+
+              <div className="boundary-clip-row">
+                <label title="Optional personal/non-commercial EOX Sentinel-2 Cloudless 2024 aerial orthophoto ground blanket (CC BY-NC-SA 4.0)">
+                  <input
+                    type="checkbox"
+                    checked={includeSatelliteAerial}
+                    onChange={(e) => setIncludeSatelliteAerial(e.target.checked)}
+                  />
+                  <span>Satellite Ground Imagery</span>
+                </label>
+                <span className="field-hint">
+                  EOX CC BY-NC-SA
+                </span>
+              </div>
 
               <div className="field-group">
                 <div className="field-head">

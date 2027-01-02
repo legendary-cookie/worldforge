@@ -41,6 +41,7 @@ mod tests {
                 license: "ODbL".to_string(),
                 non_commercial: false,
             }],
+            build_generation_id: None,
         };
         write_manifest(&ir_root, &manifest).unwrap();
         let tile_dir = ir_root.join("tiles/t+0000+0000");
@@ -73,6 +74,7 @@ mod tests {
                     electrified: true,
                     z_layer: 0,
                     points_xyz: vec![[0.0, 5.0, 50.0], [100.0, 5.0, 50.0]],
+                    is_tram: false,
                 }],
                 water: vec![wf_ir::schema::WaterFeature {
                     id: 4,
@@ -194,6 +196,7 @@ mod tests {
             tile_size_m: 4000.0,
             tiles: tiles.clone(),
             attribution: vec![],
+            build_generation_id: None,
         };
         write_manifest(&ir_root, &manifest).unwrap();
         for tid in &tiles {
@@ -274,6 +277,7 @@ mod tests {
             tile_size_m: 4000.0,
             tiles: tiles.clone(),
             attribution: vec![],
+            build_generation_id: None,
         };
         write_manifest(&ir_root, &manifest).unwrap();
         let shared_bldg = BuildingFeature {
@@ -449,5 +453,93 @@ mod tests {
             let ny = e1[2] * e2[0] - e1[0] * e2[2];
             assert!(ny > 0.0, "water polygon must face +Y up, got ny={ny}");
         }
+    }
+
+    #[test]
+    fn gltf_export_preserves_complete_eox_cc_by_nc_sa_attribution_and_copyright() {
+        let dir = tempdir().unwrap();
+        let ir_root = dir.path().join("ir/v1");
+        let manifest = WorldManifest {
+            schema_version: "1.0.0".to_string(),
+            origin_lat: 52.52,
+            origin_lon: 13.405,
+            origin_sw_lat: None,
+            origin_sw_lon: None,
+            projection_span_lon_deg: None,
+            scale: ScaleMode::OneToOne,
+            preset: DataPreset::Balanced,
+            tile_size_m: 4000.0,
+            tiles: vec!["t+0000+0000".to_string()],
+            attribution: vec![
+                AttributionEntry {
+                    dataset: "OpenStreetMap".to_string(),
+                    license: "ODbL 1.0".to_string(),
+                    non_commercial: false,
+                },
+                AttributionEntry {
+                    dataset: wf_sources::aerial::EOX_SENTINEL2_2024_ATTRIBUTION.to_string(),
+                    license: wf_sources::aerial::EOX_SENTINEL2_2024_LICENSE.to_string(),
+                    non_commercial: true,
+                },
+            ],
+            build_generation_id: Some("eox_test_gen_001".to_string()),
+        };
+        write_manifest(&ir_root, &manifest).unwrap();
+        let tile_dir = ir_root.join("tiles/t+0000+0000");
+        let rasters = TileRasters {
+            width: 4,
+            height: 4,
+            elevation_m: vec![10.0; 16],
+            landcover: vec![1; 16],
+            canopy_m: vec![0; 16],
+            environment_rgba: [90u8, 125, 82, 255].repeat(16),
+        };
+        write_tile_rasters(&tile_dir, &rasters).unwrap();
+        write_tile_vectors(&tile_dir, &TileVectors::default()).unwrap();
+
+        let out_glb = dir.path().join("out/eox_tile.glb");
+        export_tile_glb(
+            &ir_root,
+            "t+0000+0000",
+            &out_glb,
+            GlbExportOptions {
+                lod: LodLevel::Lod0,
+            },
+        )
+        .unwrap();
+
+        let attr_txt = std::fs::read_to_string(dir.path().join("out/ATTRIBUTION.txt")).unwrap();
+        assert!(attr_txt.contains("https://s2maps.eu"));
+        assert!(attr_txt.contains("EOX IT Services GmbH"));
+        assert!(attr_txt.contains("https://creativecommons.org/licenses/by-nc-sa/4.0/"));
+        assert!(attr_txt.contains("Modifications by WorldForge"));
+        assert!(attr_txt.contains("ShareAlike"));
+        assert!(attr_txt.contains("NON-COMMERCIAL"));
+
+        let glb_bytes = std::fs::read(&out_glb).unwrap();
+        let parsed = Gltf::from_slice(&glb_bytes).unwrap();
+        let copyright = parsed
+            .as_json()
+            .asset
+            .copyright
+            .as_deref()
+            .expect("GLB asset.copyright must preserve EOX attribution");
+        assert!(copyright.contains("https://s2maps.eu"));
+        assert!(copyright.contains("https://creativecommons.org/licenses/by-nc-sa/4.0/"));
+        assert!(copyright.contains("Modified by WorldForge"));
+        assert!(copyright.contains("ShareAlike"));
+
+        // P1-01: Single-tile export MUST reject tiles absent from the current manifest!
+        let missing_tile_res = super::export_tile_glb_bytes(
+            &ir_root,
+            "t+0099+0099",
+            GlbExportOptions {
+                lod: LodLevel::Lod0,
+            },
+        );
+        assert!(
+            missing_tile_res.is_err(),
+            "export_tile_glb_bytes must reject tiles not present in manifest.tiles"
+        );
     }
 }

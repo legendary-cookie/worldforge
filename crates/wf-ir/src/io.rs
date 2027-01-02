@@ -27,6 +27,7 @@ pub const TILE_OUTPUT_FILES: &[&str] = &[
     "environment.tif",
     "elevation.f32",
     "landcover.u8",
+    "environment.rgba",
     "roads.parquet",
     "junctions.parquet",
     "rails.parquet",
@@ -98,6 +99,11 @@ pub fn write_tile_rasters(tile_dir: &Path, rasters: &TileRasters) -> Result<()> 
     lc_bin.extend_from_slice(&rasters.height.to_le_bytes());
     lc_bin.extend_from_slice(&rasters.landcover);
     fs::write(tile_dir.join("landcover.u8"), lc_bin)?;
+    let mut env_bin = Vec::with_capacity(8 + rasters.environment_rgba.len());
+    env_bin.extend_from_slice(&rasters.width.to_le_bytes());
+    env_bin.extend_from_slice(&rasters.height.to_le_bytes());
+    env_bin.extend_from_slice(&rasters.environment_rgba);
+    fs::write(tile_dir.join("environment.rgba"), env_bin)?;
     Ok(())
 }
 

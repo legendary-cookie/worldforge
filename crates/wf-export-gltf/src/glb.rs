@@ -137,9 +137,35 @@ fn align4(bin: &mut Vec<u8>) {
     }
 }
 
-fn encode_nodes_to_glb(nodes: &[NodeLayer]) -> Result<Vec<u8>> {
+fn build_glb_copyright(entries: &[wf_ir::schema::AttributionEntry]) -> Option<String> {
+    if entries.is_empty() {
+        return None;
+    }
+    let mut parts: Vec<String> = entries
+        .iter()
+        .map(|e| format!("{} ({})", e.dataset, e.license))
+        .collect();
+    let has_eox = entries.iter().any(|e| {
+        e.dataset.contains("s2maps.eu")
+            || e.dataset.contains("Sentinel-2 cloudless")
+            || e.license.contains("CC BY-NC-SA 4.0")
+    });
+    if has_eox {
+        parts.push(
+            "EOX Sentinel-2 Cloudless 2024 CC BY-NC-SA 4.0 (https://creativecommons.org/licenses/by-nc-sa/4.0/): Modified by WorldForge (resampled and sampled into terrain vertex colors); ShareAlike applies to adapted imagery (non-commercial use only)."
+                .to_string(),
+        );
+    }
+    Some(parts.join(" | "))
+}
+
+fn encode_nodes_to_glb(nodes: &[NodeLayer], copyright: Option<&str>) -> Result<Vec<u8>> {
     let mut bin = Vec::new();
     let mut root = json::Root::default();
+    root.asset.generator = Some("WorldForge".to_string());
+    if let Some(c) = copyright {
+        root.asset.copyright = Some(c.to_string());
+    }
     let mut scene_nodes = Vec::new();
     let buffer_idx = json::Index::<json::Buffer>::new(0);
     let mut shared_sampler: Option<json::Index<json::texture::Sampler>> = None;
@@ -484,6 +510,9 @@ pub fn export_tile_glb_bytes(
     options: GlbExportOptions,
 ) -> Result<(Vec<u8>, String)> {
     let manifest = read_manifest(ir_root)?;
+    if !manifest.tiles.iter().any(|t| t == tile_id) {
+        anyhow::bail!("Tile '{tile_id}' is not present in the current world manifest");
+    }
     let tile_dir = ir_root.join("tiles").join(tile_id);
     let rasters = read_tile_rasters(&tile_dir)?;
     let vectors = read_tile_vectors(&tile_dir)?;
@@ -583,7 +612,8 @@ pub fn export_tile_glb_bytes(
         },
     ];
 
-    let glb = encode_nodes_to_glb(&nodes)?;
+    let copyright = build_glb_copyright(&manifest.attribution);
+    let glb = encode_nodes_to_glb(&nodes, copyright.as_deref())?;
     let attribution = render_attribution_txt(&manifest.attribution);
     Ok((glb, attribution))
 }
@@ -729,7 +759,8 @@ pub fn export_stitched_world_glb_bytes(
         },
     ];
 
-    let glb = encode_nodes_to_glb(&nodes)?;
+    let copyright = build_glb_copyright(&manifest.attribution);
+    let glb = encode_nodes_to_glb(&nodes, copyright.as_deref())?;
     let attribution = render_attribution_txt(&manifest.attribution);
     Ok((glb, attribution))
 }

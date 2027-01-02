@@ -31,6 +31,7 @@ async fn live_server_serves_compiled_tile_glb_and_attribution() {
             license: "ODbL".to_string(),
             non_commercial: false,
         }],
+        build_generation_id: None,
     };
     let inputs = vec![TileInput {
         tile_id: "t+0000+0000".to_string(),
@@ -695,6 +696,7 @@ async fn export_supports_minecraft_scale_and_stitched_gltf_all_sectors() {
         tile_size_m: 4000.0,
         tiles: tiles.clone(),
         attribution: vec![],
+        build_generation_id: None,
     };
     let inputs = tiles
         .iter()
@@ -810,6 +812,7 @@ async fn v0110_inspect_point_route_3d_and_standalone_ets2_profile() {
         tile_size_m: 4000.0,
         tiles: vec!["t+0000+0000".to_string()],
         attribution: vec![],
+        build_generation_id: None,
     };
     let tv = TileVectors {
         roads: vec![RoadFeature {
@@ -825,6 +828,7 @@ async fn v0110_inspect_point_route_3d_and_standalone_ets2_profile() {
             route_ref: "I-278".to_string(),
             bridge_structure: "suspension".to_string(),
             points_xyz: vec![[500.0, 12.0, 500.0], [900.0, 12.0, 500.0]],
+            ..Default::default()
         }],
         buildings: vec![BuildingFeature {
             id: 2,
@@ -3221,4 +3225,214 @@ async fn v0170_persistent_settings_and_pbf_delta_endpoints_work() {
         .unwrap();
     assert_eq!(conflict_del.status(), reqwest::StatusCode::CONFLICT);
     let _ = held_lock.unlock();
+}
+
+#[tokio::test]
+async fn v0180_project_summary_enforces_generation_consistency_and_restores_non_commercial_attribution()
+ {
+    let dir = tempdir().unwrap();
+    let ws_root = dir.path().to_path_buf();
+    let ui_dir = dir.path().join("ui");
+    std::fs::create_dir_all(&ui_dir).unwrap();
+    std::fs::write(
+        ui_dir.join("index.html"),
+        "<html><head></head><body>ok</body></html>",
+    )
+    .unwrap();
+
+    let (progress_tx, _) = broadcast::channel(8);
+    let state = AppState {
+        workspace_root: ws_root.clone(),
+        ui_dist_dir: ui_dir,
+        registry: Arc::new(PluginRegistry::discover(&ws_root.join("plugins")).unwrap()),
+        progress_tx,
+        auth_token: None,
+        allowed_origin: None,
+        ui_error_html: None,
+        active_builds: Default::default(),
+        documents_dir_override: None,
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let _srv =
+        tokio::spawn(async move { axum::serve(listener, build_router(state)).await.unwrap() });
+    let client = reqwest::Client::new();
+
+    // 1. Clean offline demo build -> project.json and manifest.json share matching build_generation_id
+    let build_resp = client
+        .post(format!("http://{addr}/api/projects/gen_check/build"))
+        .json(&serde_json::json!({
+            "origin_lat": 52.52,
+            "origin_lon": 13.405,
+            "scale": "OneToNineteen",
+            "preset": "Fast",
+            "offline_demo": true,
+            "include_non_commercial": false,
+            "selection_name": "Gen Check",
+            "bbox": [52.45, 13.30, 52.58, 13.50],
+            "max_tiles": 1
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(build_resp.status(), reqwest::StatusCode::OK);
+
+    let list1: Vec<serde_json::Value> = client
+        .get(format!("http://{addr}/api/projects"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let p1 = list1.iter().find(|p| p["id"] == "gen_check").unwrap();
+    assert_eq!(p1["metadata_consistent"], true);
+    assert_eq!(p1["include_non_commercial"], false);
+    assert_eq!(p1["has_non_commercial"], false);
+    assert!(p1["attribution"].is_array());
+
+    // 2. Simulate an interrupted rebuild where manifest.json was published with EOX non-commercial
+    //    imagery and a NEW build_generation_id while project.json still carries the OLD generation
+    //    and include_non_commercial=false (P1-01 + P2-01)!
+    let ir_root = ws_root.join("projects/gen_check/ir/v1");
+    let mut manifest = wf_ir::io::read_manifest(&ir_root).unwrap();
+    manifest.build_generation_id = Some("diverged_gen_9999".to_string());
+    manifest.attribution.push(AttributionEntry {
+        dataset: wf_sources::aerial::EOX_SENTINEL2_2024_ATTRIBUTION.to_string(),
+        license: wf_sources::aerial::EOX_SENTINEL2_2024_LICENSE.to_string(),
+        non_commercial: true,
+    });
+    wf_ir::io::write_manifest(&ir_root, &manifest).unwrap();
+
+    let list2: Vec<serde_json::Value> = client
+        .get(format!("http://{addr}/api/projects"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let p2 = list2.iter().find(|p| p["id"] == "gen_check").unwrap();
+    assert_eq!(
+        p2["metadata_consistent"], false,
+        "Divergent manifest/project generation MUST invalidate freshness (P1-01)"
+    );
+    assert_eq!(
+        p2["has_non_commercial"], true,
+        "Reopened summary MUST surface actual manifest non-commercial state (P2-01)"
+    );
+    assert!(
+        p2["attribution"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["non_commercial"] == true)
+    );
+
+    // 3. Pass-4 P1-01 regression: export_project MUST reject inconsistent manifest/project.json
+    //    generations with 409 Conflict, and reject tiles absent from manifest.tiles with 404!
+    let bad_export = client
+        .post(format!("http://{addr}/api/projects/gen_check/export"))
+        .json(&serde_json::json!({
+            "plugin_id": "gltf",
+            "tile_id": "t+0000+0000"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        bad_export.status(),
+        reqwest::StatusCode::CONFLICT,
+        "export_project must reject divergent manifest/project.json generations with 409"
+    );
+
+    // Restore matching project.json generation + consent, then verify unknown tile returns 404
+    let proj_json_path = ws_root.join("projects/gen_check/project.json");
+    let mut pj: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&proj_json_path).unwrap()).unwrap();
+    pj["build_generation_id"] = serde_json::json!("diverged_gen_9999");
+    pj["include_non_commercial"] = serde_json::json!(true);
+    std::fs::write(&proj_json_path, pj.to_string()).unwrap();
+
+    let missing_tile_export = client
+        .post(format!("http://{addr}/api/projects/gen_check/export"))
+        .json(&serde_json::json!({
+            "plugin_id": "gltf",
+            "tile_id": "t+0099+0099"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        missing_tile_export.status(),
+        reqwest::StatusCode::NOT_FOUND,
+        "export_project must reject single-tile export for a tile absent from manifest.tiles"
+    );
+
+    // 4. Pass-5 P2-01 regression: cached tile preview MUST return 404 once tile is excluded from manifest!
+    let ok_preview = client
+        .get(format!(
+            "http://{addr}/api/projects/gen_check/tiles/t%2B0000%2B0000/preview.glb"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_preview.status(), reqwest::StatusCode::OK);
+    // Remove tile from manifest while leaving tile directory & cached preview GLB on disk -> MUST 404!
+    let mut trimmed = wf_ir::io::read_manifest(&ir_root).unwrap();
+    trimmed.tiles.clear();
+    wf_ir::io::write_manifest(&ir_root, &trimmed).unwrap();
+    let stale_preview = client
+        .get(format!(
+            "http://{addr}/api/projects/gen_check/tiles/t%2B0000%2B0000/preview.glb"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        stale_preview.status(),
+        reqwest::StatusCode::NOT_FOUND,
+        "Cached tile preview must return 404 once tile is absent from manifest.tiles (Pass-5 P2-01)"
+    );
+
+    // 5. Pass-5 P1-02 regression: `.publish_in_progress` marker MUST reject export with 409 Conflict!
+    let marker = ir_root.join(wf_compiler::pipeline::PUBLISH_IN_PROGRESS_MARKER);
+    std::fs::write(&marker, "nonce=crash\n").unwrap();
+    let crash_export = client
+        .post(format!("http://{addr}/api/projects/gen_check/export"))
+        .json(&serde_json::json!({
+            "plugin_id": "gltf",
+            "tile_id": "__all__"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        crash_export.status(),
+        reqwest::StatusCode::CONFLICT,
+        "Interrupted publication marker must block exports with 409 Conflict (Pass-5 P1-02)"
+    );
+    std::fs::remove_file(&marker).unwrap();
+
+    // 6. Pass-5 P2-02 regression: legacy manifest (no build_generation_id) with non-commercial
+    //    attribution and missing project.json MUST still be rejected with 409 Conflict!
+    let mut legacy_nc = wf_ir::io::read_manifest(&ir_root).unwrap();
+    legacy_nc.build_generation_id = None;
+    legacy_nc.tiles = vec!["t+0000+0000".to_string()];
+    wf_ir::io::write_manifest(&ir_root, &legacy_nc).unwrap();
+    std::fs::remove_file(&proj_json_path).unwrap();
+    let legacy_nc_export = client
+        .post(format!("http://{addr}/api/projects/gen_check/export"))
+        .json(&serde_json::json!({
+            "plugin_id": "gltf",
+            "tile_id": "t+0000+0000"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        legacy_nc_export.status(),
+        reqwest::StatusCode::CONFLICT,
+        "Legacy non-commercial manifest without project.json consent must be rejected (Pass-5 P2-02)"
+    );
 }

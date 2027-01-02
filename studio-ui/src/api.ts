@@ -111,6 +111,10 @@ export interface ProjectSummary {
   boundary_missing?: boolean;
   clip_to_boundary?: boolean | null;
   offline_demo?: boolean | null;
+  include_non_commercial?: boolean | null;
+  attribution?: AttributionEntry[];
+  has_non_commercial?: boolean;
+  metadata_consistent?: boolean;
   pbf_path?: string | null;
   pbf_generation_key?: string | null;
   selection_bbox?: [number, number, number, number] | null;

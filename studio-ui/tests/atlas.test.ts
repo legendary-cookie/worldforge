@@ -1769,3 +1769,91 @@ test("v0.17.0: Pure 1:19 presets, startup PBF hydration, delta WS matching, and 
     "Successful check on a previously missing file recovers via settings refresh and invalidates stale freshness (P6-03)"
   );
 });
+
+test("v0.18.0: Street-View telemetry pills (Satellite Ground, Storefront Signs, Named Gantries, Turn Lanes, Tram Tracks, Max Grade)", async () => {
+  const { summarizeValidationMetrics } = await import("../src/utils.ts");
+  const pills = summarizeValidationMetrics({
+    named_gantry_count: 16,
+    aerial_ground_tiles: 4,
+    aerial_ground_quads: 36400,
+    storefront_fascia_count: 64,
+    turn_lane_arrow_count: 28,
+    tram_track_segments: 420,
+    max_road_grade_pct: 11.5,
+  });
+  const byLabel = new Map(pills.map((p) => [p.label, p]));
+  assert.equal(byLabel.get("Named Gantries")?.value, "16 portals");
+  assert.equal(byLabel.get("Named Gantries")?.tone, "ok");
+  assert.ok(byLabel.get("Satellite Ground")?.value.startsWith("4 tiles"));
+  assert.equal(byLabel.get("Storefront Signs")?.value, "64 lit");
+  assert.equal(byLabel.get("Turn Lanes")?.value, "28 arrows");
+  assert.equal(byLabel.get("Tram Tracks")?.value, "420 segs");
+  assert.equal(byLabel.get("Max Grade")?.value, "11.5%");
+  assert.equal(byLabel.get("Max Grade")?.tone, "ok");
+
+  const steepPills = summarizeValidationMetrics({ max_road_grade_pct: 22.4 });
+  assert.equal(steepPills.find((p) => p.label === "Max Grade")?.tone, "bad");
+  const warnPills = summarizeValidationMetrics({ max_road_grade_pct: 16.2 });
+  assert.equal(warnPills.find((p) => p.label === "Max Grade")?.tone, "warn");
+});
+
+test("v0.18.0 P1-01: toggling satellite non-commercial imagery consent invalidates makeBuildKey", async () => {
+  const { makeBuildKey } = await import("../src/utils.ts");
+  const keyOff = makeBuildKey(
+    "berlin_123456",
+    [52.45, 13.3, 52.58, 13.5],
+    "OneToOne",
+    "Balanced",
+    1,
+    false,
+    "",
+    null,
+    null,
+    false,
+    false,
+    "none",
+    [52.52, 13.4],
+    "none",
+    false
+  );
+  const keyOn = makeBuildKey(
+    "berlin_123456",
+    [52.45, 13.3, 52.58, 13.5],
+    "OneToOne",
+    "Balanced",
+    1,
+    false,
+    "",
+    null,
+    null,
+    false,
+    false,
+    "none",
+    [52.52, 13.4],
+    "none",
+    true
+  );
+  assert.notEqual(
+    keyOff,
+    keyOn,
+    "Changing includeNonCommercial (EOX satellite imagery consent) MUST invalidate build/export freshness"
+  );
+  // Default parameter matches explicit false
+  const keyDefault = makeBuildKey(
+    "berlin_123456",
+    [52.45, 13.3, 52.58, 13.5],
+    "OneToOne",
+    "Balanced",
+    1,
+    false,
+    "",
+    null,
+    null,
+    false,
+    false,
+    "none",
+    [52.52, 13.4],
+    "none"
+  );
+  assert.equal(keyDefault, keyOff);
+});

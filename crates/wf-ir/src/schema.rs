@@ -69,6 +69,8 @@ pub struct WorldManifest {
     pub tile_size_m: f64,
     pub tiles: Vec<String>,
     pub attribution: Vec<AttributionEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_generation_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -88,6 +90,10 @@ pub struct RoadFeature {
     pub route_ref: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub bridge_structure: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub destination: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub turn_lanes: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -108,12 +114,14 @@ pub struct JunctionFeature {
     pub edge_angles_rad: Vec<f64>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RailFeature {
     pub id: u64,
     pub electrified: bool,
     pub z_layer: i8,
     pub points_xyz: Vec<[f64; 3]>,
+    #[serde(default)]
+    pub is_tram: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

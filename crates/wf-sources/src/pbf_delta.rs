@@ -9,9 +9,10 @@
 
 use crate::osm::{
     MAX_REL_MEMBERS_INSPECTED, MAX_REL_OUTER_WAYS, MAX_STREAMING_RAW_WAY_REFS, MAX_TAG_VALUE_BYTES,
-    PbfExtractFileLock, is_pbf_lock_conflict_error, is_relevant_pbf_node_tag_key,
-    is_relevant_regional_tag_key, pbf_canonical_stem, pbf_extract_catalog, pbf_lock_path_for_file,
-    read_validated_blob_from_header, read_validated_pbf_header,
+    PbfExtractFileLock, is_pbf_lock_conflict_error, is_regional_rel_interesting,
+    is_relevant_pbf_node_tag_key, is_relevant_regional_tag_key, pbf_canonical_stem,
+    pbf_extract_catalog, pbf_lock_path_for_file, read_validated_blob_from_header,
+    read_validated_pbf_header,
 };
 use anyhow::Result;
 use flate2::read::MultiGzDecoder;
@@ -37,13 +38,16 @@ pub const MAX_STATE_TXT_BYTES: usize = 16 * 1024;
 pub const MAX_SINGLE_OSC_GZ_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB compressed
 pub const MAX_SINGLE_OSC_XML_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB uncompressed
 pub const MAX_SINGLE_XML_EVENT_BYTES: usize = 4 * 1024 * 1024; // 4 MiB max single XML event
-pub const MAX_DELTA_NODES: usize = 25_000_000;
-pub const MAX_DELTA_WAYS: usize = 4_000_000;
-pub const MAX_DELTA_RELS: usize = 250_000;
-pub const MAX_DELTA_TAG_BYTES: usize = 256 * 1024 * 1024;
-pub const MAX_DELTA_TOTAL_WAY_REFS: usize = 32_000_000;
-pub const MAX_DELTA_TOTAL_REL_OUTERS: usize = 2_000_000;
-pub const MAX_DELTA_TOTAL_MEM_BYTES: usize = 384 * 1024 * 1024;
+pub const MAX_DELTA_NODES: usize = 60_000_000;
+pub const MAX_DELTA_WAYS: usize = 10_000_000;
+pub const MAX_DELTA_RELS: usize = 500_000;
+pub const MAX_DELTA_TAG_BYTES: usize = 512 * 1024 * 1024;
+pub const MAX_DELTA_TOTAL_WAY_REFS: usize = 100_000_000;
+pub const MAX_DELTA_TOTAL_REL_OUTERS: usize = 4_000_000;
+#[cfg(target_pointer_width = "64")]
+pub const MAX_DELTA_TOTAL_MEM_BYTES: u64 = 8 * 1024 * 1024 * 1024; // 8 GiB conservative peak RAM cap (incl. HashMap capacity & serialization sort buffers)
+#[cfg(not(target_pointer_width = "64"))]
+pub const MAX_DELTA_TOTAL_MEM_BYTES: u64 = 1536 * 1024 * 1024;
 
 #[derive(Debug)]
 pub struct PbfDeltaLockConflictError(pub String);
@@ -504,7 +508,7 @@ fn build_delta_http_client(require_https: bool) -> Result<reqwest::Client> {
         attempt.follow()
     });
     Ok(reqwest::Client::builder()
-        .user_agent("WorldForge/0.17.0 (+https://github.com/legendary-cookie/worldforge)")
+        .user_agent("WorldForge/0.18.0 (+https://github.com/legendary-cookie/worldforge)")
         .redirect(redirect)
         .connect_timeout(std::time::Duration::from_secs(15))
         .read_timeout(std::time::Duration::from_secs(30))
@@ -1306,7 +1310,9 @@ struct DeltaStoreBuilder {
     total_tag_bytes: usize,
     total_way_refs: usize,
     total_rel_outers: usize,
-    total_mem_bytes: usize,
+    payload_mem_bytes: u64,
+    #[cfg(test)]
+    max_mem_bytes_override: Option<u64>,
 }
 
 fn tag_vec_bytes(tags: &[(String, String)]) -> usize {
@@ -1317,64 +1323,242 @@ fn tag_map_bytes(tags: &HashMap<String, String>) -> usize {
     tags.iter().map(|(k, v)| k.len() + v.len()).sum()
 }
 
-fn node_mem_bytes(rec: &DeltaNodeRecord) -> usize {
-    64 + tag_vec_bytes(&rec.tags) + rec.tags.len() * 48
+/// Exact `hashbrown::raw::capacity_to_buckets` calculation matching `std::collections::HashMap`.
+fn hashbrown_buckets_for_capacity(cap: usize) -> usize {
+    if cap == 0 {
+        0
+    } else if cap < 4 {
+        4
+    } else if cap < 8 {
+        8
+    } else {
+        let adjusted = cap.saturating_mul(8) / 7;
+        adjusted
+            .checked_next_power_of_two()
+            .unwrap_or((usize::MAX / 2) + 1)
+    }
 }
 
-fn way_mem_bytes(rec: &DeltaWayRecord) -> usize {
-    96 + rec.refs.len() * 8 + tag_map_bytes(&rec.tags) + rec.tags.len() * 64
+/// Allocation size of one `hashbrown` backing table: `buckets * size_of::<(K, V)>()` entries
+/// plus `buckets + 16` SIMD control bytes and alignment slack.
+fn hashbrown_table_alloc_bytes<K, V>(buckets: usize) -> u64 {
+    if buckets == 0 {
+        return 0;
+    }
+    let per_bucket = (std::mem::size_of::<(K, V)>() as u64).saturating_add(1);
+    (buckets as u64)
+        .saturating_mul(per_bucket)
+        .saturating_add(16)
+        .saturating_add(std::mem::align_of::<(K, V)>() as u64)
 }
 
-fn rel_mem_bytes(rec: &DeltaRelRecord) -> usize {
-    96 + rec.outer_ids.len() * 8 + tag_map_bytes(&rec.tags) + rec.tags.len() * 64
+/// Computes `(steady_with_sort_bytes, transient_resize_bytes)` for an outer `HashMap<K, V>`.
+/// When `inserting_new && len >= cap`, models BOTH old and new tables coexisting during resize (P0-01).
+fn outer_map_mem_estimate<K, V>(len: usize, cap: usize, inserting_new: bool) -> (u64, u64) {
+    let cur_buckets = hashbrown_buckets_for_capacity(cap);
+    let cur_bytes = hashbrown_table_alloc_bytes::<K, V>(cur_buckets);
+    let will_grow = inserting_new && len >= cap;
+    let next_buckets = if will_grow {
+        if cur_buckets == 0 {
+            4
+        } else {
+            let min_next = hashbrown_buckets_for_capacity(cap.saturating_add(1));
+            min_next.max(cur_buckets.saturating_mul(2))
+        }
+    } else {
+        cur_buckets
+    };
+    let post_bytes = hashbrown_table_alloc_bytes::<K, V>(next_buckets);
+    let transient_resize_bytes = if will_grow {
+        cur_bytes.saturating_add(post_bytes)
+    } else {
+        cur_bytes
+    };
+    let post_len = if inserting_new {
+        len.saturating_add(1)
+    } else {
+        len
+    };
+    let steady_with_sort = post_bytes
+        .saturating_add((post_len as u64).saturating_mul(std::mem::size_of::<usize>() as u64));
+    (steady_with_sort, transient_resize_bytes)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn estimate_delta_peak_mem_bytes(
+    nodes_len: usize,
+    nodes_cap: usize,
+    add_node: bool,
+    ways_len: usize,
+    ways_cap: usize,
+    add_way: bool,
+    rels_len: usize,
+    rels_cap: usize,
+    add_rel: bool,
+    payload_mem_bytes: u64,
+) -> u64 {
+    let (n_steady, n_resize) =
+        outer_map_mem_estimate::<i64, DeltaNodeRecord>(nodes_len, nodes_cap, add_node);
+    let (w_steady, w_resize) =
+        outer_map_mem_estimate::<u64, DeltaWayRecord>(ways_len, ways_cap, add_way);
+    let (r_steady, r_resize) =
+        outer_map_mem_estimate::<u64, DeltaRelRecord>(rels_len, rels_cap, add_rel);
+    let steady_total = payload_mem_bytes
+        .saturating_add(n_steady)
+        .saturating_add(w_steady)
+        .saturating_add(r_steady);
+    let resize_total = payload_mem_bytes
+        .saturating_add(n_resize)
+        .saturating_add(w_resize)
+        .saturating_add(r_resize);
+    steady_total.max(resize_total)
+}
+
+fn vec_push_peak_bytes<T>(len: usize, cap: usize, pushing: bool) -> u64 {
+    let elem_sz = std::mem::size_of::<T>() as u64;
+    let cur_bytes = (cap as u64).saturating_mul(elem_sz);
+    if pushing && len >= cap {
+        let next_cap = if cap == 0 { 4 } else { cap.saturating_mul(2) };
+        cur_bytes.saturating_add((next_cap as u64).saturating_mul(elem_sz))
+    } else {
+        cur_bytes
+    }
+}
+
+fn node_payload_mem_bytes(rec: &DeltaNodeRecord) -> u64 {
+    let tag_vec_cap =
+        (rec.tags.capacity() as u64).saturating_mul(std::mem::size_of::<(String, String)>() as u64);
+    let tag_heap: u64 = rec
+        .tags
+        .iter()
+        .map(|(k, v)| {
+            (k.capacity() as u64)
+                .saturating_add(v.capacity() as u64)
+                .saturating_add(32)
+        })
+        .sum();
+    tag_vec_cap.saturating_add(tag_heap)
+}
+
+fn way_payload_mem_bytes(rec: &DeltaWayRecord) -> u64 {
+    let refs_cap = (rec.refs.capacity() as u64).saturating_mul(std::mem::size_of::<i64>() as u64);
+    let tag_buckets = hashbrown_table_alloc_bytes::<String, String>(
+        hashbrown_buckets_for_capacity(rec.tags.capacity()),
+    );
+    let tag_heap: u64 = rec
+        .tags
+        .iter()
+        .map(|(k, v)| {
+            (k.capacity() as u64)
+                .saturating_add(v.capacity() as u64)
+                .saturating_add(32)
+        })
+        .sum();
+    refs_cap
+        .saturating_add(tag_buckets)
+        .saturating_add(tag_heap)
+}
+
+fn rel_payload_mem_bytes(rec: &DeltaRelRecord) -> u64 {
+    let outer_cap =
+        (rec.outer_ids.capacity() as u64).saturating_mul(std::mem::size_of::<u64>() as u64);
+    let tag_buckets = hashbrown_table_alloc_bytes::<String, String>(
+        hashbrown_buckets_for_capacity(rec.tags.capacity()),
+    );
+    let tag_heap: u64 = rec
+        .tags
+        .iter()
+        .map(|(k, v)| {
+            (k.capacity() as u64)
+                .saturating_add(v.capacity() as u64)
+                .saturating_add(32)
+        })
+        .sum();
+    outer_cap
+        .saturating_add(tag_buckets)
+        .saturating_add(tag_heap)
 }
 
 impl DeltaStoreBuilder {
+    fn max_mem_bytes(&self) -> u64 {
+        #[cfg(test)]
+        if let Some(ov) = self.max_mem_bytes_override {
+            return ov;
+        }
+        MAX_DELTA_TOTAL_MEM_BYTES
+    }
+
     fn upsert_node(&mut self, rec: DeltaNodeRecord) -> Result<()> {
         let new_tag_bytes = tag_vec_bytes(&rec.tags);
-        let new_mem = node_mem_bytes(&rec);
-        let (old_tag_bytes, old_mem) = if let Some(old) = self.nodes.get(&rec.id) {
-            (tag_vec_bytes(&old.tags), node_mem_bytes(old))
+        let new_payload = node_payload_mem_bytes(&rec);
+        let (is_new, old_tag_bytes, old_payload) = if let Some(old) = self.nodes.get(&rec.id) {
+            (false, tag_vec_bytes(&old.tags), node_payload_mem_bytes(old))
         } else {
             if self.nodes.len() >= MAX_DELTA_NODES {
                 anyhow::bail!(
                     "Delta overlay exceeded safe node ceiling ({MAX_DELTA_NODES} nodes). Refresh the full base .osm.pbf snapshot instead."
                 );
             }
-            (0, 0)
+            (true, 0, 0)
         };
         let next_tag_bytes = self
             .total_tag_bytes
             .saturating_sub(old_tag_bytes)
             .saturating_add(new_tag_bytes);
-        let next_mem = self
-            .total_mem_bytes
-            .saturating_sub(old_mem)
-            .saturating_add(new_mem);
-        if next_tag_bytes > MAX_DELTA_TAG_BYTES || next_mem > MAX_DELTA_TOTAL_MEM_BYTES {
+        let next_payload = self
+            .payload_mem_bytes
+            .saturating_sub(old_payload)
+            .saturating_add(new_payload);
+        let peak_mem = estimate_delta_peak_mem_bytes(
+            self.nodes.len(),
+            self.nodes.capacity(),
+            is_new,
+            self.ways.len(),
+            self.ways.capacity(),
+            false,
+            self.rels.len(),
+            self.rels.capacity(),
+            false,
+            next_payload,
+        );
+        let max_mem = self.max_mem_bytes();
+        if next_tag_bytes > MAX_DELTA_TAG_BYTES || peak_mem > max_mem {
             anyhow::bail!(
-                "Delta overlay exceeded safe memory ceiling ({MAX_DELTA_TOTAL_MEM_BYTES} bytes). Refresh the full base .osm.pbf snapshot instead."
+                "Delta overlay exceeded safe node memory ceiling (tags={next_tag_bytes}/{MAX_DELTA_TAG_BYTES}, peak_mem={peak_mem}/{max_mem} bytes). Refresh the full base .osm.pbf snapshot instead."
             );
         }
         self.total_tag_bytes = next_tag_bytes;
-        self.total_mem_bytes = next_mem;
-        self.nodes.insert(rec.id, rec);
+        self.payload_mem_bytes = next_payload;
+        // P0-01: Replace existing entries in place via get_mut() so hashbrown::HashMap::insert()
+        // NEVER reserves an extra slot or triggers a resize on an already-full table!
+        if is_new {
+            self.nodes.insert(rec.id, rec);
+        } else if let Some(slot) = self.nodes.get_mut(&rec.id) {
+            *slot = rec;
+        }
         Ok(())
     }
 
     fn upsert_way(&mut self, rec: DeltaWayRecord) -> Result<()> {
         let new_tag_bytes = tag_map_bytes(&rec.tags);
         let new_refs = rec.refs.len();
-        let new_mem = way_mem_bytes(&rec);
-        let (old_tag_bytes, old_refs, old_mem) = if let Some(old) = self.ways.get(&rec.id) {
-            (tag_map_bytes(&old.tags), old.refs.len(), way_mem_bytes(old))
+        let new_payload = way_payload_mem_bytes(&rec);
+        let (is_new, old_tag_bytes, old_refs, old_payload) = if let Some(old) =
+            self.ways.get(&rec.id)
+        {
+            (
+                false,
+                tag_map_bytes(&old.tags),
+                old.refs.len(),
+                way_payload_mem_bytes(old),
+            )
         } else {
             if self.ways.len() >= MAX_DELTA_WAYS {
                 anyhow::bail!(
                     "Delta overlay exceeded safe way ceiling ({MAX_DELTA_WAYS} ways). Refresh the full base .osm.pbf snapshot instead."
                 );
             }
-            (0, 0, 0)
+            (true, 0, 0, 0)
         };
         let next_tag_bytes = self
             .total_tag_bytes
@@ -1384,34 +1568,54 @@ impl DeltaStoreBuilder {
             .total_way_refs
             .saturating_sub(old_refs)
             .saturating_add(new_refs);
-        let next_mem = self
-            .total_mem_bytes
-            .saturating_sub(old_mem)
-            .saturating_add(new_mem);
+        let next_payload = self
+            .payload_mem_bytes
+            .saturating_sub(old_payload)
+            .saturating_add(new_payload);
+        let peak_mem = estimate_delta_peak_mem_bytes(
+            self.nodes.len(),
+            self.nodes.capacity(),
+            false,
+            self.ways.len(),
+            self.ways.capacity(),
+            is_new,
+            self.rels.len(),
+            self.rels.capacity(),
+            false,
+            next_payload,
+        );
+        let max_mem = self.max_mem_bytes();
         if next_tag_bytes > MAX_DELTA_TAG_BYTES
             || next_refs > MAX_DELTA_TOTAL_WAY_REFS
-            || next_mem > MAX_DELTA_TOTAL_MEM_BYTES
+            || peak_mem > max_mem
         {
             anyhow::bail!(
-                "Delta overlay exceeded safe way/reference memory ceiling ({MAX_DELTA_TOTAL_MEM_BYTES} bytes). Refresh the full base .osm.pbf snapshot instead."
+                "Delta overlay exceeded safe way/reference memory ceiling (tags={next_tag_bytes}/{MAX_DELTA_TAG_BYTES}, refs={next_refs}/{MAX_DELTA_TOTAL_WAY_REFS}, peak_mem={peak_mem}/{max_mem} bytes). Refresh the full base .osm.pbf snapshot instead."
             );
         }
         self.total_tag_bytes = next_tag_bytes;
         self.total_way_refs = next_refs;
-        self.total_mem_bytes = next_mem;
-        self.ways.insert(rec.id, rec);
+        self.payload_mem_bytes = next_payload;
+        if is_new {
+            self.ways.insert(rec.id, rec);
+        } else if let Some(slot) = self.ways.get_mut(&rec.id) {
+            *slot = rec;
+        }
         Ok(())
     }
 
     fn upsert_rel(&mut self, rec: DeltaRelRecord) -> Result<()> {
         let new_tag_bytes = tag_map_bytes(&rec.tags);
         let new_outers = rec.outer_ids.len();
-        let new_mem = rel_mem_bytes(&rec);
-        let (old_tag_bytes, old_outers, old_mem) = if let Some(old) = self.rels.get(&rec.id) {
+        let new_payload = rel_payload_mem_bytes(&rec);
+        let (is_new, old_tag_bytes, old_outers, old_payload) = if let Some(old) =
+            self.rels.get(&rec.id)
+        {
             (
+                false,
                 tag_map_bytes(&old.tags),
                 old.outer_ids.len(),
-                rel_mem_bytes(old),
+                rel_payload_mem_bytes(old),
             )
         } else {
             if self.rels.len() >= MAX_DELTA_RELS {
@@ -1419,7 +1623,7 @@ impl DeltaStoreBuilder {
                     "Delta overlay exceeded safe relation ceiling ({MAX_DELTA_RELS} relations). Refresh the full base .osm.pbf snapshot instead."
                 );
             }
-            (0, 0, 0)
+            (true, 0, 0, 0)
         };
         let next_tag_bytes = self
             .total_tag_bytes
@@ -1429,22 +1633,39 @@ impl DeltaStoreBuilder {
             .total_rel_outers
             .saturating_sub(old_outers)
             .saturating_add(new_outers);
-        let next_mem = self
-            .total_mem_bytes
-            .saturating_sub(old_mem)
-            .saturating_add(new_mem);
+        let next_payload = self
+            .payload_mem_bytes
+            .saturating_sub(old_payload)
+            .saturating_add(new_payload);
+        let peak_mem = estimate_delta_peak_mem_bytes(
+            self.nodes.len(),
+            self.nodes.capacity(),
+            false,
+            self.ways.len(),
+            self.ways.capacity(),
+            false,
+            self.rels.len(),
+            self.rels.capacity(),
+            is_new,
+            next_payload,
+        );
+        let max_mem = self.max_mem_bytes();
         if next_tag_bytes > MAX_DELTA_TAG_BYTES
             || next_outers > MAX_DELTA_TOTAL_REL_OUTERS
-            || next_mem > MAX_DELTA_TOTAL_MEM_BYTES
+            || peak_mem > max_mem
         {
             anyhow::bail!(
-                "Delta overlay exceeded safe relation memory ceiling ({MAX_DELTA_TOTAL_MEM_BYTES} bytes). Refresh the full base .osm.pbf snapshot instead."
+                "Delta overlay exceeded safe relation memory ceiling (tags={next_tag_bytes}/{MAX_DELTA_TAG_BYTES}, outers={next_outers}/{MAX_DELTA_TOTAL_REL_OUTERS}, peak_mem={peak_mem}/{max_mem} bytes). Refresh the full base .osm.pbf snapshot instead."
             );
         }
         self.total_tag_bytes = next_tag_bytes;
         self.total_rel_outers = next_outers;
-        self.total_mem_bytes = next_mem;
-        self.rels.insert(rec.id, rec);
+        self.payload_mem_bytes = next_payload;
+        if is_new {
+            self.rels.insert(rec.id, rec);
+        } else if let Some(slot) = self.rels.get_mut(&rec.id) {
+            *slot = rec;
+        }
         Ok(())
     }
 
@@ -1527,6 +1748,7 @@ enum ActiveOscElem {
     },
     Rel {
         id: u64,
+        created: bool,
         deleted: bool,
         outer_ids: Vec<u64>,
         seen_outer: HashSet<u64>,
@@ -1607,13 +1829,24 @@ fn commit_osc_elem(store: &mut DeltaStoreBuilder, elem: ActiveOscElem) -> Result
         }
         ActiveOscElem::Rel {
             id,
+            created,
             deleted,
             outer_ids,
             overflow,
             tags,
             ..
         } => {
-            let treat_deleted = deleted || overflow || outer_ids.is_empty() || tags.is_empty();
+            let interesting = !tags.is_empty()
+                && is_regional_rel_interesting(
+                    tags.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+                    false,
+                );
+            let treat_deleted = deleted || overflow || outer_ids.is_empty() || !interesting;
+            // Skip tombstones for brand-new <create> route/boundary/restriction relations that never
+            // existed in the base PBF (eliminates >95% of non-multipolygon relation bloat on Planet diffs!).
+            if treat_deleted && created && !store.rels.contains_key(&id) {
+                return Ok(());
+            }
             store.upsert_rel(DeltaRelRecord {
                 id,
                 deleted: treat_deleted,
@@ -1699,6 +1932,7 @@ fn start_osc_elem(
             })?;
             Ok(ActiveOscElem::Rel {
                 id,
+                created: action == OscAction::Create,
                 deleted,
                 outer_ids: Vec::new(),
                 seen_outer: HashSet::new(),
@@ -2937,18 +3171,18 @@ impl PbfDeltaOverlay {
             anyhow::bail!("Delta overlay header exceeds safe ceilings");
         }
 
-        let mut total_mem = node_count
+        let mut payload_and_index_mem: u64 = (node_count as u64)
             .saturating_mul(8)
-            .saturating_add(way_count.saturating_mul(8))
-            .saturating_add(rel_count.saturating_mul(8));
+            .saturating_add((way_count as u64).saturating_mul(8))
+            .saturating_add((rel_count as u64).saturating_mul(8));
         let mut total_refs = 0usize;
         let mut total_outers = 0usize;
-        if total_mem > MAX_DELTA_TOTAL_MEM_BYTES {
+        if payload_and_index_mem > MAX_DELTA_TOTAL_MEM_BYTES {
             anyhow::bail!("Delta overlay index exceeds safe memory ceiling");
         }
 
         let mut overridden_node_ids = Vec::with_capacity(node_count);
-        let mut in_bbox_nodes = Vec::new();
+        let mut in_bbox_nodes: Vec<DeltaNodeRecord> = Vec::new();
         for idx in 0..node_count {
             if idx.is_multiple_of(8192) && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                 anyhow::bail!("Build cancelled by user while loading PBF delta overlay");
@@ -2969,17 +3203,24 @@ impl PbfDeltaOverlay {
                     lon_nano,
                     tags,
                 };
-                total_mem = total_mem.saturating_add(node_mem_bytes(&rec));
-                if total_mem > MAX_DELTA_TOTAL_MEM_BYTES {
+                let next_payload =
+                    payload_and_index_mem.saturating_add(node_payload_mem_bytes(&rec));
+                let peak = next_payload.saturating_add(vec_push_peak_bytes::<DeltaNodeRecord>(
+                    in_bbox_nodes.len(),
+                    in_bbox_nodes.capacity(),
+                    true,
+                ));
+                if peak > MAX_DELTA_TOTAL_MEM_BYTES {
                     anyhow::bail!("Delta overlay exceeded safe memory ceiling while loading nodes");
                 }
+                payload_and_index_mem = next_payload;
                 in_bbox_nodes.push(rec);
             }
         }
         overridden_node_ids.sort_unstable();
 
         let mut overridden_way_ids = Vec::with_capacity(way_count);
-        let mut upsert_ways = Vec::new();
+        let mut upsert_ways: Vec<DeltaWayRecord> = Vec::new();
         for idx in 0..way_count {
             if idx.is_multiple_of(4096) && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                 anyhow::bail!("Build cancelled by user while loading PBF delta overlay");
@@ -3013,17 +3254,30 @@ impl PbfDeltaOverlay {
                     refs,
                     tags: tags.into_iter().collect(),
                 };
-                total_mem = total_mem.saturating_add(way_mem_bytes(&rec));
-                if total_mem > MAX_DELTA_TOTAL_MEM_BYTES {
+                let next_payload =
+                    payload_and_index_mem.saturating_add(way_payload_mem_bytes(&rec));
+                let peak = next_payload
+                    .saturating_add(vec_push_peak_bytes::<DeltaNodeRecord>(
+                        in_bbox_nodes.len(),
+                        in_bbox_nodes.capacity(),
+                        false,
+                    ))
+                    .saturating_add(vec_push_peak_bytes::<DeltaWayRecord>(
+                        upsert_ways.len(),
+                        upsert_ways.capacity(),
+                        true,
+                    ));
+                if peak > MAX_DELTA_TOTAL_MEM_BYTES {
                     anyhow::bail!("Delta overlay exceeded safe memory ceiling while loading ways");
                 }
+                payload_and_index_mem = next_payload;
                 upsert_ways.push(rec);
             }
         }
         overridden_way_ids.sort_unstable();
 
         let mut overridden_rel_ids = Vec::with_capacity(rel_count);
-        let mut upsert_rels = Vec::new();
+        let mut upsert_rels: Vec<DeltaRelRecord> = Vec::new();
         for idx in 0..rel_count {
             if idx.is_multiple_of(1024) && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                 anyhow::bail!("Build cancelled by user while loading PBF delta overlay");
@@ -3057,12 +3311,30 @@ impl PbfDeltaOverlay {
                     outer_ids,
                     tags: tags.into_iter().collect(),
                 };
-                total_mem = total_mem.saturating_add(rel_mem_bytes(&rec));
-                if total_mem > MAX_DELTA_TOTAL_MEM_BYTES {
+                let next_payload =
+                    payload_and_index_mem.saturating_add(rel_payload_mem_bytes(&rec));
+                let peak = next_payload
+                    .saturating_add(vec_push_peak_bytes::<DeltaNodeRecord>(
+                        in_bbox_nodes.len(),
+                        in_bbox_nodes.capacity(),
+                        false,
+                    ))
+                    .saturating_add(vec_push_peak_bytes::<DeltaWayRecord>(
+                        upsert_ways.len(),
+                        upsert_ways.capacity(),
+                        false,
+                    ))
+                    .saturating_add(vec_push_peak_bytes::<DeltaRelRecord>(
+                        upsert_rels.len(),
+                        upsert_rels.capacity(),
+                        true,
+                    ));
+                if peak > MAX_DELTA_TOTAL_MEM_BYTES {
                     anyhow::bail!(
                         "Delta overlay exceeded safe memory ceiling while loading relations"
                     );
                 }
+                payload_and_index_mem = next_payload;
                 upsert_rels.push(rec);
             }
         }
@@ -3993,6 +4265,223 @@ mod tests {
             "Path traversal MUST still be rejected"
         );
 
+        // 10. v0.18.0 Planet-scale relation filtering: non-multipolygon route/boundary relations
+        //     must be skipped during <create>/<modify> so global 12-day diffs never exhaust RAM,
+        //     while real building/water/park multipolygons are preserved!
+        let mut s_rel = DeltaStoreBuilder::default();
+        let rel_osc = r#"<osmChange version="0.6">
+          <create>
+            <relation id="9001">
+              <member type="way" ref="101" role=""/>
+              <member type="way" ref="102" role="forward"/>
+              <tag k="type" v="route"/>
+              <tag k="route" v="bus"/>
+              <tag k="name" v="Bus M48"/>
+            </relation>
+            <relation id="9002">
+              <member type="way" ref="201" role="outer"/>
+              <tag k="type" v="multipolygon"/>
+              <tag k="building" v="yes"/>
+              <tag k="name" v="Altes Museum"/>
+            </relation>
+          </create>
+        </osmChange>"#;
+        ingest_osc_gz_stream(gzip_bytes(rel_osc).as_slice(), &mut s_rel, None).unwrap();
+        assert!(
+            !s_rel.rels.contains_key(&9001),
+            "Non-multipolygon bus route relation must be filtered out without storing tombstones on <create>"
+        );
+        let kept_rel = s_rel
+            .rels
+            .get(&9002)
+            .expect("Valid building multipolygon relation must be kept");
+        assert!(!kept_rel.deleted);
+        assert_eq!(kept_rel.outer_ids, vec![201]);
+
         srv.abort();
+    }
+
+    #[test]
+    fn test_delta_memory_accounting_blocks_hash_table_growth_over_ceiling() {
+        // P0-01 regression: model 64-bit node HashMap growth from 2^26 (67,108,864) to 2^27
+        // (134,217,728) buckets at node 58,720,257 without allocating gigabytes!
+        assert_eq!(hashbrown_buckets_for_capacity(0), 0);
+        assert_eq!(hashbrown_buckets_for_capacity(3), 4);
+        assert_eq!(hashbrown_buckets_for_capacity(7), 8);
+        assert_eq!(hashbrown_buckets_for_capacity(14), 16);
+        assert_eq!(hashbrown_buckets_for_capacity(58_720_256), 67_108_864);
+        assert_eq!(hashbrown_buckets_for_capacity(58_720_257), 134_217_728);
+
+        let before_growth = estimate_delta_peak_mem_bytes(
+            58_720_255, 58_720_256, true, 0, 0, false, 0, 0, false, 0,
+        );
+        let at_growth_boundary = estimate_delta_peak_mem_bytes(
+            58_720_256, 58_720_256, true, 0, 0, false, 0, 0, false, 0,
+        );
+        // Transient resize overlap (2^26 + 2^27 buckets * (64+1) bytes ≈ 12.19 GiB) MUST exceed 8 GiB ceiling!
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert!(
+                before_growth <= MAX_DELTA_TOTAL_MEM_BYTES,
+                "Before growth peak ({before_growth}) should fit within 8 GiB"
+            );
+            assert!(
+                at_growth_boundary > 12 * 1024 * 1024 * 1024,
+                "Transient resize overlap must account for >12 GiB (got {at_growth_boundary})"
+            );
+            assert!(
+                at_growth_boundary > MAX_DELTA_TOTAL_MEM_BYTES,
+                "Growth past 58,720,256 nodes must be rejected BEFORE allocation"
+            );
+        }
+
+        // Updating an existing key at full capacity does NOT trigger resize!
+        let update_in_place = estimate_delta_peak_mem_bytes(
+            58_720_256, 58_720_256, false, 0, 0, false, 0, 0, false, 0,
+        );
+        assert!(update_in_place < at_growth_boundary);
+
+        // Live DeltaStoreBuilder enforcement with tiny synthetic ceiling rejects BEFORE HashMap grows!
+        let mut store = DeltaStoreBuilder::default();
+        let cap_16_steady =
+            estimate_delta_peak_mem_bytes(14, 14, false, 0, 0, false, 0, 0, false, 0);
+        let cap_16_to_32_resize =
+            estimate_delta_peak_mem_bytes(14, 14, true, 0, 0, false, 0, 0, false, 0);
+        assert!(cap_16_to_32_resize > cap_16_steady);
+        store.max_mem_bytes_override = Some(cap_16_steady + 64);
+
+        let mut inserted = 0i64;
+        let mut hit_err = false;
+        for id in 1..=64 {
+            let cap_before = store.nodes.capacity();
+            let res = store.upsert_node(DeltaNodeRecord {
+                id,
+                deleted: false,
+                lat_nano: 0,
+                lon_nano: 0,
+                tags: Vec::new(),
+            });
+            if res.is_err() {
+                assert_eq!(
+                    store.nodes.capacity(),
+                    cap_before,
+                    "Rejected insert MUST NOT have grown outer HashMap capacity"
+                );
+                hit_err = true;
+                break;
+            }
+            inserted += 1;
+        }
+        assert!(hit_err, "Expected growth-boundary rejection");
+        assert!(
+            inserted >= 1,
+            "Expected at least initial entries before cap"
+        );
+
+        // P0-01 Pass 3 regression: fill map to exact capacity, tighten ceiling below resize peak,
+        // replace an EXISTING key via upsert_node/upsert_way/upsert_rel, and assert capacity stays
+        // UNCHANGED (proving get_mut() avoids hashbrown 0.17 insert() pre-reservation resize!).
+        let full_cap = store.nodes.capacity();
+        assert_eq!(
+            store.nodes.len(),
+            full_cap,
+            "Builder should have filled node map to exact capacity ({full_cap}) right before growth rejection"
+        );
+        store
+            .upsert_node(DeltaNodeRecord {
+                id: 1,
+                deleted: false,
+                lat_nano: 525_200_000,
+                lon_nano: 134_050_000,
+                tags: Vec::new(),
+            })
+            .expect("Replacing an existing key in a full node map must succeed without resizing");
+        assert_eq!(
+            store.nodes.capacity(),
+            full_cap,
+            "Existing-key node replacement MUST NOT grow HashMap capacity"
+        );
+        assert_eq!(store.nodes.get(&1).unwrap().lat_nano, 525_200_000);
+
+        // Same live full-capacity existing-key replacement check for ways and relations!
+        let mut way_store = DeltaStoreBuilder::default();
+        way_store.ways.reserve(14);
+        let way_cap = way_store.ways.capacity();
+        for wid in 1..=(way_cap as u64) {
+            way_store
+                .upsert_way(DeltaWayRecord {
+                    id: wid,
+                    deleted: false,
+                    refs: Vec::new(),
+                    tags: HashMap::new(),
+                })
+                .unwrap();
+        }
+        assert_eq!(way_store.ways.len(), way_cap);
+        let way_steady =
+            estimate_delta_peak_mem_bytes(0, 0, false, way_cap, way_cap, false, 0, 0, false, 0);
+        way_store.max_mem_bytes_override = Some(way_steady + 64);
+        way_store
+            .upsert_way(DeltaWayRecord {
+                id: 1,
+                deleted: true,
+                refs: Vec::new(),
+                tags: HashMap::new(),
+            })
+            .expect("Existing-key way replacement at full capacity must succeed");
+        assert_eq!(way_store.ways.capacity(), way_cap);
+        assert!(way_store.ways.get(&1).unwrap().deleted);
+        assert!(
+            way_store
+                .upsert_way(DeltaWayRecord {
+                    id: (way_cap as u64) + 1,
+                    deleted: false,
+                    refs: Vec::new(),
+                    tags: HashMap::new(),
+                })
+                .is_err(),
+            "New way past full capacity must be rejected before resize"
+        );
+        assert_eq!(way_store.ways.capacity(), way_cap);
+
+        let mut rel_store = DeltaStoreBuilder::default();
+        rel_store.rels.reserve(14);
+        let rel_cap = rel_store.rels.capacity();
+        for rid in 1..=(rel_cap as u64) {
+            rel_store
+                .upsert_rel(DeltaRelRecord {
+                    id: rid,
+                    deleted: false,
+                    outer_ids: Vec::new(),
+                    tags: HashMap::new(),
+                })
+                .unwrap();
+        }
+        assert_eq!(rel_store.rels.len(), rel_cap);
+        let rel_steady =
+            estimate_delta_peak_mem_bytes(0, 0, false, 0, 0, false, rel_cap, rel_cap, false, 0);
+        rel_store.max_mem_bytes_override = Some(rel_steady + 64);
+        rel_store
+            .upsert_rel(DeltaRelRecord {
+                id: 1,
+                deleted: true,
+                outer_ids: Vec::new(),
+                tags: HashMap::new(),
+            })
+            .expect("Existing-key relation replacement at full capacity must succeed");
+        assert_eq!(rel_store.rels.capacity(), rel_cap);
+        assert!(rel_store.rels.get(&1).unwrap().deleted);
+        assert!(
+            rel_store
+                .upsert_rel(DeltaRelRecord {
+                    id: (rel_cap as u64) + 1,
+                    deleted: false,
+                    outer_ids: Vec::new(),
+                    tags: HashMap::new(),
+                })
+                .is_err(),
+            "New relation past full capacity must be rejected before resize"
+        );
+        assert_eq!(rel_store.rels.capacity(), rel_cap);
     }
 }

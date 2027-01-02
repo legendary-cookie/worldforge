@@ -33,13 +33,16 @@ public sealed record RoadDto(
     [property: JsonPropertyName("oneway")] bool Oneway = false,
     [property: JsonPropertyName("name")] string? Name = null,
     [property: JsonPropertyName("route_ref")] string? RouteRef = null,
-    [property: JsonPropertyName("bridge_structure")] string? BridgeStructure = null);
+    [property: JsonPropertyName("bridge_structure")] string? BridgeStructure = null,
+    [property: JsonPropertyName("destination")] string? Destination = null,
+    [property: JsonPropertyName("turn_lanes")] string? TurnLanes = null);
 
 public sealed record RailDto(
     [property: JsonPropertyName("id")] ulong Id,
     [property: JsonPropertyName("electrified")] bool Electrified,
     [property: JsonPropertyName("z_layer")] sbyte ZLayer,
-    [property: JsonPropertyName("points_xyz")] List<double[]> PointsXyz);
+    [property: JsonPropertyName("points_xyz")] List<double[]> PointsXyz,
+    [property: JsonPropertyName("is_tram")] bool IsTram = false);
 
 public sealed record BuildingDto(
     [property: JsonPropertyName("id")] ulong Id,
@@ -122,6 +125,8 @@ public sealed record LandcoverGridDto(int Width, int Height, byte[] Values)
     }
 }
 
+public sealed record AerialGridDto(int Width, int Height, byte[] Rgba, bool HasRealAerial);
+
 public sealed record TileVectorsDto(
     string TileId,
     List<RoadDto> Roads,
@@ -132,7 +137,8 @@ public sealed record TileVectorsDto(
     List<JunctionDto>? Junctions = null,
     List<WaterDto>? Water = null,
     LandcoverGridDto? Landcover = null,
-    List<RailDto>? Rails = null);
+    List<RailDto>? Rails = null,
+    AerialGridDto? Aerial = null);
 
 public sealed record IrDataset(ManifestDto Manifest, List<TileVectorsDto> Tiles);
 
@@ -158,9 +164,44 @@ public static class IrReader
             var rails = await ReadJsonParquetAsync<RailDto>(Path.Combine(tileDir, "rails.parquet"));
             var elevation = ReadElevationBin(Path.Combine(tileDir, "elevation.f32"));
             var landcover = ReadLandcoverBin(Path.Combine(tileDir, "landcover.u8"));
-            tiles.Add(new TileVectorsDto(tileId, roads, buildings, props, economyAdmin, elevation, junctions, water, landcover, rails));
+            var aerial = ReadAerialBin(Path.Combine(tileDir, "environment.rgba"));
+            tiles.Add(new TileVectorsDto(tileId, roads, buildings, props, economyAdmin, elevation, junctions, water, landcover, rails, aerial));
         }
         return new IrDataset(manifest, tiles);
+    }
+
+    private static AerialGridDto? ReadAerialBin(string path)
+    {
+        if (!File.Exists(path)) return null;
+        const long MaxAerialPayloadBytes = 32L * 1024L * 1024L;
+        using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        if (fs.Length < 8 || fs.Length > 8L + MaxAerialPayloadBytes) return null;
+        Span<byte> hdr = stackalloc byte[8];
+        if (fs.Read(hdr) != 8) return null;
+        var w = BitConverter.ToInt32(hdr[..4]);
+        var h = BitConverter.ToInt32(hdr[4..8]);
+        if (w <= 1 || h <= 1 || w > 4096 || h > 4096) return null;
+        long expected;
+        try
+        {
+            expected = checked((long)w * h * 4L);
+        }
+        catch (OverflowException)
+        {
+            return null;
+        }
+        if (expected <= 0 || expected > MaxAerialPayloadBytes || fs.Length != 8L + expected)
+            return null;
+        var rgba = new byte[expected];
+        fs.ReadExactly(rgba);
+        var totalPixels = w * h;
+        var realPixels = 0;
+        for (var i = 3; i < rgba.Length; i += 4)
+        {
+            if (rgba[i] == 255) realPixels++;
+        }
+        var hasReal = realPixels >= Math.Max(1, totalPixels / 4);
+        return new AerialGridDto(w, h, rgba, hasReal);
     }
 
     private static LandcoverGridDto? ReadLandcoverBin(string path)

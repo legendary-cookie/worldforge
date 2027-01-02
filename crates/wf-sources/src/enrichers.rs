@@ -1,5 +1,10 @@
 use wf_ir::schema::{AttributionEntry, DataPreset};
 
+/// Official Copernicus DEM GLO-30 modified-data attribution notice (exact wording prescribed by
+/// Copernicus Data Space Ecosystem / ESA / DLR / Airbus guidelines).
+pub const COPERNICUS_GLO30_MODIFIED_ATTRIBUTION: &str = "produced using Copernicus WorldDEM-30 © DLR e.V. 2010-2014 and © Airbus Defence and Space GmbH 2014-2018 provided under COPERNICUS by the European Union and ESA; all rights reserved.";
+pub const COPERNICUS_GLO30_LICENSE: &str = "Copernicus DEM License (https://dataspace.copernicus.eu/explore-data/data-collections/copernicus-contributing-missions/collections-description/COP-DEM)";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EnricherOutcome {
     Applied,
@@ -43,7 +48,11 @@ impl AttributionCollector {
             c.add_optional("OpenStreetMap Landuse / Natural Polygons", "ODbL", false);
         }
         if used_copernicus {
-            c.add_optional("Copernicus DEM GLO-30 (ESA / Airbus)", "CC-BY 4.0", false);
+            c.add_optional(
+                COPERNICUS_GLO30_MODIFIED_ATTRIBUTION,
+                COPERNICUS_GLO30_LICENSE,
+                false,
+            );
         }
         if used_terrarium {
             c.add_optional(
@@ -102,6 +111,11 @@ pub fn render_attribution_txt(entries: &[AttributionEntry]) -> String {
             "WARNING: NON-COMMERCIAL datasets enabled. Do not distribute commercially.\n\n",
         );
     }
+    let has_eox_cc_by_nc_sa = entries.iter().any(|e| {
+        e.dataset.contains("s2maps.eu")
+            || e.dataset.contains("Sentinel-2 cloudless")
+            || e.license.contains("CC BY-NC-SA 4.0")
+    });
     for entry in entries {
         let tag = if entry.non_commercial {
             " [NON-COMMERCIAL]"
@@ -109,6 +123,14 @@ pub fn render_attribution_txt(entries: &[AttributionEntry]) -> String {
             ""
         };
         out.push_str(&format!("- {} ({}){}\n", entry.dataset, entry.license, tag));
+    }
+    if has_eox_cc_by_nc_sa {
+        out.push_str(
+            "\nEOX Sentinel-2 Cloudless 2024 — CC BY-NC-SA 4.0 Notice:\n\
+             - License: https://creativecommons.org/licenses/by-nc-sa/4.0/\n\
+             - Modifications by WorldForge: source imagery was cropped, resampled, color/brightness-adjusted, micro-grain filtered, and encoded into DXT1 ground textures or sampled into terrain vertex colors.\n\
+             - ShareAlike: adapted imagery derivatives must be distributed under the same CC BY-NC-SA 4.0 license (https://creativecommons.org/licenses/by-nc-sa/4.0/) for non-commercial use only.\n",
+        );
     }
     out
 }

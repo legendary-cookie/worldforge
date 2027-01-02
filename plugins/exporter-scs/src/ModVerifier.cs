@@ -173,6 +173,9 @@ public static class ModVerifier
                         "stepped_part_count", "boulevard_tree_count", "parked_car_count",
                         "neon_sign_count", "awning_count", "road_marking_count",
                         "seawall_segment_count", "iconic_bridge_count", "highway_gantry_count",
+                        "named_gantry_count", "storefront_fascia_count",
+                        "aerial_ground_tiles", "aerial_ground_quads",
+                        "turn_lane_arrow_count", "tram_track_segments",
                         "urban_block_tile_count", "bus_bay_count",
                         "dynamic_street_sign_count", "living_mover_count"
                     ];
@@ -613,8 +616,10 @@ public static class ModVerifier
             .Count(s => !string.IsNullOrWhiteSpace(s.SignTemplate) && s.SignOverrides.Count > 0);
         var proceduralBuildingModels = serializedModels.Count(m => m.Name.ToString().StartsWith("wfb", StringComparison.OrdinalIgnoreCase));
         var groundDecalBlockModels = serializedModels.Count(m => m.Name.ToString().StartsWith("wfg", StringComparison.OrdinalIgnoreCase));
+        var aerialGroundModels = serializedModels.Count(m => m.Name.ToString().StartsWith("wfa", StringComparison.OrdinalIgnoreCase));
+        var storefrontFasciaModels = serializedModels.Count(m => m.Name.ToString().StartsWith("wfs", StringComparison.OrdinalIgnoreCase));
         var customTreeModels = serializedModels.Count(m => m.Name.ToString().StartsWith("wft", StringComparison.OrdinalIgnoreCase));
-        var customWfModels = proceduralBuildingModels + groundDecalBlockModels + customTreeModels;
+        var customWfModels = proceduralBuildingModels + groundDecalBlockModels + aerialGroundModels + storefrontFasciaModels + customTreeModels;
         var emptySplineSchemes = serializedSplines.Count(s => string.IsNullOrWhiteSpace(s.Name.ToString()));
         var serializedDirtRoads = roads.Count(r =>
             r.RoadType.ToString() is "ger37" or "un11_nar_d" or "un11_min_d" or "balt38" or "balt43" or "blke27" or "blkw1md");
@@ -703,7 +708,10 @@ public static class ModVerifier
                 }
                 foreach (var tok in serializedModels
                     .Select(m => m.Name.ToString())
-                    .Where(t => t.StartsWith("wfb", StringComparison.OrdinalIgnoreCase) || t.StartsWith("wfg", StringComparison.OrdinalIgnoreCase))
+                    .Where(t => t.StartsWith("wfb", StringComparison.OrdinalIgnoreCase)
+                        || t.StartsWith("wfg", StringComparison.OrdinalIgnoreCase)
+                        || t.StartsWith("wfa", StringComparison.OrdinalIgnoreCase)
+                        || t.StartsWith("wfs", StringComparison.OrdinalIgnoreCase))
                     .Distinct(StringComparer.OrdinalIgnoreCase))
                 {
                     if (!definedCustom.TryGetValue(tok, out var desc))
@@ -902,57 +910,119 @@ public static class ModVerifier
         {
             errors.Add($"Map has world elevation Y={maxItemY:F1}m exceeding ETS2 safe ceiling 680m (triggers '<ERROR> suspicious Y pos!')");
         }
+        // Build serialized BezierPatch elevation sampler first so grade validation can distinguish
+        // genuine elevated wide bridges from zero-terrain yard-adjacent ground roads (Pass-2 P1-05)!
+        var patchBounds = new List<(BezierPatch Patch, float MinX, float MaxX, float MinZ, float MaxZ)>(patches.Count);
+        foreach (var bp in patches)
+        {
+            var px = bp.Node.Position.X;
+            var pz = bp.Node.Position.Z;
+            float mnX = float.MaxValue, mxX = float.MinValue, mnZ = float.MaxValue, mxZ = float.MinValue;
+            for (var r = 0; r < 4; r++)
+                for (var c = 0; c < 4; c++)
+                {
+                    var wx = px + bp.ControlPoints[r, c].X;
+                    var wz = pz + bp.ControlPoints[r, c].Z;
+                    if (wx < mnX) mnX = wx; if (wx > mxX) mxX = wx;
+                    if (wz < mnZ) mnZ = wz; if (wz > mxZ) mxZ = wz;
+                }
+            patchBounds.Add((bp, mnX, mxX, mnZ, mxZ));
+        }
+        static float Bernstein3(int idx, float t)
+        {
+            var u = 1f - t;
+            return idx switch { 0 => u * u * u, 1 => 3f * t * u * u, 2 => 3f * t * t * u, _ => t * t * t };
+        }
+        float? SampleSerializedPatchY(float wx, float wz)
+        {
+            foreach (var (bp, mnX, mxX, mnZ, mxZ) in patchBounds)
+            {
+                if (wx < mnX || wx > mxX || wz < mnZ || wz > mxZ) continue;
+                var spanX = MathF.Max(1e-3f, mxX - mnX);
+                var spanZ = MathF.Max(1e-3f, mxZ - mnZ);
+                var u = Math.Clamp((wx - mnX) / spanX, 0f, 1f);
+                var v = Math.Clamp((wz - mnZ) / spanZ, 0f, 1f);
+                var sum = 0f;
+                for (var r = 0; r < 4; r++)
+                {
+                    var bv = Bernstein3(r, v);
+                    for (var c = 0; c < 4; c++)
+                        sum += (bp.Node.Position.Y + bp.ControlPoints[r, c].Y) * bv * Bernstein3(c, u);
+                }
+                return sum;
+            }
+            return null;
+        }
+
+        static bool HasCenteredRailing(RoadRailings rail) =>
+            rail.Models.Length > 0
+            && !string.IsNullOrWhiteSpace(rail.Models[0].Model.ToString())
+            && MathF.Abs(rail.Models[0].Offset) < 0.05f;
+
+        bool IsSerializedBridgeOrTunnel(Road r, Vector3 mid)
+        {
+            var rt = r.RoadType.ToString();
+            if (rt.Contains("bridge", StringComparison.OrdinalIgnoreCase)
+                || rt.Contains("tun", StringComparison.OrdinalIgnoreCase))
+                return true;
+            // Centered tunnel arch (Left[0]@0 only) or centered simple bridge parapet (Right[0]@0 only)
+            var leftCenter = HasCenteredRailing(r.Left.Railings);
+            var rightCenter = HasCenteredRailing(r.Right.Railings);
+            if (leftCenter ^ rightCenter) return true;
+            // Wide/divided elevated bridge: both side terrains cleared + side barriers + elevated >= 3.0m above terrain!
+            if (r.Left.Terrain.Size == 0 && r.Right.Terrain.Size == 0)
+            {
+                var hasSideRail = (r.Left.Railings.Models.Length > 0 && !string.IsNullOrWhiteSpace(r.Left.Railings.Models[0].Model.ToString()))
+                    && (r.Right.Railings.Models.Length > 0 && !string.IsNullOrWhiteSpace(r.Right.Railings.Models[0].Model.ToString()));
+                if (hasSideRail)
+                {
+                    var bzY = SampleSerializedPatchY(mid.X, mid.Z);
+                    if (bzY.HasValue && mid.Y - bzY.Value >= 3.0f) return true;
+                }
+            }
+            return false;
+        }
+
+        // Independent longitudinal grade certification across ALL non-bridge/non-tunnel ground roads
+        // (checks segments down to 0.5m horizontal length AND includes zero-terrain yard-adjacent roads — Pass-2 P1-05!)
+        var maxRoadGradePct = 0f;
+        var steepRoadCount = 0;
+        foreach (var r in roads)
+        {
+            var p0 = r.Node.Position;
+            var p1 = r.ForwardNode.Position;
+            var mid = (p0 + p1) * 0.5f;
+            if (IsSerializedBridgeOrTunnel(r, mid)) continue;
+            var horiz = MathF.Sqrt((p1.X - p0.X) * (p1.X - p0.X) + (p1.Z - p0.Z) * (p1.Z - p0.Z));
+            if (horiz >= 0.5f)
+            {
+                var gradePct = (MathF.Abs(p1.Y - p0.Y) / horiz) * 100f;
+                if (gradePct > maxRoadGradePct) maxRoadGradePct = gradePct;
+                if (gradePct > 32.0f) steepRoadCount++;
+            }
+        }
+        metrics["max_road_grade_pct"] = Math.Round(maxRoadGradePct, 2);
+        metrics["steep_road_count"] = steepRoadCount;
+        if (steepRoadCount > 0)
+        {
+            errors.Add($"{steepRoadCount} ground road segment(s) exceed 32% unclimbable cliff grade (max {maxRoadGradePct:F1}%)");
+        }
+        else if (maxRoadGradePct > 16.0f)
+        {
+            warnings.Add($"Steep road grade detected: max {maxRoadGradePct:F1}%");
+        }
+
         if (patches.Count > 0)
         {
-            static float Bernstein3(int idx, float t)
-            {
-                var u = 1f - t;
-                return idx switch { 0 => u * u * u, 1 => 3f * t * u * u, 2 => 3f * t * t * u, _ => t * t * t };
-            }
-            var patchBounds = new List<(BezierPatch Patch, float MinX, float MaxX, float MinZ, float MaxZ)>(patches.Count);
-            foreach (var bp in patches)
-            {
-                var px = bp.Node.Position.X;
-                var pz = bp.Node.Position.Z;
-                float mnX = float.MaxValue, mxX = float.MinValue, mnZ = float.MaxValue, mxZ = float.MinValue;
-                for (var r = 0; r < 4; r++)
-                    for (var c = 0; c < 4; c++)
-                    {
-                        var wx = px + bp.ControlPoints[r, c].X;
-                        var wz = pz + bp.ControlPoints[r, c].Z;
-                        if (wx < mnX) mnX = wx; if (wx > mxX) mxX = wx;
-                        if (wz < mnZ) mnZ = wz; if (wz > mxZ) mxZ = wz;
-                    }
-                patchBounds.Add((bp, mnX, mxX, mnZ, mxZ));
-            }
-            float? SampleSerializedPatchY(float wx, float wz)
-            {
-                foreach (var (bp, mnX, mxX, mnZ, mxZ) in patchBounds)
-                {
-                    if (wx < mnX || wx > mxX || wz < mnZ || wz > mxZ) continue;
-                    var spanX = MathF.Max(1e-3f, mxX - mnX);
-                    var spanZ = MathF.Max(1e-3f, mxZ - mnZ);
-                    var u = Math.Clamp((wx - mnX) / spanX, 0f, 1f);
-                    var v = Math.Clamp((wz - mnZ) / spanZ, 0f, 1f);
-                    var sum = 0f;
-                    for (var r = 0; r < 4; r++)
-                    {
-                        var bv = Bernstein3(r, v);
-                        for (var c = 0; c < 4; c++)
-                            sum += (bp.Node.Position.Y + bp.ControlPoints[r, c].Y) * bv * Bernstein3(c, u);
-                    }
-                    return sum;
-                }
-                return null;
-            }
-
             var floatingRoadCount = 0;
             var maxRoadFloatGap = 0f;
             foreach (var r in roads)
             {
-                // Skip bridges & tunnels (Size == 0 on both sides, or bridge/tunnel railing)
+                // Skip bridges & tunnels (Size == 0 on both sides) for BezierPatch float-gap measurement
                 if (r.Left.Terrain.Size == 0 && r.Right.Terrain.Size == 0) continue;
-                var mid = (r.Node.Position + r.ForwardNode.Position) * 0.5f;
+                var p0 = r.Node.Position;
+                var p1 = r.ForwardNode.Position;
+                var mid = (p0 + p1) * 0.5f;
                 var bzY = SampleSerializedPatchY(mid.X, mid.Z);
                 if (!bzY.HasValue) continue;
                 var gap = mid.Y - bzY.Value;
@@ -1181,6 +1251,31 @@ public static class ModVerifier
         }
         metrics["company_item_count"] = companies.Count;
         metrics["unassigned_company_count"] = unassignedCompanies;
+
+        // 5b. Validate Depot & Starter Garage entrance clearance (zero colliding models blocking driveway!)
+        var collidingModels = reopened.MapItems.Values.OfType<TruckLib.ScsMap.Model>()
+            .Where(m => m.Collision)
+            .Select(m => (Name: m.Name.ToString(), Pos2D: new Vector2(m.Node.Position.X, m.Node.Position.Z)))
+            .ToList();
+        var blockedDepotEntrances = 0;
+        var checkedEntrancePrefabs = new HashSet<ulong>();
+        foreach (var pf in companies.Select(c => c.Prefab).Concat(garages.Select(g => g.Prefab)).OfType<Prefab>())
+        {
+            if (!checkedEntrancePrefabs.Add(pf.Uid) || pf.Nodes.Count == 0) continue;
+            // Check every road-connected node on the company/garage prefab for blocking models within 7.5m
+            foreach (var n in pf.Nodes)
+            {
+                if (n.ForwardItem is not Road && n.BackwardItem is not Road) continue;
+                var np = new Vector2(n.Position.X, n.Position.Z);
+                var blocker = collidingModels.FirstOrDefault(m => Vector2.DistanceSquared(m.Pos2D, np) < 7.5f * 7.5f);
+                if (!string.IsNullOrEmpty(blocker.Name))
+                {
+                    blockedDepotEntrances++;
+                    errors.Add($"Colliding model '{blocker.Name}' blocks depot/garage prefab '{pf.Model}' entrance within 7.5m");
+                }
+            }
+        }
+        metrics["blocked_depot_entrances"] = blockedDepotEntrances;
 
         // 6. Validate ALL Ferry items and def/ferry/connection/*.sii
         var ferryDefDir = Path.Combine(extractedDir, "def", "ferry");
@@ -2523,7 +2618,9 @@ public static class ModVerifier
                 }
 
                 if (raw.Contains("Selected profile:", StringComparison.OrdinalIgnoreCase)
+                    || raw.Contains("New profile selected:", StringComparison.OrdinalIgnoreCase)
                     || raw.Contains("Profile type: Normal", StringComparison.OrdinalIgnoreCase)
+                    || raw.Contains("Profile type: PC_local", StringComparison.OrdinalIgnoreCase)
                     || raw.Contains("Game save completed", StringComparison.OrdinalIgnoreCase))
                 {
                     if (!cmdLinePreview && !hasPreviewTag) hasPositiveCareer = true;
@@ -3152,6 +3249,7 @@ public static class ModVerifier
             || line.Contains("No dealer found for brand", StringComparison.OrdinalIgnoreCase)
             || line.Contains("/def/initial_save/preview/info.sii", StringComparison.OrdinalIgnoreCase)
             || line.Contains("/material/ui/driver/small/empty.mat", StringComparison.OrdinalIgnoreCase)
+            || line.Contains("Wrong language setting detected", StringComparison.OrdinalIgnoreCase)
             || line.Contains("'cheat fuel' - unknown command", StringComparison.OrdinalIgnoreCase);
     }
 

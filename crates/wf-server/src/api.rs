@@ -44,6 +44,10 @@ use wf_ir::schema::{
     AttributionEntry, BuildingFeature, DataPreset, RoadFeature, ScaleMode, TileRasters,
     TileVectors, WorldManifest,
 };
+use wf_sources::aerial::{
+    EOX_SENTINEL2_2024_ATTRIBUTION, EOX_SENTINEL2_2024_LICENSE, EoxSentinel2Provider,
+    flip_rgba_rows_in_place, select_aerial_zoom,
+};
 use wf_sources::cache::DiskCache;
 use wf_sources::elevation::{
     CopernicusGlo30Provider, ElevationCascade, FlatZeroProvider, TerrariumHttpProvider,
@@ -367,6 +371,14 @@ pub struct ProjectSummary {
     pub clip_to_boundary: Option<bool>,
     #[serde(default)]
     pub offline_demo: Option<bool>,
+    #[serde(default)]
+    pub include_non_commercial: Option<bool>,
+    #[serde(default)]
+    pub attribution: Vec<AttributionEntry>,
+    #[serde(default)]
+    pub has_non_commercial: bool,
+    #[serde(default)]
+    pub metadata_consistent: bool,
     #[serde(default)]
     pub pbf_path: Option<String>,
     #[serde(default)]
@@ -887,6 +899,7 @@ const MAX_PLANNER_EXACT_CELLS: i64 = 250_000;
 const MAX_PLANNER_OPS: usize = 24_000_000;
 const MAX_HTTP_BOUNDARY_BYTES: usize = 8 * 1024 * 1024;
 const MAX_TERRARIUM_DOWNLOADS_PER_BUILD: usize = 512;
+const MAX_AERIAL_DOWNLOADS_PER_BUILD: usize = 256;
 
 type SingleflightOutcome = Result<Vec<u8>, (u16, String)>;
 type SingleflightWatch = tokio::sync::watch::Receiver<Option<SingleflightOutcome>>;
@@ -6090,6 +6103,31 @@ async fn list_projects(State(state): State<AppState>) -> Json<Vec<ProjectSummary
         let offline_demo = meta
             .as_ref()
             .and_then(|m| m.get("offline_demo").and_then(|v| v.as_bool()));
+        let include_non_commercial = meta
+            .as_ref()
+            .and_then(|m| m.get("include_non_commercial").and_then(|v| v.as_bool()));
+        let attribution = manifest
+            .as_ref()
+            .map(|m| m.attribution.clone())
+            .unwrap_or_default();
+        let has_non_commercial = attribution.iter().any(|a| a.non_commercial);
+        let manifest_gen = manifest
+            .as_ref()
+            .and_then(|m| m.build_generation_id.as_deref())
+            .filter(|s| !s.trim().is_empty());
+        let meta_gen = meta
+            .as_ref()
+            .and_then(|m| m.get("build_generation_id").and_then(|v| v.as_str()))
+            .filter(|s| !s.trim().is_empty());
+        // P1-01 & Pass-5 P1-02: Reject freshness whenever publication is in progress, manifest.json
+        // and project.json disagree on generation, or non-commercial attribution contradicts consent!
+        let publish_incomplete = ir_root
+            .join(wf_compiler::pipeline::PUBLISH_IN_PROGRESS_MARKER)
+            .exists();
+        let metadata_consistent = !publish_incomplete
+            && manifest_gen.is_some()
+            && manifest_gen == meta_gen
+            && !(has_non_commercial && include_non_commercial != Some(true));
         let pbf_path = meta
             .as_ref()
             .and_then(|m| m.get("pbf_path").and_then(|v| v.as_str()))
@@ -6144,6 +6182,10 @@ async fn list_projects(State(state): State<AppState>) -> Json<Vec<ProjectSummary
             boundary_missing,
             clip_to_boundary,
             offline_demo,
+            include_non_commercial,
+            attribution,
+            has_non_commercial,
+            metadata_consistent,
             pbf_path,
             pbf_generation_key,
             selection_bbox,
@@ -6695,6 +6737,7 @@ async fn build_project(
     let mut built_pbf_canonical_path: Option<String> = None;
     let mut used_live_terrarium = false;
     let mut used_live_copernicus = false;
+    let mut used_live_aerial = false;
     let mut used_osm_landcover = false;
     let mut total_dem_samples: usize = 0;
     let mut fallback_dem_samples: usize = 0;
@@ -7229,11 +7272,26 @@ async fn build_project(
             });
         }
 
-        let mut tile_dems: Vec<(String, i32, i32, Vec<f32>)> = Vec::with_capacity(tile_ids.len());
+        type TileDemAerialSample = (String, i32, i32, Vec<f32>, Vec<u8>);
+        let mut tile_dems: Vec<TileDemAerialSample> = Vec::with_capacity(tile_ids.len());
         // Restrict high-res Copernicus GLO-30 GeoTIFF fetches to detailed regional/city builds (P0-02)
         let enable_copernicus =
             req.preset == DataPreset::Ultra && req.scale.divisor() < 19.0 && tile_ids.len() <= 16;
         let terrarium_downloads = Arc::new(AtomicUsize::new(0));
+        let aerial_downloads = Arc::new(AtomicUsize::new(0));
+        let aerial_zoom = select_aerial_zoom(req.scale.divisor(), req.preset == DataPreset::Ultra);
+        // Gate EOX Sentinel-2 Cloudless 2024 (CC BY-NC-SA 4.0) strictly behind opt-in non-commercial consent (P0-01)!
+        let aerial_provider = if req.include_non_commercial {
+            Some(Arc::new(EoxSentinel2Provider::with_limits(
+                cache.clone(),
+                aerial_zoom,
+                aerial_downloads,
+                MAX_AERIAL_DOWNLOADS_PER_BUILD,
+                Some(cancel_flag.clone()),
+            )))
+        } else {
+            None
+        };
         let total_dem_tiles = tile_ids.len().max(1);
         for (idx, tid) in tile_ids.iter().enumerate() {
             if cancel_flag.load(Ordering::Relaxed) {
@@ -7245,9 +7303,15 @@ async fn build_project(
                 "dem",
                 idx + 1,
                 total_dem_tiles,
-                &format!(
-                    "Sampling elevation tile {tid} ({dem_res}×{dem_res}, z{terrarium_zoom})..."
-                ),
+                &if aerial_provider.is_some() {
+                    format!(
+                        "Sampling elevation + Sentinel-2 aerial tile {tid} ({dem_res}×{dem_res}, DEM z{terrarium_zoom} · Aerial z{aerial_zoom})..."
+                    )
+                } else {
+                    format!(
+                        "Sampling elevation tile {tid} ({dem_res}×{dem_res}, DEM z{terrarium_zoom})..."
+                    )
+                },
             );
             let (tx, ty) = parse_tile_id(tid).unwrap_or((0, 0));
             let min_x = f64::from(tx) * tile_span_m;
@@ -7257,7 +7321,7 @@ async fn build_project(
             let dl_counter = terrarium_downloads.clone();
             let cancel_dem = cancel_flag.clone();
             let lease_dem = build_lease.clone();
-            let report_opt = tokio::task::spawn_blocking(move || {
+            let dem_fut = tokio::task::spawn_blocking(move || {
                 let _lease = lease_dem;
                 let cascade = ElevationCascade::new(vec![
                     Box::new(CopernicusGlo30Provider::new(
@@ -7283,10 +7347,37 @@ async fn build_project(
                     tile_span_m,
                     Some(&cancel_dem),
                 )
-            })
-            .await
-            .map_err(|_| json_err(StatusCode::INTERNAL_SERVER_ERROR, "DEM worker panicked"))?;
-            let Some(report) = report_opt else {
+            });
+            let aerial_fut = async {
+                if let Some(ref prov) = aerial_provider {
+                    prov.sample_grid_async(
+                        proj_copy,
+                        min_x,
+                        min_y,
+                        dem_res,
+                        dem_res,
+                        tile_span_m,
+                        Some(cancel_flag.clone()),
+                    )
+                    .await
+                } else {
+                    let n = (dem_res as usize).saturating_mul(dem_res as usize);
+                    let mut fallback = Vec::with_capacity(n * 4);
+                    for _ in 0..n {
+                        fallback.extend_from_slice(&[128, 128, 128, 0]);
+                    }
+                    Some(wf_sources::aerial::AerialSampleReport {
+                        environment_rgba: fallback,
+                        sampled_pixels: 0,
+                        total_pixels: n,
+                    })
+                }
+            };
+            // Run DEM and async aerial sampling concurrently (P0-02 & P1-06)!
+            let (dem_join, aerial_opt) = tokio::join!(dem_fut, aerial_fut);
+            let dem_opt = dem_join
+                .map_err(|_| json_err(StatusCode::INTERNAL_SERVER_ERROR, "DEM worker panicked"))?;
+            let (Some(report), Some(aerial_report)) = (dem_opt, aerial_opt) else {
                 return Err(json_err(StatusCode::CONFLICT, "Build cancelled by user"));
             };
             if report.used_terrarium {
@@ -7295,16 +7386,25 @@ async fn build_project(
             if report.used_copernicus {
                 used_live_copernicus = true;
             }
+            if aerial_report.sampled_pixels > 0 {
+                used_live_aerial = true;
+            }
             total_dem_samples = total_dem_samples.saturating_add(report.total_samples);
             fallback_dem_samples = fallback_dem_samples.saturating_add(report.fallback_samples);
-            tile_dems.push((tid.clone(), tx, ty, report.elevations));
+            tile_dems.push((
+                tid.clone(),
+                tx,
+                ty,
+                report.elevations,
+                aerial_report.environment_rgba,
+            ));
         }
         dem_budget_exhausted =
             terrarium_downloads.load(Ordering::Relaxed) >= MAX_TERRARIUM_DOWNLOADS_PER_BUILD;
 
         let min_elev = tile_dems
             .iter()
-            .flat_map(|(_, _, _, e)| e.iter().copied())
+            .flat_map(|(_, _, _, e, _)| e.iter().copied())
             .fold(f32::INFINITY, f32::min);
         let base_elev = if min_elev.is_finite() { min_elev } else { 0.0 };
 
@@ -7312,7 +7412,7 @@ async fn build_project(
         let mut home_spawn_injected = false;
         let grid_w = dem_res as usize;
         let grid_h = dem_res as usize;
-        for (tid, tx, ty, mut elev) in tile_dems {
+        for (tid, tx, ty, mut elev, mut env_rgba) in tile_dems {
             for v in &mut elev {
                 *v -= base_elev;
             }
@@ -7323,6 +7423,7 @@ async fn build_project(
                     elev.swap(top + c, bot + c);
                 }
             }
+            flip_rgba_rows_in_place(&mut env_rgba, grid_w, grid_h);
             let min_x = f64::from(tx) * tile_span_m;
             let min_y = f64::from(ty) * tile_span_m;
             let max_x = min_x + tile_span_m;
@@ -7795,7 +7896,7 @@ async fn build_project(
                 elevation_m: elev,
                 landcover,
                 canopy_m: vec![6; grid_w * grid_h],
-                environment_rgba: vec![128; grid_w * grid_h * 4],
+                environment_rgba: env_rgba,
             };
             built_inputs.push(TileInput {
                 tile_id: tid,
@@ -7813,14 +7914,21 @@ async fn build_project(
     };
 
     let used_live_dem = used_live_terrarium || used_live_copernicus;
-    let attribution = AttributionCollector::for_actual_sources_detailed(
+    let mut attr_collector = AttributionCollector::for_actual_sources_detailed(
         used_live_osm,
         used_live_terrarium,
         used_live_copernicus,
         used_osm_landcover,
         req.include_non_commercial,
-    )
-    .entries();
+    );
+    if used_live_aerial {
+        attr_collector.add_optional(
+            EOX_SENTINEL2_2024_ATTRIBUTION,
+            EOX_SENTINEL2_2024_LICENSE,
+            true,
+        );
+    }
+    let attribution = attr_collector.entries();
     let has_non_commercial = attribution.iter().any(|a| a.non_commercial);
     let dem_warning = if !req.offline_demo && !used_live_dem {
         Some(
@@ -7859,6 +7967,7 @@ async fn build_project(
         (false, None) => None,
     };
 
+    let build_generation_id = generate_session_token()[..16].to_string();
     let manifest = WorldManifest {
         schema_version: "1.0.0".to_string(),
         origin_lat: req.origin_lat,
@@ -7875,6 +7984,7 @@ async fn build_project(
         tile_size_m: 4000.0,
         tiles: tile_ids.clone(),
         attribution: attribution.clone(),
+        build_generation_id: Some(build_generation_id.clone()),
     };
 
     if cancel_flag.load(Ordering::Relaxed) {
@@ -7905,6 +8015,8 @@ async fn build_project(
     let boundary_geojson_meta = req.boundary_geojson.clone();
     let clip_to_boundary_meta = clip_to_boundary;
     let offline_demo_meta = req.offline_demo;
+    let include_non_commercial_meta = req.include_non_commercial;
+    let build_generation_id_meta = build_generation_id.clone();
     let selection_bbox_meta = req.bbox;
     let selection_center_meta = [req.origin_lat, req.origin_lon];
     let pbf_path_for_resp = built_pbf_canonical_path.clone();
@@ -7943,11 +8055,18 @@ async fn build_project(
             }
             false
         };
-        // Persist project metadata sidecar and propagate write failures (P1-G)
+        // Persist project metadata sidecar atomically with matching build_generation_id (P1-01)
+        let meta_tmp_path = proj_dir_meta.join(format!(
+            "project.json.{}.{}.tmp",
+            std::process::id(),
+            build_generation_id_meta
+        ));
+        let meta_final_path = proj_dir_meta.join("project.json");
         std::fs::write(
-            proj_dir_meta.join("project.json"),
+            &meta_tmp_path,
             serde_json::json!({
                 "id": id_meta,
+                "build_generation_id": build_generation_id_meta,
                 "selection_name": selection_name_meta,
                 "bbox": built_bbox,
                 "selection_bbox": selection_bbox_meta,
@@ -7962,12 +8081,17 @@ async fn build_project(
                 "has_boundary": has_boundary,
                 "clip_to_boundary": clip_to_boundary_meta,
                 "offline_demo": offline_demo_meta,
+                "include_non_commercial": include_non_commercial_meta,
                 "pbf_path": pbf_path_meta,
                 "pbf_generation_key": pbf_generation_key_meta,
             })
             .to_string(),
         )
-        .map_err(|e| anyhow::anyhow!("Failed to persist project.json metadata: {e}"))?;
+        .and_then(|()| std::fs::rename(&meta_tmp_path, &meta_final_path))
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&meta_tmp_path);
+            anyhow::anyhow!("Failed to persist project.json metadata: {e}")
+        })?;
         // Prune stale tiles only AFTER compilation succeeds cleanly
         if tiles_root_prune.exists()
             && let Ok(entries) = std::fs::read_dir(&tiles_root_prune)
@@ -8325,6 +8449,82 @@ fn build_demo_tile_data(grid_size: u32, scale_divisor: f64) -> (TileRasters, Til
     (rasters, vectors)
 }
 
+fn validate_project_export_consistency(
+    proj_dir: &std::path::Path,
+    ir_root: &std::path::Path,
+) -> Result<WorldManifest, (StatusCode, Json<PluginEvent>)> {
+    if ir_root
+        .join(wf_compiler::pipeline::PUBLISH_IN_PROGRESS_MARKER)
+        .exists()
+    {
+        return Err(json_err(
+            StatusCode::CONFLICT,
+            "An interrupted or failed tile publication left this project in a mixed state. Rebuild before exporting.",
+        ));
+    }
+    if !ir_root.join("manifest.json").is_file() {
+        return Err(json_err(
+            StatusCode::CONFLICT,
+            "No compiled world found for this project. Click Build World before exporting.",
+        ));
+    }
+    let manifest = read_manifest(ir_root).map_err(|e| {
+        json_err(
+            StatusCode::CONFLICT,
+            format!("Failed to read compiled world manifest: {e}"),
+        )
+    })?;
+    let has_nc = manifest.attribution.iter().any(|a| a.non_commercial);
+    let meta_path = proj_dir.join("project.json");
+    if meta_path.is_file() {
+        let meta: serde_json::Value = std::fs::read_to_string(&meta_path)
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .ok_or_else(|| {
+                json_err(
+                    StatusCode::CONFLICT,
+                    "Project metadata (project.json) is unreadable; rebuild before exporting.",
+                )
+            })?;
+        let manifest_gen = manifest
+            .build_generation_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty());
+        let meta_gen = meta
+            .get("build_generation_id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty());
+        if (manifest_gen.is_some() || meta_gen.is_some()) && manifest_gen != meta_gen {
+            return Err(json_err(
+                StatusCode::CONFLICT,
+                "Project metadata and compiled world manifest belong to different build generations (interrupted rebuild). Rebuild before exporting.",
+            ));
+        }
+        let inc_nc = meta.get("include_non_commercial").and_then(|v| v.as_bool());
+        if has_nc && inc_nc != Some(true) {
+            return Err(json_err(
+                StatusCode::CONFLICT,
+                "Compiled world contains non-commercial imagery that disagrees with saved consent metadata. Rebuild before exporting.",
+            ));
+        }
+    } else {
+        if manifest.build_generation_id.is_some() {
+            return Err(json_err(
+                StatusCode::CONFLICT,
+                "Project metadata (project.json) is missing for this compiled build generation. Rebuild before exporting.",
+            ));
+        }
+        // Pass-5 P2-02: Even legacy manifests without build_generation_id require saved consent for non-commercial datasets!
+        if has_nc {
+            return Err(json_err(
+                StatusCode::CONFLICT,
+                "Compiled world contains non-commercial datasets without saved consent metadata (project.json). Rebuild with explicit consent before exporting.",
+            ));
+        }
+    }
+    Ok(manifest)
+}
+
 async fn export_project(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -8348,22 +8548,19 @@ async fn export_project(
         )
     })?;
     let game_target = parse_game_target(&req.game_target)?;
-    let ir_root = state
-        .workspace_root
-        .join("projects")
-        .join(&id)
-        .join("ir/v1");
-    if !ir_root.join("manifest.json").is_file() {
-        return Err(json_err(
-            StatusCode::CONFLICT,
-            format!("No compiled world found for '{id}'. Click Build World before exporting."),
-        ));
-    }
-    let export_dir = state
-        .workspace_root
-        .join("projects")
-        .join(&id)
-        .join("export");
+    // P1-01: Acquire exclusive per-project build/export lease so concurrent rebuilds cannot race
+    // manifest attribution against newly published tiles, and verify manifest/metadata consistency!
+    let export_lease = Arc::new(ActiveBuildGuard::try_acquire(
+        &state.active_builds,
+        &state.workspace_root,
+        &id,
+        Arc::new(AtomicBool::new(false)),
+        format!("Cannot export '{id}' while a build, delete, or export is already in progress"),
+    )?);
+    let proj_dir = state.workspace_root.join("projects").join(&id);
+    let ir_root = proj_dir.join("ir/v1");
+    let manifest = validate_project_export_consistency(&proj_dir, &ir_root)?;
+    let export_dir = proj_dir.join("export");
 
     if plugin.executable == "builtin" {
         let id_owned = id.clone();
@@ -8372,7 +8569,9 @@ async fn export_project(
             "beamng" => {
                 let out_zip = export_dir.join(format!("{id}_beamng.zip"));
                 let out_clone = out_zip.clone();
+                let lease_w = export_lease.clone();
                 let summary = tokio::task::spawn_blocking(move || {
+                    let _lease = lease_w;
                     export_beamng_zip(&ir_root, &out_clone, &id_owned)
                 })
                 .await
@@ -8387,7 +8586,9 @@ async fn export_project(
             "fs25" => {
                 let out_zip = export_dir.join(format!("{id}_fs25.zip"));
                 let out_clone = out_zip.clone();
+                let lease_w = export_lease.clone();
                 let summary = tokio::task::spawn_blocking(move || {
+                    let _lease = lease_w;
                     export_fs25_zip(&ir_root, &out_clone, &id_owned)
                 })
                 .await
@@ -8409,7 +8610,9 @@ async fn export_project(
                 }
                 let out_zip = export_dir.join(format!("{id}_minecraft.zip"));
                 let out_clone = out_zip.clone();
+                let lease_w = export_lease.clone();
                 let summary = tokio::task::spawn_blocking(move || {
+                    let _lease = lease_w;
                     export_minecraft_zip_with_scale(&ir_root, &out_clone, &id_owned, scale)
                 })
                 .await
@@ -8442,7 +8645,9 @@ async fn export_project(
                 if tile_id == "__all__" {
                     let out_glb = export_dir.join(format!("{id}_world.glb"));
                     let out_clone = out_glb.clone();
+                    let lease_w = export_lease.clone();
                     tokio::task::spawn_blocking(move || {
+                        let _lease = lease_w;
                         let (glb, attribution) = export_stitched_world_glb_bytes(
                             &ir_root,
                             GlbExportOptions {
@@ -8467,10 +8672,18 @@ async fn export_project(
                         data: Some(serde_json::json!({ "path": out_glb })),
                     }));
                 }
+                if !manifest.tiles.iter().any(|t| t == &tile_id) {
+                    return Err(json_err(
+                        StatusCode::NOT_FOUND,
+                        format!("Tile '{tile_id}' is not part of the current compiled manifest"),
+                    ));
+                }
                 let out_glb = export_dir.join(format!("{}.glb", req.tile_id));
                 let out_clone = out_glb.clone();
                 let tile_clone = tile_id.clone();
+                let lease_w = export_lease.clone();
                 tokio::task::spawn_blocking(move || {
+                    let _lease = lease_w;
                     export_tile_glb(
                         &ir_root,
                         &tile_clone,
@@ -8499,7 +8712,9 @@ async fn export_project(
     let perf_clone = req.perf_tier.clone();
     let budget_str = req.building_budget.map(|b| b.clamp(50, 10_000).to_string());
     let plugin_export = plugin.clone();
+    let lease_w = export_lease.clone();
     let ev = tokio::task::spawn_blocking(move || {
+        let _lease = lease_w;
         let mut args: Vec<&str> = vec![
             "--ir",
             &ir_str,
@@ -8526,7 +8741,9 @@ async fn export_project(
     .map_err(|e| json_err(StatusCode::BAD_REQUEST, format!("{e}")))?;
 
     let (mut export_ev, out_str, id_clone) = ev;
+    let lease_v = export_lease;
     let verify_ev = tokio::task::spawn_blocking(move || {
+        let _lease = lease_v;
         run_plugin_command(
             &plugin,
             "verify",
@@ -10110,6 +10327,24 @@ fn write_file_exclusive(
 
 /// Deterministic 24-bit SHA-256 disambiguated standalone ETS2/ATS career profile name:
 /// `WF_<prefix<=9>_<6-hex-sha256>` (<= 19 ASCII chars, paired with ownership marker checks).
+/// Returns a base-game SCS desktop truck token strictly within the 12-character Prism3D SII
+/// `token_t` limit (`volvo_fh16` = 10 chars in ETS2, `volvo_vnl` = 9 chars in ATS — P0-05).
+fn default_career_desktop_brand(game: &str) -> &'static str {
+    let brand = if game == "ats" {
+        "volvo_vnl"
+    } else {
+        "volvo_fh16"
+    };
+    debug_assert!(
+        !brand.is_empty()
+            && brand.len() <= 12
+            && brand
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    );
+    brand
+}
+
 fn sanitize_profile_name(project_id: &str) -> String {
     let prefix: String = project_id
         .chars()
@@ -10289,13 +10524,13 @@ async fn create_ets2_profile(
                 .map_or(0, |d| d.as_secs());
             let game_upper = game.to_uppercase();
             let mod_entry = format!("{id_clone}_{game}|WorldForge ({game_upper}): {id_clone}");
-            let brand = if game == "ats" { "peterbilt" } else { "volvo" };
+            let brand = default_career_desktop_brand(game);
             let profile_sii = format!(
                 "SiiNunit\n{{\nuser_profile : _nameless.wf.prof {{\n face: 0\n brand: {brand}\n map_path: \"{map_module}\"\n logo: logo_0\n company_name: \"WorldForge Logistics\"\n male: true\n cached_experience: 0\n cached_distance: 0\n user_data: 0\n active_mods: 1\n active_mods[0]: \"{mod_entry}\"\n customization: 0\n cached_stats: 0\n cached_discovery: 0\n version: 4\n online_user_name: \"\"\n online_password: \"\"\n profile_name: \"{profile_name}\"\n creation_time: {now_unix}\n save_time: {now_unix}\n}}\n}}\n"
             );
             let marker_json = serde_json::json!({
                 "managed_by": "WorldForge",
-                "version": "0.12.0",
+                "version": "0.18.0",
                 "project_id": id_clone,
                 "game": game,
                 "profile_name": profile_name,
@@ -10795,11 +11030,23 @@ async fn preview_world_glb(
         .join("preview");
     let out_glb = preview_dir.join("world.glb");
 
-    let bytes = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<u8>> {
-        std::fs::create_dir_all(&preview_dir)?;
-        let manifest = read_manifest(&ir_root)?;
+    let bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, StatusCode> {
+        if ir_root
+            .join(wf_compiler::pipeline::PUBLISH_IN_PROGRESS_MARKER)
+            .exists()
+        {
+            return Err(StatusCode::CONFLICT);
+        }
+        std::fs::create_dir_all(&preview_dir).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let manifest = read_manifest(&ir_root).map_err(|_| StatusCode::NOT_FOUND)?;
         let mut h = Sha256::new();
-        h.update(b"world-glb-v0.12.0");
+        h.update(b"world-glb-v0.18.0");
+        if let Some(ref gen_id) = manifest.build_generation_id {
+            h.update(gen_id.as_bytes());
+        }
+        if let Ok(attr_json) = serde_json::to_vec(&manifest.attribution) {
+            h.update(&attr_json);
+        }
         for tid in &manifest.tiles {
             h.update(tid.as_bytes());
             if let Ok(th) =
@@ -10813,7 +11060,7 @@ async fn preview_world_glb(
         if out_glb.is_file()
             && std::fs::read_to_string(&hash_out).ok().as_deref() == Some(combined_hash.as_str())
         {
-            return Ok(std::fs::read(&out_glb)?);
+            return std::fs::read(&out_glb).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR);
         }
 
         let (glb, attribution) = export_stitched_world_glb_bytes(
@@ -10821,19 +11068,19 @@ async fn preview_world_glb(
             GlbExportOptions {
                 lod: LodLevel::Lod0,
             },
-        )?;
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         let mut rand_bytes = [0u8; 6];
         let _ = getrandom::fill(&mut rand_bytes);
         let tmp_glb = preview_dir.join(format!("world.{}.tmp.glb", hex::encode(rand_bytes)));
-        std::fs::write(&tmp_glb, &glb)?;
-        std::fs::rename(&tmp_glb, &out_glb)?;
+        std::fs::write(&tmp_glb, &glb).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        std::fs::rename(&tmp_glb, &out_glb).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         let _ = std::fs::write(preview_dir.join("ATTRIBUTION.txt"), attribution);
         let _ = std::fs::write(&hash_out, combined_hash);
         Ok(glb)
     })
     .await
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)??;
 
     Ok((
         [(
@@ -10863,16 +11110,41 @@ async fn preview_glb(
         .join("preview");
     let out_glb = preview_dir.join(format!("{tile_id}.glb"));
 
-    let bytes = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<u8>> {
-        std::fs::create_dir_all(&preview_dir)?;
+    let bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, StatusCode> {
+        if ir_root
+            .join(wf_compiler::pipeline::PUBLISH_IN_PROGRESS_MARKER)
+            .exists()
+        {
+            return Err(StatusCode::CONFLICT);
+        }
+        // Pass-5 P2-01: Always validate manifest membership BEFORE serving cached preview bytes
+        // and include build_generation_id + attribution in cache invalidation!
+        let manifest = read_manifest(&ir_root).map_err(|_| StatusCode::NOT_FOUND)?;
+        if !manifest.tiles.iter().any(|t| t == &tile_id) {
+            return Err(StatusCode::NOT_FOUND);
+        }
+        std::fs::create_dir_all(&preview_dir).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         let hash_out = preview_dir.join(format!("{tile_id}.glb.hash"));
         let tile_hash_path = ir_root.join("tiles").join(&tile_id).join(".tile_hash");
-        let cur_hash = std::fs::read_to_string(&tile_hash_path).ok();
-        if let Some(ref ch) = cur_hash
+        let cur_tile_hash = std::fs::read_to_string(&tile_hash_path).ok();
+        let combined_hash = cur_tile_hash.as_deref().map(|th| {
+            let mut h = Sha256::new();
+            h.update(b"tile-glb-v0.18.0");
+            h.update(tile_id.as_bytes());
+            h.update(th.as_bytes());
+            if let Some(ref gen_id) = manifest.build_generation_id {
+                h.update(gen_id.as_bytes());
+            }
+            if let Ok(attr_json) = serde_json::to_vec(&manifest.attribution) {
+                h.update(&attr_json);
+            }
+            hex::encode(h.finalize())
+        });
+        if let Some(ref ch) = combined_hash
             && out_glb.is_file()
             && std::fs::read_to_string(&hash_out).ok().as_deref() == Some(ch.as_str())
         {
-            return Ok(std::fs::read(&out_glb)?);
+            return std::fs::read(&out_glb).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR);
         }
 
         let mut rand_bytes = [0u8; 6];
@@ -10886,17 +11158,17 @@ async fn preview_glb(
             GlbExportOptions {
                 lod: LodLevel::Lod0,
             },
-        )?;
-        let data = std::fs::read(&tmp_glb)?;
-        std::fs::rename(&tmp_glb, &out_glb)?;
-        if let Some(ch) = cur_hash {
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let data = std::fs::read(&tmp_glb).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        std::fs::rename(&tmp_glb, &out_glb).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        if let Some(ch) = combined_hash {
             let _ = std::fs::write(&hash_out, ch);
         }
         Ok(data)
     })
     .await
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)??;
 
     Ok((
         [(
@@ -12172,18 +12444,7 @@ async fn atlas19_export_part(
 
         let proj_dir = ws.join("projects").join(&req.project_id);
         let ir_root = proj_dir.join("ir/v1");
-        let manifest_path = ir_root.join("manifest.json");
-        if !manifest_path.is_file() {
-            return Err(json_err(
-                StatusCode::CONFLICT,
-                format!(
-                    "Project '{}' has no compiled IR yet. Click Build World at 1:19 scale first.",
-                    req.project_id
-                ),
-            ));
-        }
-        let manifest = read_manifest(&ir_root)
-            .map_err(|e| json_err(StatusCode::BAD_REQUEST, format!("Unreadable manifest: {e}")))?;
+        let manifest = validate_project_export_consistency(&proj_dir, &ir_root)?;
         if manifest.scale != ScaleMode::OneToNineteen {
             return Err(json_err(
                 StatusCode::CONFLICT,
@@ -13551,7 +13812,7 @@ fn commit_atlas19_profile_sync_inner(
     let stage_res: Result<(), (StatusCode, Json<PluginEvent>)> = (|| {
         std::fs::create_dir(stage_dir.join("save"))
             .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?;
-        let brand = if game == "ats" { "peterbilt" } else { "volvo" };
+        let brand = default_career_desktop_brand(game);
         let mut mod_lines = format!(" active_mods: {}\n", mod_entries.len());
         for (i, entry) in mod_entries.iter().enumerate() {
             let encoded = encode_sii_string(entry);
@@ -13563,7 +13824,7 @@ fn commit_atlas19_profile_sync_inner(
         );
         let marker_json = serde_json::json!({
             "managed_by": "WorldForge",
-            "version": "0.17.0",
+            "version": "0.18.0",
             "atlas_world": DEFAULT_ATLAS_WORLD,
             "game": game,
             "profile_name": profile_name,
@@ -14833,6 +15094,7 @@ mod tests {
                     route_ref: String::new(),
                     bridge_structure: String::new(),
                     points_xyz: vec![[x_east, 0.0, y_mid], [x_east + 5000.0, 0.0, y_mid]],
+                    ..Default::default()
                 },
                 RoadFeature {
                     id: 2,
@@ -14847,6 +15109,7 @@ mod tests {
                     route_ref: String::new(),
                     bridge_structure: String::new(),
                     points_xyz: vec![[x_west_raw, 0.0, y_mid], [x_west_raw + 5000.0, 0.0, y_mid]],
+                    ..Default::default()
                 },
                 RoadFeature {
                     id: 3,
@@ -14861,6 +15124,7 @@ mod tests {
                     route_ref: String::new(),
                     bridge_structure: String::new(),
                     points_xyz: vec![[x_east, 0.0, y_mid], [x_west_raw, 0.0, y_mid]],
+                    ..Default::default()
                 },
             ],
             ..TileVectors::default()
@@ -14942,6 +15206,7 @@ mod tests {
                 route_ref: String::new(),
                 bridge_structure: String::new(),
                 points_xyz: vec![[10_000.0, 0.0, 100_000.0], [20_000.0, 0.0, 100_000.0]],
+                ..Default::default()
             }],
             ..TileVectors::default()
         };
@@ -15886,5 +16151,24 @@ mod tests {
             out
         };
         assert_eq!(ferry_links(&parts_a), ferry_links(&parts_b));
+    }
+
+    #[test]
+    fn career_desktop_brand_tokens_respect_scs_12_char_limit() {
+        for game in ["ets2", "ats"] {
+            let brand = super::default_career_desktop_brand(game);
+            assert!(
+                !brand.is_empty() && brand.len() <= 12,
+                "SCS SII token '{brand}' for {game} exceeds 12-char limit"
+            );
+            assert!(
+                brand
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'),
+                "SCS SII token '{brand}' contains invalid token chars"
+            );
+        }
+        assert_eq!(super::default_career_desktop_brand("ets2"), "volvo_fh16");
+        assert_eq!(super::default_career_desktop_brand("ats"), "volvo_vnl");
     }
 }

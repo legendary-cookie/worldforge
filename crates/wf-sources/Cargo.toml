@@ -17,6 +17,7 @@ sha2.workspace = true
 hex.workspace = true
 getrandom.workspace = true
 png.workspace = true
+jpeg-decoder.workspace = true
 tiff.workspace = true
 flate2.workspace = true
 quick-xml.workspace = true

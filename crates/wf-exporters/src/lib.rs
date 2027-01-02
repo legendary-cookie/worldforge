@@ -319,6 +319,7 @@ mod tests {
                 license: "ODbL".to_string(),
                 non_commercial: false,
             }],
+            build_generation_id: None,
         };
         write_manifest(&ir_root, &manifest).unwrap();
         let tile_dir = ir_root.join("tiles/t+0000+0000");
@@ -606,6 +607,7 @@ mod tests {
             tile_size_m: 4000.0,
             tiles: vec!["t+0000+0000".to_string(), "t+0001+0000".to_string()],
             attribution: vec![],
+            build_generation_id: None,
         };
         write_manifest(&ir_root, &manifest).unwrap();
         for tid in &manifest.tiles {
@@ -630,6 +632,7 @@ mod tests {
                         electrified: true,
                         z_layer: 0,
                         points_xyz: vec![[100.0, 10.0, 2000.0], [500.0, 10.0, 2000.0]],
+                        is_tram: false,
                     }],
                     ..Default::default()
                 },
@@ -658,6 +661,7 @@ mod tests {
             tile_size_m: 4000.0,
             tiles: vec!["t+0000+0000".to_string(), "t+0001+0000".to_string()],
             attribution: vec![],
+            build_generation_id: None,
         };
         write_manifest(&ir_root, &manifest).unwrap();
         let shared = BuildingFeature {
@@ -721,6 +725,7 @@ mod tests {
             tile_size_m: 4000.0,
             tiles: vec!["t+0000+0000".to_string()],
             attribution: vec![],
+            build_generation_id: None,
         };
         write_manifest(&ir_root, &manifest).unwrap();
         let td = ir_root.join("tiles/t+0000+0000");
@@ -848,6 +853,7 @@ mod tests {
             tile_size_m: 4000.0,
             tiles: vec!["t+0000+0000".to_string()],
             attribution: vec![],
+            build_generation_id: None,
         };
         write_manifest(&ir_root, &manifest).unwrap();
         let td = ir_root.join("tiles/t+0000+0000");
@@ -928,6 +934,7 @@ mod tests {
             tile_size_m: 4000.0,
             tiles: vec!["t+0000+0000".to_string()],
             attribution: vec![],
+            build_generation_id: None,
         };
         write_manifest(&ir_root, &manifest).unwrap();
         let td = ir_root.join("tiles/t+0000+0000");
@@ -1371,6 +1378,7 @@ mod tests {
                 license: "ODbL".to_string(),
                 non_commercial: false,
             }],
+            build_generation_id: None,
         };
         write_manifest(&ir_root, &manifest).unwrap();
         let td = ir_root.join("tiles/t+0000+0000");
@@ -1573,6 +1581,7 @@ mod tests {
             tile_size_m: 4000.0,
             tiles: vec![t0.clone(), t1.clone()],
             attribution: vec![],
+            build_generation_id: None,
         };
         write_manifest(&ir_root, &manifest).unwrap();
         let r = TileRasters {

@@ -18,7 +18,8 @@ public sealed record PlacedBuildingFootprint(
     float MinHeightM,
     float HeightM,
     string UseKind,
-    bool IsRoadside);
+    bool IsRoadside,
+    string? BuildingName = null);
 
 public sealed record ProceduralCityResult(
     int BuildingsPlaced,
@@ -117,6 +118,8 @@ internal static class ProceduralBuildingGenerator
         }
 
         public string CustomModelDir => _customModelDir;
+        public string PartModelDir => _partModelDir;
+        public string PartModelUrlPrefix => _partModelUrlPrefix;
         public string? PartTag => _partTag;
         public bool EmitSharedMaterials => _emitSharedMaterials;
         public int GeneratedModelCount => _registeredModels.Count;
@@ -688,7 +691,7 @@ internal static class ProceduralBuildingGenerator
                             deferredReservedZones.Add((pcand.Center, MathF.Min(pcand.Radius * 0.55f, 12f)));
                             placedFootprints.Add(new PlacedBuildingFootprint(
                                 pcand.Center, pcand.LocalPoly, pcand.Radius, pcand.GroundY, pcand.MinHeightM, pcand.HeightM,
-                                pcand.B.UseKind ?? "yes", pcand.DistToRoad <= 45f));
+                                pcand.B.UseKind ?? "yes", pcand.DistToRoad <= 45f, pcand.B.Name));
 
                             totalBuildings++;
                             if (pcand.DistToRoad <= 95f) totalRoadside++;
@@ -2840,16 +2843,17 @@ internal static class ProceduralBuildingGenerator
         return rgba;
     }
 
-    internal static void WriteTobj(string tobjPath, string ddsRelPath, bool linearColorSpace = false)
+    internal static void WriteTobj(string tobjPath, string ddsRelPath, bool linearColorSpace = false, bool clampEdge = false)
     {
+        var addr = clampEdge ? TobjAddr.ClampToEdge : TobjAddr.Repeat;
         var tobj = new Tobj
         {
             Type = TobjType.Map2D,
             MagFilter = TobjFilter.Default,
             MinFilter = TobjFilter.Default,
             MipFilter = TobjMipFilter.Default,
-            AddrU = TobjAddr.Repeat,
-            AddrV = TobjAddr.Repeat,
+            AddrU = addr,
+            AddrV = addr,
             AddrW = TobjAddr.ClampToEdge,
             Compress = true,
             Anisotropic = true,
@@ -2861,57 +2865,65 @@ internal static class ProceduralBuildingGenerator
         tobj.Save(tobjPath);
     }
 
-    internal static void WriteDxt1DdsAndTobjAndMat(string dir, string baseName, byte[] rgba, int width, int height, float shininess, float spec)
+    internal static void WriteDxt1DdsAndTobjAndMat(
+        string dir, string baseName, byte[] rgba, int width, int height,
+        float shininess, float spec, string urlPrefix = "/model/wf_custom",
+        float diffuse = 0.82f, bool clampEdge = false)
     {
+        Directory.CreateDirectory(dir);
         var ddsPath = Path.Combine(dir, $"{baseName}.dds");
         var tobjPath = Path.Combine(dir, $"{baseName}.tobj");
         var matPath = Path.Combine(dir, $"{baseName}.mat");
 
         WriteMipmappedDxt1Dds(ddsPath, rgba, width, height);
-        WriteTobj(tobjPath, $"/model/wf_custom/{baseName}.dds");
+        WriteTobj(tobjPath, $"{urlPrefix}/{baseName}.dds", linearColorSpace: false, clampEdge: clampEdge);
 
         var mat = string.Format(
             CultureInfo.InvariantCulture,
             "effect : \"eut2.dif.spec.rfx\" {{\n" +
             "\tadditional_ambient : 0.000000\n" +
-            "\tdiffuse : {{ 0.820000 , 0.820000 , 0.820000 }}\n" +
+            "\tdiffuse : {{ {3:F6} , {3:F6} , {3:F6} }}\n" +
             "\treflection : 0.000000\n" +
             "\tshininess : {0:F6}\n" +
             "\tspecular : {{ {1:F6} , {1:F6} , {1:F6} }}\n" +
             "\ttexture : \"texture_base\" {{\n" +
-            "\t\tsource : \"/model/wf_custom/{2}.tobj\"\n" +
+            "\t\tsource : \"{4}/{2}.tobj\"\n" +
             "\t\tsampler : default\n" +
             "\t}}\n" +
             "}}\n",
-            shininess, spec, baseName);
+            shininess, spec, baseName, diffuse, urlPrefix);
         File.WriteAllText(matPath, mat, new UTF8Encoding(false));
     }
 
-    private static void WriteDxt5DdsAndTobjAndMat(
+    internal static void WriteDxt5DdsAndTobjAndMat(
         string dir,
         string baseName,
         byte[] rgbaSpec, int w, int h,
         float shininess,
-        float spec)
+        float spec,
+        string urlPrefix = "/model/wf_custom",
+        float diffuse = 0.82f,
+        bool clampEdge = false)
     {
+        Directory.CreateDirectory(dir);
         WriteMipmappedDxt5Dds(Path.Combine(dir, $"{baseName}.dds"), rgbaSpec, w, h);
-        WriteTobj(Path.Combine(dir, $"{baseName}.tobj"), $"/model/wf_custom/{baseName}.dds", linearColorSpace: false);
+        WriteTobj(Path.Combine(dir, $"{baseName}.tobj"), $"{urlPrefix}/{baseName}.dds", linearColorSpace: false, clampEdge: clampEdge);
 
-        // Verified native ETS2 1.62 shader: 1024x1024 DXT5 RGB Albedo + Alpha Specular Mask (matte brick vs glossy glass!)
+        // Verified native ETS2 1.62 shader: DXT5 RGB Albedo + Alpha Specular Mask (matte brick vs glossy glass!)
         var mat = string.Format(
             CultureInfo.InvariantCulture,
             "effect : \"eut2.dif.spec.rfx\" {{\n" +
             "\tadditional_ambient : 0.000000\n" +
-            "\tdiffuse : {{ 0.820000 , 0.820000 , 0.820000 }}\n" +
+            "\tdiffuse : {{ {3:F6} , {3:F6} , {3:F6} }}\n" +
             "\treflection : 0.000000\n" +
             "\tshininess : {0:F6}\n" +
             "\tspecular : {{ {1:F6} , {1:F6} , {1:F6} }}\n" +
             "\ttexture : \"texture_base\" {{\n" +
-            "\t\tsource : \"/model/wf_custom/{2}.tobj\"\n" +
+            "\t\tsource : \"{4}/{2}.tobj\"\n" +
             "\t\tsampler : default\n" +
             "\t}}\n" +
             "}}\n",
-            shininess, spec, baseName);
+            shininess, spec, baseName, diffuse, urlPrefix);
         File.WriteAllText(Path.Combine(dir, $"{baseName}.mat"), mat, new UTF8Encoding(false));
     }
 
@@ -2953,14 +2965,17 @@ internal static class ProceduralBuildingGenerator
         File.WriteAllText(Path.Combine(dir, $"{baseName}.mat"), mat, new UTF8Encoding(false));
     }
 
-    private static void WriteNightLightmapDdsAndTobjAndMat(string dir, string baseName, byte[] rgba, int width, int height, float luminanceOutput = 42f)
+    internal static void WriteNightLightmapDdsAndTobjAndMat(
+        string dir, string baseName, byte[] rgba, int width, int height,
+        float luminanceOutput = 42f, string urlPrefix = "/model/wf_custom", bool clampEdge = false)
     {
+        Directory.CreateDirectory(dir);
         var ddsPath = Path.Combine(dir, $"{baseName}.dds");
         var tobjPath = Path.Combine(dir, $"{baseName}.tobj");
         var matPath = Path.Combine(dir, $"{baseName}.mat");
 
         WriteMipmappedDxt1Dds(ddsPath, rgba, width, height);
-        WriteTobj(tobjPath, $"/model/wf_custom/{baseName}.dds");
+        WriteTobj(tobjPath, $"{urlPrefix}/{baseName}.dds", linearColorSpace: false, clampEdge: clampEdge);
 
         var mat = string.Format(
             CultureInfo.InvariantCulture,
@@ -2972,11 +2987,11 @@ internal static class ProceduralBuildingGenerator
             "\tluminance_output : {0:F6}\n" +
             "\tspecular : {{ 0.000000 , 0.000000 , 0.000000 }}\n" +
             "\ttexture : \"texture_base\" {{\n" +
-            "\t\tsource : \"/model/wf_custom/{1}.tobj\"\n" +
+            "\t\tsource : \"{2}/{1}.tobj\"\n" +
             "\t\tsampler : default\n" +
             "\t}}\n" +
             "}}\n",
-            luminanceOutput, baseName);
+            luminanceOutput, baseName, urlPrefix);
         File.WriteAllText(matPath, mat, new UTF8Encoding(false));
     }
 

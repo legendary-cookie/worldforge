@@ -1,6 +1,10 @@
 use crate::buildings::{clear_and_align_buildings, synthesize_sparse_buildings_with_seed};
 use crate::junctions::cluster_junctions;
 use crate::scale::apply_scale_and_prune;
+
+/// Crash-safety marker written in `ir/v1/` before moving live tiles during publication and
+/// cleared ONLY once `manifest.json` is atomically published (or full rollback succeeds).
+pub const PUBLISH_IN_PROGRESS_MARKER: &str = ".publish_in_progress";
 use crate::smoothing::{
     carve_roadbeds_into_dem, resample_roads_from_dem, sample_elevation_bilinear,
     simplify_roads_rdp, smooth_and_clamp_roads, smooth_terrain_dem,
@@ -42,7 +46,7 @@ fn hash_str(h: &mut Sha256, s: &str) {
     h.update(s.as_bytes());
 }
 
-fn compute_tile_input_hash(manifest: &WorldManifest, input: &TileInput) -> String {
+pub(crate) fn compute_tile_input_hash(manifest: &WorldManifest, input: &TileInput) -> String {
     let mut hasher = Sha256::new();
     hash_str(&mut hasher, "wf-compiler-v0.12.0");
     hash_str(&mut hasher, &manifest.schema_version);
@@ -79,6 +83,8 @@ fn compute_tile_input_hash(manifest: &WorldManifest, input: &TileInput) -> Strin
         hash_str(&mut hasher, &r.name);
         hash_str(&mut hasher, &r.route_ref);
         hash_str(&mut hasher, &r.bridge_structure);
+        hash_str(&mut hasher, &r.destination);
+        hash_str(&mut hasher, &r.turn_lanes);
         hasher.update((r.points_xyz.len() as u64).to_le_bytes());
         for pt in &r.points_xyz {
             for c in pt {
@@ -145,7 +151,11 @@ fn compute_tile_input_hash(manifest: &WorldManifest, input: &TileInput) -> Strin
     hasher.update((input.vectors.rails.len() as u64).to_le_bytes());
     for rail in &input.vectors.rails {
         hasher.update(rail.id.to_le_bytes());
-        hasher.update([u8::from(rail.electrified), rail.z_layer as u8]);
+        hasher.update([
+            u8::from(rail.electrified),
+            rail.z_layer as u8,
+            u8::from(rail.is_tram),
+        ]);
         hasher.update((rail.points_xyz.len() as u64).to_le_bytes());
         for pt in &rail.points_xyz {
             for c in pt {
@@ -210,6 +220,8 @@ pub fn compile_tiles_parallel_cancellable(
 ) -> Result<CompileSummary> {
     let tiles_root = ir_root.join("tiles");
     std::fs::create_dir_all(&tiles_root)?;
+    let publish_marker = ir_root.join(PUBLISH_IN_PROGRESS_MARKER);
+    let had_interrupted_publish = publish_marker.exists();
 
     let mut rand_bytes = [0u8; 8];
     let _ = getrandom::fill(&mut rand_bytes);
@@ -232,9 +244,12 @@ pub fn compile_tiles_parallel_cancellable(
         }
         let tile_dir = tiles_root.join(&inp.tile_id);
         let hash_path = tile_dir.join(".tile_hash");
-        if !(has_complete_tile_inventory(&tile_dir)
-            && std::fs::read_to_string(&hash_path).ok().as_deref()
-                == Some(pre_hashes[idx].as_str()))
+        // If a prior publication was interrupted (`.publish_in_progress` exists), force every tile
+        // dirty so recovery replaces all tiles cleanly before clearing the marker (Pass-6 P1-02).
+        if had_interrupted_publish
+            || !(has_complete_tile_inventory(&tile_dir)
+                && std::fs::read_to_string(&hash_path).ok().as_deref()
+                    == Some(pre_hashes[idx].as_str()))
         {
             dirty[idx] = true;
         }
@@ -439,11 +454,35 @@ pub fn compile_tiles_parallel_cancellable(
 
     check_cancelled(cancel, &batch_stage)?;
 
-    // Phase 2: Rollback-safe publish of all staged tiles + atomic manifest swap
+    // Phase 2: Crash-safe, rollback-safe publish of all staged tiles + atomic manifest swap.
+    // Persist & fsync `.publish_in_progress` BEFORE the first live swap (and never remove a
+    // pre-existing interruption marker on a failed rebuild rollback — Pass-6 P1-02).
     let ids_to_publish = staged_ids.into_inner().expect("staged_ids mutex poisoned");
     let prev_batch = ir_root.join(format!(".prev_batch_{nonce}"));
     std::fs::create_dir_all(&prev_batch)?;
+    if !had_interrupted_publish {
+        let marker_setup: Result<()> = (|| {
+            let mut marker_file = std::fs::File::create(&publish_marker)
+                .with_context(|| "creating publication-in-progress marker")?;
+            use std::io::Write;
+            writeln!(
+                marker_file,
+                "nonce={nonce} gen={}",
+                manifest.build_generation_id.as_deref().unwrap_or("legacy")
+            )?;
+            marker_file
+                .sync_all()
+                .with_context(|| "syncing publication-in-progress marker")?;
+            Ok(())
+        })();
+        if let Err(err) = marker_setup {
+            let _ = std::fs::remove_dir_all(&batch_stage);
+            let _ = std::fs::remove_dir_all(&prev_batch);
+            return Err(err);
+        }
+    }
 
+    let mut backed_up: Vec<String> = Vec::new();
     let mut swapped: Vec<String> = Vec::new();
     let publish_res: Result<()> = (|| {
         for tid in &ids_to_publish {
@@ -453,6 +492,7 @@ pub fn compile_tiles_parallel_cancellable(
             if live_dir.exists() {
                 std::fs::rename(&live_dir, &backup_dir)
                     .with_context(|| format!("backing up prior tile {tid}"))?;
+                backed_up.push(tid.clone());
             }
             std::fs::rename(&staged_dir, &live_dir)
                 .with_context(|| format!("publishing staged tile {tid}"))?;
@@ -463,17 +503,36 @@ pub fn compile_tiles_parallel_cancellable(
     })();
 
     if let Err(err) = publish_res {
-        // Roll back any tiles moved during this batch so live state never mixes revisions
+        // P1-02: Remove any newly staged live tiles first, then restore EVERY backed-up prior tile
+        // (including any tile whose backup succeeded right before staged rename failed). Preserve
+        // prev_batch whenever restoration fails, and ALWAYS preserve a pre-existing interruption marker!
+        let mut restore_failed = false;
         for tid in swapped.iter().rev() {
             let live_dir = tiles_root.join(tid);
+            if live_dir.exists() && std::fs::remove_dir_all(&live_dir).is_err() {
+                restore_failed = true;
+            }
+        }
+        for tid in backed_up.iter().rev() {
+            let live_dir = tiles_root.join(tid);
             let backup_dir = prev_batch.join(tid);
-            let _ = std::fs::remove_dir_all(&live_dir);
             if backup_dir.exists() {
-                let _ = std::fs::rename(&backup_dir, &live_dir);
+                if live_dir.exists() && std::fs::remove_dir_all(&live_dir).is_err() {
+                    restore_failed = true;
+                    continue;
+                }
+                if std::fs::rename(&backup_dir, &live_dir).is_err() {
+                    restore_failed = true;
+                }
             }
         }
         let _ = std::fs::remove_dir_all(&batch_stage);
-        let _ = std::fs::remove_dir_all(&prev_batch);
+        if !restore_failed {
+            let _ = std::fs::remove_dir_all(&prev_batch);
+            if !had_interrupted_publish {
+                let _ = std::fs::remove_file(&publish_marker);
+            }
+        }
         return Err(err);
     }
 
@@ -482,6 +541,8 @@ pub fn compile_tiles_parallel_cancellable(
     if !ir_root.join("manifest.json").is_file() {
         write_manifest(ir_root, manifest)?;
     }
+    std::fs::remove_file(&publish_marker)
+        .with_context(|| "clearing publication-in-progress marker after atomic publish")?;
 
     Ok(CompileSummary {
         compiled_count: compiled.load(Ordering::Relaxed),

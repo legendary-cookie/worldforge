@@ -102,7 +102,7 @@ pub struct Atlas19Registry {
 impl Default for Atlas19Registry {
     fn default() -> Self {
         Self {
-            version: "0.17.0".to_string(),
+            version: "0.18.0".to_string(),
             atlas_world: DEFAULT_ATLAS_WORLD.to_string(),
             scale: ATLAS_WORLD_SCALE.to_string(),
             parts: Vec::new(),
