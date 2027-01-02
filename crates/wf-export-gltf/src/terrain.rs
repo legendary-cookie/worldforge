@@ -131,7 +131,7 @@ mod tests {
     #[test]
     fn terrain_mesh_uses_live_aerial_rgb_when_environment_alpha_is_255() {
         let mut env = vec![0u8; 4 * 4 * 4];
-        for px in env.chunks_exact_mut(4) {
+        for px in env.as_chunks_mut::<4>().0 {
             px.copy_from_slice(&[220, 64, 32, 255]);
         }
         let rasters = TileRasters {

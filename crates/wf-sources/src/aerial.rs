@@ -144,7 +144,7 @@ pub fn decode_jpeg_to_rgb24(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
                 return None;
             }
             let mut out = Vec::with_capacity(pixel_count * 3);
-            for chunk in pixels[..pixel_count * 4].chunks_exact(4) {
+            for chunk in pixels[..pixel_count * 4].as_chunks::<4>().0 {
                 let c = f32::from(chunk[0]) / 255.0;
                 let m = f32::from(chunk[1]) / 255.0;
                 let y = f32::from(chunk[2]) / 255.0;
@@ -379,7 +379,7 @@ impl EoxSentinel2Provider {
     ) -> Option<AerialSampleReport> {
         let total_pixels = (width as usize).saturating_mul(height as usize);
         let mut out = vec![0u8; total_pixels * 4];
-        for px in out.chunks_exact_mut(4) {
+        for px in out.as_chunks_mut::<4>().0 {
             px[0] = 128;
             px[1] = 128;
             px[2] = 128;
